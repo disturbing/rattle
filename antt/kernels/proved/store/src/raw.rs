@@ -56,7 +56,7 @@ pub struct Cells {
     clean: usize,
 }
 
-#[cfg(all(not(miri), not(target_os = "macos")))]
+#[cfg(all(not(miri), not(windows), not(target_os = "macos")))]
 unsafe extern "C" {
     fn mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
     fn munmap(at: usize, len: usize) -> i32;
@@ -100,6 +100,89 @@ mod macos {
         // until it is written.
         let made = unsafe { system_mmap(at, len, 3, PRIVATE_ANON | FIXED, -1, 0) };
         -i32::from(made != at)
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+use windows::{madvise, mmap, munmap};
+
+/// Windows has not these three: what this file asks of them is done here with its own, as in the judge's `raw.rs`.
+/// Memory is committed when it is mapped, so `map`'s mappings are counted at once, not as they are touched.
+#[cfg(all(windows, not(miri)))]
+mod windows {
+    use std::ffi::c_void;
+
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    const DECOMMIT: u32 = 0x4000;
+    const RELEASE: u32 = 0x8000;
+    const READWRITE: u32 = 4;
+    /// MADV_DONTNEED: the pages read as zero from here on.
+    const DONTNEED: i32 = 4;
+
+    /// MEMORY_BASIC_INFORMATION, at 64 bits
+    #[repr(C)]
+    struct Pages {
+        base: *mut c_void,
+        allocation: *mut c_void,
+        first_access: u32,
+        partition: u16,
+        len: usize,
+        state: u32,
+        access: u32,
+        kind: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *mut c_void, len: usize, how: u32, access: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, len: usize, how: u32) -> i32;
+        fn VirtualQuery(at: *const c_void, to: *mut Pages, size: usize) -> usize;
+    }
+
+    /// At that address or nowhere, unless it is 0; `usize::MAX` if it fails. `map`'s addresses and lengths are whole
+    /// numbers of 64 KiB, the granularity that Windows asks of an address.
+    pub unsafe fn mmap(at: usize, len: usize, _: i32, _: i32, _: i32, _: i64) -> usize {
+        // SAFETY: it takes addresses that are free, or fails.
+        let p = unsafe { VirtualAlloc(at as *mut c_void, len, RESERVE | COMMIT, READWRITE) };
+        if p.is_null() { usize::MAX } else { p as usize }
+    }
+
+    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and
+    /// nothing goes unless `at` begins one.
+    pub unsafe fn munmap(at: usize, len: usize) -> i32 {
+        let mut gone = 0;
+        while gone < len {
+            let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+            let from = (at + gone) as *mut c_void;
+            // SAFETY: it writes to `pages` alone, and says how much; the caller's range is mapped.
+            let size = unsafe {
+                if VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>()) == 0 {
+                    return -1;
+                }
+                let pages = pages.assume_init();
+                if pages.allocation != from || VirtualFree(from, 0, RELEASE) == 0 {
+                    return -1;
+                }
+                pages.len
+            };
+            gone += size;
+        }
+        0
+    }
+
+    /// DONTNEED gives the pages back and takes them again, so they read as zero as on Linux. Other advice, such as
+    /// for large pages, changes no byte, and is not taken.
+    pub unsafe fn madvise(at: usize, len: usize, advice: i32) -> i32 {
+        if advice != DONTNEED || len == 0 {
+            return 0;
+        }
+        // SAFETY: the range is within the caller's mapping, and the caller reads none of it until it is written.
+        let ok = unsafe {
+            VirtualFree(at as *mut c_void, len, DECOMMIT) != 0
+                && !VirtualAlloc(at as *mut c_void, len, COMMIT, READWRITE).is_null()
+        };
+        -i32::from(!ok)
     }
 }
 
