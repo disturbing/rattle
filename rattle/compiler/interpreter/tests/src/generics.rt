@@ -678,6 +678,42 @@ fn a_table_has_one_address_within_a_static() {
     gives(&program, 1);
 }
 
+fn eager_packed_byte_array(writable: bool, overwrite: bool) -> Program {
+    let bytes = [0, 1, 127, 128, 231, 200, 255];
+    let array = Term::FixedArray(U8, bytes.len() as u64);
+    let mut f = Code::new("main", U8);
+    let array_type = f.ty(array);
+    let base = f.bind(Ty::NonNull, Rvalue::StaticPointer(id("EAGER_PACKED")));
+    let chosen = f.element(base, array_type, 6);
+    if overwrite {
+        f.store(chosen, U8, constant(U8, 17));
+    }
+    let value = f.load(chosen, U8);
+    f.returns(value);
+    let mut program = link(vec![f]);
+    let terms = [Term::FixedArray(U8, bytes.len() as u64)];
+    declare(&mut program, "EAGER_PACKED", Declaration::Static(Static {
+        id: id("EAGER_PACKED"),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, mir::Constants::from_bytes(&bytes)),
+        writable,
+    }));
+    program
+}
+
+#[test]
+#[unconfined]
+fn eager_packed_byte_arrays_follow_static_permissions_and_limits() {
+    gives(&eager_packed_byte_array(false, false), 255);
+    gives(&eager_packed_byte_array(true, true), 17);
+    faults(&eager_packed_byte_array(false, true), Fault::ReadOnly);
+    let mut options = Options::new();
+    options.limits.max_interpreted_elements = 6;
+    let attempted = eager_packed_byte_array(false, false).run(id("main"), &[], &options);
+    assert!(attempted.outcome() == Outcome::NoRoomForArray);
+}
+
 /// `static ERASE: fn(u64) -> Box<dyn Shape> = erase::<u64>;`
 #[test]
 #[unconfined]

@@ -89,13 +89,42 @@ impl Evaluator<'_> {
         ensures { OnOk result ((Grows {l}) self.old.types self.new.types) }
     {
         let context = self.item_context(item.terms)?;
-        let value = self.value_of_constant(&context, item.initial)?;
-
-        let pointer = self.world.find_static(item.id)?;
-        self.store_value(
-            TypedPointer::new(pointer, context.concrete(item.ty)?),
-            &value,
-        )?;
+        let pointer = if let Constant::Aggregate(written, 0, fields) = &item.initial
+            && let Some(raw) = fields.as_bytes()
+            && !raw.is_empty()
+            && let Ok(ty) = context.concrete(item.ty)
+            && context.concrete(*written).ok() == Some(ty)
+            && let View::Array(element, count) = self.types.view(ty)
+            && self.types.view(element) == View::Scalar(Ty::Int(IntTy::U8))
+            && raw.len() as u64 == count
+            && self.check_held(count).is_ok()
+            && let Ok(layout) = self.types.layout(ty)
+            && layout.size() == count
+        {
+            // The typed store and the aggregate encoder each ask for this known layout.
+            let pointer = self.world.find_static(item.id)?;
+            let layout = self.layout(ty)?;
+            let size = self.layout(ty)?.size();
+            if !self.world.memory.admits(size) {
+                return Err(Outcome::NoRoomForArray);
+            }
+            // Each encoded field would have asked for its built-in scalar layout.
+            self.types.note_scalar_layouts(count);
+            let mut buffer = Vec::with_capacity(raw.len());
+            for &byte in raw {
+                buffer.push(Byte::new(byte));
+            }
+            self.world.store_owned_static(pointer, layout.align(), buffer)?;
+            pointer
+        } else {
+            let value = self.value_of_constant(&context, item.initial)?;
+            let pointer = self.world.find_static(item.id)?;
+            self.store_value(
+                TypedPointer::new(pointer, context.concrete(item.ty)?),
+                &value,
+            )?;
+            pointer
+        };
         if !item.writable {
             self.world.memory.make_read_only(pointer.block()?);
         }
