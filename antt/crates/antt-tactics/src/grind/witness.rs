@@ -354,10 +354,43 @@ impl Search<'_, '_, '_> {
                     if hole.is_none() && self.turns_on_an_order((it, &done), field, at)? {
                         return Err(Stop::Open(None));
                     }
-                    let p = self.prove_unless_it_failed(field)?;
-                    done.proofs.push(p);
-                    (done.values).push(hole.map_or(Val::STAR, |_| self.as_value(p, ty)));
-                    continue;
+                    let try_rec =
+                        !self.witnesses.brief.0 && hole.is_some() && self.is_open_record(field);
+                    if !try_rec {
+                        let p = self.prove_unless_it_failed(field)?;
+                        done.proofs.push(p);
+                        (done.values).push(hole.map_or(Val::STAR, |_| self.as_value(p, ty)));
+                        continue;
+                    }
+                    let proved = self.a_try(u64::MAX, |s| {
+                        let p = s.prove_unless_it_failed(field)?;
+                        let mut next = done.clone();
+                        next.proofs.push(p);
+                        next.values.push(s.as_value(p, ty));
+                        s.fill(it, next, at)
+                    });
+                    match proved {
+                        Ok(done) => return Ok(done),
+                        Err(Stop::Count(count)) if count != Count::Instances => {
+                            return Err(Stop::Count(count));
+                        }
+                        Err(_) => match at {
+                            None => return Ok(Err(done)),
+                            Some(at) => {
+                                let r_head = self.former(field);
+                                let r_holes = self.record_holes(r_head);
+                                return self
+                                    .fill_record(
+                                        (it, &done),
+                                        field,
+                                        &r_holes,
+                                        Filled::default(),
+                                        at,
+                                    )
+                                    .map(Ok);
+                            }
+                        },
+                    }
                 }
                 (_, Some(t), _) if self.is_of_type(t, ty) => self.shown(t),
                 (_, _, None) => return Ok(Err(done)),
@@ -456,6 +489,10 @@ impl Search<'_, '_, '_> {
                 todo.push((self.stated(ty), true, 0));
             }
         }
+        self.expand_later(todo)
+    }
+
+    fn expand_later(&mut self, mut todo: Vec<(St, bool, u32)>) -> Vec<Later> {
         let (mut found, far) = (Vec::new(), self.reads_at_length());
         while let Some((it, outer, deep)) = todo.pop() {
             self.toil(1);
@@ -639,9 +676,168 @@ impl Search<'_, '_, '_> {
                 true => self.as_unknown(p, ty),
                 false => self.as_value(p, ty),
             };
-            let more = with(done, it_is, p);
+            let more = with(done.clone(), it_is, p);
             if let Ok(p) = self.fill(it, more, Some(at))? {
                 return Ok(p);
+            }
+        }
+        if !self.witnesses.brief.0 && hole.is_some() && self.is_open_record(field) {
+            let r_head = self.former(field);
+            let r_holes = self.record_holes(r_head);
+            match self.fill_record((it, &done), field, &r_holes, Filled::default(), at) {
+                Ok(p) => return Ok(p),
+                Err(Stop::Count(count)) if count != Count::Instances => {
+                    return Err(Stop::Count(count));
+                }
+                _ => {}
+            }
+        }
+        Err(Stop::Outside(Outside::ValueToBeFound))
+    }
+
+    /// Whether this field's type is a record without private fields that we can build field by field.
+    fn is_open_record(&mut self, field: St) -> bool {
+        let head = self.former(field);
+        matches!(self.view(head), View::Record(..) | View::RecTy(..))
+            && !self.has_a_private_field(head)
+    }
+
+    fn record_holes(&mut self, r_head: Val) -> Vec<Val> {
+        let n = self.tc.m.tele(r_head, FIELDS).len();
+        let mut all = Vec::with_capacity(n);
+        for k in 0..n {
+            let ty = self.tc.m.entry_type(r_head, FIELDS, k, |_, j| all[j]);
+            all.push(self.tc.rigid(ty).1);
+        }
+        all
+    }
+
+    fn later_in_record(
+        &mut self,
+        (it, done): (St, &Filled),
+        r_head: Val,
+        r_holes: &[Val],
+        r_labels: antt_values::Labels,
+        r_done: &Filled,
+    ) -> Vec<Later> {
+        let j = r_done.values.len();
+        let vals: Vec<Val> = (0..r_holes.len())
+            .map(|i| r_done.values.get(i).copied().unwrap_or(r_holes[i]))
+            .collect();
+        let rec_val = self.tc.m.record_value(r_labels, &vals);
+        let mut todo = Vec::new();
+        let r_tele = self.tc.m.tele(r_head, FIELDS);
+        for m in (j + 1..r_tele.len()).rev() {
+            self.toil(1);
+            let x = (m - 1 - j) as u32;
+            if self.tc.m.terms.mentions(r_tele[m], x, x + 1) {
+                let earlier = |_: &mut _, i| vals[i];
+                let ty = self.tc.m.entry_type(r_head, FIELDS, m, earlier);
+                todo.push((self.stated(ty), true, 0));
+            }
+        }
+        let mut found = self.expand_later(todo);
+        found.extend(self.later(it, &done.values, rec_val));
+        found
+    }
+
+    /// Builds a value of a record type field by field, substituting the partial record into the outer goal's later fields.
+    fn fill_record(
+        &mut self,
+        outer: (St, &Filled),
+        field: St,
+        r_holes: &[Val],
+        mut r_done: Filled,
+        at: Moment,
+    ) -> Try<P> {
+        self.descend();
+        let (it, done) = outer;
+        let (r_head, r_ty) = (self.former(field), self.ty(field));
+        let (r_tele, r_labels) = (self.tc.m.tele(r_head, FIELDS), self.tc.m.labels(r_head));
+        let n = r_tele.len();
+        while r_done.values.len() < n {
+            self.has_steps()?;
+            let j = r_done.values.len();
+            let f_ty = self
+                .tc
+                .m
+                .entry_type(r_head, FIELDS, j, |_, i| r_done.values[i]);
+            let f_field = self.stated(f_ty);
+            let f_hole = r_holes[j].some().map(|x| self.read(x, Val::NONE));
+            let f_later = self.later_in_record(outer, r_head, r_holes, r_labels, &r_done);
+            let kind = self.kind_of_field(f_field, f_hole, &f_later)?;
+            let told = match kind {
+                Field::Proved => f_hole.and_then(|_| self.carried_by_a_pair(f_field)),
+                _ => f_hole.and_then(|x| self.told(x, &f_later)),
+            };
+            let value = match (kind, told) {
+                (Field::Proved, None) => {
+                    let p = self.prove_unless_it_failed(f_field)?;
+                    r_done.proofs.push(p);
+                    r_done
+                        .values
+                        .push(f_hole.map_or(Val::STAR, |_| self.as_value(p, f_ty)));
+                    continue;
+                }
+                (_, Some(t)) if self.is_of_type(t, f_ty) => self.shown(t),
+                _ => {
+                    return self.guess_record_field(
+                        outer,
+                        field,
+                        r_holes,
+                        r_done,
+                        (f_field, f_hole),
+                        &f_later,
+                        at,
+                    );
+                }
+            };
+            r_done.proofs.push(self.val(value, f_ty));
+            r_done.values.push(value);
+        }
+        let rec_val = self.tc.m.record_value(r_labels, &r_done.values);
+        let rec_pf = self.pf(Pf::Rec(r_labels, r_done.proofs.into()), Of::Type(r_ty));
+        let mut next = done.clone();
+        next.values.push(rec_val);
+        next.proofs.push(rec_pf);
+        match self.fill(it, next, Some(at))? {
+            Ok(p) => Ok(p),
+            Err(_) => Err(Stop::Outside(Outside::ValueToBeFound)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn guess_record_field(
+        &mut self,
+        outer: (St, &Filled),
+        field: St,
+        r_holes: &[Val],
+        r_done: Filled,
+        (f_field, f_hole): (St, Option<N>),
+        f_later: &[Later],
+        at: Moment,
+    ) -> Try<P> {
+        let f_ty = self.ty(f_field);
+        let all = self.candidates((outer.0, f_field), f_hole, f_later, at)?;
+        for (n, brief) in all {
+            let value = self.shown(n);
+            let mut more = r_done.clone();
+            more.values.push(value);
+            more.proofs.push(self.val(value, f_ty));
+            let share = if brief { SHARES[2] } else { u64::MAX };
+            let rest = |s: &mut Self| {
+                s.witnesses.brief.0 |= brief;
+                if brief {
+                    s.witnesses.after_a_constant.insert(outer.0);
+                }
+                s.fill_record(outer, field, r_holes, more, at)
+            };
+            match self.a_try(share, rest) {
+                Ok(p) => return Ok(p),
+                Err(Stop::Count(count)) if !brief && count != Count::Instances => {
+                    return Err(Stop::Count(count));
+                }
+                _ => {}
             }
         }
         Err(Stop::Outside(Outside::ValueToBeFound))
