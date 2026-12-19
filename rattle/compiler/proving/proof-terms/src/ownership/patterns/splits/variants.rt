@@ -16,6 +16,7 @@ use crate::handles::{Callee, CalleeId, Operand, Place, Rvalue, Statement, Step, 
 use crate::ownership::patterns::{Offset, literal, number, read_offset};
 use crate::ownership::values::{KnownVariant, Typed, Value, field_model, field_of};
 use crate::terms::expr::{Expr, Exprs, count};
+use std::cmp::Ordering;
 use types::{Access, Head};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,6 +111,24 @@ impl<'a> Carried<'a> {
         }
     }
 
+    /// Replace an already matched route prefix without copying any of its readings.
+    fn move_owned(&mut self, holder: Holder<'a>, prefix: usize, start: &[Hop<'a>]) {
+        let old = self.route.len();
+        let len = (old - prefix) + start.len();
+        if len > old {
+            self.route.resize(len, Hop::BehindMut);
+        }
+        if prefix != start.len() {
+            self.route.copy_within(prefix..old, start.len());
+        }
+        self.route.truncate(len);
+        self.route[..start.len()].copy_from_slice(start);
+        if self.route.capacity() > 64 && len.saturating_mul(4) < self.route.capacity() {
+            self.route.shrink_to_fit();
+        }
+        self.holder = holder;
+    }
+
     fn route_inside<'r>(
         &'r self,
         holder: Variable<'a>,
@@ -147,6 +166,120 @@ impl<'a> Carried<'a> {
     }
 }
 
+fn holder_order(holder: Holder<'_>) -> (u8, u32) {
+    match holder {
+        Holder::Temporary(v) => (0, v.index()),
+        Holder::Passed(e) => (1, e.number()),
+    }
+}
+
+fn hop_order(hop: Hop<'_>) -> (u8, u32, u32, u32) {
+    match hop {
+        Hop::Field(Step::Deref, index) => (0, index, 0, 0),
+        Hop::Field(Step::Field(it), index) => (1, index, it, 0),
+        Hop::Field(Step::Payload { variant, index: field }, index) => (2, index, variant, field),
+        Hop::Field(Step::Element(it), index) => (3, index, it.index(), 0),
+        Hop::BehindMut => (4, 0, 0, 0),
+        Hop::BehindShared => (5, 0, 0, 0),
+        Hop::Element(it) => (6, it.number(), 0, 0),
+    }
+}
+
+fn compare_carried(left: &Carried<'_>, right: &Carried<'_>) -> Ordering {
+    let owners = holder_order(left.holder).cmp(&holder_order(right.holder));
+    if owners != Ordering::Equal {
+        return owners;
+    }
+    let widths = left.route.len().cmp(&right.route.len());
+    if widths != Ordering::Equal {
+        return widths;
+    }
+    for (a, b) in left.route.iter().zip(&right.route) {
+        if a != b {
+            return hop_order(*a).cmp(&hop_order(*b));
+        }
+    }
+    Ordering::Equal
+}
+
+fn same_carried(left: &Carried<'_>, right: &Carried<'_>) -> bool {
+    left.holder == right.holder
+        && left.route.as_slice() == right.route.as_slice()
+}
+
+/// The first reading of each exact holder and route, regardless of its proof payload.
+#[derive(Drop)]
+struct CarriedFirst<'s, 'a> {
+    from: &'s [Carried<'a>],
+    paid: usize,
+    can_index: bool,
+    ordered: Vec<u16>,
+}
+
+impl<'s, 'a> CarriedFirst<'s, 'a> {
+    fn worth_indexing(count: usize, queries: usize) -> bool {
+        queries >= 24 && 96 <= count && count <= 65536
+    }
+
+    fn seek(from: &[Carried<'a>], wanted: &[Carried<'a>]) -> bool {
+        if !Self::worth_indexing(from.len(), wanted.len()) {
+            return false;
+        }
+        let width = wanted.len();
+        let first = &from[..8];
+        for at in [0, width / 3, width - 1 - width / 3, width - 1] {
+            if !first.iter().any(|it| same_carried(it, &wanted[at])) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn new(from: &'s [Carried<'a>], queries: usize) -> Self {
+        CarriedFirst {
+            from,
+            paid: 0,
+            can_index: Self::worth_indexing(from.len(), queries),
+            ordered: Vec::new(),
+        }
+    }
+
+    fn find(&mut self, wanted: &Carried<'a>) -> Option<&'s Carried<'a>> {
+        let (front, later) = self.from.split_at(self.from.len().min(8));
+        for found in front {
+            if same_carried(found, wanted) {
+                return Some(found);
+            }
+        }
+        if self.ordered.is_empty() && self.can_index && self.paid >= self.from.len().saturating_mul(12) {
+            let rows = self.from;
+            self.ordered = (0..rows.len() as u32).map(|it| it as u16).collect();
+            self.ordered.sort_unstable_by(|left, right| {
+                compare_carried(&rows[*left as usize], &rows[*right as usize]).then(left.cmp(right))
+            });
+        }
+        if !self.ordered.is_empty() {
+            let start = self.ordered.partition_point(|number| {
+                compare_carried(&self.from[*number as usize], wanted) == Ordering::Less
+            });
+            let found = self.from.get(*self.ordered.get(start)? as usize)?;
+            return same_carried(found, wanted).then_some(found);
+        }
+        for (index, found) in later.iter().enumerate() {
+            if same_carried(found, wanted) {
+                if self.can_index {
+                    self.paid = self.paid.saturating_add(front.len() + index + 1);
+                }
+                return Some(found);
+            }
+        }
+        if self.can_index {
+            self.paid = self.paid.saturating_add(self.from.len());
+        }
+        None
+    }
+}
+
 impl<'a> State<'a> {
     fn carried_like(&self, wanted: &Carried<'a>) -> Option<&Carried<'a>> {
         for it in &self.carried {
@@ -171,7 +304,12 @@ impl<'a> State<'a> {
 
     /// Keeps those that another way into a join has too.
     pub(crate) fn widen_carried(&mut self, other: &State<'a>) {
-        self.carried.retain(|it| other.carried_like(it).is_some());
+        if CarriedFirst::seek(&other.carried, &self.carried) {
+            let mut first = CarriedFirst::new(&other.carried, self.carried.len());
+            self.carried.retain(|it| first.find(it).is_some());
+        } else {
+            self.carried.retain(|it| other.carried_like(it).is_some());
+        }
     }
 }
 
@@ -564,14 +702,13 @@ impl<'a> Builder<'a> {
         let Some((root, prefix)) = self.route_to(place) else {
             return;
         };
-        let mut all = Vec::new();
-        for it in &self.state.carried {
-            all.push(match it.route_inside(root, &prefix) {
-                Some(rest) => it.moved(Holder::Passed(self.value_at(place).model), start, rest),
-                None => it.clone(),
-            });
+        for index in 0..self.state.carried.len() {
+            if self.state.carried[index].route_inside(root, &prefix).is_some() {
+                // Keep the original per-match model read, including its refusal and terms.
+                let model = self.value_at(place).model;
+                self.state.carried[index].move_owned(Holder::Passed(model), prefix.len(), start);
+            }
         }
-        self.state.carried = all;
     }
 
     /// After that statement.
@@ -602,15 +739,22 @@ impl<'a> Builder<'a> {
         let Some((root, prefix)) = self.route_to(place) else {
             return;
         };
-        for it in &std::mem::take(&mut self.state.carried) {
+        let mut carried = std::mem::take(&mut self.state.carried);
+        carried.retain(|it| {
             if let Some(rest) = it.route_inside(root, &prefix)
                 && let Some(found) = self.place_along(place, rest)
                 && self.uses_fields(found, it.variant)
             {
                 self.state.variants.push(it.at(self.exprs, found));
-            } else {
-                self.state.carried.push(it.clone());
+                return false;
             }
+            true
+        });
+        if !carried.is_empty() {
+            if carried.capacity() > 1024 && carried.len().saturating_mul(4) < carried.capacity() {
+                carried.shrink_to_fit();
+            }
+            self.state.carried = carried;
         }
     }
 
@@ -651,6 +795,17 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn arrive_carried(&self, target: &State<'a>, ties: &mut Vec<Expr<'a>>) {
+        if CarriedFirst::seek(&self.state.carried, &target.carried) {
+            let mut first = CarriedFirst::new(&self.state.carried, target.carried.len());
+            for wanted in &target.carried {
+                if let Some(it) = first.find(wanted) {
+                    for reading in &it.readings {
+                        ties.push(self.exprs.along(reading.value.path));
+                    }
+                }
+            }
+            return;
+        }
         for wanted in &target.carried {
             if let Some(it) = self.state.carried_like(wanted) {
                 for reading in &it.readings {
