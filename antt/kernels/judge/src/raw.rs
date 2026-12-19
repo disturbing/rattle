@@ -43,6 +43,149 @@ mod libc {
     }
 }
 
+/// Windows has not these five: what they do is done here with its own. It counts memory when it is committed, touched or
+/// not, so the limit on that stands for the limit on address space, and all that can grow begins small, as under one.
+#[cfg(all(windows, not(miri)))]
+mod libc {
+    pub use ::libc::{c_int, c_void};
+
+    pub const MAP_FAILED: *mut c_void = std::ptr::without_provenance_mut(usize::MAX);
+    pub const MAP_PRIVATE: c_int = 0;
+    pub const MAP_ANON: c_int = 0;
+    pub const MAP_NORESERVE: c_int = 0;
+    pub const PROT_READ: c_int = 0;
+    pub const PROT_WRITE: c_int = 0;
+    pub const MADV_FREE: c_int = 0;
+    pub const RLIMIT_AS: c_int = 0;
+    pub const RLIMIT_DATA: c_int = 0;
+    pub const _SC_PAGESIZE: c_int = 0;
+
+    #[expect(non_camel_case_types)]
+    pub struct rlimit {
+        pub rlim_cur: u64,
+        #[expect(dead_code)]
+        pub rlim_max: u64,
+    }
+
+    const COMMIT: u32 = 0x1000;
+    const RESERVE: u32 = 0x2000;
+    const RELEASE: u32 = 0x8000;
+    const RESET: u32 = 0x8_0000;
+    const READWRITE: u32 = 4;
+
+    /// MEMORYSTATUSEX
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        size: u32,
+        load: u32,
+        physical: [u64; 2],
+        /// the most that may be committed, and what is left of it
+        commit: [u64; 2],
+        addresses: [u64; 3],
+    }
+
+    /// MEMORY_BASIC_INFORMATION, at 64 bits
+    #[repr(C)]
+    struct Pages {
+        base: *mut c_void,
+        /// where the allocation begins that they belong to
+        allocation: *mut c_void,
+        first_access: u32,
+        partition: u16,
+        len: usize,
+        state: u32,
+        access: u32,
+        kind: u32,
+    }
+
+    /// SYSTEM_INFO
+    #[repr(C)]
+    struct System {
+        processor: u32,
+        page: u32,
+        addresses: [*mut c_void; 2],
+        active: usize,
+        processors: u32,
+        kind: u32,
+        granularity: u32,
+        level: [u16; 2],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: *mut c_void, len: usize, how: u32, access: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, len: usize, how: u32) -> i32;
+        fn VirtualQuery(at: *const c_void, to: *mut Pages, size: usize) -> usize;
+        fn GlobalMemoryStatusEx(to: *mut Status) -> i32;
+        fn GetSystemInfo(to: *mut System);
+    }
+
+    /// At that address or nowhere, unless it is null. It is a whole number of 64 KiB.
+    pub unsafe fn mmap(
+        at: *mut c_void,
+        len: usize,
+        _: c_int,
+        _: c_int,
+        _: c_int,
+        _: i64,
+    ) -> *mut c_void {
+        // SAFETY: it takes addresses that are free, or fails.
+        let p = unsafe { VirtualAlloc(at, len, RESERVE | COMMIT, READWRITE) };
+        if p.is_null() { MAP_FAILED } else { p }
+    }
+
+    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all.
+    pub unsafe fn munmap(at: *mut c_void, len: usize) -> c_int {
+        let mut gone = 0;
+        while gone < len {
+            let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+            // SAFETY: it writes to `pages` alone, and says how much; the caller's mapping begins the allocation.
+            let size = unsafe {
+                let from = at.byte_add(gone);
+                let size = VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>());
+                if size == 0 || VirtualFree(from, 0, RELEASE) == 0 {
+                    return -1;
+                }
+                pages.assume_init().len
+            };
+            gone += size;
+        }
+        0
+    }
+
+    /// Their content is as it was or zero from here on, as after MADV_FREE. The pages stay committed.
+    pub unsafe fn madvise(at: *mut c_void, len: usize, _: c_int) -> c_int {
+        // SAFETY: the caller's.
+        let p = unsafe { VirtualAlloc(at, len, RESET, READWRITE) };
+        -c_int::from(p.is_null())
+    }
+
+    pub unsafe fn getrlimit(_: c_int, limit: *mut rlimit) -> c_int {
+        let mut status = Status {
+            size: size_of::<Status>() as u32,
+            ..Status::default()
+        };
+        // SAFETY: it writes to `status` alone, whose size it is told; `limit` is the caller's.
+        unsafe {
+            if GlobalMemoryStatusEx(&mut status) == 0 {
+                return -1;
+            }
+            (*limit).rlim_cur = status.commit[0];
+        }
+        0
+    }
+
+    pub unsafe fn sysconf(_: c_int) -> i64 {
+        let mut system = std::mem::MaybeUninit::<System>::uninit();
+        // SAFETY: it fills `system`.
+        unsafe {
+            GetSystemInfo(system.as_mut_ptr());
+            i64::from(system.assume_init().page)
+        }
+    }
+}
+
 /// The bytes that the process may map, or those that it may write if they are fewer.
 pub fn address_space() -> usize {
     let [all, written] = [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
