@@ -17,6 +17,7 @@ pub fn exit_now(code: u8) -> ! {
 
 /// Install `handler` for `sig` (SIG_IGN, SIG_DFL or a function), asserting in debug builds that the
 /// kernel accepted it.
+#[cfg(unix)]
 fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
     // SAFETY: signal(2) with a valid disposition; installing one has no memory preconditions
     // (what a HANDLER may do is argued where the handler is defined).
@@ -44,7 +45,18 @@ fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
 /// two apart.
 ///
 /// Forked children inherit the handler, and the forking thread's `errno`. Call it once; a second call changes nothing.
+///
+/// On Windows it does nothing: Rust aborts there with `__fastfail`, which raises no signal a handler could catch, so
+/// the process ends with the fast-fail status as before.
 pub fn exit_where_memory_ran_out(code: u8, says: &'static str) {
+    #[cfg(unix)]
+    on_unix(code, says);
+    #[cfg(not(unix))]
+    let _ = (code, says);
+}
+
+#[cfg(unix)]
+fn on_unix(code: u8, says: &'static str) {
     static ENDS: std::sync::OnceLock<(u8, &'static str)> = std::sync::OnceLock::new();
     if ENDS.set((code, says)).is_err() {
         return;
@@ -83,15 +95,24 @@ pub fn no_huge_pages() {
     }
 }
 
-/// Whether another process group is in the foreground of standard error's terminal.
+/// Whether another process group is in the foreground of standard error's terminal. Windows has
+/// no process groups in a terminal's foreground: there it is always `false`.
+#[cfg(unix)]
 pub fn is_a_background_job() -> bool {
     // SAFETY: both calls take and return plain numbers and touch no memory of ours.
     let (in_front, own) = unsafe { (libc::tcgetpgrp(libc::STDERR_FILENO), libc::getpgrp()) };
     in_front != -1 && in_front != own
 }
 
+/// See the unix one: Windows has no foreground process group.
+#[cfg(not(unix))]
+pub fn is_a_background_job() -> bool {
+    false
+}
+
 /// Whether a process with this id exists right now (`kill(pid, 0)`: no signal is sent). A process
 /// of another user's counts as existing (EPERM).
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -102,6 +123,38 @@ pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 performs only the existence and permission check.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether a process with this id exists and has not exited. A process the caller may not open
+/// counts as existing (ERROR_ACCESS_DENIED), as EPERM does on unix.
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess takes plain numbers and returns a handle we own, or null.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    }
+    let mut code = 0u32;
+    // SAFETY: `process` is the open handle above, `code` a valid place for the exit code; the
+    // handle is closed once, here.
+    unsafe {
+        let ok = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        ok && code == STILL_ACTIVE
+    }
 }
 
 /// This process's resident bytes, excluding address space it only reserved.
