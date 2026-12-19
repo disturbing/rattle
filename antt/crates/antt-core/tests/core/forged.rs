@@ -228,6 +228,9 @@ fn no_axiom_hides_behind_its_name() {
         1,
         &["two level parameters of one name"],
     );
+    if cfg!(windows) {
+        return; // (it has no such file names)
+    }
     // (a line end, an escape and a change of direction, in an item's name and in a file's)
     let odd = "axiom \"a\\u{a}\\u{1b}\\u{202e}\" : Type 0\n";
     let (status, said) = core(&[&dir.put("\u{1b}\u{202e}.core.antt", odd)]);
