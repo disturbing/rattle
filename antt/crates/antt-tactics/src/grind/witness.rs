@@ -1056,6 +1056,10 @@ impl Search<'_, '_, '_> {
             all.truncate(self.most_in_pairs());
         }
         all.extend(self.in_pairs_brought(ty));
+        // (a text or a character has no constant to try: the literal that a later field names may be the one)
+        if !self.ground && all.len() < CANDIDATES {
+            all.extend(self.literals_named(later));
+        }
         if let Some(x) = hole.filter(|_| free && at >= Moment::AtADeadEnd) {
             all.extend(self.at_the_same_place(x, later));
         }
@@ -1103,6 +1107,21 @@ impl Search<'_, '_, '_> {
             let f = self.tc.mk(Node::Lam(Binder::Term, body));
             let f = self.tc.m.eval_in(self.cx.env, f);
             all.push(self.read(f, ty));
+        }
+        all
+    }
+
+    /// The literals that the later fields name, in the order of the text: the caller keeps those of the field's type.
+    fn literals_named(&mut self, later: &[Later]) -> Vec<N> {
+        let (mut all, mut met) = (Vec::new(), Set::default());
+        let mut todo = Vec::from_iter(later.iter().rev().map(|it| self.type_term(it.0)));
+        while let Some(n) = todo.pop().filter(|_| all.len() < CANDIDATES) {
+            self.toil(1);
+            match (met.insert(n), self.head(n)) {
+                (false, _) => {}
+                (true, Head::Lit(_)) => all.push(n),
+                (true, _) => todo.extend(self.kids(n).iter().rev()),
+            }
         }
         all
     }
