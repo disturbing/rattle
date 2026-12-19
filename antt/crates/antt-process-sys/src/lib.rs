@@ -224,3 +224,39 @@ pub fn loaded_mach_header() -> Option<&'static [u8]> {
     // which the system has read them to start this process.
     Some(unsafe { std::slice::from_raw_parts(image, HEADER + commands) })
 }
+
+/// `len` bytes of the running executable, `at` bytes from where the loader mapped it into this process. They are the ones
+/// of the file that was started, even if a rebuild has since put another file at its path. `None` if not all of them are there.
+#[cfg(windows)]
+pub fn own_image(at: u32, len: usize) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *const c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            from: *const c_void,
+            to: *mut c_void,
+            len: usize,
+            read: *mut usize,
+        ) -> i32;
+    }
+    // SAFETY: with no name it gives the address of the program's own image, and counts no use of it.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if base.is_null() {
+        return None;
+    }
+    let (mut bytes, mut read) = (vec![0; len], 0);
+    // SAFETY: the system copies `len` bytes into `bytes`, which has so many, and fails where the source cannot be read.
+    let done = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            base.wrapping_byte_add(at as usize),
+            bytes.as_mut_ptr().cast(),
+            len,
+            &mut read,
+        )
+    };
+    (done != 0 && read == len).then_some(bytes)
+}
