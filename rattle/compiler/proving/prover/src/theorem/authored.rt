@@ -92,15 +92,7 @@ impl Authored {
     /// The names in all the files that end so. A file writes each name that it exports.
     #[never_panics]
     pub(super) fn names_ending_in(&self, end: &str) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        for file in self.invariants.iter().chain(self.proofs.iter()) {
-            for word in file.text().split(ends_a_name) {
-                if word.ends_with(end) {
-                    names.insert(String::from(word));
-                }
-            }
-        }
-        names
+        marker_names(&self.invariants, &self.proofs, end)
     }
 
     #[never_panics]
@@ -142,4 +134,70 @@ impl Authored {
 #[never_panics]
 fn ends_a_name(c: char) -> bool {
     c.is_whitespace() || "(){}⦃⦄.;,@\"«»".contains(c)
+}
+
+
+#[never_panics]
+fn marker_names(invariants: &[File], proofs: &[File], end: &str) -> BTreeSet<String> {
+    // These two literals have no source-word delimiter or proper border.
+    // Retain the ordinary splitter for every other suffix.
+    if end == "-agrees-Hidden" || end == "-by_hand" {
+        let mut borrowed = BTreeSet::new();
+        for file in invariants.iter().chain(proofs.iter()) {
+            collect_literal_suffix(file.text(), end, &mut borrowed);
+        }
+        return borrowed.into_iter().map(String::from).collect();
+    }
+    let mut names = BTreeSet::new();
+    for file in invariants.iter().chain(proofs.iter()) {
+        for word in file.text().split(ends_a_name) {
+            if word.ends_with(end) {
+                names.insert(String::from(word));
+            }
+        }
+    }
+    names
+}
+
+
+/// Search the fixed literal before recovering the containing source word.
+#[never_panics]
+fn collect_literal_suffix<'a>(text: &'a str, end: &str, names: &mut BTreeSet<&'a str>) {
+    for (at, hit) in text.match_indices(end) {
+        let Some(stop) = at.checked_add(hit.len()) else { continue; };
+        let Some(right) = text.get(stop..) else { continue; };
+        if let Some(next) = right.chars().next()
+            && !ends_a_name(next)
+        {
+            continue;
+        }
+        let Some(left) = text.get(..at) else { continue; };
+        let before = left.rsplit(ends_a_name).next().unwrap_or("");
+        if let Some(start) = at.checked_sub(before.len())
+            && let Some(word) = text.get(start..stop)
+        {
+            names.insert(word);
+        }
+    }
+}
+
+
+#[test]
+#[unconfined]
+fn authored_suffix_search_keeps_source_boundaries_and_original_fallback() {
+    let place = antt::Location::new(0, base::Span::new(0, 0));
+    let text = "A-by_hand C-by_hand:tail §β-agrees-Hidden⦄-by_hand   Q-by_hand-by_hand «E-agrees-Hidden» X-agrees-Hidden! last-by_hand aaa";
+    let files = [File::new("Proof.antt", text, place)];
+    let hidden = marker_names(&[], &files, "-agrees-Hidden");
+    let hand = marker_names(&[], &files, "-by_hand");
+    assert_eq!(hidden.len(), 2);
+    assert_eq!(hand.len(), 4);
+    assert!(hidden.contains("§β-agrees-Hidden"));
+    assert!(hidden.contains("E-agrees-Hidden"));
+    assert!(hand.contains("A-by_hand"));
+    assert!(hand.contains("-by_hand"));
+    assert!(hand.contains("Q-by_hand-by_hand"));
+    assert!(hand.contains("last-by_hand"));
+    assert!(marker_names(&[], &files, "aa").contains("aaa"));
+    assert!(marker_names(&[], &files, "").contains(""));
 }
