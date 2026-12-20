@@ -4,7 +4,8 @@
 //! Each test writes an image and reads fields back at the offsets that the PE specification gives, with
 //! readers of its own: nothing here calls the writer's helpers.
 
-use crate::{import_bytes, write, Dll, Layout, Part};
+use crate::mapped::{self, FLAGS_CODE, FLAGS_CONSTANTS, FLAGS_VARIABLES};
+use crate::{import_bytes, write, Dll, Layout, Part, Section};
 
 fn u16_at(file: &[u8], at: usize) -> u64 {
     file[at] as u64 | (file[at + 1] as u64) << 8
@@ -231,4 +232,95 @@ fn contents_are_where_the_table_says() {
     assert!(file[0x400 + 5] == 0x90 && file[0x400 + 0x122] == 0x90 && file[0x400 + 0x123] == 0); // .text, then padding
     assert!(file[0x600] == 7 && file[0x600 + 0x2b] == 7 && file[0x600 + 0x2c] == 0);
     assert!(file[0xa00] == 9 && file[0xa00 + 0x17] == 9 && file[0xa00 + 0x18] == 0);
+}
+
+// The image whose file is its memory (`mapped`), as the linker writes it for Windows.
+
+const PAGE: u64 = 4096;
+
+/// Four sections as the linker lays them out, then the import tables after the last. Returns the headers and the tables.
+fn mapped_sample() -> (Vec<u8>, Vec<u8>, u64, u64) {
+    let imports = [Dll { name: "kernel32.dll", functions: &FUNCTIONS }];
+    let tables_at = 0x10_0000;
+    let (tables, relocations) = mapped::tables(&imports, tables_at);
+    let sections = [
+        Section { name: *b".ptrs\0\0\0", rva: 0x1000, memory: 0x18, offset: 0x1000, raw: 0x1000, flags: FLAGS_CONSTANTS },
+        Section { name: *b".text\0\0\0", rva: 0x2000, memory: 0x123, offset: 0x2000, raw: 0x1000, flags: FLAGS_CODE },
+        Section { name: *b".data\0\0\0", rva: 0x3000, memory: tables_at - 0x3000, offset: 0x3000, raw: 0x1000, flags: FLAGS_VARIABLES },
+        Section { name: *b".idata\0\0", rva: tables_at, memory: tables.len() as u64, offset: 0x4000, raw: tables.len() as u64, flags: FLAGS_CONSTANTS },
+    ];
+    let headers = mapped::write_headers(&sections, 0x2010, tables_at + tables.len() as u64, &imports, tables_at, relocations);
+    (headers, tables, tables_at, relocations)
+}
+
+#[test]
+fn mapped_headers_are_one_page_with_equal_alignments() {
+    let (file, _, tables_at, _) = mapped_sample();
+    assert!(file.len() as u64 == PAGE);
+    let at = optional(&file);
+    assert!(u16_at(&file, at) == 0x20b);
+    assert!(u32_at(&file, at + 16) == 0x2010); // AddressOfEntryPoint
+    assert!(u32_at(&file, at + 32) == PAGE && u32_at(&file, at + 36) == PAGE); // SectionAlignment, FileAlignment
+    assert!(u32_at(&file, at + 56) == tables_at + 0x1000); // SizeOfImage
+    assert!(u32_at(&file, at + 60) == PAGE); // SizeOfHeaders
+}
+
+#[test]
+fn mapped_stack_is_committed_except_for_the_guard_pages() {
+    let (file, _, _, _) = mapped_sample();
+    let at = optional(&file);
+    let (reserve, commit) = (u64_at(&file, at + 72), u64_at(&file, at + 80));
+    assert!(reserve == 8 * 1024 * 1024);
+    assert!(commit == reserve - 2 * PAGE);
+}
+
+#[test]
+fn mapped_sections_are_in_order_without_overlap() {
+    let (file, _, _, _) = mapped_sample();
+    let table = optional(&file) + 240;
+    let mut end = PAGE;
+    let mut index = 0;
+    while index < 4 {
+        let at = table + index * 40;
+        let (memory, rva, raw, offset) = (u32_at(&file, at + 8), u32_at(&file, at + 12), u32_at(&file, at + 16), u32_at(&file, at + 20));
+        assert!(rva % PAGE == 0 && offset % PAGE == 0);
+        assert!(rva >= end);
+        end = rva + (memory + PAGE - 1) / PAGE * PAGE;
+        index += 1;
+    }
+}
+
+#[test]
+fn mapped_address_table_starts_as_a_copy_of_the_lookup_table() {
+    let (file, tables, tables_at, _) = mapped_sample();
+    let directories = optional(&file) + 112;
+    let imports = (u32_at(&file, directories + 8), u32_at(&file, directories + 12));
+    let iat = (u32_at(&file, directories + 12 * 8), u32_at(&file, directories + 12 * 8 + 4));
+    assert!(iat.0 == tables_at && iat.1 == 4 * 8);
+    assert!(imports.0 == tables_at + iat.1 && imports.1 == 40);
+    let descriptor = (imports.0 - tables_at) as usize;
+    let (lookup, name, address) = (u32_at(&tables, descriptor), u32_at(&tables, descriptor + 12), u32_at(&tables, descriptor + 16));
+    assert!(address == tables_at);
+    let (lookup, address) = ((lookup - tables_at) as usize, (address - tables_at) as usize);
+    let mut index = 0;
+    while index < 4 {
+        assert!(u64_at(&tables, lookup + index * 8) == u64_at(&tables, address + index * 8));
+        index += 1;
+    }
+    assert!(u64_at(&tables, address + 3 * 8) == 0);
+    // The first entry names `GetStdHandle`, after a hint of 0.
+    let entry = (u64_at(&tables, lookup) - tables_at) as usize;
+    assert!(u16_at(&tables, entry) == 0 && &tables[entry + 2..entry + 14] == b"GetStdHandle");
+    let dll = (name - tables_at) as usize;
+    assert!(&tables[dll..dll + 13] == b"kernel32.dll\0");
+}
+
+#[test]
+fn mapped_relocation_table_has_one_entry_that_the_loader_skips() {
+    let (file, tables, tables_at, relocations) = mapped_sample();
+    let directories = optional(&file) + 112;
+    assert!(u32_at(&file, directories + 5 * 8) == tables_at + relocations && u32_at(&file, directories + 5 * 8 + 4) == 12);
+    let at = relocations as usize;
+    assert!(u32_at(&tables, at) == 0 && u32_at(&tables, at + 4) == 12 && u16_at(&tables, at + 8) >> 12 == 0);
+    assert!(tables.len() as u64 % PAGE == 0);
 }
