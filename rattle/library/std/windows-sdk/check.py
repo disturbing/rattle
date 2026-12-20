@@ -39,6 +39,7 @@ STRUCTS = {
          "nFileSizeHigh", "nFileSizeLow", "nNumberOfLinks", "nFileIndexHigh", "nFileIndexLow"],
     ),
     "FileBasicInfo": ("FILE_BASIC_INFO", ["CreationTime", "LastAccessTime", "LastWriteTime", "ChangeTime", "FileAttributes"]),
+    "FileAttributeTagInfo": ("FILE_ATTRIBUTE_TAG_INFO", ["FileAttributes", "ReparseTag"]),
     "FileDispositionInfo": ("FILE_DISPOSITION_INFO", ["DeleteFile"]),
     "FileDispositionInfoEx": ("FILE_DISPOSITION_INFO_EX", ["Flags"]),
     "FileRenameInfo": ("FILE_RENAME_INFO", ["Flags", "RootDirectory", "FileNameLength", "FileName"]),

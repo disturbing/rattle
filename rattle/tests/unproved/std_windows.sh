@@ -15,11 +15,13 @@
 #    another signature than the call's is refused;
 #  * for `--target x86_64-windows`, std compiles, and a program that uses `std::os::windows` compiles against it,
 #    while for Linux the same program does not;
-#  * the standard streams, the clocks, random bytes and exit are bound to `streams` (`read` and `write` to `files`), and
-#    `nanosleep` to `threads`, and a part with another signature is refused;
-#  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules, and so do
-#    `streams/pure.rt` (text conversion and clock arithmetic) and `threads/pure.rt` (what a `timespec` asks for, in
-#    ticks, milliseconds and counts);
+#  * the standard streams, the clocks, random bytes and exit are bound to `streams`, the calls of the part `files`
+#    (`openat`, `close`, `read`, `write`, `lseek`) to `files`, and `nanosleep` to `threads`, and a part with another
+#    signature is refused;
+#  * `wide.rt`, `error.rt`, `consts.rt`, `files/pure.rt` and `paths/pure.rt`, which are plain code, run here, in a
+#    program that has them as modules (the UTF-8 and UTF-16 conversions, the table of errors, Linux's `open` flags as
+#    Windows' arguments, the shape of names), and so do `streams/pure.rt` (text conversion and clock arithmetic) and
+#    `threads/pure.rt` (what a `timespec` asks for, in ticks, milliseconds and counts);
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
@@ -106,6 +108,15 @@ python3 "$seam/gen.py" --check "$library/std/src" || { echo "regenerate the twin
 # from them in the lines of `std_windows/twins/*.diff` only.
 python3 "$here/std_windows/twins/check.py" "$library/std/src" ||
     { echo "read std_windows/twins/check.py's message"; exit 1; }
+
+# The part `files` is bound: each of its calls has a body that calls it, in the twin of `os/linux.rt` and in the twin of
+# `intrinsics.rt`.
+for call in openat close read write lseek; do
+    for twin in os/linux.windows.rt intrinsics.windows.rt; do
+        grep -q "crate::os::windows::files::$call(" "$library/std/src/$twin" ||
+            { echo "the call $call is not bound to files::$call in $twin"; exit 1; }
+    done
+done
 
 # A part that defines a call is bound to it, and the twin that is written compiles. A part with another signature is refused.
 # The part is a stand-in of its own (`probe`, with its own table of areas), so that no real part is in the way.
@@ -196,11 +207,22 @@ if app linux program app.rt 2> errors; then
 fi
 grep -q 'windows' errors || { echo "the error for a Linux program that uses std::os::windows does not name it"; cat errors; exit 1; }
 
-# `wide.rt` and `error.rt` are plain code that does not need Windows, so they run here, as modules of a program.
+# The programs that run on Windows (`std_windows/files/`) compile for it. Nothing here runs them.
+for program in calls public; do
+    rm -rf "program-$program"
+    mkdir "program-$program"
+    cp "$here/std_windows/files/$program.rt" "program-$program/app.rt"
+    app windows "program-$program" app.rt --target x86_64-windows
+done
+
+# `wide.rt`, `error.rt`, `consts.rt`, `files/pure.rt` and `paths/pure.rt` are plain code that does not need Windows, so
+# they run here, as modules of a program.
 rm -rf helpers
 cp -r "$here/std_windows/helpers" helpers
-mkdir -p helpers/os/windows
-cp "$library/std/src/os/windows/wide.rt" "$library/std/src/os/windows/error.rt" helpers/os/windows/
+mkdir -p helpers/os/windows/files helpers/os/windows/paths
+for module in wide error consts; do cp "$library/std/src/os/windows/$module.rt" helpers/os/windows/; done
+cp "$library/std/src/os/windows/files/pure.rt" helpers/os/windows/files/
+cp "$library/std/src/os/windows/paths/pure.rt" helpers/os/windows/paths/
 app linux helpers main.rt
 objects=()
 for crate in "${crates[@]}"; do
@@ -209,8 +231,15 @@ done
 "$rattle" link --unproved --library-crates "$list" --crate-name app --output helpers.exe app.linux "${objects[@]}"
 chmod +x helpers.exe
 status=0
-./helpers.exe || status=$?
+./helpers.exe > helpers.out || status=$?
 [[ $status == 0 ]] || { echo "helpers.exe exits with $status, the number of the check that failed"; exit 1; }
+# The program says how many checks it ran. That is 11 of main's own and the last number that `files_checks` can return
+# (the largest `return N;` of the source), so a program that does not run its checks, or a check that is added and not
+# counted, fails here.
+ran=$(sed -n 's/^helpers: \([0-9]*\) checks passed$/\1/p' helpers.out)
+last=$(grep -o 'return [0-9]*;' "$here/std_windows/helpers/main.rt" | grep -o '[0-9]*' | sort -n | tail -1)
+[[ -n $ran && $ran == $((11 + last)) ]] ||
+    { echo "helpers.exe ran '${ran:-no}' checks, the source has $((11 + last))"; cat helpers.out; exit 1; }
 
 # The plain code of `os/windows/env/` runs here as well, with a `kernel32` of the program's own. Its table of command
 # lines is what the generator writes from the C runtime's answers.
@@ -265,4 +294,4 @@ for program in args/argprint env/environment env/exitcode env/paths streams/stdi
     cp "$here/std_windows/windows/$program.rt" program/app.rt
     app windows program app.rt --target x86_64-windows || { echo "$program.rt does not compile for Windows"; exit 1; }
 done
-echo "std: Linux is unchanged, Windows compiles, the plain code of its parts runs"
+echo "std: Linux is unchanged, Windows compiles, the plain code of its parts runs ($ran checks of the helpers)"
