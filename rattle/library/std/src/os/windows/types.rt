@@ -8,6 +8,11 @@
 pub type Handle = usize;
 pub type Bool = i32;
 
+/// A `SOCKET` is a `UINT_PTR`: an unsigned number as wide as a pointer, so a `usize` and never an `i32` or a `u32`.
+/// It is not a `HANDLE` for the purposes of `CloseHandle`: a socket is closed with `closesocket`. A failed call
+/// gives `INVALID_SOCKET`, which is all ones (`usize::MAX`, not -1 as an `i32`): compare with the constant.
+pub type Socket = usize;
+
 /// 100-nanosecond ticks since 1601-01-01 UTC, in two halves. Page: `win32/api/minwinbase/ns-minwinbase-filetime`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -100,4 +105,114 @@ pub struct FileIdBothDirInfo {
     pub short_name: [u16; 12],
     pub file_id: i64,
     pub file_name: [u16; 1],
+}
+
+// ---- Winsock (`ws2_32.rt`) and the network settings (`iphlpapi.rt`)
+
+/// `win32/api/winsock2/ns-winsock2-wsadata`, the 64-bit layout (the header orders the fields differently for 32 bits).
+/// `description` and `system_status` are zero-ended text of at most 256 and 128 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaData {
+    pub version: u16,
+    pub high_version: u16,
+    pub max_sockets: u16,
+    pub max_udp_datagram: u16,
+    pub vendor_info: *mut u8,
+    pub description: [u8; 257],
+    pub system_status: [u8; 129],
+}
+
+/// `win32/api/winsock2/ns-winsock2-linger`. Seconds, in two 16-bit halves: Linux's `struct linger` is two `int`s.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Linger {
+    pub on: u16,
+    pub seconds: u16,
+}
+
+/// `win32/api/winsock2/ns-winsock2-wsapollfd`: 16 bytes, since the `SOCKET` is 8 (Linux's `struct pollfd` is 8).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub socket: Socket,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// `win32/api/ws2def/ns-ws2def-sockaddr_in`. `address` is the `IN_ADDR`, a 32-bit number in network byte order: its
+/// four bytes in memory are the dotted address as it reads.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn {
+    pub family: u16,
+    pub port: u16,
+    pub address: u32,
+    pub zero: [u8; 8],
+}
+
+/// `win32/api/ws2ipdef/ns-ws2ipdef-sockaddr_in6_lh`. 28 bytes, as on Linux; `scope_id` is the union's `ULONG`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn6 {
+    pub family: u16,
+    pub port: u16,
+    pub flow_info: u32,
+    pub address: [u8; 16],
+    pub scope_id: u32,
+}
+
+/// `win32/api/ws2def/ns-ws2def-sockaddr_storage_xp`: room for any address, 128 bytes, 8-byte aligned. `family` is a
+/// 16-bit number at offset 0 here and in every `sockaddr`, as on Linux, but `AF_INET6` is another number (see
+/// `consts.rt`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrStorage {
+    pub family: u16,
+    pub pad1: [u8; 6],
+    pub align: i64,
+    pub pad2: [u8; 112],
+}
+
+/// `win32/api/ws2ipdef/ns-ws2ipdef-ip_mreq`, for `IP_ADD_MEMBERSHIP` and `IP_DROP_MEMBERSHIP`. Both are `IN_ADDR`s.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IpMreq {
+    pub multicast_address: u32,
+    pub interface_address: u32,
+}
+
+/// `win32/api/ws2ipdef/ns-ws2ipdef-ipv6_mreq`, for `IPV6_ADD_MEMBERSHIP` and `IPV6_DROP_MEMBERSHIP`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ipv6Mreq {
+    pub multicast_address: [u8; 16],
+    pub interface_index: u32,
+}
+
+/// `win32/api/iptypes/ns-iptypes-ip_addr_string`. A node of a list: `address` and `mask` are zero-ended dotted-decimal
+/// text in 16 bytes each.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IpAddrString {
+    pub next: *mut IpAddrString,
+    pub address: [u8; 16],
+    pub mask: [u8; 16],
+    pub context: u32,
+}
+
+/// `win32/api/iptypes/ns-iptypes-fixed_info_w2ksp1` (`FIXED_INFO`). The arrays are `MAX_HOSTNAME_LEN`,
+/// `MAX_DOMAIN_NAME_LEN` (128 each) and `MAX_SCOPE_ID_LEN` (256) of `iptypes.h`, and 4 more.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FixedInfo {
+    pub host_name: [u8; 132],
+    pub domain_name: [u8; 132],
+    pub current_dns_server: *mut IpAddrString,
+    pub dns_server_list: IpAddrString,
+    pub node_type: u32,
+    pub scope_id: [u8; 260],
+    pub enable_routing: u32,
+    pub enable_proxy: u32,
+    pub enable_dns: u32,
 }
