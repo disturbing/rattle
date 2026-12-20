@@ -42,6 +42,8 @@ pub struct AtomicIndex {
     cap: usize,
     /// of all tiers
     all_slots: usize,
+    /// Immutable slot boundaries, indexed in the same order as `tiers(cap)`.
+    tier_bounds: Box<[(usize, usize)]>,
     /// How many tiers are probed: the one that is being filled and those before it. It is stored before a tier's first slot, so whoever can see an entry sees its tier.
     in_use: AtomicUsize,
     _region: Region,
@@ -89,11 +91,13 @@ impl AtomicIndex {
         region
             .ensure_writable(bytes)
             .map_err(|errno| ReserveError::CommitRefused { bytes, errno })?;
+        let tier_bounds = tiers(cap).collect();
         let slots = region.start().cast::<AtomicU64>().as_ptr().cast_const();
         let index = Arc::new(AtomicIndex {
             slots,
             cap,
             all_slots,
+            tier_bounds,
             in_use: AtomicUsize::new(1),
             _region: region,
         });
@@ -128,7 +132,8 @@ impl AtomicIndex {
     #[inline]
     pub fn find(&self, hash: u64, visible: u32, mut is_it: impl FnMut(u32) -> bool) -> Option<u32> {
         let tag = tag_of(hash);
-        for (at, size) in tiers(self.cap).take(self.in_use.load(Ordering::Acquire)) {
+        let active_tiers = self.in_use.load(Ordering::Acquire);
+        for &(at, size) in self.tier_bounds.iter().take(active_tiers) {
             let mask = size - 1;
             let mut i = (hash as usize) & mask;
             // the writer keeps each tier at most half full, so an empty slot always ends the run
@@ -196,4 +201,38 @@ impl IndexWriter {
 /// The slot's upper word for `hash`: the occupied bit and 31 bits of the hash.
 fn tag_of(hash: u64) -> u64 {
     OCCUPIED | ((hash >> 33) << 32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_crosses_tiers_in_order_without_offering_hidden_ids() {
+        let boundary = (FIRST_TIER / 2) as u32;
+        let (index, mut writer) = AtomicIndex::with_capacity(FIRST_TIER * 2).unwrap();
+        for id in 0..boundary {
+            writer
+                .insert((u64::from(id) << 33) | u64::from(id), id)
+                .unwrap();
+        }
+        assert_eq!(index.find(0, boundary, |_| true), Some(0));
+
+        // Same hash, different ID, now in the first slot of the next tier.
+        writer.insert(0, boundary).unwrap();
+        let mut offered = Vec::new();
+        assert_eq!(
+            index.find(0, boundary, |id| {
+                offered.push(id);
+                false
+            }),
+            None
+        );
+        assert_eq!(offered, [0]);
+        assert_eq!(index.find(0, boundary + 1, |_| true), Some(0));
+        assert_eq!(
+            index.find(0, boundary + 1, |id| id == boundary),
+            Some(boundary)
+        );
+    }
 }
