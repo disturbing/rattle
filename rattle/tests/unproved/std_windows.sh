@@ -15,7 +15,9 @@
 #    another signature than the call's is refused;
 #  * for `--target x86_64-windows`, std compiles, and a program that uses `std::os::windows` compiles against it,
 #    while for Linux the same program does not;
-#  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules;
+#  * `nanosleep` is bound to `threads::nanosleep`, and a part with another signature is refused;
+#  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules, and so does
+#    `threads/pure.rt` (what a `timespec` asks for, in ticks, milliseconds and counts);
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
@@ -132,6 +134,16 @@ grep -q 'crate::os::windows::env::sched_getaffinity(' "$twin" || { echo "sched_g
 grep -A1 'unsafe fn raw_getuid\|unsafe fn getuid' "$twin" | grep -q -- '-38' ||
     { echo "getuid does not answer -38"; exit 1; }
 
+# `nanosleep` is bound to the part that owns it, and the twin is still what the generator writes. A part with another signature is refused.
+twin=$library/std/src/os/linux.windows.rt
+grep -q 'crate::os::windows::threads::nanosleep(' "$twin" || { echo "the call nanosleep is not bound to threads::nanosleep"; exit 1; }
+rm -rf sleepchanged
+mkdir -p sleepchanged/std
+cp -rL "$library/std/src" sleepchanged/std/src
+sed -i 's/pub unsafe fn nanosleep(request: \*const u8, remaining: \*mut u8)/pub unsafe fn nanosleep(request: *const u8)/' sleepchanged/std/src/os/windows/threads.rt
+if python3 "$seam/gen.py" sleepchanged/std/src > sleepchanged.log 2>&1; then echo "gen.py accepted nanosleep with another signature"; exit 1; fi
+grep -q 'threads::nanosleep does not have the signature' sleepchanged.log || { echo "gen.py refused for another reason"; cat sleepchanged.log; exit 1; }
+
 # os.windows.rt is os.rt and `pub mod windows;`, as the Windows target reads them (comments left out).
 code() { grep -v '^//' "$1"; }
 diff <(code "$library/std/src/os.rt" | sed '/^pub mod unix;$/a pub mod windows;') <(code "$library/std/src/os.windows.rt") ||
@@ -195,6 +207,18 @@ status=0
 ./env_helpers.exe || status=$?
 [[ $status == 0 ]] || { echo "env_helpers.exe exits with $status, the number of the check that failed"; exit 1; }
 
+# What a `timespec` asks for (`threads/pure.rt`) is plain code too.
+rm -rf sleep
+mkdir sleep
+cp "$here/std_windows/sleep/main.rt" sleep/
+cp "$library/std/src/os/windows/threads/pure.rt" sleep/
+app linux sleep main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output sleep.exe app.linux "${objects[@]}"
+chmod +x sleep.exe
+status=0
+./sleep.exe || status=$?
+[[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
+
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
 for program in args/argprint env/environment env/exitcode env/paths; do
     rm -rf program
@@ -202,4 +226,4 @@ for program in args/argprint env/environment env/exitcode env/paths; do
     cp "$here/std_windows/windows/$program.rt" program/app.rt
     app windows program app.rt --target x86_64-windows || { echo "$program.rt does not compile for Windows"; exit 1; }
 done
-echo "std: Linux is unchanged, Windows compiles, the helpers run"
+echo "std: Linux is unchanged, Windows compiles, the helpers and the sleep arithmetic run"
