@@ -22,6 +22,8 @@ import sys
 PAIRS = {
     "env": ("env.rt", "env.windows.rt"),
     "strings": ("env/strings.rt", "env/strings.windows.rt"),
+    "lookup": ("net/lookup.rt", "net/lookup.windows.rt"),
+    "settings": ("net/dns/settings.rt", "net/dns/settings.windows.rt"),
 }
 
 # What the interfaces of a pair may differ in: (pair, a line of the original, its line in the twin, the reason).
@@ -37,6 +39,21 @@ INTERFACE_DIFFERENCES = {
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
+    ],
+    "lookup": [
+        ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),
+    ],
+    "settings": [
+        ("use crate::fs;", "", "of_system no longer reads /etc/resolv.conf, and an interface is not named by a file"),
+        ("use crate::io::{self, ErrorKind};", "use crate::io;", "ErrorKind was for the missing resolv.conf"),
+        ("use crate::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, parse};",
+         "use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, parse};", "of_system makes an IPv6 server"),
+        ("", "use crate::os::windows::net::resolve;", "of_system asks Windows for the servers"),
+        ("use crate::string::String;", "", "index_of_name built a path"),
+        ("#[partial]", "", "index_of_name is gone with /sys/class/net"),
+        ("#[never_panics]", "", "index_of_name is gone with /sys/class/net"),
+        ("#[unconfined]", "", "index_of_name is gone with /sys/class/net"),
+        ("fn index_of_name(name: &str) -> Option<u32>", "", "there is no /sys/class/net on Windows"),
     ],
     "strings": [
         ("", "use crate::vec::Vec;", "temp_dir builds a buffer"),
