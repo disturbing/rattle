@@ -28,8 +28,8 @@
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
-#  * the calls of the part `net` (`socket` to `poll`, and the two options it writes) are bound in the twin of
-#    `os/linux.rt`;
+#  * the calls of the part `net` (`socket` to `poll`, and the 56 socket options) are bound in the twin of
+#    `os/linux.rt`, so that none of the area answers -38;
 #  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows.
 set -euo pipefail
 
@@ -189,7 +189,14 @@ for call in read write; do
 done
 # The part `net` is bound too.
 for call in socket bind listen accept4 connect shutdown getsockname getpeername sendto recvfrom recvfrom_no_address \
-    ioctl_fionbio poll setsockopt_reuseaddr getsockopt_error; do
+    ioctl_fionbio poll; do
+    grep -q "crate::os::windows::net::$call(" "$twin" ||
+        { echo "the call $call is not bound to net::$call"; exit 1; }
+done
+# Every option call of `os/linux.rt` (56 of them) is bound, not -38.
+options=$(grep -o 'pub fn \(set\|get\)sockopt_[a-z0-9_]*' "$library/std/src/os/linux.rt" | sed 's/pub fn //')
+[[ $(echo "$options" | wc -l) == 56 ]] || { echo "os/linux.rt does not have 56 option calls"; exit 1; }
+for call in $options; do
     grep -q "crate::os::windows::net::$call(" "$twin" ||
         { echo "the call $call is not bound to net::$call"; exit 1; }
 done
@@ -331,7 +338,7 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/tcp \
+for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/options net/tcp \
     streams/stdin; do
     rm -rf program
     mkdir -p program
