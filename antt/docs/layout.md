@@ -29,7 +29,7 @@ Paths are from AnTT's folder. What AnTT has today is in `docs/overview.md`.
   - `crates/antt-refiner/` — the core of the elaborator: from the tree of a declaration to the terms that the kernel is given;
   - `crates/antt-tactics/` (these four link no kernel: `docs/elaborator/crates.md`) — the tactics, each a function from a call's task to a term;
   - `crates/antt-matches/` — the compiler of matches, which `antt-refiner` calls; it names no other crate, and cannot read a core term;
-  - `crates/antt-process-sys/` — the system calls that std does not offer safely (such as an exit status where memory runs out), with `unsafe` blocks; the binary links it, and on macOS and Windows antt-elab and antt-meter;
+  - `crates/antt-process-sys/` — the system calls that std does not offer safely (such as an exit status where memory runs out), with `unsafe` blocks; the binary links it, and on macOS and Windows antt-elab and antt-meter (on Windows antt-elab also to tell who an open folder is, `file_id`);
   - `crates/antt-ide/`, `crates/antt-lsp/` — what a front end tells the editor, and the
     language server `antt lsp` that serves it (`docs/tooling.md`);
   - `crates/antt-meter/` — one limit on what a run holds: the thread that waits for the work
