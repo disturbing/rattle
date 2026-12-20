@@ -155,8 +155,6 @@ impl Error {
             Error::NeedsUnsafe => "this needs an `unsafe` block".to_string(),
             Error::ForeignThreadLocal =>
                 "another crate's thread local can be named only in `uses`".to_string(),
-            Error::Win64Pointer =>
-                "an `extern \"win64\"` function can only be called, and has no pointer yet".to_string(),
             Error::NoStage => "the argument of `stage` has to be `&raw const NAME`".to_string(),
             Error::OffsetBehindPointer =>
                 "in `offset_of!`, each name has to be a field of the one before, with no pointer between".to_string(),
@@ -376,6 +374,15 @@ impl Names<'_> {
                     Some(&signature) => self.function(
                         signature,
                         "extern \"C\" fn(",
+                        self.inference.children(signature),
+                    ),
+                    None => vec![text(FLAW)],
+                },
+            Head::Named(id) if self.items.lang(LangItem::Win64Fn) == Some(id) =>
+                match parts.first() {
+                    Some(&signature) => self.function(
+                        signature,
+                        "extern \"win64\" fn(",
                         self.inference.children(signature),
                     ),
                     None => vec![text(FLAW)],
