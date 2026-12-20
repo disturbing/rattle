@@ -3,7 +3,7 @@
 
 //! The command line.
 
-use crate::host;
+use crate::{host, paths};
 use driver::{Tests, Written};
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
@@ -281,6 +281,8 @@ pub struct Arguments<'a> {
     editions: Vec<(&'a str, u16)>,
     pub output: &'a str,
     pub inputs: Vec<&'a str>,
+    /// Where in the words each of them was.
+    input_at: Vec<usize>,
     pub interfaces: Vec<&'a str>,
     pub codegen_interfaces: Vec<&'a str>,
     pub codegen_output: Option<&'a str>,
@@ -352,9 +354,9 @@ pub struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     pub fn parse(words: &'a [String]) -> Result<Self, String> {
-        let mut words = words.iter();
+        let mut words = words.iter().enumerate();
         let mut arguments = Arguments {
-            step: parse_step(words.next().map_or("", |word| word.as_str()))?,
+            step: parse_step(words.next().map_or("", |(_, word)| word.as_str()))?,
             crate_name: "",
             library_crates: Vec::new(),
             features: Vec::new(),
@@ -365,6 +367,7 @@ impl<'a> Arguments<'a> {
             editions: Vec::new(),
             output: "",
             inputs: Vec::new(),
+            input_at: Vec::new(),
             interfaces: Vec::new(),
             codegen_interfaces: Vec::new(),
             codegen_output: None,
@@ -428,11 +431,12 @@ impl<'a> Arguments<'a> {
         };
 
         let (mut allows_unproved, mut has_stack_size) = (false, false);
-        while let Some(word) = words.next() {
+        while let Some((position, word)) = words.next() {
             if word.starts_with("-O") || word.as_str() == "--baseline" {
                 arguments.set_level(word.as_str())?;
             } else if !word.starts_with("--") {
                 arguments.inputs.push(word.as_str());
+                arguments.input_at.push(position);
             } else if word.as_str() == "--help" {
                 return Err(String::from(USAGE));
             } else if word.as_str() == "--unproved" {
@@ -470,7 +474,7 @@ impl<'a> Arguments<'a> {
                 arguments.confirms_alone = true;
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
-            } else if let Some(value) = words.next() {
+            } else if let Some((_, value)) = words.next() {
                 has_stack_size |= word.as_str() == "--stack-size";
                 arguments.set(word.as_str(), value.as_str())?;
             } else {
@@ -621,6 +625,69 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
         }
         Ok(())
+    }
+
+    /// The words, with each source root spelled with `/` if the program that runs the compiler gets paths with
+    /// `\`, which is Windows. The loader reads only `/`. On another host the words are as they came.
+    pub fn for_this_host(words: Vec<String>) -> Result<Vec<String>, String> {
+        if host::splits_at_backslash() {
+            Arguments::with_slashed_roots(words)
+        } else {
+            Ok(words)
+        }
+    }
+
+    /// The words, with the source root of the step (or of each crate, for `build`) spelled by [`paths`]. No other
+    /// word changes, since the others are options and files that are not source, and Windows reads those as
+    /// they are. The words have to parse.
+    pub fn with_slashed_roots(mut words: Vec<String>) -> Result<Vec<String>, String> {
+        let (reads_roots, is_build, at) = {
+            let arguments = Arguments::parse(&words)?;
+            (
+                arguments.reads_roots(),
+                matches!(arguments.step, Step::Build),
+                arguments.input_at.clone(),
+            )
+        };
+        if !reads_roots {
+            return Ok(words);
+        }
+        for position in at {
+            if let Some(word) = words.get_mut(position) {
+                *word = if is_build {
+                    paths::slashed_crate(word)?
+                } else {
+                    paths::slashed(word)?
+                };
+            }
+        }
+        Ok(words)
+    }
+
+    /// Whether the step's inputs are the roots of crates, which the loader reads.
+    fn reads_roots(&self) -> bool {
+        match self.step {
+            Step::Build
+            | Step::Interface
+            | Step::CodegenInterface
+            | Step::Shims
+            | Step::Mir
+            | Step::Bodies
+            | Step::Expand
+            | Step::Contracts
+            | Step::Questions
+            | Step::Theorem
+            | Step::TestList => true,
+            Step::Object => matches!(self.level(), Level::Baseline),
+            Step::Export
+            | Step::Imports
+            | Step::Link
+            | Step::Arm64Link
+            | Step::Interpret
+            | Step::Logic
+            | Step::Typing
+            | Step::Verdict => false,
+        }
     }
 
     /// Whether the step reads a crate's source, and makes no proof of it.
