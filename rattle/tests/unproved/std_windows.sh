@@ -6,6 +6,10 @@
 #  * for Linux, std's interface, codegen interface and object are the same as with those files and `os.windows.rt`
 #    deleted, so a Linux program or proof cannot see them;
 #  * `os.windows.rt` is `os.rt` and one more line;
+#  * the twins of the system calls (`os/linux.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
+#    from `os/linux.rt` and `intrinsics.rt`, and are those files but for the bodies of the calls;
+#  * a part of `std::os::windows` that defines a call is bound by regenerating the twins, and a part whose function has
+#    another signature than the call's is refused;
 #  * for `--target x86_64-windows`, std compiles, and a program that uses `std::os::windows` compiles against it,
 #    while for Linux the same program does not;
 #  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules.
@@ -47,8 +51,10 @@ for copy in full pruned; do
     mkdir -p "$copy/std"
     cp -rL "$library/std/src" "$copy/std/src"
 done
-rm -rf pruned/std/src/os/windows pruned/std/src/os/windows.rt pruned/std/src/os.windows.rt
-[[ -e full/std/src/os/windows.rt && -e full/std/src/os.windows.rt ]] || { echo "std has no Windows files"; exit 1; }
+rm -rf pruned/std/src/os/windows pruned/std/src/os/windows.rt pruned/std/src/os.windows.rt pruned/std/src/os/linux.windows.rt \
+    pruned/std/src/intrinsics.windows.rt
+[[ -e full/std/src/os/windows.rt && -e full/std/src/os.windows.rt && -e full/std/src/os/linux.windows.rt && \
+    -e full/std/src/intrinsics.windows.rt ]] || { echo "std has no Windows files"; exit 1; }
 
 # std() COPY NAME [OPTION...] builds std from COPY, and writes the files NAME.interface, NAME.codegen-interface and NAME.object.
 std() {
@@ -78,6 +84,25 @@ for output in interface codegen-interface object; do
 done
 grep -aq ProcessPrng full.windows.object || { echo "std for Windows does not hold the Windows imports"; exit 1; }
 ! grep -aq ProcessPrng full.linux.object || { echo "std for Linux holds a Windows import"; exit 1; }
+
+# The twins of the system calls are what the generator writes, and their original with bodies for the calls.
+seam=$here/std_windows/seam
+python3 "$seam/gen.py" --check "$library/std/src" || { echo "regenerate the twins: python3 $seam/gen.py $library/std/src"; exit 1; }
+
+# A part that defines a call is bound to it, and the twin that is written compiles. A part with another signature is refused.
+rm -rf bound
+mkdir -p bound/std
+cp -rL "$library/std/src" bound/std/src
+cp "$here/std_windows/seam/getpid.rt" bound/std/src/os/windows/env.rt
+sed -i 's/^pub mod error;/pub mod env;\npub mod error;/' bound/std/src/os/windows.rt
+python3 "$seam/gen.py" bound/std/src > /dev/null
+grep -q 'crate::os::windows::env::getpid()' bound/std/src/os/linux.windows.rt || { echo "the call getpid is not bound to env::getpid"; exit 1; }
+python3 "$seam/gen.py" --check bound/std/src > /dev/null
+(cd bound && step interface std std/src/lib.rt "$work/bound.interface" --target x86_64-windows) ||
+    { echo "std with a bound call does not compile for Windows"; exit 1; }
+sed -i 's/pub unsafe fn getpid() -> isize/pub unsafe fn getpid(extra: u32) -> isize/' bound/std/src/os/windows/env.rt
+if python3 "$seam/gen.py" bound/std/src > bound.log 2>&1; then echo "gen.py accepted getpid with another signature"; exit 1; fi
+grep -q 'env::getpid does not have the signature' bound.log || { echo "gen.py refused for another reason"; cat bound.log; exit 1; }
 
 # os.windows.rt is os.rt and `pub mod windows;`, as the Windows target reads them (comments left out).
 code() { grep -v '^//' "$1"; }
