@@ -228,6 +228,9 @@ fn ok_close(r: &mut Report) {
     let kept = open("a.bin", 0);
     // The two low bits of a handle mean nothing to Windows: `kept + 1` must not close `kept`.
     r.check(2, "kept + 1 is EBADF", shut(kept + 1) == -EBADF);
+    // Before the first socket Winsock is not started, so no number with that tag is a socket: `EBADF` for each call.
+    r.check(2, "reading kept + 1 is EBADF", linux::read((kept + 1) as u32, &mut [0u8; 4]) == -EBADF);
+    r.check(2, "writing kept + 1 is EBADF", put(kept + 1, b"x") == -EBADF);
     r.check(2, "kept + 2 is EBADF", shut(kept + 2) == -EBADF);
     r.check(2, "kept + 3 is EBADF", shut(kept + 3) == -EBADF);
     r.check(2, "and kept is still open", text_of(kept, 4) == b"0123");
