@@ -15,9 +15,11 @@
 #    another signature than the call's is refused;
 #  * for `--target x86_64-windows`, std compiles, and a program that uses `std::os::windows` compiles against it,
 #    while for Linux the same program does not;
-#  * `nanosleep` is bound to `threads::nanosleep`, and a part with another signature is refused;
-#  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules, and so does
-#    `threads/pure.rt` (what a `timespec` asks for, in ticks, milliseconds and counts);
+#  * the standard streams, the clocks, random bytes and exit are bound to `streams` (`read` and `write` to `files`), and
+#    `nanosleep` to `threads`, and a part with another signature is refused;
+#  * `wide.rt` and `error.rt`, which are plain code, run here, in a program that has them as modules, and so do
+#    `streams/pure.rt` (text conversion and clock arithmetic) and `threads/pure.rt` (what a `timespec` asks for, in
+#    ticks, milliseconds and counts);
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
@@ -144,6 +146,29 @@ sed -i 's/pub unsafe fn nanosleep(request: \*const u8, remaining: \*mut u8)/pub 
 if python3 "$seam/gen.py" sleepchanged/std/src > sleepchanged.log 2>&1; then echo "gen.py accepted nanosleep with another signature"; exit 1; fi
 grep -q 'threads::nanosleep does not have the signature' sleepchanged.log || { echo "gen.py refused for another reason"; cat sleepchanged.log; exit 1; }
 
+# The streams are bound: each call that `areas.txt` gives to `streams` (and `read` and `write`, to `files`) calls the
+# part, and the twin is still what the generator writes. A change of a signature in the part is refused, and the
+# generator names it.
+twin=$library/std/src/os/linux.windows.rt
+for call in ioctl_tcgets clock_gettime getrandom exit_group; do
+    grep -q "crate::os::windows::streams::$call(" "$twin" ||
+        { echo "the call $call is not bound to streams::$call"; exit 1; }
+done
+for call in read write; do
+    grep -q "crate::os::windows::files::$call(" "$twin" ||
+        { echo "the call $call is not bound to files::$call"; exit 1; }
+done
+rm -rf changed
+mkdir -p changed/std
+cp -rL "$library/std/src" changed/std/src
+sed -i 's/size: usize, flags: u32) -> isize {/size: usize) -> isize {/' changed/std/src/os/windows/streams/random.rt
+if python3 "$seam/gen.py" changed/std/src > changed.log 2>&1; then
+    echo "gen.py accepted getrandom with another signature"
+    exit 1
+fi
+grep -q 'streams::getrandom does not have the signature' changed.log ||
+    { echo "gen.py refused for another reason"; cat changed.log; exit 1; }
+
 # os.windows.rt is os.rt and `pub mod windows;`, as the Windows target reads them (comments left out).
 code() { grep -v '^//' "$1"; }
 diff <(code "$library/std/src/os.rt" | sed '/^pub mod unix;$/a pub mod windows;') <(code "$library/std/src/os.windows.rt") ||
@@ -207,6 +232,20 @@ status=0
 ./env_helpers.exe || status=$?
 [[ $status == 0 ]] || { echo "env_helpers.exe exits with $status, the number of the check that failed"; exit 1; }
 
+# The conversions of the standard streams and the clock arithmetic (`streams/pure.rt`) are plain code, so they run
+# here too.
+rm -rf text
+mkdir text
+cp "$here/std_windows/text/main.rt" text/
+cp "$library/std/src/os/windows/streams/pure.rt" text/
+app linux text main.rt
+"$rattle" link --unproved --library-crates "$list" --crate-name app --output text.exe app.linux "${objects[@]}"
+chmod +x text.exe
+status=0
+./text.exe > text.out || status=$?
+[[ $status == 0 ]] || { echo "text.exe exits with $status, the number of the check that failed"; exit 1; }
+grep -qx 'text ok' text.out || { echo "text.exe did not print text ok"; exit 1; }
+
 # What a `timespec` asks for (`threads/pure.rt`) is plain code too.
 rm -rf sleep
 mkdir sleep
@@ -220,10 +259,10 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths; do
+for program in args/argprint env/environment env/exitcode env/paths streams/stdin; do
     rm -rf program
     mkdir -p program
     cp "$here/std_windows/windows/$program.rt" program/app.rt
     app windows program app.rt --target x86_64-windows || { echo "$program.rt does not compile for Windows"; exit 1; }
 done
-echo "std: Linux is unchanged, Windows compiles, the helpers and the sleep arithmetic run"
+echo "std: Linux is unchanged, Windows compiles, the plain code of its parts runs"
