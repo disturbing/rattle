@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The file with the `unsafe` code, four calls of which term.rs answers for: memory that is reserved whole and committed as it is touched.
+//! Where the system charges memory when it is committed (Windows), the machine's heap, tables and code are committed as the machine
+//! comes to them ([`Cells::new`], [`ensure`]).
 
 use crate::globals::Globals;
 use crate::limit::{Limit, Meter, limit, stack_address};
@@ -72,6 +74,8 @@ mod libc {
     const RELEASE: u32 = 0x8000;
     const RESET: u32 = 0x8_0000;
     const READWRITE: u32 = 4;
+    const NOACCESS: u32 = 1;
+    const FREE: u32 = 0x1_0000;
 
     /// MEMORYSTATUSEX
     #[repr(C)]
@@ -135,23 +139,86 @@ mod libc {
         if p.is_null() { MAP_FAILED } else { p }
     }
 
-    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all.
+    /// Address space alone, `len` bytes at an address of the system's choosing: nothing is committed, and `commit` does
+    /// that for the pages that are to be used. It is a whole number of 64 KiB.
+    pub unsafe fn reserve(len: usize) -> *mut c_void {
+        // SAFETY: a fresh reservation at an address of the system's choosing; it aliases nothing.
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, RESERVE, NOACCESS) };
+        if p.is_null() { MAP_FAILED } else { p }
+    }
+
+    /// The pages from `at` to `at + len`, which lie in one reservation, are made readable and writable, and zero if they were not
+    /// committed. Those that are, keep their content. 0 if all are; -1 if the system will not commit so much.
+    pub unsafe fn commit(at: *mut c_void, len: usize) -> c_int {
+        // SAFETY: the caller's range lies in its own reservation; the system rounds it to whole pages.
+        let p = unsafe { VirtualAlloc(at, len, COMMIT, READWRITE) };
+        -c_int::from(p.is_null())
+    }
+
+    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and one that was
+    /// reserved and committed in part is a single allocation, whatever the runs of its pages.
     pub unsafe fn munmap(at: *mut c_void, len: usize) -> c_int {
         let mut gone = 0;
         while gone < len {
-            let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
-            // SAFETY: it writes to `pages` alone, and says how much; the caller's mapping begins the allocation.
-            let size = unsafe {
-                let from = at.byte_add(gone);
-                let size = VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>());
-                if size == 0 || VirtualFree(from, 0, RELEASE) == 0 {
-                    return -1;
+            // SAFETY: the caller's mapping is as long as `len`.
+            let from = unsafe { at.byte_add(gone) };
+            let mut size = 0;
+            loop {
+                let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+                // SAFETY: it writes to `pages` alone, and says how much; the caller's mapping begins the allocation.
+                let found = unsafe {
+                    VirtualQuery(from.byte_add(size), pages.as_mut_ptr(), size_of::<Pages>())
+                };
+                if found == 0 {
+                    break;
                 }
-                pages.assume_init().len
-            };
+                // SAFETY: the system has filled it.
+                let pages = unsafe { pages.assume_init() };
+                // (the system says nothing of the allocation of a free block)
+                if pages.state == FREE || pages.allocation != from {
+                    break;
+                }
+                size += pages.len;
+            }
+            // SAFETY: the allocation is the caller's, and goes whole.
+            if size == 0 || unsafe { VirtualFree(from, 0, RELEASE) } == 0 {
+                return -1;
+            }
             gone += size;
         }
         0
+    }
+
+    /// How many bytes of `at..at + len` are committed, by the system's own list of the pages.
+    #[cfg(test)]
+    pub unsafe fn committed(at: *const c_void, len: usize) -> usize {
+        let (mut from, mut found) = (0, 0);
+        while from < len {
+            let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+            // SAFETY: it writes to `pages` alone, and says how much.
+            let pages = unsafe {
+                assert_ne!(
+                    VirtualQuery(at.byte_add(from), pages.as_mut_ptr(), size_of::<Pages>()),
+                    0
+                );
+                pages.assume_init()
+            };
+            let to = pages.len.min(len - from);
+            found += if pages.state == COMMIT { to } else { 0 };
+            from += to;
+        }
+        found
+    }
+
+    /// Whether no page is mapped at `at`.
+    #[cfg(test)]
+    pub unsafe fn is_free(at: *const c_void) -> bool {
+        let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+        // SAFETY: it writes to `pages` alone, and says how much.
+        unsafe {
+            assert_ne!(VirtualQuery(at, pages.as_mut_ptr(), size_of::<Pages>()), 0);
+            pages.assume_init().state == FREE
+        }
     }
 
     /// Their content is as it was or zero from here on, as after MADV_FREE. The pages stay committed.
@@ -253,6 +320,42 @@ fn map(at: usize, bytes: usize) -> Option<*mut u8> {
         return None;
     }
     (p != libc::MAP_FAILED).then_some(p.cast())
+}
+
+/// Where memory is charged when it is committed (`LAZY`): address space for `total` bytes at an address of the system's choosing, of
+/// which the first `first` are committed. None elsewhere, and where there is no such space.
+#[cfg(all(windows, not(miri)))]
+fn reserved(first: usize, total: usize) -> Option<*mut u8> {
+    // SAFETY: a fresh reservation aliases nothing.
+    let p = unsafe { libc::reserve(total) };
+    if p == libc::MAP_FAILED {
+        return None;
+    }
+    // SAFETY: the range is the start of what was reserved just now.
+    if unsafe { libc::commit(p, first) } != 0 {
+        // SAFETY: it was made just now, and nothing has seen it.
+        unsafe { libc::munmap(p, total) };
+        return None;
+    }
+    Some(p.cast())
+}
+
+#[cfg(not(all(windows, not(miri))))]
+fn reserved(_: usize, _: usize) -> Option<*mut u8> {
+    None
+}
+
+/// The bytes from `at` on, which lie in what `reserved` made (`LAZY`) or are free (else), are committed, or mapped there.
+fn grown(at: usize, bytes: usize) -> bool {
+    #[cfg(all(windows, not(miri)))]
+    {
+        // SAFETY: the range lies in a reservation of this process, past what is committed.
+        unsafe { libc::commit(std::ptr::without_provenance_mut(at), bytes) == 0 }
+    }
+    #[cfg(not(all(windows, not(miri))))]
+    {
+        map(at, bytes).is_some()
+    }
 }
 
 fn page() -> usize {
@@ -357,9 +460,19 @@ impl Words {
 
     fn begin(most: usize, short: bool) -> Words {
         let first = (stack_address() >> 20) * 61;
-        let few = |k: usize| Some((FEW, most, map(roomy(first + k)?, mapped(FEW))?));
+        let few = |k: usize| {
+            // (where memory is charged when it is committed, all that may be needed is reserved at once, and `reach` commits it as it
+            // comes to it; the few addresses of `roomy` are for the rest, and a hundred sessions use them up)
+            let base = if LAZY {
+                reserved(mapped(FEW), mapped(most))?
+            } else {
+                map(roomy(first + k)?, mapped(FEW))?
+            };
+            Some((FEW, most, base))
+        };
         let fits = |k: u32| Some((most >> k, most >> k, map(0, mapped(most >> k))?));
-        let (len, most, base) = (short.then(|| (0..2048).find_map(few)).flatten())
+        let tries = if LAZY { 1 } else { 2048 };
+        let (len, most, base) = (short.then(|| (0..tries).find_map(few)).flatten())
             .or_else(|| (2 * u32::from(short)..most.ilog2()).find_map(fits))
             .unwrap_or_else(|| limit(Limit::Memory));
         let low = (len / 4).min(1 << 23);
@@ -380,7 +493,7 @@ impl Words {
         let (len, wider) = (self.mask.load(Relaxed) + 1, end.next_power_of_two());
         if len < wider {
             let from = self.base.addr() + mapped(len);
-            if wider > self.most || map(from, mapped(wider) - mapped(len)).is_none() {
+            if wider > self.most || !grown(from, mapped(wider) - mapped(len)) {
                 return false;
             }
             self.mask.store(wider - 1, Release);
@@ -545,10 +658,12 @@ pub struct Room<'h> {
 }
 
 impl Cells {
-    /// None: the address space is not to be had.
+    /// None: the address space is not to be had. Where memory is charged when it is committed (Windows) nothing is committed yet:
+    /// [`ensure`] does that for every word that is to be read or written, before it is. Elsewhere pages cost nothing until they are
+    /// touched.
     pub fn new(len: usize) -> Option<Cells> {
         assert!(len.is_power_of_two());
-        reserve(len + size_of::<Window>() / 8).map(|base| Cells(base, len))
+        reserve_lazily(len + size_of::<Window>() / 8).map(|base| Cells(base, len))
     }
 
     pub fn room(&self) -> Room<'_> {
@@ -558,6 +673,54 @@ impl Cells {
             of: PhantomData,
         }
     }
+}
+
+/// Address space for `len` values of `T` where it is charged only when committed, else as [`reserve`].
+#[cfg(all(windows, not(miri)))]
+fn reserve_lazily<T>(len: usize) -> Option<*mut T> {
+    // SAFETY: a fresh reservation aliases nothing.
+    let p = unsafe { libc::reserve(len.checked_mul(size_of::<T>())?) };
+    (p != libc::MAP_FAILED).then_some(p.cast())
+}
+
+#[cfg(not(all(windows, not(miri))))]
+fn reserve_lazily<T>(len: usize) -> Option<*mut T> {
+    reserve(len)
+}
+
+/// The bytes of these words that the system has committed (the tests' way to see what `ensure` does).
+#[cfg(all(test, windows, not(miri)))]
+fn committed_in(words: &[Cell<u64>]) -> usize {
+    // SAFETY: it reads the system's list of pages, not the pages.
+    unsafe { libc::committed(words.as_ptr().cast(), size_of_val(words)) }
+}
+
+/// Whether nothing is mapped where these words began.
+#[cfg(all(test, windows, not(miri)))]
+fn freed(words: *const Cell<u64>) -> bool {
+    // SAFETY: it asks the system about the place, and reads none of it.
+    unsafe { libc::is_free(words.cast()) }
+}
+
+/// Whether memory is charged when it is committed, so that [`Cells::new`] commits nothing, and [`ensure`] does.
+pub const LAZY: bool = cfg!(all(windows, not(miri)));
+
+/// Makes the pages of these words of a [`Cells::new`] ready to be read and written, and keeps what they hold. False if the
+/// system will not commit them: the limit on memory. Where memory is charged when it is touched, there is nothing to do.
+#[cfg(all(windows, not(miri)))]
+#[must_use]
+pub fn ensure(words: &[Cell<u64>]) -> bool {
+    let all = words.as_ptr_range();
+    let bytes = size_of_val(words);
+    // SAFETY: the range lies in the reservation of the cells that the caller borrowed it from; no content is changed.
+    bytes == 0 || unsafe { libc::commit(all.start.cast_mut().cast(), bytes) } == 0
+}
+
+#[cfg(not(all(windows, not(miri))))]
+#[inline(always)]
+#[must_use]
+pub fn ensure(_: &[Cell<u64>]) -> bool {
+    true
 }
 
 impl<'h> Room<'h> {
