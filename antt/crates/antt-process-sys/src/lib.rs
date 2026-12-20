@@ -3,7 +3,7 @@
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
 //! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
-//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `machine_memory`) and who an open file or folder is (`file_id`), and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
+//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `machine_memory`) and who an open file or folder is (`file_id`) and how many names it has (`link_count`), and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
 //! and the header of the running executable ([`loaded_mach_header`]). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -458,6 +458,44 @@ fn judge(volume: u64, file: [u8; 16], flags: u32) -> Option<FileId> {
         .then_some(FileId { volume, file })
 }
 
+/// How many names (hard links) the open file has: `nNumberOfLinks` of `BY_HANDLE_FILE_INFORMATION`, which `GetFileInformationByHandle` fills in.
+/// Microsoft documents it as "the number of links to this file. For the FAT file system this member is always 1. For the NTFS file system, it can be
+/// more than 1", and says that the call "may fail, return partial information, or full information" depending on the file system and the server.
+/// `None` if the call fails. The same number as `MetadataExt::nlink` gives on Unix, which `std` offers on Windows only under an unstable feature.
+///
+/// The file need not be opened for more than `FILE_READ_ATTRIBUTES`.
+#[cfg(windows)]
+pub fn link_count(file: &std::fs::File) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    /// `BY_HANDLE_FILE_INFORMATION` of fileapi.h: a `DWORD` of attributes, three `FILETIME`s (two `DWORD`s each), the volume's serial number,
+    /// the size (two `DWORD`s), the number of links, and the file index (two `DWORD`s)
+    #[repr(C)]
+    struct Info {
+        attributes: u32,
+        times: [u32; 6],
+        volume_serial_number: u32,
+        size: [u32; 2],
+        number_of_links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut Info) -> i32;
+    }
+    let mut info = Info {
+        attributes: 0,
+        times: [0; 6],
+        volume_serial_number: 0,
+        size: [0; 2],
+        number_of_links: 0,
+        index: [0; 2],
+    };
+    // SAFETY: the handle is open for as long as `file` is borrowed; `info` is a valid place of the size that the structure has, and the call writes into it alone.
+    let done = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (done != 0).then_some(info.number_of_links)
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::os::windows::fs::OpenOptionsExt;
@@ -515,6 +553,35 @@ mod tests {
         assert_eq!(super::file_id(&open(&moved).expect("moved")), Some(id));
         std::fs::write(dir.join("f"), "").expect("a file");
         assert!(super::file_id(&open(&dir.join("f")).expect("a file")).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file has one name, and two once a hard link is made to it. (Both are on the volume of the temporary folder: NTFS or ReFS, which have links.)
+    #[test]
+    fn a_hard_link_is_a_second_name() {
+        let dir = std::env::temp_dir().join(format!("antt-link-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "x").expect("write");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(1)
+        );
+        std::fs::hard_link(&a, &b).expect("hard link");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(2)
+        );
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&b).expect("open")),
+            Some(2)
+        );
+        std::fs::remove_file(&b).expect("remove");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(1)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

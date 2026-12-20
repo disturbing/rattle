@@ -634,7 +634,9 @@ fn replace(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let meta = old.metadata()?;
     #[cfg(unix)]
     let has_hard_links = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let has_hard_links = antt_process_sys::link_count(&old).is_some_and(|links| links > 1);
+    #[cfg(not(any(unix, windows)))]
     let has_hard_links = false;
     if has_hard_links {
         return write_in_place(&mut old, text);
@@ -7716,6 +7718,25 @@ mod replace_tests {
         assert_eq!(meta_a.nlink(), 2);
         assert_eq!(fs::read_to_string(&a).expect("read a"), "after\n");
         assert_eq!(fs::read_to_string(&b).expect("read b"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    /// The second name of a hard-linked file reads what the first was given, and the link is still there (as on Unix: `preserves_hard_links`).
+    #[cfg(windows)]
+    #[test]
+    fn preserves_hard_links_on_windows() {
+        let dir = TempDir::new("hardlink");
+        let a = dir.0.join("T.antt");
+        let b = dir.0.join("H.antt");
+        fs::write(&a, "before\n").expect("write");
+        fs::hard_link(&a, &b).expect("hard_link");
+
+        replace(&a, "after\n").expect("replace");
+
+        assert_eq!(fs::read_to_string(&a).expect("read a"), "after\n");
+        assert_eq!(fs::read_to_string(&b).expect("read b"), "after\n");
+        let links = antt_process_sys::link_count(&fs::File::open(&a).expect("open"));
+        assert_eq!(links, Some(2));
         assert!(left_over_temps(&dir.0).is_empty());
     }
 
