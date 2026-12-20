@@ -18,7 +18,7 @@ use crate::collect::Source;
 use crate::error::Outcome;
 use crate::names::Names;
 use crate::{Definitions, Error, Interface};
-use base::{ItemId, Span};
+use base::ItemId;
 use encoding::{DecodeError, DecodeErrorKind, Decoder, Encode, Encoder};
 use expansion::{Conditions, Configuration, Tests};
 use std::collections::HashMap;
@@ -46,10 +46,11 @@ impl Edition {
         }
     }
 
-    /// The edition fixes these, so a new compiler never makes an old crate claim another target.
-    fn default_targets(self) -> Vec<BuildTarget> {
+    /// The edition fixes these, so a new compiler never makes an old crate claim another target. A crate that lists
+    /// none supports those of them that all its dependencies do.
+    fn known_targets(self) -> Vec<BuildTarget> {
         match self {
-            Edition::Year2026 => vec![BuildTarget::X64Linux],
+            Edition::Year2026 => vec![BuildTarget::X64Linux, BuildTarget::X64Windows],
         }
     }
 }
@@ -342,16 +343,25 @@ fn crate_is_total(root: &File<'_>) -> bool {
     matches!(only_attribute(root, "total"), Ok(Some(mark)) if mark.arguments().is_empty())
 }
 
-/// The targets that a crate supports, in a fixed order. Each of its dependencies has to support them too.
+/// The targets that a crate supports, in a fixed order. A crate that lists them has dependencies that support them too.
+/// One that lists none supports those of the edition's that all its dependencies support, so that it needs no line
+/// to follow them, and a crate with no dependencies supports them all.
 fn targets(
     root: &File<'_>,
     edition: Edition,
     dependencies: &[Interface],
 ) -> Outcome<Vec<BuildTarget>> {
-    let (span, targets) = match only_attribute(root, "targets")? {
-        Some(attribute) => (attribute.name().span(), written_targets(attribute)?),
-        None => (Span::new(0, 0), edition.default_targets()),
+    let Some(attribute) = only_attribute(root, "targets")? else {
+        let mut supported = Vec::new();
+        for target in edition.known_targets() {
+            if dependencies.iter().all(|it| it.targets().contains(&target)) {
+                supported.push(target);
+            }
+        }
+        return Ok(supported);
     };
+    let span = attribute.name().span();
+    let targets = written_targets(attribute)?;
 
     for dependency in dependencies {
         for target in &targets {
