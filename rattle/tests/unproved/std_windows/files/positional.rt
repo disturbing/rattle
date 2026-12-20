@@ -311,7 +311,9 @@ fn ok_rights(r: &mut Report) {
     shut(gone);
     r.check(2, "pread on a closed descriptor is EBADF", linux::pread64(gone as u32, &mut one, 0) == -EBADF);
     r.check(2, "pwrite on a closed descriptor is EBADF", pwrite(gone, b"x", 0) == -EBADF);
-    r.check(2, "pread on a number that is not a handle", linux::pread64(0x1234_5679, &mut one, 0) == -EBADF);
+    r.check(2, "pread on a number that is not a handle", linux::pread64(0x1234_567A, &mut one, 0) == -EBADF);
+    // A number with the tag of a socket is told by `net` and is `ESPIPE`, as `lseek` of it is, closed or not.
+    r.check(2, "pread on a number with a socket's tag is ESPIPE", linux::pread64(0x1234_5679, &mut one, 0) == -ESPIPE);
     r.check(2, "pwrite on AT_FDCWD", linux::pwrite64(AT_FDCWD, b"x", 0) == -EBADF);
     // ReOpenFile does not look at the rights of the handle it is given (this is what `positional.rt` says, and why it
     // asks for the rights itself): a read only handle is reopened for writing.
