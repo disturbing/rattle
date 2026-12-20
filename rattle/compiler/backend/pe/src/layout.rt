@@ -8,10 +8,12 @@
 //! | Section  | Holds                          | Rights        |
 //! |----------|--------------------------------|---------------|
 //! | `.text`  | code                           | read, execute |
-//! | `.rdata` | constants                      | read          |
+//! | `.rdata` | constants, then the debug dir. | read          |
 //! | `.idata` | the import tables              | read          |
 //! | `.data`  | variables, and then zeros      | read, write   |
 //! | `.reloc` | the base relocations           | read          |
+//!
+//! `.rdata` always has the debug directory (the build id, see `build_id`) after the constants, so it is never left out.
 //!
 //! The first section starts at the second page of the image, after the headers. Each starts on a page in memory
 //! and on a multiple of 512 bytes in the file ("Optional Header Windows-Specific Fields": `SectionAlignment` and
@@ -54,11 +56,18 @@ impl Layout {
         Layout { relocations: bytes, ..self }
     }
 
+    /// Where the debug directory is in `.rdata`: after the constants, on a multiple of 4. `.rdata` always has it, so it
+    /// is there even when the caller has no constants. Microsoft's tools (`dumpbin`) fail on a directory that is not in
+    /// a section.
+    pub fn debug_offset(&self) -> u64 {
+        align_up(self.rodata, 4)
+    }
+
     /// The part's bytes in the file, before they are padded.
     pub fn contents(&self, part: Part) -> u64 {
         match part {
             Part::Text => self.text,
-            Part::Rodata => self.rodata,
+            Part::Rodata => self.debug_offset() + DEBUG_BYTES,
             Part::Imports => self.imports,
             Part::Data => self.data,
             Part::Relocations => self.relocations,

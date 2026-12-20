@@ -18,9 +18,14 @@
 //! The image wants to be at `IMAGE_BASE` (0x140000000) and may be placed elsewhere (`DYNAMIC_BASE`). So each
 //! place that holds an absolute address is listed, and the loader adds the difference to it. The same input
 //! gives the same bytes: the time stamp and the checksum are 0, and there is no Rich header.
+//!
+//! `.rdata` ends in a debug directory with one entry, of type `IMAGE_DEBUG_TYPE_REPRO`, whose data is the build id: a
+//! hash of the file (see `build_id`). `write` fills it in. For an image that `mapped` lays out (its tables hold the
+//! directory), the caller joins the file and then calls [`seal`].
 
 #![targets("x86_64-linux")]
 
+mod build_id;
 mod format;
 mod headers;
 mod imports;
@@ -30,6 +35,7 @@ mod relocations;
 #[cfg(test)]
 mod tests;
 
+pub use build_id::seal;
 pub use format::{FILE_ALIGNMENT, IMAGE_BASE, SECTION_ALIGNMENT};
 pub use imports::Dll;
 pub use layout::{Layout, Part};
@@ -76,9 +82,14 @@ pub fn write(
 
     let mut file = headers::write(&layout, imports, layout.rva(Part::Text) + entry);
     pad(&mut file, text, layout.raw_size(Part::Text));
-    pad(&mut file, rodata, layout.raw_size(Part::Rodata));
+    let mut constants = rodata.to_vec();
+    constants.resize(layout.debug_offset() as usize, 0);
+    let debug = layout.rva(Part::Rodata) + layout.debug_offset();
+    headers::write_debug_directory(&mut constants, debug + format::DEBUG_ENTRY_BYTES);
+    pad(&mut file, &constants, layout.raw_size(Part::Rodata));
     pad(&mut file, &tables, layout.raw_size(Part::Imports));
     pad(&mut file, data, layout.raw_size(Part::Data));
     pad(&mut file, &table, layout.raw_size(Part::Relocations));
+    seal(&mut file);
     file
 }

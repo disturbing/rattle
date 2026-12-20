@@ -11,6 +11,35 @@ def fail(rule):
 def check(rule, ok):
     if not ok: fail(rule)
 
+M64 = (1 << 64) - 1
+MULTIPLIER = 0x9E3779B97F4A7C15
+
+def folded(a, b):
+    product = (a & M64) * (b & M64)
+    return (product & M64) ^ (product >> 64)
+
+def fold_hash(words, data):
+    """The hash of Rattle's `FoldHasher` (library/core/src/hash/fold.rt), written again here: fixed seed, `write_u64`
+    for each of `words`, then `write(data)`. Only what the build id uses."""
+    def read(end, n):
+        return int.from_bytes(data[end - n:end], "little")
+    state = 0x243F6A8885A308D3
+    for w in words:
+        state = folded(state ^ w, MULTIPLIER ^ (8 << 1))
+    n = len(data)
+    if n <= 8:
+        if n >= 4: short = read(4, 4) | read(n, 4) << (8 * (n - 4))
+        elif n > 0: short = data[0] | data[n >> 1] << 8 | data[n - 1] << 16
+        else: short = 0
+        return folded(state ^ short, MULTIPLIER ^ (n << 1))
+    state = (state + n) & M64
+    at = 0
+    while n - at > 16:
+        at += 16
+        state = folded(read(at - 8, 8) ^ state, read(at, 8) ^ MULTIPLIER)
+    first = 8 if n < 16 else n - 8
+    return folded(read(first, 8) ^ state, read(n, 8) ^ MULTIPLIER)
+
 def main(path):
     d = open(path, "rb").read()
     u16 = lambda o: struct.unpack_from("<H", d, o)[0]
@@ -117,6 +146,25 @@ def main(path):
                 if t == 10: places.append(page + off)
             p += size
         check("reloc places ascend", places == sorted(set(places)))
+    # The debug directory: one entry of type 16 (IMAGE_DEBUG_TYPE_REPRO) whose data is a length and a hash of the file.
+    doff, dsz = dirs[6]
+    check("debug directory: one entry of 28 bytes", dsz == 28)
+    rd = by[".rdata"]
+    check("debug directory is in .rdata, with its data (Microsoft's tools fail on one that is in no section)",
+          rd[2] <= doff and doff + 28 + 36 <= rd[2] + rd[3])
+    entry_at = rva_to_off(doff)
+    chars_, stamp_d, major, minor, dtype, dsize, daddr, dptr = struct.unpack_from("<IIHHIIII", d, entry_at)
+    check("debug entry: Characteristics is reserved (0), the time stamp and versions are 0",
+          chars_ == 0 and stamp_d == 0 and major == 0 and minor == 0)
+    check("debug entry type is 16 (REPRO)", dtype == 16)
+    check("debug entry's data is a four-byte length and a 32-byte hash", dsize == 4 + 32)
+    check("debug entry's address and pointer name the same bytes", daddr == doff + 28 and dptr == rva_to_off(daddr))
+    check("debug data length word is the hash length", u32(dptr) == 32)
+    hash_ = d[dptr + 4:dptr + 36]
+    check("build id is not all zero", any(hash_))
+    zeroed = d[:dptr + 4] + bytes(32) + d[dptr + 36:]
+    want = b"".join(struct.pack("<Q", fold_hash([w], zeroed)) for w in range(4))
+    check("build id is the hash of the file with its own bytes zero", hash_ == want)
     # Every relocated place holds an address inside the image.
     for pl in places:
         v = u64(rva_to_off(pl))
@@ -129,6 +177,7 @@ def main(path):
             v = u64(rawptr + k)
             if base <= v < base + size_image:
                 check(f"{name}+{k:#x} holds an address in the image but is not in .reloc", va + k in places)
-    print("OK", path, "sections", [s[0] for s in secs], "imports", {k: [f for f, _ in v] for k, v in imports.items()}, "places", [hex(x) for x in places])
+    print("OK", path, "build id", hash_.hex(), "sections", [s[0] for s in secs],
+          "imports", {k: [f for f, _ in v] for k, v in imports.items()}, "places", [hex(x) for x in places])
 
 main(sys.argv[1])

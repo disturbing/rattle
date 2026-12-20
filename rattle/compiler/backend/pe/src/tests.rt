@@ -5,7 +5,8 @@
 //! readers of its own: nothing here calls the writer's helpers.
 
 use crate::mapped::{self, FLAGS_CODE, FLAGS_CONSTANTS, FLAGS_VARIABLES};
-use crate::{import_bytes, write, Dll, Layout, Part, Section};
+use crate::{import_bytes, seal, write, Dll, Layout, Part, Section};
+use std::hash::{FoldHasher, Hasher};
 
 fn u16_at(file: &[u8], at: usize) -> u64 {
     file[at] as u64 | (file[at + 1] as u64) << 8
@@ -204,14 +205,19 @@ fn nothing_to_import_or_relocate() {
     let layout = Layout::new(16, 0, 0, 0, 0);
     let file = write(&layout, &[], 0, &[0xc3u8; 16], &[], &[], &[]);
     let o = optional(&file);
-    assert!(u16_at(&file, u32_at(&file, 0x3c) as usize + 4 + 2) == 1); // one section
-    assert!(u32_at(&file, o + 60) == 0x200 && u32_at(&file, o + 56) == 0x2000);
+    // `.text`, and `.rdata` with nothing in it but the debug directory
+    assert!(u16_at(&file, u32_at(&file, 0x3c) as usize + 4 + 2) == 2);
+    assert!(u32_at(&file, o + 60) == 0x200 && u32_at(&file, o + 56) == 0x3000);
     let mut i = 0;
     while i < 16 {
-        assert!(u32_at(&file, o + 112 + 8 * i) == 0 && u32_at(&file, o + 112 + 8 * i + 4) == 0);
+        if i != 6 {
+            // only the debug directory (6) is there: the build id is in every image
+            assert!(u32_at(&file, o + 112 + 8 * i) == 0 && u32_at(&file, o + 112 + 8 * i + 4) == 0);
+        }
         i += 1;
     }
-    assert!(file.len() == 0x200 + 0x200);
+    assert!(u32_at(&file, o + 112 + 6 * 8) == 0x2000 && u32_at(&file, o + 112 + 6 * 8 + 4) == 28);
+    assert!(file.len() == 0x200 + 0x200 + 0x200);
 }
 
 #[test]
@@ -234,11 +240,159 @@ fn contents_are_where_the_table_says() {
     assert!(file[0xa00] == 9 && file[0xa00 + 0x17] == 9 && file[0xa00 + 0x18] == 0);
 }
 
+// The build id: the debug directory's entry of type 16 (`IMAGE_DEBUG_TYPE_REPRO`), and the hash in its data.
+
+/// The hash of `file` with the 32 bytes at `at` as zeros, one `FoldHasher` for each of four words, as the module's
+/// documentation says: the word's number, then all the bytes.
+fn expected_hash(file: &[u8], at: usize) -> Vec<u8> {
+    let mut zeroed = file.to_vec();
+    let mut i = 0;
+    while i < 32 {
+        zeroed[at + i] = 0;
+        i += 1;
+    }
+    let mut id = Vec::new();
+    let mut word = 0u64;
+    while word < 4 {
+        let mut hasher = FoldHasher::default();
+        hasher.write_u64(word);
+        hasher.write(&zeroed);
+        id.extend_from_slice(&hasher.finish().to_le_bytes());
+        word += 1;
+    }
+    id
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The section that holds address `rva`, as (index of the section, where its bytes are in the file, its address): read
+/// from the section table, as a tool that reads the file does.
+fn holder(file: &[u8], rva: usize) -> (usize, usize, usize) {
+    let count = u16_at(file, u32_at(file, 0x3c) as usize + 6) as usize;
+    let mut index = 0;
+    while index < count {
+        let at = section(file, index);
+        let (address, raw_size) = (u32_at(file, at + 12) as usize, u32_at(file, at + 16) as usize);
+        if address <= rva && rva < address + raw_size {
+            return (index, u32_at(file, at + 20) as usize, address);
+        }
+        index += 1;
+    }
+    assert!(false);
+    (0, 0, 0)
+}
+
+/// Reads the debug directory of `file` (data directory 6) as a loader would, and checks every field of its one entry,
+/// which is in the section called `name`. Returns the place of the hash in the file.
+fn check_debug_directory(file: &[u8], name: &[u8]) -> usize {
+    let o = optional(file);
+    let (rva, size) = (u32_at(file, o + 112 + 6 * 8) as usize, u32_at(file, o + 112 + 6 * 8 + 4));
+    assert!(size == 28); // one entry
+    let (index, section_at, address) = holder(file, rva);
+    let header = section(file, index);
+    let mut k = 0;
+    while k < name.len() {
+        assert!(file[header + k] == name[k]); // in a section: `dumpbin` fails on a directory that is in none
+        k += 1;
+    }
+    assert!(holder(file, rva + 28 + 36 - 1).0 == index); // the data too
+    let at = section_at + (rva - address);
+    assert!(u32_at(file, at) == 0); // Characteristics: reserved
+    assert!(u32_at(file, at + 4) == 0); // TimeDateStamp
+    assert!(u16_at(file, at + 8) == 0 && u16_at(file, at + 10) == 0); // versions
+    assert!(u32_at(file, at + 12) == 16); // Type: IMAGE_DEBUG_TYPE_REPRO
+    assert!(u32_at(file, at + 16) == 4 + 32); // SizeOfData: the length, and the hash
+    assert!(u32_at(file, at + 20) == (rva + 28) as u64); // AddressOfRawData: right after the entry
+    assert!(u32_at(file, at + 24) == (at + 28) as u64); // PointerToRawData: the same bytes, in the file
+    assert!(u32_at(file, at + 28) == 32); // the hash's length
+    at + 32
+}
+
+#[test]
+fn debug_directory_has_one_repro_entry() {
+    let (file, layout) = sample();
+    let hash_at = check_debug_directory(&file, b".rdata");
+    assert!(!is_zero(&file[hash_at..hash_at + 32]));
+    // after the constants (0x2c bytes), in the `.rdata` section
+    assert!(u32_at(&file, optional(&file) + 112 + 6 * 8) == layout.rva(Part::Rodata) + 0x2c);
+}
+
+#[test]
+fn build_id_is_the_hash_of_the_file_with_its_own_bytes_zero() {
+    let (file, _) = sample();
+    let hash_at = check_debug_directory(&file, b".rdata");
+    let want = expected_hash(&file, hash_at);
+    let mut i = 0;
+    while i < 32 {
+        assert!(file[hash_at + i] == want[i]);
+        i += 1;
+    }
+}
+
+#[test]
+fn build_id_is_the_same_for_the_same_input_and_changes_with_any_byte() {
+    let (first, _) = sample();
+    let (second, _) = sample();
+    let hash_at = check_debug_directory(&first, b".rdata");
+    let mut i = 0;
+    while i < 32 {
+        assert!(first[hash_at + i] == second[hash_at + i]);
+        i += 1;
+    }
+    // One byte of the code, one of the last section, and one of the headers (the entry point): each changes all four
+    // words.
+    let places = [0x400 + 7, first.len() - 1, optional(&first) + 16];
+    let mut k = 0;
+    while k < 3 {
+        let mut other = first.clone();
+        other[places[k]] ^= 1;
+        seal(&mut other);
+        let mut word = 0;
+        while word < 4 {
+            let mut differ = false;
+            i = 0;
+            while i < 8 {
+                differ = differ || first[hash_at + 8 * word + i] != other[hash_at + 8 * word + i];
+                i += 1;
+            }
+            assert!(differ);
+            word += 1;
+        }
+        k += 1;
+    }
+}
+
+#[test]
+fn sealing_twice_changes_nothing() {
+    let (mut file, _) = sample();
+    let before = file.clone();
+    seal(&mut file);
+    assert!(file == before);
+}
+
+#[test]
+fn a_program_without_data_or_imports_has_a_build_id_too() {
+    let layout = Layout::new(16, 0, 0, 0, 0);
+    let file = write(&layout, &[], 0, &[0xc3u8; 16], &[], &[], &[]);
+    let hash_at = check_debug_directory(&file, b".rdata");
+    assert!(!is_zero(&file[hash_at..hash_at + 32]));
+}
+
 // The image whose file is its memory (`mapped`), as the linker writes it for Windows.
 
 const PAGE: u64 = 4096;
 
-/// Four sections as the linker lays them out, then the import tables after the last. Returns the headers and the tables.
+/// Four sections as the linker lays them out, then the import tables after the last. Returns the headers and the
+/// tables.
 fn mapped_sample() -> (Vec<u8>, Vec<u8>, u64, u64) {
     let imports = [Dll { name: "kernel32.dll", functions: &FUNCTIONS }];
     let tables_at = 0x10_0000;
@@ -323,4 +477,42 @@ fn mapped_relocation_table_has_one_entry_that_the_loader_skips() {
     let at = relocations as usize;
     assert!(u32_at(&tables, at) == 0 && u32_at(&tables, at + 4) == 12 && u16_at(&tables, at + 8) >> 12 == 0);
     assert!(tables.len() as u64 % PAGE == 0);
+}
+
+#[test]
+fn mapped_tables_hold_the_debug_directory_and_seal_gives_it_the_hash() {
+    let (headers, tables, tables_at, relocations) = mapped_sample();
+    let directory = optional(&headers) + 112 + 6 * 8;
+    assert!(u32_at(&headers, directory) == tables_at + mapped::debug_directory(relocations));
+    assert!(u32_at(&headers, directory + 4) == 28);
+    // The whole file: the headers, the sections' pages (here: ones that differ), and the tables, at the file offset the
+    // section table gives (0x4000), which is not their address.
+    let mut file = headers.clone();
+    file.extend_from_slice(&[0x5au8; 0x3000]);
+    file.extend_from_slice(&tables);
+    let before = file.clone();
+    seal(&mut file);
+    let hash_at = check_debug_directory(&file, b".idata");
+    assert!(hash_at == 0x4000 + mapped::debug_directory(relocations) as usize + 32);
+    assert!(!is_zero(&file[hash_at..hash_at + 32]));
+    let want = expected_hash(&file, hash_at);
+    let mut i = 0;
+    while i < 32 {
+        assert!(file[hash_at + i] == want[i]);
+        i += 1;
+    }
+    // Only the pointer and the hash were filled in.
+    i = 0;
+    while i < file.len() {
+        let (pointer, hash) = (0x4000 + mapped::debug_directory(relocations) as usize + 24, hash_at);
+        if !(i >= pointer && i < pointer + 4) && !(i >= hash && i < hash + 32) {
+            assert!(file[i] == before[i]);
+        }
+        i += 1;
+    }
+    // Another body, another id.
+    let mut other = file.clone();
+    other[0x1234] ^= 1;
+    seal(&mut other);
+    assert!(other[hash_at..hash_at + 32] != file[hash_at..hash_at + 32]);
 }

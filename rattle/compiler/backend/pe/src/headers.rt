@@ -66,6 +66,10 @@ fn write_optional_header(out: &mut Vec<u8>, layout: &Layout, imports: &[Dll], en
         directories[DIRECTORY_RELOCATION] =
             (layout.rva(Part::Relocations) as u32, layout.contents(Part::Relocations) as u32);
     }
+    // "Optional Header Data Directories (Image Only)": entry 6 is the debug directory, which ends `.rdata`.
+    let debug = layout.rva(Part::Rodata) + layout.debug_offset();
+    assert!(debug <= 0xffff_ffff); // an address in the image, which is at most 4 GiB
+    directories[DIRECTORY_DEBUG] = (debug as u32, DEBUG_ENTRY_BYTES as u32); // (28)
     for (address, size) in directories {
         put_u32s(out, &[address, size]);
     }
@@ -93,6 +97,20 @@ fn write_section_table(out: &mut Vec<u8>, layout: &Layout) {
         put_u16s(out, &[0, 0]); // NumberOfRelocations, NumberOfLinenumbers
         put_u32s(out, &[Layout::flags(part)]);
     }
+}
+
+/// "Debug Directory (Image Only)": one entry of type `IMAGE_DEBUG_TYPE_REPRO`, and its data, which follows it. `data`
+/// is the data's address in the image. The hash is zero, and so is `PointerToRawData`: `build_id::seal` fills both in,
+/// since only it sees the whole file. `Characteristics` is reserved. `TimeDateStamp` and the version fields stay 0: the
+/// file has no date, and "a stamp value of 0 does not represent a real or meaningful date/time stamp".
+pub(crate) fn write_debug_directory(out: &mut Vec<u8>, data: u64) {
+    assert!(data <= 0xffff_ffff); // an address in the image, which is at most 4 GiB
+    put_u32s(out, &[0, 0]); // Characteristics, TimeDateStamp
+    put_u16s(out, &[0, 0]); // MajorVersion, MinorVersion
+    // Type, SizeOfData (the constant 36), AddressOfRawData, PointerToRawData
+    put_u32s(out, &[DEBUG_TYPE_REPRO, DEBUG_DATA_BYTES as u32, data as u32, 0]);
+    put_u32s(out, &[BUILD_ID_BYTES as u32]); // the data: the hash's length (the constant 32), and then the hash
+    out.resize(out.len() + BUILD_ID_BYTES as usize, 0);
 }
 
 /// The headers, padded with zeros to `SizeOfHeaders`.

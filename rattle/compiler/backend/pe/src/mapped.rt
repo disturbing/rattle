@@ -12,6 +12,9 @@
 //! last one. The import address table (IAT) comes first there, so code finds it at the end of its own memory,
 //! and the loader fills it in.
 //!
+//! The tables also hold the debug directory, with the entry of type `IMAGE_DEBUG_TYPE_REPRO` that names the build.
+//! Once the whole file is joined, [`crate::seal`] gives it its hash.
+//!
 //! The program puts its own load address into its pointers (the linker's list of them), so it needs no
 //! relocations. The relocation table has one entry of the type `IMAGE_REL_BASED_ABSOLUTE`, which the loader
 //! skips. It is there because Windows moves only an image that says it has relocations.
@@ -78,7 +81,8 @@ fn entry_bytes(name: &str) -> u64 {
 /// the lookup tables, the hint/name entries, the DLL names, and the relocation table. The import address table
 /// comes first, so that code can find it from the end of the last section. It starts out as a copy of the lookup
 /// tables, which the loader needs (it takes each function's name from there), and then overwrites. The second
-/// answer is where the relocation table is.
+/// answer is where the relocation table is. The debug directory follows it (see [`debug_directory`]), with the hash
+/// of its entry still zero: [`crate::seal`] fills it in.
 pub fn tables(imports: &[Dll], rva: u64) -> (Vec<u8>, u64) {
     let slots = slots_bytes(imports);
     let directory = slots;
@@ -139,9 +143,19 @@ pub fn tables(imports: &[Dll], rva: u64) -> (Vec<u8>, u64) {
     // One block for page 0, with one entry that the loader skips.
     put_u32s(&mut out, &[0, 12]);
     put_u16s(&mut out, &[REL_BASED_ABSOLUTE << 12, 0]);
+    headers::write_debug_directory(&mut out, rva + debug_directory(relocations) + DEBUG_ENTRY_BYTES);
     out.resize(align_up(out.len() as u64, PAGE_BYTES) as usize, 0);
     (out, relocations)
 }
+
+/// Where the debug directory is in [`tables`], whose relocation table is at `relocations`: right after that table.
+/// (A multiple of 4, as `relocations` is.)
+pub fn debug_directory(relocations: u64) -> u64 {
+    relocations + RELOCATION_TABLE_BYTES
+}
+
+/// The relocation table's size: a block header and two entries.
+const RELOCATION_TABLE_BYTES: u64 = 12;
 
 /// The headers, in a page. `entry` is the first instruction's address. `tables_rva` is where [`tables`] was
 /// written.
@@ -190,7 +204,10 @@ pub fn write_headers(
     let mut directories = [(0u32, 0u32); 16];
     directories[DIRECTORY_IMPORT] = ((tables_rva + slots_bytes(imports)) as u32, ((imports.len() as u64 + 1) * IMPORT_DIRECTORY_BYTES) as u32);
     directories[DIRECTORY_IAT] = (tables_rva as u32, slots_bytes(imports) as u32);
-    directories[DIRECTORY_RELOCATION] = ((tables_rva + relocations) as u32, 12);
+    directories[DIRECTORY_RELOCATION] = ((tables_rva + relocations) as u32, RELOCATION_TABLE_BYTES as u32);
+    let debug = tables_rva + debug_directory(relocations);
+    assert!(debug <= 0xffff_ffff); // an address in the image, which is at most 4 GiB
+    directories[DIRECTORY_DEBUG] = (debug as u32, DEBUG_ENTRY_BYTES as u32); // (28)
     for (address, size) in directories {
         put_u32s(&mut out, &[address, size]);
     }

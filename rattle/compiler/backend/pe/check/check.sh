@@ -54,13 +54,16 @@ cat > antt-project.json <<J
 {"name": "pespec", "mounts": {"std": "$lib/lib", "native": "$lib/lib/native"}, "native-extensions": ["nat"]}
 J
 { echo "pub mod Sample"; cat "$crate/specs/Lib.antt"; } > src/Lib.antt
-# hello.exe: .text 102 bytes, .rdata 45, .idata 159, .data 8, no zeros after it, a relocation table of 24 bytes.
+# hello.exe: .text 102 bytes, .rdata 45 (and then its debug directory), .idata 159, .data 8, no zeros after it, a
+# relocation table of 24 bytes. The spec's debug directory has a hash of zeros: the file's build id is checked by the
+# reader (check_image.py), so it is zeroed here.
 # The import directory table is 40 bytes, the address tables begin 72 bytes into .idata and are 32 bytes long,
 # and the two places are at 0x2018 and 0x4000.
 cat > src/Sample.antt <<'S'
-from Prim.Native.Nat use ℕ
-from pespec use Sizes, headers, relocation_table
+from Prim.Native.Nat use ℕ, ◌+◌
+from pespec use Sizes, headers, relocation_table, debug_block, debug_file_offset, rva, debug_offset
 from std.List use List, [], ◌∷◌
+from native.List use replicate
 
 sizes : Sizes
 sizes = record { text = 102; rodata = 45; imports = 159; variables = 8; bss = 0; relocations = 24 }
@@ -70,21 +73,34 @@ hello_headers = headers sizes 0 40 72 32
 
 pub hello_relocations : List ℕ
 hello_relocations = relocation_table (8216 ∷ 16384 ∷ [])
+
+-- The debug directory ends .rdata: its entry and data, with a hash of zeros, and its place in the file.
+pub hello_debug : List ℕ
+hello_debug = debug_block (rva sizes 1 + debug_offset sizes + 28) (debug_file_offset sizes + 28) (replicate 32 0)
+
+pub hello_debug_at : ℕ
+hello_debug_at = debug_file_offset sizes
 S
 "$antt" check src > check.log 2>&1 || { cat check.log; echo "antt refused specs/Lib.antt"; exit 1; }
 "$antt" nf src/Sample.antt hello_headers > headers.txt
 "$antt" nf src/Sample.antt hello_relocations > relocs.txt
+"$antt" nf src/Sample.antt hello_debug > debug.txt
+"$antt" nf src/Sample.antt hello_debug_at > debug_at.txt
 python3 -I - "$exe" <<'PY'
 import re, sys
 d = open(sys.argv[1], "rb").read()
 nums = lambda f: [int(x) for x in re.findall(r"\d+", open(f).read())]
-h, r = nums("headers.txt"), nums("relocs.txt")
+h, r, g, g_at = nums("headers.txt"), nums("relocs.txt"), nums("debug.txt"), nums("debug_at.txt")[0]
+d = bytearray(d); d[g_at + 32:g_at + 64] = bytes(32); d = bytes(d)
+if bytes(g) != d[g_at:g_at + len(g)]:
+    print("spec and file differ in the debug directory"); sys.exit(1)
 if bytes(h) != d[:len(h)]:
     print("spec and file differ at header byte(s)", [i for i in range(min(len(h), len(d))) if h[i] != d[i]][:6]); sys.exit(1)
 at = len(h) + 0x200 * 4
 if bytes(r) != d[at:at + len(r)]:
     print("spec and file differ in the relocation table"); sys.exit(1)
-print("accepted; equals hello.exe in %d header bytes and %d relocation bytes" % (len(h), len(r)))
+print("accepted; equals hello.exe in %d header bytes, %d relocation bytes and %d debug directory bytes (build id zeroed)"
+      % (len(h), len(r), len(g)))
 PY
 )
 
@@ -129,6 +145,13 @@ if "$out/write_hello" "$out/hello.exe" > "$out/hello.log" 2>&1; then
   if verdict=$(python3 -I "$here/check_image.py" "$out/hello.exe" 2>&1); then pass "reader: ${verdict%% sections*}"; else fail "reader: ${verdict#FAIL: }"; fi
 else
   fail "write_hello did not run ($out/hello.log)"; exit 1
+fi
+
+# 4b. The same input gives the same bytes, build id included: the writer runs again and the files are compared.
+if "$out/write_hello" "$out/hello2.exe" > "$out/hello2.log" 2>&1 && cmp -s "$out/hello.exe" "$out/hello2.exe"; then
+  pass "hello.exe is the same on a second run"
+else
+  fail "hello.exe differs on a second run ($out/hello2.log)"
 fi
 
 # 5. The spec in AnTT: accepted, and equal to the file on this sample.
