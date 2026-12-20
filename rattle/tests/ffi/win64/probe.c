@@ -113,6 +113,10 @@ MS void mark_entered(void) {}
 static Elf64_Sym *symbols;
 static size_t symbol_count;
 static const char *symbol_names;
+// The table has the addresses that the linker chose. A position-independent program, as a C linker makes by default,
+// runs elsewhere: `moved_by` further up, which is where this function is now minus where the table has it.
+static uintptr_t moved_by;
+void win64_probe_anchor(void) {}
 
 static int load_symbols(void) {
     FILE *file = fopen(SYMBOLS_FROM, "rb");
@@ -132,11 +136,18 @@ static int load_symbols(void) {
             symbol_names = image + sections[sections[k].sh_link].sh_offset;
         }
     }
-    return symbols != NULL && symbol_count > 0;
+    for (size_t k = 0; k < symbol_count; k++) {
+        if (strcmp(symbol_names + symbols[k].st_name, "win64_probe_anchor") == 0) {
+            moved_by = (uintptr_t)win64_probe_anchor - symbols[k].st_value;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int in_adapter(uintptr_t rip) {
     const Elf64_Sym *best = NULL;
+    rip -= moved_by;
     for (size_t k = 0; k < symbol_count; k++) {
         if (symbols[k].st_value && symbols[k].st_value <= rip && ELF64_ST_TYPE(symbols[k].st_info) != STT_SECTION &&
             ELF64_ST_TYPE(symbols[k].st_info) != STT_FILE && (!best || symbols[k].st_value > best->st_value))
@@ -176,7 +187,7 @@ static void on_step(int sig, siginfo_t *info, void *context) {
 
 uint64_t below_rsp(void) {
     if (!load_symbols()) {
-        printf("C: no symbol table in %s, so the test can't tell which code is an adapter's\n", SYMBOLS_FROM);
+        printf("C: no symbol table with `win64_probe_anchor` in %s, so the test can't tell which code is an adapter's\n", SYMBOLS_FROM);
         return 1;
     }
     commit_below();
