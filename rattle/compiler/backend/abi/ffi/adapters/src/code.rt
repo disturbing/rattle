@@ -6,6 +6,8 @@
 //! The stack arguments that it was given are at `r10`, and it saves the registers in the red zone below
 //! them. From `rsp` up, its frame has the callee's stack arguments, the result, and a red zone's room.
 
+ghost { from Rattle.assembler.specs.Labels use Settles };
+
 use crate::classes::Value;
 use crate::plan::{FLOAT_REGISTERS, Piece, Plan, Slot, Spill, WORD_REGISTERS, aligned};
 use assembler::AluOp::{Add, And, Cmp, Or, Sub};
@@ -383,9 +385,9 @@ impl<'a> Adapter<'a> {
             return self.deliver(to, carrier);
         }
         if let Direction::FromC = self.direction {
-            let start = 8 * spill.word as u64;
+            let start = 8 * spill.word as u16;
             let carrier = self.carrier(to, false);
-            self.read_part(carrier, from, start, piece.value.size.saturating_sub(start));
+            self.read_part(carrier, from, start, piece.value.size.saturating_sub(start as u64));
             return self.deliver(to, carrier);
         }
 
@@ -402,37 +404,42 @@ impl<'a> Adapter<'a> {
 
     /// Reads the bytes that lie at `start` from the address in a slot, and no others. A copy of a value
     /// of 3 bytes may end at the end of a page. This leaves `r11` changed, and zeroes the register's
-    /// other bytes.
-    fn read_part(&mut self, to: Register, address: Slot, start: u64, bytes: u64) {
+    /// other bytes. `start` is at most 8 * 255, since it is a word of a value.
+    fn read_part(&mut self, to: Register, address: Slot, start: u16, bytes: u64) {
         if bytes >= 8 {
             self.read(R11, address);
             return self.emit(Mov(to, Mem(at(R11, start as i32))));
         }
 
-        // The bytes come in pieces of 4, 2 and 1, whichever of them it has, from the first byte on.
+        // The bytes come in pieces of 4, 2 and 1, whichever of them it has, from the first byte on. A
+        // piece goes in above those before it, which are `before` bytes.
         let (has_four, has_two, has_one) = (bytes & 4 != 0, bytes & 2 != 0, bytes & 1 != 0);
-        let after_four = start.saturating_add(bytes & 4);
-        let after_two = after_four.saturating_add(bytes & 2);
+        let four: u16 = if has_four { 4 } else { 0 };
+        let two: u16 = if has_two { 2 } else { 0 };
+        let after_four = start.saturating_add(four);
+        let after_two = after_four.saturating_add(two);
+        let shift_two: u8 = if has_four { 32 } else { 0 };
+        let shift_one: u8 = shift_two + if has_two { 16 } else { 0 };
         if has_four {
-            self.read_piece(to, address, Bits32, start, start, true);
+            self.read_piece(to, address, Bits32, start, 0, true);
         }
         if has_two {
-            self.read_piece(to, address, Bits16, after_four, start, !has_four);
+            self.read_piece(to, address, Bits16, after_four, shift_two, !has_four);
         }
         if has_one {
-            self.read_piece(to, address, Bits8, after_two, start, !has_four && !has_two);
+            self.read_piece(to, address, Bits8, after_two, shift_one, !has_four && !has_two);
         }
     }
 
     /// One piece of `read_part`, which lies at `offset` from the address in the slot. A later piece goes
-    /// in above those before it.
+    /// in above those before it, which is `shift` bits up.
     fn read_piece(
         &mut self,
         to: Register,
         address: Slot,
         width: Width,
-        offset: u64,
-        start: u64,
+        offset: u16,
+        shift: u8,
         is_first: bool,
     ) {
         self.read(R11, address);
@@ -441,8 +448,7 @@ impl<'a> Adapter<'a> {
             return self.emit(Load(to, width, from));
         }
         self.emit(Load(R11, width, from));
-        let shift = 8 * offset.saturating_sub(start);
-        self.emit(ShiftImm(Shl, R11, shift as u8));
+        self.emit(ShiftImm(Shl, R11, shift));
         self.emit(Alu(Or, to, Reg(R11)));
     }
 
@@ -635,12 +641,17 @@ enum Step {
     Continue,
 }
 
+/// A `LoadContinuation` is followed by its `Continue`, and none stands between another pair. The steps
+/// of anything else give `None`.
 fn assemble(steps: &[Step]) -> Option<Code> {
     let mut asm = Assembler::new();
     let mut continuation = None;
     for &step in steps {
         match step {
             Step::LoadContinuation => {
+                if continuation.is_some() {
+                    return None;
+                }
                 let target = asm.new_label();
                 asm.jump(LoadAddress(R11), target.label());
                 continuation = Some(target);
@@ -655,10 +666,15 @@ fn assemble(steps: &[Step]) -> Option<Code> {
             Step::Probe => probe(&mut asm),
         }
     }
+    if continuation.is_some() {
+        return None;
+    }
     asm.finish().ok()
 }
 
-fn probe(asm: &mut Assembler) {
+fn probe(asm: &mut Assembler)
+    ensures labels { Settles asm.old asm.new }
+{
     let done = asm.new_label();
     asm.emit(Mov(R11, Reg(Rsp)));
     let next = asm.label_here();
