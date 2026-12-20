@@ -1,10 +1,10 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Files, as Linux's calls say them and Windows does them: `openat`, `close`, `read`, `write` and `lseek`. Each
-//! function has the signature of the call in `os/linux.rt` (a count, or minus an errno), and `os/linux.windows.rt`
-//! calls it (the seam of #294, bound by `tests/unproved/std_windows/seam/areas.txt`). Nothing here is proved, and no
-//! function has a contract.
+//! Files, as Linux's calls say them and Windows does them: `openat`, `close`, `read`, `write`, `lseek`, `pread64`,
+//! `pwrite64` and the vector calls. Each function has the signature of the call in `os/linux.rt` (a count, or minus an
+//! errno), and `os/linux.windows.rt` calls it (the seam of #294, bound by `tests/unproved/std_windows/seam/areas.txt`).
+//! Nothing here is proved, and no function has a contract.
 //!
 //! A descriptor is the handle itself (`handle.rt`), so there is no table of descriptors: `openat` answers what
 //! `CreateFileW` gave, `close` ends it with `CloseHandle`, and a number that `openat` never gave, or that was closed,
@@ -25,6 +25,8 @@
 //! | `close` | `CloseHandle` | `io` |
 //! | `read`, `write` | `ReadFile`, `WriteFile`, at most 2 GiB less a page at a time | `io` |
 //! | `lseek` | `SetFilePointerEx` | `io` |
+//! | `pread64`, `pwrite64` | `ReadFile`, `WriteFile` with an offset, on a second handle that `ReOpenFile` makes for the call, so that the position stays | `positional` |
+//! | `readv`, `writev`, `preadv`, `pwritev`, `preadv2`, `pwritev2` | a loop over the buffers with the calls above | `vectored` |
 //!
 //! What stays different from Linux (measured, or from Microsoft's pages; each is also said where it is decided):
 //!
@@ -41,9 +43,13 @@
 
 mod io;
 mod open;
+pub mod positional;
 pub mod pure;
 mod query;
 mod standard;
+mod vectored;
 
 pub use io::{close, lseek, read, write};
 pub use open::openat;
+pub use positional::{pread64, pwrite64};
+pub use vectored::{preadv, preadv2, pwritev, pwritev2, readv, writev};
