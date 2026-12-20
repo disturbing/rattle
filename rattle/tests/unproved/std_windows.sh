@@ -121,7 +121,7 @@ python3 "$here/std_windows/twins/check.py" "$library/std/src" ||
 # The part `files` is bound: each of its calls has a body that calls it in the twin of `os/linux.rt`, and the calls that
 # `intrinsics.rt` has too in the twin of `intrinsics.rt`.
 for call in openat close read write lseek fstat newfstatat lstat statx fsync fdatasync ftruncate flock fchmod chmod \
-    utimensat; do
+    utimensat fcntl_dupfd_cloexec pipe2; do
     grep -q "crate::os::windows::files::$call(" "$library/std/src/os/linux.windows.rt" ||
         { echo "the call $call is not bound to files::$call in os/linux.windows.rt"; exit 1; }
 done
@@ -246,11 +246,11 @@ fi
 grep -q 'windows' errors || { echo "the error for a Linux program that uses std::os::windows does not name it"; cat errors; exit 1; }
 
 # The programs that run on Windows (`std_windows/files/`) compile for it. Nothing here runs them.
-for program in calls public positional offsets stream_vectored status control socketcalls metadata; do
+for program in calls public positional offsets stream_vectored status control socketcalls descriptors metadata; do
     rm -rf "program-$program"
     mkdir "program-$program"
     case $program in
-        status|control|socketcalls)
+        status|control|socketcalls|descriptors)
             cat "$here/std_windows/files/$program.rtpart" "$here/std_windows/files/common.rtpart" \
                 > "program-$program/app.rt" ;;
         *) cp "$here/std_windows/files/$program.rt" "program-$program/app.rt" ;;
