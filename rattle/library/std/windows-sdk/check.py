@@ -13,9 +13,11 @@ The program checks, for the Windows SDK that the compiler finds:
   * every function of an `unsafe extern "win64"` block: that the DLL of its module exports it, and that its
     parameters and result agree with the header's (their number; for each one pointer, signed or unsigned
     integer, or other; its size; for a pointer, the size of what it points to, unless that is `*mut u8`);
-  * every `pub const` of consts.rt: its value;
+  * every `pub const` of consts.rt: its value (cut to the size of its type, which must not be smaller than the header's
+    when that is 8 bytes);
   * every struct of types.rt: its size, its alignment, and the offset and size of each field;
-  * that a handle that Windows gives is a multiple of 4 below 2^32 (handle.rt depends on it).
+  * that a handle that Windows gives is a multiple of 4 below 2^32 (handle.rt depends on it), and so is a socket
+    (the descriptors of the network part depend on it).
 Exit status 0 means that nothing differed. What it does not see is listed in `README.md`.
 """
 import os, re, subprocess, sys
@@ -25,7 +27,7 @@ SRC = os.path.join(HERE, "..", "src", "os", "windows")
 
 # Rust's type to (size, alignment) of a repr(C) field. A struct's own entry is added when it is read.
 SCALARS = {"u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8, "isize": 8}
-ALIASES = {"Handle": "usize", "Bool": "i32"}
+ALIASES = {"Handle": "usize", "Bool": "i32", "Socket": "usize"}
 
 # For each struct of types.rt: the SDK's name for it, and the SDK's name for each field, in order.
 STRUCTS = {
@@ -45,6 +47,23 @@ STRUCTS = {
         ["NextEntryOffset", "FileIndex", "CreationTime", "LastAccessTime", "LastWriteTime", "ChangeTime", "EndOfFile",
          "AllocationSize", "FileAttributes", "FileNameLength", "EaSize", "ShortNameLength", "ShortName", "FileId",
          "FileName"],
+    ),
+    "WsaData": (
+        "WSADATA",
+        ["wVersion", "wHighVersion", "iMaxSockets", "iMaxUdpDg", "lpVendorInfo", "szDescription", "szSystemStatus"],
+    ),
+    "Linger": ("LINGER", ["l_onoff", "l_linger"]),
+    "PollFd": ("WSAPOLLFD", ["fd", "events", "revents"]),
+    "SockAddrIn": ("SOCKADDR_IN", ["sin_family", "sin_port", "sin_addr", "sin_zero"]),
+    "SockAddrIn6": ("SOCKADDR_IN6", ["sin6_family", "sin6_port", "sin6_flowinfo", "sin6_addr", "sin6_scope_id"]),
+    "SockAddrStorage": ("SOCKADDR_STORAGE", ["ss_family", "__ss_pad1", "__ss_align", "__ss_pad2"]),
+    "IpMreq": ("IP_MREQ", ["imr_multiaddr", "imr_interface"]),
+    "Ipv6Mreq": ("IPV6_MREQ", ["ipv6mr_multiaddr", "ipv6mr_interface"]),
+    "IpAddrString": ("IP_ADDR_STRING", ["Next", "IpAddress", "IpMask", "Context"]),
+    "FixedInfo": (
+        "FIXED_INFO",
+        ["HostName", "DomainName", "CurrentDnsServer", "DnsServerList", "NodeType", "ScopeId", "EnableRouting",
+         "EnableProxy", "EnableDns"],
     ),
 }
 
@@ -175,13 +194,20 @@ CPP_HEAD = r"""// Written by check.py. Do not edit.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <mstcpip.h>
+#include <mswsock.h>
 #include <winioctl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
 #include <type_traits>
+
+#pragma comment(lib, "ws2_32.lib")
 
 static int checks = 0, failures = 0;
 static void report(bool ok, const std::string& what) {
@@ -250,10 +276,17 @@ static void exported(const char* dll, const char* name) {
     report(module && GetProcAddress(module, name), std::string(dll) + " exports " + name);
 }
 
-static void value(const char* name, unsigned long long actual, unsigned long long wanted, int bytes) {
+// `header_bytes` is the size of the header's own type for the number (0: not asked). A number that is 8 bytes there and
+// narrower here is cut, and cut it can look the same (`INVALID_SOCKET` as a `u32` is 0xFFFFFFFF), so it fails.
+static void value(const char* name, unsigned long long actual, unsigned long long wanted, int bytes,
+                  size_t header_bytes = 0) {
     unsigned long long mask = bytes == 8 ? ~0ULL : (1ULL << (8 * bytes)) - 1;
     bool ok = (actual & mask) == wanted;
     if (!ok) printf("  %s: the header says %llu, consts.rt says %llu\n", name, actual & mask, wanted);
+    if (header_bytes == 8 && bytes < 8) {
+        ok = false;
+        printf("  %s: the header's type is 8 bytes, consts.rt's is %d\n", name, bytes);
+    }
     report(ok, std::string("constant ") + name);
 }
 
@@ -284,12 +317,36 @@ static void handles() {
     report(count >= 1000 && odd == 0 && high == 0, "handles are multiples of 4 below 2^32");
 }
 
+// ws2_32.rt: a SOCKET that Windows gives is a multiple of 4 below 2^32 (so is a handle), and is not INVALID_SOCKET.
+static void sockets() {
+    WSADATA data;
+    int started = WSAStartup(MAKEWORD(2, 2), &data);
+    report(started == 0 && data.wVersion == MAKEWORD(2, 2), "WSAStartup(2.2) answers 2.2");
+    if (started != 0) return;
+    int count = 0, odd = 0, high = 0, invalid = 0;
+    for (int i = 0; i < 600; i++) {
+        SOCKET s = (i % 3 == 0) ? socket(AF_INET, SOCK_STREAM, 0)
+                 : (i % 3 == 1) ? socket(AF_INET, SOCK_DGRAM, 0)
+                                : WSASocketW(AF_INET6, SOCK_STREAM, 0, 0, 0,
+                                             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if (s == INVALID_SOCKET) { if (i % 3 != 2) invalid++; continue; }
+        count++;
+        if (s & 3) odd++;
+        if (s >> 32) high++;
+        closesocket(s);
+    }
+    printf("sockets: %d made, %d not a multiple of 4, %d above 2^32, %d refused\n", count, odd, high, invalid);
+    report(count >= 400 && odd == 0 && high == 0 && invalid == 0, "sockets are multiples of 4 below 2^32");
+    WSACleanup();
+}
+
 int main() {
     const char* sdk = getenv("WindowsSDKVersion");
     printf("MSVC %d, Windows SDK %s\n", _MSC_FULL_VER, sdk ? sdk : "(WindowsSDKVersion is not set)");
 """
 
 CPP_TAIL = r"""    handles();
+    sockets();
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }
@@ -310,7 +367,9 @@ def generate():
         else:
             out.append(f'    function<decltype(&{name})>("{name}", "{result}", {plist});')
     for name, kind, number in parse_consts():
-        out.append(f'    value("{name}", (unsigned long long)({name}), {number}ULL, {layout(kind, structs, cache)[0]});')
+        size = layout(kind, structs, cache)[0]
+        wanted = number % (1 << (8 * size))  # a negative number as the header's cast to the type gives it
+        out.append(f'    value("{name}", (unsigned long long)({name}), {wanted}ULL, {size}, sizeof({name}));')
     for name, number in parse_rows():
         out.append(f'    value("errno_of row {name}", (unsigned long long)({name}), {number}ULL, 4);')
     for name, (c_name, c_fields) in STRUCTS.items():
