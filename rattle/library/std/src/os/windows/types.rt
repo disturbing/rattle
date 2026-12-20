@@ -1,0 +1,103 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The types of Windows' functions, as Rattle writes them. A `HANDLE` is a pointer-sized number, a `BOOL` is an
+//! `int` (4 bytes: test it against 0, not 1), a `DWORD` is 32 bits, a `WCHAR` is a UTF-16 unit. Every struct is
+//! `repr(C)`, and `check.py` in `windows-sdk/` compares its size and each field's offset with the SDK's header.
+
+pub type Handle = usize;
+pub type Bool = i32;
+
+/// 100-nanosecond ticks since 1601-01-01 UTC, in two halves. Page: `win32/api/minwinbase/ns-minwinbase-filetime`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileTime {
+    pub low: u32,
+    pub high: u32,
+}
+
+/// `win32/api/minwinbase/ns-minwinbase-overlapped`. `offset` and `offset_high` are the union's first member.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Overlapped {
+    pub internal: usize,
+    pub internal_high: usize,
+    pub offset: u32,
+    pub offset_high: u32,
+    pub event: Handle,
+}
+
+/// `win32/api/fileapi/ns-fileapi-by_handle_file_information`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ByHandleFileInformation {
+    pub attributes: u32,
+    pub creation_time: FileTime,
+    pub last_access_time: FileTime,
+    pub last_write_time: FileTime,
+    pub volume_serial_number: u32,
+    pub file_size_high: u32,
+    pub file_size_low: u32,
+    pub number_of_links: u32,
+    pub file_index_high: u32,
+    pub file_index_low: u32,
+}
+
+/// `win32/api/winbase/ns-winbase-file_basic_info`. The times are `LARGE_INTEGER`s, so 8-byte aligned.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileBasicInfo {
+    pub creation_time: i64,
+    pub last_access_time: i64,
+    pub last_write_time: i64,
+    pub change_time: i64,
+    pub attributes: u32,
+}
+
+/// `win32/api/winbase/ns-winbase-file_disposition_info`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileDispositionInfo {
+    pub delete_file: u8,
+}
+
+/// The fixed part of `FILE_DISPOSITION_INFO_EX` (one `DWORD` of flags). Microsoft's Win32 pages have no page for it;
+/// the layout is from MS-FSCC `FileDispositionInformationEx` (see `consts.rt`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileDispositionInfoEx {
+    pub flags: u32,
+}
+
+/// The fixed part of `FILE_RENAME_INFO` (`win32/api/winbase/ns-winbase-file_rename_info`): the name follows it, in
+/// `file_name_length` bytes of UTF-16, so the caller allocates `size_of::<FileRenameInfo>() + name bytes`.
+/// The page prints `ReplaceIfExists` twice (once in the union with `Flags`); the SDK header has the union once.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileRenameInfo {
+    pub replace_if_exists_or_flags: u32,
+    pub root_directory: Handle,
+    pub file_name_length: u32,
+    pub file_name: [u16; 1],
+}
+
+/// `win32/api/winbase/ns-winbase-file_id_both_dir_info`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileIdBothDirInfo {
+    pub next_entry_offset: u32,
+    pub file_index: u32,
+    pub creation_time: i64,
+    pub last_access_time: i64,
+    pub last_write_time: i64,
+    pub change_time: i64,
+    pub end_of_file: i64,
+    pub allocation_size: i64,
+    pub attributes: u32,
+    pub file_name_length: u32,
+    pub ea_size: u32,
+    pub short_name_length: i8,
+    pub short_name: [u16; 12],
+    pub file_id: i64,
+    pub file_name: [u16; 1],
+}
