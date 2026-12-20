@@ -134,3 +134,28 @@ fn the_steps_that_read_source_still_take_the_windows_target() {
         assert_eq!(is_windows(&all, false), Ok(true), "{step}");
     }
 }
+
+fn object_with(more: &[&str]) -> Vec<String> {
+    let mut all = words(&["object", "--crate-name", "app", "--output", "app.object"]);
+    all.append(&mut words(more));
+    all.append(&mut words(&["app.bodies", "core.bodies"]));
+    all
+}
+
+#[test]
+fn object_takes_the_windows_target_with_the_optimizing_generator() {
+    for links_windows in [false, true] {
+        assert_eq!(is_windows(&object_with(&["-O3", "--target", "x86_64-windows"]), links_windows), Ok(true));
+        assert_eq!(is_windows(&object_with(&["-O3", "--target", "x86_64-linux"]), links_windows), Ok(false));
+        // (with no target it is the system's own, as for the other steps that read source)
+        assert_eq!(is_windows(&object_with(&["-O3"]), links_windows), Ok(links_windows));
+    }
+}
+
+#[test]
+fn object_refuses_the_windows_target_with_the_other_generator() {
+    match is_windows(&object_with(&["--target", "x86_64-windows"]), false) {
+        Err(message) => assert!(message.contains("only with `--baseline` or `-O3`"), "{message}"),
+        Ok(_) => panic!("object took the Windows target with no level"),
+    }
+}
