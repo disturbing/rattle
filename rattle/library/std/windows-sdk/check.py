@@ -61,12 +61,24 @@ STRUCTS = {
     "IpMreq": ("IP_MREQ", ["imr_multiaddr", "imr_interface"]),
     "Ipv6Mreq": ("IPV6_MREQ", ["ipv6mr_multiaddr", "ipv6mr_interface"]),
     "IpAddrString": ("IP_ADDR_STRING", ["Next", "IpAddress", "IpMask", "Context"]),
+    "SocketAddress": ("SOCKET_ADDRESS", ["lpSockaddr", "iSockaddrLength"]),
+    "IpAdapterDnsServerAddress": ("IP_ADAPTER_DNS_SERVER_ADDRESS", ["Length", "Reserved", "Next", "Address"]),
+    "IpAdapterAddresses": (
+        "IP_ADAPTER_ADDRESSES",
+        ["Length", "IfIndex", "Next", "AdapterName", "FirstUnicastAddress", "FirstAnycastAddress",
+         "FirstMulticastAddress", "FirstDnsServerAddress", "DnsSuffix", "Description", "FriendlyName", "PhysicalAddress",
+         "PhysicalAddressLength", "Flags", "Mtu", "IfType", "OperStatus", "Ipv6IfIndex"],
+    ),
     "FixedInfo": (
         "FIXED_INFO",
         ["HostName", "DomainName", "CurrentDnsServer", "DnsServerList", "NodeType", "ScopeId", "EnableRouting",
          "EnableProxy", "EnableDns"],
     ),
 }
+
+# Structs of types.rt that are only the first fields of the SDK's (read through a pointer, never made here): the check
+# wants every field they have at the SDK's offset and the SDK's struct to be at least as long, not equal in size.
+PREFIXES = {"IpAdapterAddresses"}
 
 # Functions that the SDK has no header for. Microsoft's page gives the signature, written here in the notation of
 # `classes` below, and the check compares the Rust declaration with that (the page is the only authority).
@@ -295,6 +307,11 @@ static void shape(const char* name, size_t size, size_t wanted_size, size_t alig
     report(size == wanted_size && align == wanted_align, std::string("struct ") + name + " size/alignment " + std::to_string(size) + "/" + std::to_string(align) + ", wanted " + std::to_string(wanted_size) + "/" + std::to_string(wanted_align));
 }
 
+// A struct of which `std` has only the first fields: the SDK's is at least as long, and aligned the same.
+static void prefix(const char* name, size_t size, size_t wanted_size, size_t align, size_t wanted_align) {
+    report(size >= wanted_size && align == wanted_align, std::string("struct ") + name + " (a prefix) size/alignment " + std::to_string(size) + "/" + std::to_string(align) + ", wanted at least " + std::to_string(wanted_size) + "/" + std::to_string(wanted_align));
+}
+
 static void field(const char* name, size_t offset, size_t wanted_offset, size_t size, size_t wanted_size) {
     report(offset == wanted_offset && size == wanted_size, std::string("field ") + name + " offset/size " + std::to_string(offset) + "/" + std::to_string(size) + ", wanted " + std::to_string(wanted_offset) + "/" + std::to_string(wanted_size));
 }
@@ -380,7 +397,8 @@ def generate():
         if len(fields) != len(c_fields):
             raise SystemExit(f"check.py: {name} has {len(fields)} fields, the table says {len(c_fields)}")
         size, align = layout(name, structs, cache)
-        out.append(f'    shape("{name}", sizeof({c_name}), {size}, alignof({c_name}), {align});')
+        shape = "prefix" if name in PREFIXES else "shape"
+        out.append(f'    {shape}("{name}", sizeof({c_name}), {size}, alignof({c_name}), {align});')
         for (field_name, kind), c_field, (offset, field_size) in zip(fields, c_fields, cache[name][2]):
             out.append(f'    field("{name}.{field_name}", offsetof({c_name}, {c_field}), {offset}, sizeof((({c_name}*)0)->{c_field}), {field_size});')
     for name in structs:

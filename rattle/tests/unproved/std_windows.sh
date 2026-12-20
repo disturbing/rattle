@@ -27,6 +27,10 @@
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
+#  * the same for `os/windows/net/names.rt`, the reading of what `GetAdaptersAddresses` gives (the name servers and DNS
+#    suffixes of the adapters, and the names that never go to the network), run on buffers that the helpers build, among
+#    them crooked ones; the twins `net/lookup.windows.rt` and `net/dns/settings.windows.rt` are compared with their
+#    originals by `twins/check.py`;
 #  * the calls of the part `net` (`socket` to `poll`, and the 56 socket options) are bound in the twin of
 #    `os/linux.rt`, so that none of the area answers -38;
 #  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows.
@@ -245,15 +249,16 @@ for program in calls public positional offsets stream_vectored; do
     app windows "program-$program" app.rt --target x86_64-windows
 done
 
-# `wide.rt`, `error.rt`, `consts.rt`, `files/pure.rt` and `paths/pure.rt` are plain code that does not need Windows, so
-# they run here, as modules of a program.
+# `wide.rt`, `error.rt`, `consts.rt`, `types.rt`, `files/pure.rt`, `paths/pure.rt` and `net/names.rt` are plain code
+# that does not need Windows, so they run here, as modules of a program.
 rm -rf helpers
 cp -r "$here/std_windows/helpers" helpers
 mkdir -p helpers/os/windows/files helpers/os/windows/net helpers/os/windows/paths
 for module in wide error consts; do cp "$library/std/src/os/windows/$module.rt" helpers/os/windows/; done
 cp "$library/std/src/os/windows/files/pure.rt" helpers/os/windows/files/
 cp "$library/std/src/os/windows/paths/pure.rt" helpers/os/windows/paths/
-cp "$library/std/src/os/windows/net/descriptor.rt" "$library/std/src/os/windows/net/pure.rt" helpers/os/windows/net/
+cp "$library/std/src/os/windows/net/descriptor.rt" "$library/std/src/os/windows/net/names.rt" "$library/std/src/os/windows/net/pure.rt" helpers/os/windows/net/
+cp "$library/std/src/os/windows/types.rt" helpers/os/windows/
 app linux helpers main.rt
 objects=()
 for crate in "${crates[@]}"; do
@@ -337,7 +342,7 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/options net/tcp \
+for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/names net/options net/tcp \
     streams/stdin; do
     rm -rf program
     mkdir -p program
