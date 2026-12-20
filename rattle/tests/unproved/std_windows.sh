@@ -243,7 +243,7 @@ fi
 grep -q 'windows' errors || { echo "the error for a Linux program that uses std::os::windows does not name it"; cat errors; exit 1; }
 
 # The programs that run on Windows (`std_windows/files/`) compile for it. Nothing here runs them.
-for program in calls public positional offsets stream_vectored; do
+for program in calls public positional offsets stream_vectored sockets; do
     rm -rf "program-$program"
     mkdir "program-$program"
     cp "$here/std_windows/files/$program.rt" "program-$program/app.rt"

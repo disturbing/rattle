@@ -29,6 +29,13 @@
 //!   the end of the stream; the caller asks again for the rest. (A disk file and `NUL` go on, as on Linux.)
 //! - `writev` of a pipe is a loop of writes: Linux writes a list of at most `PIPE_BUF` bytes as one piece, and here two
 //!   writers can mix their bytes between two buffers.
+//! - **A socket** (`net::is_socket`, told before `handle_for` sees the number, as `read` and `write` do) is not a file:
+//!   the calls with an offset are `ESPIPE`, as `lseek` says, before the list is looked at; `readv`, `writev` and the
+//!   `2` calls with the offset -1 go to `net/vector.rt`. A stream socket reads into the first buffer that holds bytes
+//!   and stops (a short count, as for a pipe), and writes the buffers one after the other; a datagram socket sends the
+//!   list as one datagram and spreads one received datagram over the buffers (a piece of 65,536 bytes of the call's own
+//!   on the stack, which is more than UDP carries). A closed socket is `EBADF`; a list of no bytes is what `read` and
+//!   `write` of a socket answer for a length of 0.
 //! - The calls with an offset leave the descriptor's position alone, as `pread64` does; `readv`, `writev` and the `2`
 //!   calls with the offset -1 move it, as `read` and `write` do.
 //!
@@ -37,18 +44,13 @@
 
 use crate::io::{IoSlice, IoSliceMut};
 
+use crate::os::windows::error::ESPIPE;
+use crate::os::windows::net::{self, Buffer};
+
 use super::positional::pure::{Place, Step, add_length, after, at, at_or_position, check_count, check_flags};
 use super::positional::{Second, is_known, is_stream};
 use super::query::handle_for;
 use super::{read, write};
-
-/// One buffer of a list, as Linux's `struct iovec` lays it out (and `IoSlice` and `IoSliceMut`, which are `repr(C)`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Buffer {
-    start: *mut u8,
-    size: usize,
-}
 
 /// The lengths of the buffers added up, or `EINVAL`.
 unsafe fn total_of(list: *const Buffer, count: usize) -> Result<usize, u16> {
@@ -64,8 +66,11 @@ unsafe fn total_of(list: *const Buffer, count: usize) -> Result<usize, u16> {
 /// The checks that come before any byte moves, and then the list's total length.
 #[partial]
 #[unconfined]
-unsafe fn checked(file: u32, list: *const Buffer, count: usize, flags: u32) -> Result<usize, u16> {
-    is_known(handle_for(file)?)?;
+unsafe fn checked(file: u32, list: *const Buffer, count: usize, flags: u32, socket: bool) -> Result<usize, u16> {
+    // A socket is not a handle: `net` knows whether it is open, and says `EBADF` itself.
+    if !socket {
+        is_known(handle_for(file)?)?;
+    }
     check_count(count)?;
     let total = unsafe { total_of(list, count)? };
     check_flags(flags)?;
@@ -155,11 +160,22 @@ unsafe fn at_offset(file: u32, list: *const Buffer, count: usize, reading: bool,
 #[partial]
 #[unconfined]
 unsafe fn vector(file: u32, list: *const Buffer, count: usize, reading: bool, place: Place, flags: u32) -> isize {
-    let total = match unsafe { checked(file, list, count, flags) } {
+    // A socket is told before `handle_for` sees the number (its tag bits would be refused), as `read` and `write` do.
+    // It cannot seek, so a call at an offset is `ESPIPE`, as `lseek` says, before the list is looked at (Linux's
+    // order).
+    let socket = net::is_socket(file);
+    if socket {
+        if let Place::At(_) = place {
+            return -(ESPIPE as isize);
+        }
+    }
+    let total = match unsafe { checked(file, list, count, flags, socket) } {
         Ok(total) => total,
         Err(errno) => return -(errno as isize),
     };
     match place {
+        Place::Position if socket && reading => unsafe { net::read_vector(file, list, count, total) },
+        Place::Position if socket => unsafe { net::write_vector(file, list, count, total) },
         Place::Position => unsafe { by_position(file, list, count, reading) },
         Place::At(offset) => unsafe { at_offset(file, list, count, reading, offset, total) },
     }
