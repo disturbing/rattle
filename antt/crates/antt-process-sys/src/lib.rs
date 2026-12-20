@@ -3,7 +3,7 @@
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
 //! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
-//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `machine_memory`) and who an open file or folder is (`file_id`) and how many names it has (`link_count`), and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
+//! questions about processes, on Windows what a process and the machine hold of memory (`working_set_bytes`, `committed_bytes`, `machine_memory`) and who an open file or folder is (`file_id`) and how many names it has (`link_count`), and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
 //! and the header of the running executable ([`loaded_mach_header`]). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -320,6 +320,20 @@ pub fn machine_memory() -> Option<MachineMemory> {
 /// It allocates nothing and takes no lock of ours.
 #[cfg(windows)]
 pub fn working_set_bytes() -> Option<u64> {
+    memory_counters().map(|(working_set, _)| working_set)
+}
+
+/// The memory that this process has committed, in bytes (`PrivateUsage` of `GetProcessMemoryInfo`): what Windows charges
+/// against the system's commit limit, touched or not. Reserved address space is not in it. `None` if the call fails.
+/// It allocates nothing and takes no lock of ours.
+#[cfg(windows)]
+pub fn committed_bytes() -> Option<u64> {
+    memory_counters().map(|(_, private)| private)
+}
+
+/// The working set and the private (committed) bytes of this process.
+#[cfg(windows)]
+fn memory_counters() -> Option<(u64, u64)> {
     use std::ffi::c_void;
     /// `PROCESS_MEMORY_COUNTERS_EX` of psapi.h: two `DWORD`s, then eight `SIZE_T`s
     #[repr(C)]
@@ -358,7 +372,10 @@ pub fn working_set_bytes() -> Option<u64> {
     // SAFETY: the pseudo-handle of the current process needs no closing and has the access that the call asks for;
     // `counters` is a valid place of the size that `cb` says, and the call writes into it alone.
     let done = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    (done != 0).then_some(counters.working_set_size as u64)
+    (done != 0).then_some((
+        counters.working_set_size as u64,
+        counters.private_usage as u64,
+    ))
 }
 
 /// Who an open file or folder is on a volume whose file ids stand still: the volume's serial number and the file's 128-bit id

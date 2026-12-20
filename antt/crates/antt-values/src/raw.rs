@@ -41,8 +41,10 @@ mod libc {
     const COMMIT: u32 = 0x1000;
     const RESERVE: u32 = 0x2000;
     const RELEASE: u32 = 0x8000;
+    const FREE: u32 = 0x1_0000;
     const RESET: u32 = 0x8_0000;
     const READWRITE: u32 = 4;
+    const NOACCESS: u32 = 1;
 
     /// MEMORYSTATUSEX
     #[repr(C)]
@@ -106,20 +108,51 @@ mod libc {
         if p.is_null() { MAP_FAILED } else { p }
     }
 
-    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all.
+    /// Address space alone, `len` bytes at an address of the system's choosing: nothing is committed, and `commit` does that for
+    /// the pages that are to be used. It is a whole number of 64 KiB.
+    pub unsafe fn reserve(len: usize) -> *mut c_void {
+        // SAFETY: a fresh reservation at an address of the system's choosing; it aliases nothing.
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), len, RESERVE, NOACCESS) };
+        if p.is_null() { MAP_FAILED } else { p }
+    }
+
+    /// The pages from `at` to `at + len`, which lie in one reservation, are made readable and writable, and zero if they were not
+    /// committed. Those that are, keep their content. 0 if all are; -1 if the system will not commit so much.
+    pub unsafe fn commit(at: *mut c_void, len: usize) -> c_int {
+        // SAFETY: the caller's range lies in its own reservation; the system rounds it to whole pages.
+        let p = unsafe { VirtualAlloc(at, len, COMMIT, READWRITE) };
+        -c_int::from(p.is_null())
+    }
+
+    /// What was mapped in several steps is given back in as many: an allocation goes whole or not at all, and one that was
+    /// reserved and committed in part is a single allocation, whatever the runs of its pages.
     pub unsafe fn munmap(at: *mut c_void, len: usize) -> c_int {
         let mut gone = 0;
         while gone < len {
-            let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
-            // SAFETY: it writes to `pages` alone, and says how much; the caller's mapping begins the allocation.
-            let size = unsafe {
-                let from = at.byte_add(gone);
-                let size = VirtualQuery(from, pages.as_mut_ptr(), size_of::<Pages>());
-                if size == 0 || VirtualFree(from, 0, RELEASE) == 0 {
-                    return -1;
+            // SAFETY: the caller's mapping is as long as `len`.
+            let from = unsafe { at.byte_add(gone) };
+            let mut size = 0;
+            loop {
+                let mut pages = std::mem::MaybeUninit::<Pages>::uninit();
+                // SAFETY: it writes to `pages` alone, and says how much; the caller's mapping begins the allocation.
+                let found = unsafe {
+                    VirtualQuery(from.byte_add(size), pages.as_mut_ptr(), size_of::<Pages>())
+                };
+                if found == 0 {
+                    break;
                 }
-                pages.assume_init().len
-            };
+                // SAFETY: the system has filled it.
+                let pages = unsafe { pages.assume_init() };
+                // (the system says nothing of the allocation of a free block)
+                if pages.state == FREE || pages.allocation != from {
+                    break;
+                }
+                size += pages.len;
+            }
+            // SAFETY: the allocation is the caller's, and goes whole.
+            if size == 0 || unsafe { VirtualFree(from, 0, RELEASE) } == 0 {
+                return -1;
+            }
             gone += size;
         }
         0
@@ -226,6 +259,45 @@ fn map(at: usize, bytes: usize) -> Option<*mut u8> {
     (p != libc::MAP_FAILED).then_some(p.cast())
 }
 
+/// Whether memory is charged when it is committed, as at Windows, so that what grows is reserved first and committed as it grows.
+const LAZY: bool = cfg!(all(windows, not(miri)));
+
+/// Where memory is charged when it is committed (`LAZY`): address space for `total` bytes at an address of the system's choosing, of
+/// which the first `first` are committed. (Not at one of the few addresses of `roomy`, which a hundred sessions use up.)
+#[cfg(all(windows, not(miri)))]
+fn reserved(first: usize, total: usize) -> Option<*mut u8> {
+    // SAFETY: a fresh reservation aliases nothing.
+    let p = unsafe { libc::reserve(total) };
+    if p == libc::MAP_FAILED {
+        return None;
+    }
+    // SAFETY: the range is the start of what was reserved just now.
+    if unsafe { libc::commit(p, first) } != 0 {
+        // SAFETY: it was made just now, and nothing has seen it.
+        unsafe { libc::munmap(p, total) };
+        return None;
+    }
+    Some(p.cast())
+}
+
+#[cfg(not(all(windows, not(miri))))]
+fn reserved(_: usize, _: usize) -> Option<*mut u8> {
+    None
+}
+
+/// The bytes from `at` on, which lie in what `reserved` made (`LAZY`) or are free (else), are committed, or mapped there.
+fn grown(at: usize, bytes: usize) -> bool {
+    #[cfg(all(windows, not(miri)))]
+    {
+        // SAFETY: the range lies in a reservation of this process, past what is committed.
+        unsafe { libc::commit(std::ptr::without_provenance_mut(at), bytes) == 0 }
+    }
+    #[cfg(not(all(windows, not(miri))))]
+    {
+        map(at, bytes).is_some()
+    }
+}
+
 /// What threads write, on cache lines of its own.
 #[derive(Default)]
 #[repr(align(128))]
@@ -294,7 +366,7 @@ impl Words {
         let fits = |k: u32| Some((most >> k, most >> k, map(0, mapped(most >> k))?));
         let short = is_short() && most > FEW;
         let (len, most, base) = (short
-            .then(|| Some((FEW, most, map_few(mapped(FEW))?)))
+            .then(|| Some((FEW, most, begun(mapped(FEW), mapped(most))?)))
             .flatten())
         .or_else(|| (2 * u32::from(short)..=(most / FEW.min(most)).ilog2()).find_map(fits))
         .unwrap_or_else(|| limit(Limit::Memory));
@@ -316,7 +388,7 @@ impl Words {
         let (len, wider) = (self.mask.load(Relaxed) + 1, end.next_power_of_two());
         if len < wider {
             let from = self.base.addr() + mapped(len);
-            if wider > self.most || map(from, mapped(wider) - mapped(len)).is_none() {
+            if wider > self.most || !grown(from, mapped(wider) - mapped(len)) {
                 return false;
             }
             self.mask.store(wider - 1, Release);
@@ -426,6 +498,16 @@ impl Drop for Words {
     }
 }
 
+/// The first `first` bytes of a mapping that is to grow to `total`, if address space is not free: committed where memory is charged
+/// when it is (`LAZY`), with all of `total` reserved behind them; else at an address with much room behind it (`map_few`).
+fn begun(first: usize, total: usize) -> Option<*mut u8> {
+    if LAZY {
+        is_short().then(|| reserved(first, total))?
+    } else {
+        map_few(first)
+    }
+}
+
 /// An address with much room behind it, at which so many bytes are mapped, if address space is not free.
 fn map_few(bytes: usize) -> Option<*mut u8> {
     let first = (stack_address() >> 20) * 61;
@@ -447,7 +529,7 @@ impl Cells {
     /// All at once where address space is free; else a few, and more on need. (On Windows a step is 64 KiB or more, or it fails.)
     pub fn new(few: usize, most: usize) -> Option<Cells> {
         assert!(few.is_power_of_two() && most.is_power_of_two() && most as u64 <= 1 << 32);
-        let some = map_few(8 * few).map(|base| Cells(base.cast(), few.into(), most));
+        let some = begun(8 * few, 8 * most).map(|base| Cells(base.cast(), few.into(), most));
         let all = |len| reserve(len).map(|base| Cells(base, len.into(), len));
         some.or_else(|| all(most)).or_else(|| all(few))
     }
@@ -461,7 +543,7 @@ impl Cells {
     pub fn wider(&self, need: usize) -> Option<Room<'_>> {
         let (len, wider) = (self.1.get(), need.next_power_of_two());
         if len < wider {
-            (wider <= self.2).then(|| map(self.0.addr() + 8 * len, 8 * (wider - len)))??;
+            (wider <= self.2 && grown(self.0.addr() + 8 * len, 8 * (wider - len))).then_some(())?;
             self.1.set(wider);
         }
         Some(self.room())
