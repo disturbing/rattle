@@ -3,9 +3,9 @@
 
 //! What `std::fs` callers read of a file (`Metadata::is_dir`, `is_file`, `is_symlink`, `len`, `modified`, `accessed`,
 //! `created`, `permissions().readonly()`) and the file operations on top of the status and control calls
-//! (`set_permissions`, `set_len`, `sync_all`, `sync_data`, `lock`, `try_lock`, `unlock`, `set_modified`, `set_times`),
-//! through the public interface of `std` only. Run on Windows only. It writes `metadata.txt` (a line for each check that
-//! fails, and `metadata ok` if none), and exits with the number of the first check that failed.
+//! (`set_permissions`, `set_len`, `sync_all`, `sync_data`, `lock`, `try_lock`, `unlock`, `set_modified`, `set_times`,
+//! `io::pipe`), through the public interface of `std` only. Run on Windows only. It writes `metadata.txt` (a line for
+//! each check that fails, and `metadata ok` if none), and exits with the number of the first check that failed.
 
 use std::fs::{self, File, FileTimes, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -205,6 +205,17 @@ fn main() -> u8 {
             "and it is read back",
             seconds_of(fs::metadata("m.txt").unwrap().modified().unwrap()) == 1_300_000_000,
         );
+    }
+
+    // A pipe.
+    {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        r.check(8, "pipe write", writer.write_all(b"hello pipe").is_ok());
+        let mut four = [0u8; 5];
+        r.check(8, "pipe read", reader.read_exact(&mut four).is_ok() && &four == b"hello");
+        drop(writer);
+        let mut rest = Vec::new();
+        r.check(8, "end of file once the writer is gone", reader.read_to_end(&mut rest).is_ok() && rest == b" pipe");
     }
 
     if r.first == 0 {
