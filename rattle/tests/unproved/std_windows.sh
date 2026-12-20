@@ -17,13 +17,16 @@
 #  * the standard streams, the clocks, random bytes and exit are bound to `streams`, the calls of the part `files`
 #    (`openat`, `close`, `read`, `write`, `lseek`) to `files`, and `nanosleep` to `threads`, and a part with another
 #    signature is refused;
-#  * `wide.rt`, `error.rt`, `consts.rt`, `files/pure.rt` and `paths/pure.rt`, which are plain code, run here, in a
-#    program that has them as modules (the UTF-8 and UTF-16 conversions, the table of errors, Linux's `open` flags as
-#    Windows' arguments, the shape of names), and so do `streams/pure.rt` (text conversion and clock arithmetic) and
+#  * `wide.rt`, `error.rt`, `consts.rt`, `files/pure.rt`, `paths/pure.rt`, `net/pure.rt` and `net/descriptor.rt`, which
+#    are plain code, run here, in a program that has them as modules (the UTF-8 and UTF-16 conversions, the table of
+#    errors, Linux's `open` flags as Windows' arguments, the shape of names, the families, flags and poll events of
+#    sockets, which descriptors are sockets), and so do `streams/pure.rt` (text conversion and clock arithmetic) and
 #    `threads/pure.rt` (what a `timespec` asks for, in ticks, milliseconds and counts);
 #  * the same for the plain code of `os/windows/env/` (the command line's rules against the C runtime's answers for 54
 #    command lines, the environment block, names, the mask of `sched_getaffinity`), and the table of command lines
 #    is what `windows/args/gen_table.py` writes;
+#  * the calls of the part `net` (`socket` to `poll`, and the two options it writes) are bound in the twin of
+#    `os/linux.rt`;
 #  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows.
 set -euo pipefail
 
@@ -168,6 +171,12 @@ for call in read write; do
     grep -q "crate::os::windows::files::$call(" "$twin" ||
         { echo "the call $call is not bound to files::$call"; exit 1; }
 done
+# The part `net` is bound too.
+for call in socket bind listen accept4 connect shutdown getsockname getpeername sendto recvfrom recvfrom_no_address \
+    ioctl_fionbio poll setsockopt_reuseaddr getsockopt_error; do
+    grep -q "crate::os::windows::net::$call(" "$twin" ||
+        { echo "the call $call is not bound to net::$call"; exit 1; }
+done
 rm -rf changed
 mkdir -p changed/std
 cp -rL "$library/std/src" changed/std/src
@@ -218,10 +227,11 @@ done
 # they run here, as modules of a program.
 rm -rf helpers
 cp -r "$here/std_windows/helpers" helpers
-mkdir -p helpers/os/windows/files helpers/os/windows/paths
+mkdir -p helpers/os/windows/files helpers/os/windows/net helpers/os/windows/paths
 for module in wide error consts; do cp "$library/std/src/os/windows/$module.rt" helpers/os/windows/; done
 cp "$library/std/src/os/windows/files/pure.rt" helpers/os/windows/files/
 cp "$library/std/src/os/windows/paths/pure.rt" helpers/os/windows/paths/
+cp "$library/std/src/os/windows/net/descriptor.rt" "$library/std/src/os/windows/net/pure.rt" helpers/os/windows/net/
 app linux helpers main.rt
 objects=()
 for crate in "${crates[@]}"; do
@@ -287,7 +297,8 @@ status=0
 [[ $status == 0 ]] || { echo "sleep.exe exits with $status, the number of the check that failed"; exit 1; }
 
 # The programs that run on a Windows machine (`std_windows/windows/`) compile for Windows.
-for program in args/argprint env/environment env/exitcode env/paths streams/stdin; do
+for program in args/argprint env/environment env/exitcode env/paths net/calls net/inherit net/join net/tcp \
+    streams/stdin; do
     rm -rf program
     mkdir -p program
     cp "$here/std_windows/windows/$program.rt" program/app.rt

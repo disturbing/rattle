@@ -7,7 +7,8 @@
 //! count is a `DWORD`; a pipe whose writer is gone fails with `ERROR_BROKEN_PIPE`),
 //! `win32/api/fileapi/nf-fileapi-setfilepointerex`, `win32/api/fileapi/nf-fileapi-getfiletype`.
 //!
-//! Descriptors 0 to 2 go to `standard.rt` for `read` and `write`, since they may be a console.
+//! Descriptors 0 to 2 go to `standard.rt` for `read` and `write`, since they may be a console. A descriptor that
+//! `net::is_socket` says is a socket goes to `net` for `close`, `read` and `write`, and is `ESPIPE` for `lseek`.
 
 use crate::os::windows::consts::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, FILE_BEGIN, FILE_CURRENT,
@@ -18,6 +19,7 @@ use crate::os::windows::error::{EBADF, EINVAL, EISDIR, ESPIPE, errno_of};
 use crate::os::windows::kernel32::{
     CloseHandle, GetConsoleMode, GetFileSizeEx, GetFileType, GetLastError, ReadFile, SetFilePointerEx, WriteFile,
 };
+use crate::os::windows::net;
 use crate::os::windows::types::{Handle, Overlapped};
 
 use super::query::{handle_for, is_directory};
@@ -39,6 +41,10 @@ const ENXIO: u16 = 6;
 pub unsafe fn close(file: u32) -> isize {
     if file <= 2 {
         return close_stream(file);
+    }
+    // A socket is closed by `closesocket`, not `CloseHandle` (`net/descriptor.rt` says how a socket is told).
+    if net::is_socket(file) {
+        return unsafe { net::close_socket(file) };
     }
     let handle = match handle_for(file) {
         Ok(handle) => handle,
@@ -100,6 +106,9 @@ pub unsafe fn read(file: u32, buffer: *mut u8, size: usize) -> isize {
     if file <= 2 {
         return unsafe { stream_read(file, buffer, size) };
     }
+    if net::is_socket(file) {
+        return unsafe { net::read_socket(file, buffer, size) };
+    }
     let handle = match handle_for(file) {
         Ok(handle) => handle,
         Err(errno) => return -(errno as isize),
@@ -129,6 +138,9 @@ pub unsafe fn read(file: u32, buffer: *mut u8, size: usize) -> isize {
 pub unsafe fn write(file: u32, bytes: *const u8, size: usize) -> isize {
     if file <= 2 {
         return unsafe { stream_write(file, bytes, size) };
+    }
+    if net::is_socket(file) {
+        return unsafe { net::write_socket(file, bytes, size) };
     }
     let handle = match handle_for(file) {
         Ok(handle) => handle,
@@ -191,6 +203,10 @@ fn require_seekable(handle: Handle) -> Result<(), u16> {
 #[partial]
 #[unconfined]
 pub unsafe fn lseek(file: u32, offset: usize, whence: u32) -> isize {
+    // A socket cannot seek, as on Linux.
+    if net::is_socket(file) {
+        return -(ESPIPE as isize);
+    }
     let handle = match handle_for(file) {
         Ok(handle) => handle,
         Err(errno) => return -(errno as isize),
