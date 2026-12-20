@@ -1,13 +1,12 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The network, as Linux's calls say it and Winsock does it (part `net` of #294), for TCP. The calls `socket`,
-//! `bind`, `listen`, `accept4`, `connect`, `shutdown`, `getsockname`, `getpeername`, `sendto`, `recvfrom`,
-//! `recvfrom_no_address`, `ioctl_fionbio`, `poll`, and the two socket options that `std::net`'s TCP needs
-//! (`setsockopt_reuseaddr`, `getsockopt_error`). Each has the signature of the call in `os/linux.rt` (a count, or
-//! minus an errno), and `os/linux.windows.rt` calls it (the seam, bound by `seam/areas.txt` of
-//! `tests/unproved/std_windows/`). Nothing here is proved, and no function has a contract. A call of this part that
-//! is not written answers `ENOSYS`.
+//! The network, as Linux's calls say it and Winsock does it (part `net` of #294), for TCP and the socket options. The
+//! calls `socket`, `bind`, `listen`, `accept4`, `connect`, `shutdown`, `getsockname`, `getpeername`, `sendto`,
+//! `recvfrom`, `recvfrom_no_address`, `ioctl_fionbio`, `poll`, and the 56 `setsockopt_*` and `getsockopt_*`
+//! (`options.rt`). Each has the signature of the call in `os/linux.rt` (a count, or minus an errno), and
+//! `os/linux.windows.rt` calls it (the seam, bound by `seam/areas.txt` of `tests/unproved/std_windows/`). Nothing here
+//! is proved, and no function has a contract. A call of the area that is not written answers `ENOSYS`.
 //!
 //! **A socket is a descriptor with its low bit set** (`descriptor.rt`). `std` holds every file and socket as a `u32`.
 //! `close`, `read` and `write` of the part `files` must tell a socket from a file, and Windows ends them differently
@@ -42,7 +41,7 @@
 //! | `ioctl_fionbio` | `ioctlsocket(FIONBIO)` | `sockets` |
 //! | `sendto`, `recvfrom`, `recvfrom_no_address` | `send`, `sendto`, `recv`, `recvfrom` | `stream` |
 //! | `poll` | `WSAPoll` | `poll` |
-//! | `setsockopt_reuseaddr`, `getsockopt_error` | nothing (see `options.rt`), `getsockopt(SO_ERROR)` | `options` |
+//! | `setsockopt_*`, `getsockopt_*` (56) | `setsockopt`, `getsockopt`, or an errno for an option that Windows lacks (`options.rt` has the table) | `options` |
 //! | `close`, `read`, `write` of a socket | `closesocket`, `recv`, `send`, called by `files` | `sockets`, `stream` |
 
 mod descriptor;
@@ -54,7 +53,21 @@ mod start;
 mod stream;
 
 pub use descriptor::is_socket;
-pub use options::{getsockopt_error, setsockopt_reuseaddr};
+pub use options::{
+    getsockopt_broadcast, getsockopt_error, getsockopt_ip_multicast_loop, getsockopt_ip_multicast_ttl,
+    getsockopt_ip_ttl, getsockopt_ipv6_multicast_hops, getsockopt_ipv6_multicast_loop, getsockopt_ipv6_unicast_hops,
+    getsockopt_ipv6_v6only, getsockopt_keepalive, getsockopt_keepcnt, getsockopt_keepidle, getsockopt_keepintvl,
+    getsockopt_linger, getsockopt_nodelay, getsockopt_peercred, getsockopt_quickack, getsockopt_rcvbuf,
+    getsockopt_rcvtimeo, getsockopt_reuseaddr, getsockopt_reuseport, getsockopt_rto_max_ms, getsockopt_rto_min_us,
+    getsockopt_sndbuf, getsockopt_sndtimeo, getsockopt_tcp_info, getsockopt_type, getsockopt_user_timeout,
+    setsockopt_broadcast, setsockopt_ip_add_membership, setsockopt_ip_drop_membership, setsockopt_ip_multicast_loop,
+    setsockopt_ip_multicast_ttl, setsockopt_ip_ttl, setsockopt_ipv6_add_membership, setsockopt_ipv6_drop_membership,
+    setsockopt_ipv6_multicast_hops, setsockopt_ipv6_multicast_loop, setsockopt_ipv6_unicast_hops,
+    setsockopt_ipv6_v6only, setsockopt_keepalive, setsockopt_keepcnt, setsockopt_keepidle, setsockopt_keepintvl,
+    setsockopt_linger, setsockopt_nodelay, setsockopt_quickack, setsockopt_rcvbuf, setsockopt_rcvtimeo,
+    setsockopt_reuseaddr, setsockopt_reuseport, setsockopt_rto_max_ms, setsockopt_rto_min_us, setsockopt_sndbuf,
+    setsockopt_sndtimeo, setsockopt_user_timeout,
+};
 pub use poll::poll;
 pub use sockets::{
     accept4, bind, close_socket, connect, getpeername, getsockname, ioctl_fionbio, listen, shutdown, socket,

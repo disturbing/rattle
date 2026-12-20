@@ -5,14 +5,19 @@
 //! `files` for a socket (`read_socket`, `write_socket`). `std`'s streams use `read` (and `read_to_end`) to receive and
 //! `sendto` with no address and `MSG_NOSIGNAL` to send; datagrams use `sendto`, `recvfrom` and `recvfrom_no_address`.
 //!
-//! Pages: win32/api/winsock2/nf-winsock2-send, -recv, -sendto, -recvfrom. A count is an `int` in Winsock: at most
-//! `MOST` bytes go in one call, and the caller gets a short count and loops (as for a file).
+//! Pages: win32/api/winsock2/nf-winsock2-send, -recv, -sendto, -recvfrom. A receive or send that Winsock ends with
+//! `WSAETIMEDOUT` is `EAGAIN` when the socket has a timeout set (`SO_RCVTIMEO`, `SO_SNDTIMEO`), as on Linux. A count is
+//! an `int` in Winsock: at most `MOST` bytes go in one call, and the caller gets a short count and loops (as for a
+//! file).
 
-use crate::os::windows::consts::{SO_TYPE, SOCK_STREAM, SOL_SOCKET, WSAEMSGSIZE, WSAESHUTDOWN};
+use crate::os::windows::consts::{
+    SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOCK_STREAM, SOL_SOCKET, WSAEMSGSIZE, WSAESHUTDOWN, WSAETIMEDOUT,
+};
 use crate::os::windows::error::EFAULT;
 use crate::os::windows::ws2_32 as sys;
 use crate::os::windows::ws2_32::WSAGetLastError;
 
+use super::options::timed_out;
 use super::pure::{MOST, clamp_count, flags_to_windows};
 use super::sockets::{address_in, address_out, fail, length_at, put_length, sock};
 
@@ -38,7 +43,15 @@ unsafe fn send_bytes(socket: usize, bytes: *const u8, size: usize, flags: i32, t
     } else {
         unsafe { sys::sendto(socket, bytes, count, flags, to, to_length) }
     };
-    if answer < 0 { fail() } else { answer as isize }
+    if answer >= 0 {
+        return answer as isize;
+    }
+    // A send that ran out of its `SO_SNDTIMEO` is `EAGAIN` on Linux (`options.rt` says how it is told from a dropped
+    // connection).
+    if WSAGetLastError() == WSAETIMEDOUT {
+        return timed_out(socket, SO_SNDTIMEO);
+    }
+    fail()
 }
 
 /// `recv` or `recvfrom`: the bytes read (0 at the end of a stream), or minus an errno. `WSAESHUTDOWN` (a receive after
@@ -72,6 +85,10 @@ unsafe fn receive_bytes(
     }
     if code == WSAESHUTDOWN {
         return 0;
+    }
+    // A receive that ran out of its `SO_RCVTIMEO` is `EAGAIN` on Linux.
+    if code == WSAETIMEDOUT {
+        return timed_out(socket, SO_RCVTIMEO);
     }
     fail()
 }
