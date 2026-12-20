@@ -146,6 +146,15 @@ unsafe extern "win64" {
         template_file: Handle,
     ) -> Handle;
 
+    /// win32/api/fileapi/nf-fileapi-reopenfile. Opens the file of `original` again, as a second file object with its own
+    /// file position (0), so that a read or a write on it leaves the first one's position alone. Measured on Windows 11 and
+    /// Server 2025: it does not check the rights of `original` (a handle for reading only can be reopened for writing, if the
+    /// file's own permissions allow it), it does not copy `FILE_FLAG_WRITE_THROUGH`, it fails on a pipe
+    /// (`ERROR_PIPE_BUSY`) and a directory (`ERROR_ACCESS_DENIED`), and it fails with `ERROR_SHARING_VIOLATION` if
+    /// `original` was opened without sharing. `flags` are `FILE_FLAG_*` and `FILE_ATTRIBUTE_*` as for `CreateFileW`; 0 gives a
+    /// synchronous handle.
+    pub fn ReOpenFile(original: Handle, desired_access: u32, share_mode: u32, flags: u32) -> Handle;
+
     /// win32/api/fileapi/nf-fileapi-readfile. `count` is a `DWORD`. A synchronous handle with an `overlapped`
     /// offset reads there and also moves the file pointer. A pipe whose writer is gone fails with `ERROR_BROKEN_PIPE`.
     pub fn ReadFile(
