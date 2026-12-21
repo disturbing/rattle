@@ -63,3 +63,18 @@ refused "$linker" "needs \`--unproved\`" "${link_args[@]}" --target x86_64-windo
 refused "$linker" "does one step" object --library-crates $libs --crate-name app --output "$out/refused.object" --baseline --target x86_64-windows "$here/src/hello.rt"
 refused "$linker" "does one step" "${link_args[@]}" --unproved "$out/hello.object" "$lib"/*.object
 refused "$compiler" "is done by the program \`link_windows\`" "${link_args[@]}" --unproved --target x86_64-windows "$out/hello.object" "$lib"/*.object
+
+# The Windows loader refuses an image of 2 GiB or more (`MAX_IMAGE_BYTES` in `backend/windows/src/image.rt`), and says only "is not a
+# valid Win32 application". So the linker refuses it, and says why. A static of zeros is nearly free in the file and counts in full in memory,
+# which makes both programs small to write. The image also holds the program's tables (256 MiB with the default `--table-space`, measured:
+# a program of 64 MiB of statics has an image of 320 MiB): `under` is 1500 MiB of statics and links, `over` is 2048 MiB and does not.
+limit="$out/limit"; mkdir -p "$limit"
+for name in under over; do
+  "$compiler" object --library-crates $libs --crate-name app --output "$limit/$name.object" --baseline "${options[@]}" "$here/limit/$name.rt"
+done
+"$linker" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$limit/under.exe" "$limit/under.object" "$lib"/*.object
+python3 -B "$here/check_mapped.py" "$limit/under.exe" --imports "$imports" --entry "$entry"
+echo "OK   under.exe: 1500 MiB of statics link"
+rm -f "$limit/over.exe"
+refused "$linker" "takes 2 GiB or more of memory" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$limit/over.exe" "$limit/over.object" "$lib"/*.object
+[ ! -e "$limit/over.exe" ] || { echo "FAIL: the refused link left a file"; exit 1; }
