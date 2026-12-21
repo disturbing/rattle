@@ -7,13 +7,13 @@
 //! name, as for any foreign function, and this module answers that call: a routine of that name that jumps through
 //! the function's slot of the import address table. Which functions may be imported is a closed list
 //! (`KNOWN_IMPORTS`, generated from the standard library's Windows interface), and only the functions that the
-//! program's code reaches, and the six that the runtime itself calls, go into the table. The executable's import
+//! program's code reaches, and the 13 that the runtime itself calls, go into the table. The executable's import
 //! directory (`pe::mapped`) holds exactly these names, so foreign code is exactly the functions named here.
 //!
-//! The table is the runtime's six functions first, in `kernel32.dll`, because the runtime's routines find them by
-//! number. The program's other functions follow, the DLLs in the order of the closed list and the functions in each
-//! DLL in the order of the list too, so that the table depends on which functions the program uses and on nothing
-//! else.
+//! The table is the runtime's 13 functions first (three of `api-ms-win-core-synch-l1-2-0.dll`, then ten of
+//! `kernel32.dll`), because the runtime's routines find them by number. The program's other functions follow, the
+//! DLLs in the order of the closed list and the functions in each DLL in the order of the list too, so that the table
+//! depends on which functions the program uses and on nothing else.
 //!
 //! No theorem covers this module: this crate is not proved (see `lib.rt`).
 
@@ -173,13 +173,15 @@ pub fn c_imports(objects: &[Object]) -> HashSet<String> {
 /// with `extern "C"` may not, so that a name means one function of Windows and never one of the DLL: the DLL does not
 /// widen the list, and a reader of the list sees every Windows function that the program can import.
 pub fn is_windows_name(name: &str) -> bool {
-    routines::IMPORTS.contains(&name) || KNOWN_IMPORTS.iter().any(|(_, function)| *function == name)
+    routines::IMPORTS.contains(&name)
+        || routines::SYNCH_IMPORTS.contains(&name)
+        || KNOWN_IMPORTS.iter().any(|(_, function)| *function == name)
 }
 
 /// The DLLs of Windows that a program can import from: the runtime's and those of the closed list. A DLL of
 /// `--image` may not have the file name of one of them.
 pub fn windows_dlls() -> Vec<&'static str> {
-    let mut dlls = vec![routines::DLL];
+    let mut dlls = vec![routines::SYNCH_DLL, routines::DLL];
     for (dll, _) in KNOWN_IMPORTS {
         if !dlls.contains(&dll) {
             dlls.push(dll);
@@ -215,8 +217,9 @@ pub fn plan(used: &[Name]) -> Result<Lists, Name> {
             return Err(name.clone());
         }
     }
-    let own: Vec<String> = routines::IMPORTS.iter().map(|name| name.to_string()).collect();
-    let mut lists: Lists = vec![(routines::DLL.to_string(), own)];
+    // The three functions of the synch DLL are the runtime's alone: they are not in the closed list, so a program that
+    // imports one is refused above, and no program function can come after them in their list.
+    let mut lists: Lists = routines::lists();
     for (dll, function) in KNOWN_IMPORTS {
         if !used.iter().any(|name| name.as_str() == function) {
             continue;
@@ -248,7 +251,7 @@ fn slot(lists: &Lists, name: &str) -> Option<usize> {
     None
 }
 
-/// The most slots that a table can have here: the runtime's six, the closed list, and a zero for each DLL, which is far
+/// The most slots that a table can have here: the runtime's 13, the closed list, and a zero for each DLL, which is far
 /// fewer, so that `8 * slot` fits an `i32`.
 pub const MAX_SLOT: usize = 4096;
 
