@@ -50,6 +50,9 @@ options:
   --no-debug-assertions CRATE
                             make `cfg(debug_assertions)` fail in that crate's `.rs` files, and
                             skip their `debug_assert!`s
+  --lossy-casts CRATE       make `as` keep the low bits of a number that doesn't fit in that crate's
+                            `.rt` files, as it does in `.rs` files and always in build; a step that
+                            makes or checks a proof refuses it
   --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
                             end later, and nothing else changes
   --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
@@ -221,6 +224,8 @@ pub struct Arguments<'a> {
     features: Vec<(&'a str, &'a str)>,
     variables: Vec<(&'a str, &'a str)>,
     without_debug_assertions: Vec<&'a str>,
+    /// The crates whose `as` keeps the low bits. No proof is made of them.
+    lossy_casts: Vec<&'a str>,
     editions: Vec<(&'a str, u16)>,
     pub output: &'a str,
     pub inputs: Vec<&'a str>,
@@ -284,6 +289,7 @@ impl<'a> Arguments<'a> {
             features: Vec::new(),
             variables: Vec::new(),
             without_debug_assertions: Vec::new(),
+            lossy_casts: Vec::new(),
             editions: Vec::new(),
             output: "",
             inputs: Vec::new(),
@@ -382,6 +388,16 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only -O3 takes a `--profile`"));
         }
         check_unproved(arguments.step, allows_unproved)?;
+        if !arguments.lossy_casts.is_empty()
+            && matches!(
+                arguments.step,
+                Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
+            )
+        {
+            return Err(String::from(
+                "error: this step makes or checks a proof, so it takes no `--lossy-casts`",
+            ));
+        }
         arguments.check_incremental()?;
         if arguments.json_diagnostics
             && (!matches!(arguments.step, Step::Build) || arguments.is_incremental)
@@ -454,6 +470,9 @@ impl<'a> Arguments<'a> {
             self.check_listed(krate)?;
         }
         for &krate in &self.without_debug_assertions {
+            self.check_listed(krate)?;
+        }
+        for &krate in &self.lossy_casts {
             self.check_listed(krate)?;
         }
         for &(krate, _) in &self.editions {
@@ -700,6 +719,10 @@ impl<'a> Arguments<'a> {
         !has_name(&self.without_debug_assertions, krate)
     }
 
+    pub fn has_lossy_casts(&self, krate: &str) -> bool {
+        has_name(&self.lossy_casts, krate)
+    }
+
     /// The last one that was given counts.
     pub fn edition_of(&self, krate: &str) -> Option<u16> {
         let given = self.editions.iter().rfind(|it| it.0 == krate)?;
@@ -740,6 +763,7 @@ impl<'a> Arguments<'a> {
             "--library-crates" => self.library_crates = parse_names(value)?,
             "--feature" => self.features.push(parse_feature(value)?),
             "--no-debug-assertions" => self.without_debug_assertions.push(parse_name(value)?),
+            "--lossy-casts" => self.lossy_casts.push(parse_name(value)?),
             "--edition" => self.editions.push(parse_edition(value)?),
             "--env" => self.variables.push(parse_variable(value)?),
             "--output" => self.output = value,
