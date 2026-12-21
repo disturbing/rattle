@@ -172,3 +172,65 @@ fn steps_to(count: u128, from: u64, to: u64) -> u128
 {
     wrap(to as u128 + count - from as u128 - 1, count)
 }
+
+/// Try only the fully checked ordered branch, leaving every fallback to
+/// the ordinary caller and its already-collected tags.
+#[inline(never)]
+pub(crate) fn ordered_gap_for_large_layout(size: u64, used: &[u64]) -> Option<Niche>
+    requires narrow { IsNarrow size }
+    requires used { Each (λ number. number < 256 ^ size) used.now }
+    ensures {
+        IfSome result λ gap.
+          (niche_of gap ≡ niche (range 0 size) (longest_gap (256 ^ size) used.now))
+          × (are_distinct used.now ≡ true)
+    }
+{
+    let count = modulus(size);
+    let taken = used.len() as u128;
+    if taken < 64 || taken >= count {
+        return None;
+    }
+    let (before, free) = ordered_gaps(count, used)?;
+    Some(niche_in_front(size, wrap(before as u128 + 1, count), free))
+}
+
+/// When tags increase strictly, every interior gap ends at the next tag. The wrapping
+/// gap wins a tie; among interior gaps of equal length the first wins.
+#[inline(never)]
+fn ordered_gaps(count: u128, used: &[u64]) -> Option<(u64, u128)>
+    requires positive { 0 < count }
+    requires small { count ≤ 2 ^ 64 }
+    requires some_used { 0 < length used.now }
+    requires used { Each (λ number. number < count) used.now }
+    ensures some {
+        IfSome result λ best.
+          (best.0 < count) × (best.1 < count)
+          × (are_distinct used.now ≡ true)
+          × (last_best
+               (gap_score count (largest (λ n. n) used.now))
+               (map (gap_after count used.now) used.now)
+             ≡ some best)
+    }
+{
+    let first = used[0];
+    let mut previous = first;
+    let mut best = (first, 0u64);
+    for index in 1..used.len() {
+        let next = used[index];
+        if next <= previous {
+            return None;
+        }
+        let free = next - previous - 1;
+        if free > best.1 {
+            best = (previous, free);
+        }
+        previous = next;
+    }
+
+    let wrapped = count - previous as u128 - 1 + first as u128;
+    if wrapped >= best.1 as u128 {
+        Some((previous, wrapped))
+    } else {
+        Some((best.0, best.1 as u128))
+    }
+}
