@@ -52,9 +52,8 @@ cp "$exact/main.exe" "$out/exact.exe"
 python3 -B "$here/check_mapped.py" "$out/exact.exe" --imports "$imports" --entry "$entry"
 echo "OK   exact.exe: the constants are $base bytes, $((base / 4096)) pages exactly (PAD is $high bytes)"
 
-# A Windows executable has no foreign code beyond Windows' own functions, so `--image` is refused. So is any other
-# target, a link with no `--unproved`, and a step that is not a link. And the compiler's own `link` refuses the Windows
-# target and names `link_windows`, which is the only program that does it.
+# An `--image` has to be a DLL for x86-64 (`image/` links against one), so a program is refused. So is any other target, a link with no
+# `--unproved`, and a step that is not a link. And the compiler's own `link` refuses the Windows target and names `link_windows`, which is the only program that does it.
 refused() {
   local program=$1 message=$2; shift 2
   if "$program" "$@" 2> "$out/refused.stderr"; then
@@ -64,7 +63,7 @@ refused() {
   echo "OK   refused: $*"
 }
 link_args=(link --library-crates $libs --crate-name app --output "$out/refused.exe")
-refused "$linker" "takes no \`--target x86_64-windows\`" "${link_args[@]}" --unproved --target x86_64-windows --image "$out/hello.object" "$out/hello.object" "$lib"/*.object
+refused "$linker" "is a PE file but not a DLL" "${link_args[@]}" --unproved --target x86_64-windows --image "$out/hello.exe" "$out/hello.object" "$lib"/*.object
 refused "$linker" "unknown target \`x86_64-macos\`" "${link_args[@]}" --unproved --target x86_64-macos "$out/hello.object" "$lib"/*.object
 refused "$linker" "needs \`--unproved\`" "${link_args[@]}" --target x86_64-windows "$out/hello.object" "$lib"/*.object
 refused "$linker" "does one step" object --library-crates $libs --crate-name app --output "$out/refused.object" --baseline --target x86_64-windows "$here/src/hello.rt"
