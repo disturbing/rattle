@@ -258,12 +258,13 @@ for program in calls public positional offsets stream_vectored status control so
     app windows "program-$program" app.rt --target x86_64-windows
 done
 
-# `wide.rt`, `error.rt`, `consts.rt`, `types.rt`, `files/pure.rt`, `files/status.rt`, `paths/pure.rt`, `streams/pure.rt`
-# and `net/names.rt` are plain code that does not need Windows, so they run here, as modules of a program.
+# `wide.rt`, `error.rt`, `consts.rt`, `types.rt`, `files/pure.rt`, `files/status.rt`, `paths/pure.rt`,
+# `streams/pure.rt`, `net/names.rt` and `handle.rt`'s `descriptor_of` are plain code that does not need Windows, so
+# they run here, as modules of a program.
 rm -rf helpers
 cp -r "$here/std_windows/helpers" helpers
 mkdir -p helpers/os/windows/files helpers/os/windows/net helpers/os/windows/paths
-for module in wide error consts; do cp "$library/std/src/os/windows/$module.rt" helpers/os/windows/; done
+for module in wide error consts handle; do cp "$library/std/src/os/windows/$module.rt" helpers/os/windows/; done
 cp "$library/std/src/os/windows/files/pure.rt" "$library/std/src/os/windows/files/status.rt" helpers/os/windows/files/
 cp "$library/std/src/os/windows/paths/pure.rt" helpers/os/windows/paths/
 cp "$library/std/src/os/windows/net/descriptor.rt" "$library/std/src/os/windows/net/names.rt" "$library/std/src/os/windows/net/pure.rt" helpers/os/windows/net/
