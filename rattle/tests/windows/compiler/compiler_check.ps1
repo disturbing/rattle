@@ -7,6 +7,7 @@
 #
 # DIR of -Build holds rattle.exe, rattle_host.dll and std\ (what bootstrap/windows.sh writes in build/windows). DIR of -Reference is
 # what reference.sh wrote on Linux. Each step prints one line. The exit code is the number of the first step that failed, 0 if none.
+# Each run keeps its results in a fresh directory under -Work.
 # -Plant NAME breaks the test on purpose, so that a step that stays green is seen: byte (one byte of a library file in the list
 # differs: step 2), expected (a wrong expected.txt: step 3), claim (the false claim is made true, so rattle accepts it: step 6).
 param(
@@ -19,9 +20,8 @@ $ErrorActionPreference = 'Continue'
 $rattle = (Resolve-Path (Join-Path $Build 'rattle.exe')).Path
 $std = (Resolve-Path (Join-Path $Build 'std')).Path
 $ref = (Resolve-Path $Reference).Path
-if (Test-Path $Work) { Remove-Item -Recurse -Force $Work }
-New-Item -ItemType Directory -Force $Work | Out-Null
-$work = (Resolve-Path $Work).Path
+$parent = New-Item -ItemType Directory -Force -Path $Work -ErrorAction Stop
+$work = (New-Item -ItemType Directory -Path $parent.FullName -Name ([IO.Path]::GetRandomFileName()) -ErrorAction Stop).FullName
 $first = 0
 $libraries = 'core,os,access,heap,global,alloc,std'
 $env:ANTT_CACHE_DIR = Join-Path $work 'anttcache'
