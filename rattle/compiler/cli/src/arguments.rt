@@ -189,8 +189,9 @@ mir, bodies, expand, test-list, and object with --baseline), and of link:
   --target NAME     x86_64-linux, x86_64-windows, or for all but object and link one of ARM64's.
                     Without it, see --target above. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
-                    a proof refuses it, since nothing models Windows yet, and so does build, which
-                    writes only ELF files. `link` takes it only through the program `link_windows`
+                    a proof refuses it, since nothing models Windows yet. build takes it only in a
+                    rattle that runs on Windows, with --unproved and --baseline, and says that no proof
+                    covers the program. `link` takes it only through the program `link_windows`
                     (compiler/cli/link_windows), which writes a PE executable with no theorem. With
                     an `--image` it is a DLL, whose functions the program calls in C's convention.
                     The other programs refuse the target.
@@ -356,6 +357,12 @@ pub struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     pub fn parse(words: &'a [String]) -> Result<Self, String> {
+        Arguments::parse_on(words, host::links_windows())
+    }
+
+    /// `links_windows` is whether the program that parses can write a Windows program, which only a `rattle`
+    /// that runs on Windows can. A test passes it, to take every branch on one machine.
+    pub fn parse_on(words: &'a [String], links_windows: bool) -> Result<Self, String> {
         let mut words = words.iter().enumerate();
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |(_, word)| word.as_str()))?,
@@ -524,7 +531,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
         arguments.check_image()?;
-        arguments.check_target()?;
+        arguments.check_target(links_windows)?;
         // It takes the default of its own only if none is given, even if that is the usual default.
         if arguments.is_wasm_library && !has_stack_size {
             arguments.stack_size = DEFAULT_WASM_LIBRARY_STACK_BYTES;
@@ -756,11 +763,9 @@ impl<'a> Arguments<'a> {
     /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
     /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or without an
     /// `--image`, which for Windows is a DLL.
-    fn check_target(&self) -> Result<(), String> {
+    fn check_target(&self, links_windows: bool) -> Result<(), String> {
         if self.is_windows && matches!(self.step, Step::Build) {
-            return Err(String::from(
-                "error: `build` writes only ELF files, so it can't make a program for `--target x86_64-windows` yet: `object --baseline --target x86_64-windows` compiles a crate for it",
-            ));
+            self.check_windows_build(links_windows)?;
         }
         if !self.is_windows || self.reads_source() || matches!(self.step, Step::Link) {
             return Ok(());
@@ -868,6 +873,28 @@ impl<'a> Arguments<'a> {
             if is_given {
                 return Err(format!("error: only the `questions` step takes `{option}`"));
             }
+        }
+        Ok(())
+    }
+
+    /// `build` makes a Windows program only with `--unproved` (which `check_unproved` has seen), in a `rattle` that
+    /// runs on Windows, and with the one generator that makes code for Windows. A program with a verdict never
+    /// links for Windows, and the others write ELF files.
+    fn check_windows_build(&self, links_windows: bool) -> Result<(), String> {
+        if !links_windows {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` is done only by a `rattle` that runs on Windows. Here `object --baseline --target x86_64-windows` compiles a crate, and the program `link_windows` (compiler/cli/link_windows) links them",
+            ));
+        }
+        if !matches!(self.level(), Level::Baseline) {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet",
+            ));
+        }
+        if self.is_incremental {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file",
+            ));
         }
         Ok(())
     }
