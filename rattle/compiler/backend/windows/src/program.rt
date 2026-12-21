@@ -4,7 +4,9 @@
 //! Linking a whole program for Windows. No theorem covers this module.
 
 use crate::image::{Dll, link_pe};
+use crate::imports::{self, Lists};
 use crate::routines::{self, MAX_RESERVE};
+use base::{ItemId, Name};
 use codegen::program::{byte_routines, declare_main};
 use codegen::{BuildError, fills, system_calls};
 use limits::CompilationConfig;
@@ -13,15 +15,104 @@ use object::Object;
 use pool::Pool;
 use runtime::RuntimeConfig;
 
+/// Why a link for Windows failed.
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// The link itself, as for Linux.
+    Build(BuildError),
+    /// A value that this function passes to or from foreign code is too large (`adapters::add`).
+    Adapter(Name),
+    /// The program imports this function from Windows, and it is not in the closed list.
+    NotImportable(Name),
+    /// The program calls this foreign function in C's convention, which Windows does not follow.
+    CalledAsC(Name),
+    /// Windows is to call this function of the program: a callback, or a pointer that is made for foreign code.
+    Callback(Name),
+}
+
+impl Error {
+    /// The text of an error that is not the link's own (`Build`, which `cli::steps::link_error` says, and `Adapter`,
+    /// which `cli::messages::adapter_error` says).
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Error::NotImportable(name) => Some(format!(
+                "the program imports `{}` from Windows, which is not in the list of functions that it may import",
+                name.as_str()
+            )),
+            Error::CalledAsC(name) => Some(format!(
+                "the program calls C code through `{}`, and a Windows program calls only `extern \"win64\"` functions",
+                name.as_str()
+            )),
+            Error::Callback(name) => Some(format!(
+                "a pointer to `{}` for Windows to call is made, which a Windows program cannot have yet",
+                name.as_str()
+            )),
+            Error::Build(_) | Error::Adapter(_) => None,
+        }
+    }
+}
+
+/// The program of the whole objects (not yet with adapters): adds the adapters, keeps what `main` reaches, finds
+/// the Windows functions that the code calls, refuses one that is not in the list, and links with the DLLs that
+/// hold exactly those and the six of the runtime.
+///
+/// `objects` hold all that their crates declare, as `std` for Windows declares all of its imports, and the link
+/// keeps the imports that the program's code reaches. An `extern "C"` import, and a pointer to a function for
+/// Windows to call, are refused.
+///
+/// No theorem covers it, and no proved program calls it.
+pub fn link_imports(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    if let Some(name) = imports::calls_c(&objects) {
+        return Err(Error::CalledAsC(name));
+    }
+    let objects = adapters::add(objects, limits).map_err(|error| Error::Adapter(error.0))?;
+    let main = ItemId::root(main_crate).child("main");
+    let needed = link_prune::prune(&objects, vec![main], pool);
+    let mut needed = link_prune::without_pointees(&needed, pool);
+    // The whole objects are not used again, and freeing them is slow.
+    std::mem::forget(objects);
+
+    if let Some(name) = imports::callback(&needed) {
+        return Err(Error::Callback(name));
+    }
+    let (used, unused) = imports::foreign_functions(&needed);
+    let lists = imports::plan(&used).map_err(|name| Error::NotImportable(name))?;
+    let mut stripped = Vec::new();
+    for object in needed.drain(..) {
+        stripped.push(imports::without_declared(object, &unused));
+    }
+    stripped.push(imports::routines(&lists, &used));
+    link_with(stripped, main_crate, limits, config, &lists, pool).map_err(|error| Error::Build(error))
+}
+
 /// Like `codegen::link_program`, for Windows: the runtime is written over `kernel32.dll`, and the file is a PE
-/// executable. A system call that the Windows runtime lacks fails the link as undefined.
+/// executable. A system call that the Windows runtime lacks fails the link as undefined. It imports the runtime's six
+/// functions and no others (`link_imports` imports the functions that a program calls too).
 ///
 /// No theorem covers it, and no proved program calls it.
 pub fn link_windows(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let lists: Lists = vec![(routines::DLL, routines::IMPORTS.to_vec())];
+    link_with(objects, main_crate, limits, config, &lists, pool)
+}
+
+fn link_with(
     mut objects: Vec<Object>,
     main_crate: &str,
     limits: CompilationConfig,
     config: RuntimeConfig,
+    lists: &Lists,
     pool: &Pool,
 ) -> Result<Rope, BuildError> {
     let main = declare_main(main_crate);
@@ -36,10 +127,10 @@ pub fn link_windows(
     objects.push(tables::object(limits));
     objects.push(byte_routines());
 
-    let dlls = [Dll {
-        name: routines::DLL,
-        functions: &routines::IMPORTS,
-    }];
+    let mut dlls = Vec::new();
+    for (name, functions) in lists {
+        dlls.push(Dll { name, functions });
+    }
     let linked = link_pe(&objects, &dlls, pool);
     let mut batches = Vec::new();
     for object in objects {

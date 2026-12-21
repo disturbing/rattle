@@ -12,14 +12,20 @@ compiler=$(realpath "$1"); lib=$(realpath "$2"); out=$(realpath -m "$3"); linker
 libs=core,os,access,heap,global,alloc,std
 options=(); for name in ${libs//,/ }; do options+=(--interface "$lib/$name.interface" --codegen-interface "$lib/$name.codegen-interface"); done
 # The six functions that the runtime calls, in the order of their slots, and the first instruction of its `_start` (and rsp, -16).
-imports=kernel32.dll!ExitProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode
+six=kernel32.dll!ExitProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode
+# What `println!` and the panic message add from `std`'s Windows layer (a program that calls Windows imports what its
+# code reaches, in the order of the closed list, after the six). A program that prints nothing, `exit_code`, imports
+# the six only. `println!` writes to a console, a file, a pipe or a socket, so it reaches `ws2_32.dll` as well.
+printing=kernel32.dll!GetLastError,kernel32.dll!GetConsoleMode,kernel32.dll!WriteConsoleW,kernel32.dll!GetFileType,ws2_32.dll!WSAGetLastError,ws2_32.dll!send,ws2_32.dll!sendto,ws2_32.dll!getsockopt
+imports=$six,$printing
 entry=4883e4f0
 mkdir -p "$out"
 for source in "$here"/src/*.rt; do
   name=$(basename "$source" .rt)
   "$compiler" object --library-crates $libs --crate-name app --output "$out/$name.object" --baseline "${options[@]}" "$source"
   "$linker" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$out/$name.exe" "$out/$name.object" "$lib"/*.object
-  python3 -B "$here/check_mapped.py" "$out/$name.exe" --imports "$imports" --entry "$entry"
+  wanted=$imports; [ "$name" = exit_code ] && wanted=$six
+  python3 -B "$here/check_mapped.py" "$out/$name.exe" --imports "$wanted" --entry "$entry"
 done
 
 # A section whose size is an exact multiple of 4,096 bytes gets a page of padding in the file and in memory, and the next section starts
@@ -46,8 +52,9 @@ cp "$exact/main.exe" "$out/exact.exe"
 python3 -B "$here/check_mapped.py" "$out/exact.exe" --imports "$imports" --entry "$entry"
 echo "OK   exact.exe: the constants are $base bytes, $((base / 4096)) pages exactly (PAD is $high bytes)"
 
-# A Windows executable has no foreign code, so `--image` is refused. So is any other target, a link with no `--unproved`, and a step that is
-# not a link. And the compiler's own `link` refuses the Windows target and names `link_windows`, which is the only program that does it.
+# A Windows executable has no foreign code beyond Windows' own functions, so `--image` is refused. So is any other
+# target, a link with no `--unproved`, and a step that is not a link. And the compiler's own `link` refuses the Windows
+# target and names `link_windows`, which is the only program that does it.
 refused() {
   local program=$1 message=$2; shift 2
   if "$program" "$@" 2> "$out/refused.stderr"; then
