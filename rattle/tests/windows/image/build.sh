@@ -31,9 +31,9 @@ link() { # NAME OUTPUT [OPTION...]: links NAME.object with the standard library
   local name=$1 output=$2; shift 2
   "$linker" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$output" "$@" "$out/$name.object" "$lib"/*.object
 }
-six=kernel32.dll!ExitProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode
+runtime=api-ms-win-core-synch-l1-2-0.dll!WaitOnAddress,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressSingle,api-ms-win-core-synch-l1-2-0.dll!WakeByAddressAll,kernel32.dll!TerminateProcess,kernel32.dll!GetStdHandle,kernel32.dll!WriteFile,kernel32.dll!VirtualAlloc,kernel32.dll!VirtualFree,kernel32.dll!SetErrorMode,kernel32.dll!CreateThread,kernel32.dll!CloseHandle,kernel32.dll!SwitchToThread,kernel32.dll!GetLastError
 
-# What a program's table says: the runtime's six first, the DLL's functions last (in the order of their names, each once, and nowhere else),
+# What a program's table says: the runtime's 13 first, the DLL's functions last (in the order of their names, each once, and nowhere else),
 # and the name of no folder.
 declare -A dll_functions=(
   [calls]="image_add image_is_even image_low image_sum7"
@@ -50,7 +50,7 @@ for source in "$here"/src/*.rt; do
   compile "$name" "$source"
   link "$name" "$out/$name.exe" --image "$dll"
   python3 -B "$here/imports_of.py" "$out/$name.exe" > "$out/$name.imports"
-  [ "$(head -6 "$out/$name.imports" | paste -sd,)" = "$six" ] || { echo "FAIL: $name: the runtime's six are not first"; cat "$out/$name.imports"; exit 1; }
+  [ "$(head -13 "$out/$name.imports" | paste -sd,)" = "$runtime" ] || { echo "FAIL: $name: the runtime's 13 are not first"; cat "$out/$name.imports"; exit 1; }
   wanted=$(for f in ${dll_functions[$name]}; do echo "image_test.dll!$f"; done)
   found=$(grep '^image_test.dll!' "$out/$name.imports" || true)
   [ "$found" = "$wanted" ] || { echo "FAIL: $name: the DLL's functions are not as wanted"; echo "$found"; exit 1; }
@@ -61,8 +61,8 @@ for source in "$here"/src/*.rt; do
 done
 # The import descriptors: the DLL's is the last one, and there is none when the program calls nothing in it. `order` also imports
 # from ws2_32.dll, which has to come before it.
-python3 -B "$here/imports_of.py" --dlls "$out/order.exe" | paste -sd, | grep -qx 'kernel32.dll,ws2_32.dll,image_test.dll' ||
-  { echo "FAIL: order: the DLLs are not kernel32.dll, ws2_32.dll and image_test.dll in that order"; python3 -B "$here/imports_of.py" --dlls "$out/order.exe"; exit 1; }
+python3 -B "$here/imports_of.py" --dlls "$out/order.exe" | paste -sd, | grep -qx 'api-ms-win-core-synch-l1-2-0.dll,kernel32.dll,ws2_32.dll,image_test.dll' ||
+  { echo "FAIL: order: the DLLs are not api-ms-win-core-synch-l1-2-0.dll, kernel32.dll, ws2_32.dll and image_test.dll in that order"; python3 -B "$here/imports_of.py" --dlls "$out/order.exe"; exit 1; }
 ! python3 -B "$here/imports_of.py" --dlls "$out/none.exe" | grep -qx image_test.dll ||
   { echo "FAIL: none: the table holds a DLL that no call needs"; python3 -B "$here/imports_of.py" --dlls "$out/none.exe"; exit 1; }
 echo "OK   the DLL's descriptor is last, and there is none for a program that calls nothing in it"
