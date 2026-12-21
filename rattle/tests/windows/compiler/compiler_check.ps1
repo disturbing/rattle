@@ -114,7 +114,7 @@ Step 3 'the eight first programs run and print what expected.txt says' {
 # 4 to 6: the proving chain of three crates (low: the prelude only; dep: `fn seven() -> u8 ensures { result == 7 }`; app calls it).
 $chain = Join-Path $work 'chain'
 Copy-Item -Recurse "$ref\chain" $chain
-if ($Plant -eq 'claim') { (Get-Content "$chain\app_false.rt" -Raw).Replace('8', '7') | Set-Content -Encoding UTF8 "$chain\app_false.rt" }
+if ($Plant -eq 'claim') { Copy-Item -LiteralPath "$chain\app.rt" -Destination "$chain\app_false.rt" -Force }
 Push-Location $chain
 $logic = @('--logic-hashes', 'hashes'); foreach ($l in Get-Content args.rel) { $logic += '--logic'; $logic += $l }
 $libs = @('--library-crates', 'low', '--threads', '8')
