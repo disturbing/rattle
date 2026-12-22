@@ -1,0 +1,290 @@
+# d-rattle CI on self-hosted Battleship runners.
+#
+# Heavy jobs need x86-64 Linux with ~32 GiB RAM and ~100 GB disk
+# (see rattle/README.md Testing and Building from source).
+# Hygiene is docs/rules/PR policy only and stays fast.
+#
+# Public-fork security:
+# - permissions: contents: read (no writes, no pull_request_target)
+# - actions pinned to full commit SHAs
+# - actions/checkout persist-credentials: false
+# - AnTT/Bazel caches live only under RUNNER_TEMP per job; never restored
+#   from GitHub Actions cache and never shared across jobs or fork PRs
+#   (threat model: a check does not defend against forged caches)
+# Runners must be ephemeral VMs. Do not reuse a disk that ran untrusted PR code.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run bazel test --define checked=off //... (from rattle/)
+        type: boolean
+        default: true
+      run_proofs:
+        description: Run compiler proofs (//compiler:proved and //compiler:verdicts)
+        type: boolean
+        default: true
+      run_bootstrap:
+        description: Run full compiler bootstrap (rattle/bootstrap.sh; hours)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  # Never pick up a runner-global AnTT cache from a previous job.
+  ANTT_CACHE_DIR: ""
+
+jobs:
+  hygiene:
+    name: docs-rules-hygiene
+    runs-on: battleship-8core
+    timeout-minutes: 15
+    outputs:
+      skip_heavy: ${{ steps.classify.outputs.skip_heavy }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Classify paths
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          is_light() {
+            case "$1" in
+              *.md|CURATION.md|.github/PULL_REQUEST_TEMPLATE.md|.github/AI_REVIEWER_RULES.md|.github/ISSUE_TEMPLATE/*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          skip_heavy=false
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            mapfile -t files < <(git diff --name-only --diff-filter=ACMRD "origin/${BASE_REF}...HEAD")
+          elif [ "$EVENT_NAME" = push ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            mapfile -t files < <(git diff --name-only --diff-filter=ACMRD "$BEFORE" "$GITHUB_SHA")
+          else
+            files=()
+          fi
+
+          if [ "${#files[@]}" -gt 0 ]; then
+            skip_heavy=true
+            for f in "${files[@]}"; do
+              if ! is_light "$f"; then
+                skip_heavy=false
+                break
+              fi
+            done
+          fi
+
+          echo "Changed files (${#files[@]}):"
+          printf '  %s\n' "${files[@]:-}"
+          echo "skip_heavy=${skip_heavy}"
+          echo "skip_heavy=${skip_heavy}" >> "$GITHUB_OUTPUT"
+
+      - name: Check caretaker files and workflow pins
+        run: |
+          set -euo pipefail
+          fail=0
+          need() {
+            if [ ! -f "$1" ]; then
+              echo "missing required file: $1"
+              fail=1
+            fi
+          }
+          need README.md
+          need CURATION.md
+          need LICENSE
+          need NOTICE
+          need .github/AI_REVIEWER_RULES.md
+          need .github/PULL_REQUEST_TEMPLATE.md
+          need .github/workflows/ci.yml
+
+          grep -q 'd-rattle' README.md || { echo "README.md must name d-rattle"; fail=1; }
+          grep -q 'CURATION.md' README.md || { echo "README.md must link CURATION.md"; fail=1; }
+          grep -q 'Apache License' LICENSE || { echo "LICENSE must remain Apache-2.0"; fail=1; }
+          grep -q 'Copyright 2026 Anthropic PBC' NOTICE || { echo "NOTICE must keep Anthropic attribution"; fail=1; }
+
+          for v in ACCEPT_CANDIDATE NEEDS_TRUSTED_BASE_REVIEW REJECT_EXTENSION REJECT_POLICY; do
+            grep -q "$v" .github/AI_REVIEWER_RULES.md || { echo "AI_REVIEWER_RULES.md missing $v"; fail=1; }
+            grep -q "$v" .github/PULL_REQUEST_TEMPLATE.md || { echo "PULL_REQUEST_TEMPLATE.md missing $v"; fail=1; }
+          done
+
+          # Workflow security: pin third-party actions, read-only token, no shared caches.
+          wf=.github/workflows/ci.yml
+          grep -q '^permissions:$' "$wf" || { echo "workflow must set permissions"; fail=1; }
+          grep -q 'contents: read' "$wf" || { echo "workflow must set permissions.contents: read"; fail=1; }
+          grep -q 'persist-credentials: false' "$wf" || { echo "checkout must set persist-credentials: false"; fail=1; }
+          if grep -E '^[[:space:]]+pull_request_target:' "$wf"; then
+            echo "workflow must not use pull_request_target"
+            fail=1
+          fi
+          if grep -E '^[[:space:]]+uses:[[:space:]].*actions/cache@' "$wf"; then
+            echo "workflow must not use actions/cache"
+            fail=1
+          fi
+          while IFS= read -r line; do
+            ref="${line#*@}"
+            ref="${ref%% #*}"
+            ref="${ref%%$'\r'}"
+            if ! printf '%s' "$ref" | grep -qE '^[0-9a-f]{40}$'; then
+              echo "unpinned action (need full SHA): $line"
+              fail=1
+            fi
+          done < <(grep -E '^[[:space:]]+uses:' "$wf")
+
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "hygiene ok"
+
+  rattle-tests:
+    name: bazel-test
+    needs: hygiene
+    if: |
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_tests != 'false') ||
+      (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+    runs-on: battleship-8core
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
+            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
+            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
+          echo "head_repo=${{ github.event.pull_request.head.repo.full_name || github.repository }}"
+          echo "base_repo=${{ github.repository }}"
+
+      - name: bazel test --define checked=off //...
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-8core"; exit 1; }
+          bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" \
+            test --define checked=off //...
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  compiler-proofs:
+    name: compiler-proofs
+    needs: hygiene
+    if: |
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_proofs != 'false') ||
+      (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+    runs-on: battleship-8core
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
+            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
+            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
+
+      - name: bazel test //compiler:proved and build //compiler:verdicts
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-8core"; exit 1; }
+          # rattle/README.md Testing writes:
+          #   bazel test //compiler:proved //compiler:verdicts
+          # `proved` is a test_suite; `verdicts` is a filegroup of .proved
+          # artifacts, so it is built rather than tested.
+          bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" test //compiler:proved
+          bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" build //compiler:verdicts
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  bootstrap:
+    name: bootstrap
+    needs: hygiene
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap != 'false'
+    runs-on: battleship-8core
+    timeout-minutes: 480
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
+            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
+            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
+          # bootstrap.sh overwrites ANTT_CACHE_DIR to rattle/build/stage1/antt-cache.
+          # That path is inside the checkout, not a shared runner cache.
+
+      - name: musl target for AnTT
+        working-directory: antt
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || { echo "rustup is required on battleship-8core"; exit 1; }
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: rattle/bootstrap.sh
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          ./bootstrap.sh
+
+      - name: Discard job caches
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          rm -rf rattle/build/stage1/antt-cache
