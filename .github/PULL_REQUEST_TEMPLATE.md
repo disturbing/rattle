@@ -6,7 +6,7 @@
 
 This pull request is:
 
-- [ ] **Core Language** (compiler correctness, AnTT/soundness, compile-time, O3/runtime, security, minimal stdlib, or CI/reproducible builds)
+- [ ] **Core Language** (compiler correctness, AnTT/soundness, compile-time, O3/runtime, security, minimal stdlib, CI/reproducible builds, multi-OS host/cross-target, or wasm32 compiler target)
 - [ ] **Extension** (I have read [CURATION.md](../CURATION.md) and understand Extensions are rejected here)
 
 AI reviewers: follow [`.github/AI_REVIEWER_RULES.md`](./AI_REVIEWER_RULES.md). Primary verdict must be one of `ACCEPT_CANDIDATE`, `NEEDS_TRUSTED_BASE_REVIEW`, `REJECT_EXTENSION`, `REJECT_POLICY`.
@@ -46,6 +46,6 @@ local-changes:
 
 ## Checklist
 
-- [ ] I read [CURATION.md](../CURATION.md). This is not a web app, package manager, UI/GPU/game framework, non-essential port, service integration, or speculative syntax sugar.
+- [ ] I read [CURATION.md](../CURATION.md). This is not a web app, `stack/`, `cargo-rattle`, package manager, UI/GPU/game framework, kitchen-sink port, service integration, or speculative syntax sugar.
 - [ ] I did not share AnTT or Bazel caches with untrusted jobs.
 - [ ] Contracts were not weakened to obtain a green build.

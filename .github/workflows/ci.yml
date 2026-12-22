@@ -1,17 +1,37 @@
-# d-rattle CI on self-hosted Battleship runners.
+# d-rattle CI.
+#
+# Lightweight jobs (docs/rules/workflow hygiene, YAML parse, Windows
+# filenames) run on GitHub-hosted ubuntu-latest so public fork PRs and
+# docs/CI PRs get feedback without a Battleship runner.
 #
 # Heavy jobs need x86-64 Linux with ~32 GiB RAM and ~100 GB disk
-# (see rattle/README.md Testing and Building from source).
-# Hygiene is docs/rules/PR policy only and stays fast.
+# (see rattle/README.md Testing and Building from source). They run only
+# on self-hosted battleship-8core, and only for:
+#   - push to main
+#   - workflow_dispatch
+#   - same-repository PRs
+#     (github.event_name != 'pull_request' ||
+#      github.event.pull_request.head.repo.full_name == github.repository)
+# Untrusted public fork PRs MUST NOT be scheduled on battleship-8core.
 #
 # Public-fork security:
 # - permissions: contents: read (no writes, no pull_request_target)
 # - actions pinned to full commit SHAs
 # - actions/checkout persist-credentials: false
-# - AnTT/Bazel caches live only under RUNNER_TEMP per job; never restored
+# - AnTT/Bazel caches live only under runner.temp per job; never restored
 #   from GitHub Actions cache and never shared across jobs or fork PRs
 #   (threat model: a check does not defend against forged caches)
-# Runners must be ephemeral VMs. Do not reuse a disk that ran untrusted PR code.
+# - never set ANTT_CACHE_DIR to "" — antt-cli treats empty as unset and
+#   falls back to $XDG_CACHE_HOME/antt or ~/.cache/antt
+#   (antt/crates/antt-cli/src/lib.rs cache_dir)
+# - every job sets ANTT_CACHE_DIR and XDG_CACHE_HOME to explicit absolute
+#   paths under ${{ runner.temp }} and deletes them on job exit
+#
+# Residual risk: GitHub evaluates pull_request workflows from the merge
+# commit, so a fork can delete the self-hosted gate. Mitigations: require
+# approval for workflows from first-time contributors; Battleship runner
+# groups must not accept untrusted public-fork jobs; runners must be
+# ephemeral VMs. Do not reuse a disk that ran untrusted PR code.
 
 name: ci
 
@@ -41,18 +61,37 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
-env:
-  # Never pick up a runner-global AnTT cache from a previous job.
-  ANTT_CACHE_DIR: ""
-
 jobs:
   hygiene:
     name: docs-rules-hygiene
-    runs-on: battleship-8core
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       skip_heavy: ${{ steps.classify.outputs.skip_heavy }}
     steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          # Job-level env cannot use the runner context. RUNNER_TEMP is set by
+          # the runner in every step; write absolute per-job dirs into GITHUB_ENV
+          # so later steps never fall back to ~/.cache/antt.
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk" \
+            "${JOB_CACHE_ROOT}/bazel"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=${JOB_CACHE_ROOT}/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -69,7 +108,7 @@ jobs:
           set -euo pipefail
           is_light() {
             case "$1" in
-              *.md|CURATION.md|.github/PULL_REQUEST_TEMPLATE.md|.github/AI_REVIEWER_RULES.md|.github/ISSUE_TEMPLATE/*)
+              *.md|LICENSE|NOTICE|AGENTS.md|CLAUDE.md|CURATION.md|actionlint.yaml|actionlint.yml|.github/*.md|.github/*.yml|.github/*.yaml|.github/ISSUE_TEMPLATE/*|.github/workflows/*.yml|.github/workflows/*.yaml)
                 return 0
                 ;;
               *)
@@ -103,7 +142,7 @@ jobs:
           echo "skip_heavy=${skip_heavy}"
           echo "skip_heavy=${skip_heavy}" >> "$GITHUB_OUTPUT"
 
-      - name: Check caretaker files and workflow pins
+      - name: Check caretaker files, workflow pins, YAML, and Windows filenames
         run: |
           set -euo pipefail
           fail=0
@@ -131,62 +170,238 @@ jobs:
             grep -q "$v" .github/PULL_REQUEST_TEMPLATE.md || { echo "PULL_REQUEST_TEMPLATE.md missing $v"; fail=1; }
           done
 
-          # Workflow security: pin third-party actions, read-only token, no shared caches.
-          wf=.github/workflows/ci.yml
-          grep -q '^permissions:$' "$wf" || { echo "workflow must set permissions"; fail=1; }
-          grep -q 'contents: read' "$wf" || { echo "workflow must set permissions.contents: read"; fail=1; }
-          grep -q 'persist-credentials: false' "$wf" || { echo "checkout must set persist-credentials: false"; fail=1; }
-          if grep -E '^[[:space:]]+pull_request_target:' "$wf"; then
-            echo "workflow must not use pull_request_target"
-            fail=1
-          fi
-          if grep -E '^[[:space:]]+uses:[[:space:]].*actions/cache@' "$wf"; then
-            echo "workflow must not use actions/cache"
-            fail=1
-          fi
-          while IFS= read -r line; do
-            ref="${line#*@}"
-            ref="${ref%% #*}"
-            ref="${ref%%$'\r'}"
-            if ! printf '%s' "$ref" | grep -qE '^[0-9a-f]{40}$'; then
-              echo "unpinned action (need full SHA): $line"
-              fail=1
-            fi
-          done < <(grep -E '^[[:space:]]+uses:' "$wf")
+          # Policy tracks that must stay documented.
+          grep -q 'Windows' CURATION.md || { echo "CURATION.md must cover Windows host/target"; fail=1; }
+          grep -q 'wasm32' CURATION.md || { echo "CURATION.md must cover wasm32 compiler target"; fail=1; }
+          grep -q 'davesnx/rattle-wasm' CURATION.md || { echo "CURATION.md must name davesnx/rattle-wasm"; fail=1; }
+          grep -q 'cargo-rattle' CURATION.md || { echo "CURATION.md must reject cargo-rattle"; fail=1; }
+          grep -q 'Windows' .github/AI_REVIEWER_RULES.md || { echo "AI_REVIEWER_RULES.md must cover Windows"; fail=1; }
+          grep -q 'wasm32' .github/AI_REVIEWER_RULES.md || { echo "AI_REVIEWER_RULES.md must cover wasm32"; fail=1; }
+
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def import_yaml():
+              try:
+                  import yaml
+                  return yaml
+              except ImportError:
+                  last = None
+                  for extra in ([], ["--break-system-packages"]):
+                      cmd = [sys.executable, "-m", "pip", "install", "--user", "--quiet", *extra, "pyyaml"]
+                      try:
+                          subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+                          import yaml
+                          return yaml
+                      except Exception as e:
+                          last = e
+                  raise RuntimeError(f"could not import/install pyyaml: {last}") from last
+
+          def load_yaml(path: Path):
+              yaml = import_yaml()
+
+              # GitHub workflow keys such as `on:` must stay strings. PyYAML's
+              # default implicit bool resolver would turn `on` into True.
+              class GHALoader(yaml.SafeLoader):
+                  pass
+
+              GHALoader.yaml_implicit_resolvers = {
+                  k: [(tag, regexp) for (tag, regexp) in resolvers if not str(tag).endswith("bool")]
+                  for k, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+              }
+              with path.open(encoding="utf-8") as f:
+                  return yaml.load(f, Loader=GHALoader)
+
+          fail = 0
+          wf_path = Path(".github/workflows/ci.yml")
+          text = wf_path.read_text(encoding="utf-8")
+          if re.search(r'(?m)^\s*ANTT_CACHE_DIR:\s*""\s*$', text):
+              print("workflow must not set ANTT_CACHE_DIR to empty string")
+              fail = 1
+          if re.search(r'(?m)^\s*pull_request_target\s*:', text):
+              print("workflow must not use pull_request_target")
+              fail = 1
+
+          try:
+              wf = load_yaml(wf_path)
+          except Exception as e:
+              print(f"YAML parse failed for {wf_path}: {e}")
+              sys.exit(1)
+
+          print(f"yaml ok: {wf_path}")
+          if not isinstance(wf, dict) or "jobs" not in wf:
+              print("workflow YAML has no jobs")
+              sys.exit(1)
+
+          perms = wf.get("permissions") or {}
+          if perms.get("contents") != "read":
+              print("workflow must set permissions.contents: read")
+              fail = 1
+
+          trusted = "github.event.pull_request.head.repo.full_name == github.repository"
+          event_gate = "github.event_name != 'pull_request'"
+
+          for job_id, job in (wf.get("jobs") or {}).items():
+              if not isinstance(job, dict):
+                  continue
+              runs_on = job.get("runs-on")
+              steps = job.get("steps") or []
+              isolate = "\n".join(
+                  str(s.get("run") or "")
+                  for s in steps
+                  if isinstance(s, dict) and s.get("name") == "Isolate AnTT and Bazel caches"
+              )
+              if not isolate:
+                  print(f"job {job_id} must have an Isolate AnTT and Bazel caches step")
+                  fail = 1
+              else:
+                  stripped = isolate.replace('"', "").replace("'", "")
+                  if "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt" not in stripped:
+                      print(f"job {job_id} must assign ANTT_CACHE_DIR to a per-job RUNNER_TEMP directory")
+                      fail = 1
+                  if "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg" not in stripped:
+                      print(f"job {job_id} must assign XDG_CACHE_HOME to a per-job RUNNER_TEMP directory")
+                      fail = 1
+                  if 'JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/' not in isolate:
+                      print(f"job {job_id} must root caches at RUNNER_TEMP/d-rattle/...")
+                      fail = 1
+                  if re.search(r'(?m)^[ \t]*echo "ANTT_CACHE_DIR="$', isolate):
+                      print(f"job {job_id} must not export an empty ANTT_CACHE_DIR")
+                      fail = 1
+              for step in steps:
+                  if not isinstance(step, dict):
+                      continue
+                  uses = step.get("uses") or ""
+                  if not uses:
+                      continue
+                  if "actions/cache@" in uses:
+                      print(f"job {job_id} must not use actions/cache")
+                      fail = 1
+                  ref = uses.split("@", 1)[-1]
+                  if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                      print(f"unpinned action (need full SHA): {uses}")
+                      fail = 1
+                  if uses.startswith("actions/checkout@"):
+                      persist = (step.get("with") or {}).get("persist-credentials")
+                      if persist is not False and persist != "false":
+                          print(f"checkout must set persist-credentials: false ({uses})")
+                          fail = 1
+              if job_id == "hygiene" or job.get("name") == "docs-rules-hygiene":
+                  if runs_on != "ubuntu-latest":
+                      print(f"hygiene must run on ubuntu-latest, got {runs_on!r}")
+                      fail = 1
+              if runs_on == "battleship-8core":
+                  if_expr = " ".join(str(job.get("if") or "").split())
+                  if trusted not in if_expr or event_gate not in if_expr:
+                      print(
+                          f"job {job_id} on battleship-8core must gate on "
+                          f"{event_gate!r} || {trusted!r}"
+                      )
+                      fail = 1
+
+          # Windows-incompatible names. Upstream already has a few; keep them
+          # listed so new ones fail. Fixing the grandfathered set is Windows-track work.
+          reserved = re.compile(
+              r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE
+          )
+          invalid = re.compile(r'[<>:"|?*\x00-\x1f]')
+          allowed = {
+              "antt/crates/antt-refiner/src/con.rs",
+              "antt/mathlib/third_party/mathlib/src/Names/Con.antt",
+              "antt/port/cubical/overrides/Cubical.Hits.Pushout.Properties/pushout_iso*.antt",
+              "antt/third_party/cubical/overrides/Cubical.Hits.Pushout.Properties/pushout_iso*.antt",
+          }
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          tracked = [f.decode("utf-8", "surrogateescape") for f in files if f]
+          bad_new = []
+          grandfathered = []
+          missing_allow = set(allowed)
+          for path in tracked:
+              missing_allow.discard(path)
+              parts = path.split("/")
+              reasons = []
+              for part in parts:
+                  if reserved.match(part):
+                      reasons.append(f"reserved DOS name {part!r}")
+                  if invalid.search(part):
+                      reasons.append(f"Windows-invalid character in {part!r}")
+                  if part.endswith(" ") or part.endswith("."):
+                      reasons.append(f"trailing space/dot in {part!r}")
+              if not reasons:
+                  continue
+              if path in allowed:
+                  grandfathered.append(path)
+              else:
+                  bad_new.append((path, reasons))
+          print(f"windows filename scan: {len(tracked)} tracked files")
+          for path in grandfathered:
+              print(f"  grandfathered (Windows track): {path}")
+          if missing_allow:
+              print("windows allowlist entries missing from the tree:")
+              for path in sorted(missing_allow):
+                  print(f"  {path}")
+              fail = 1
+          if bad_new:
+              print("new Windows-incompatible filenames:")
+              for path, reasons in bad_new:
+                  print(f"  {path}: {', '.join(reasons)}")
+              fail = 1
+          else:
+              print("windows filenames ok (no new incompatible names)")
+
+          sys.exit(fail)
+          PY
 
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
           echo "hygiene ok"
 
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
   rattle-tests:
     name: bazel-test
     needs: hygiene
     if: |
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_tests != 'false') ||
-      (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.run_tests != 'false') ||
+        (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+      )
     runs-on: battleship-8core
     timeout-minutes: 180
     steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk" \
+            "${JOB_CACHE_ROOT}/bazel"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=${JOB_CACHE_ROOT}/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT} (not shared; not uploaded)"
+          echo "head_repo=${{ github.event.pull_request.head.repo.full_name || github.repository }}"
+          echo "base_repo=${{ github.repository }}"
+
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-
-      - name: Isolate AnTT and Bazel caches
-        run: |
-          set -euo pipefail
-          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
-          {
-            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
-            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
-            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
-            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
-          } >> "$GITHUB_ENV"
-          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
-          echo "head_repo=${{ github.event.pull_request.head.repo.full_name || github.repository }}"
-          echo "base_repo=${{ github.repository }}"
 
       - name: bazel test --define checked=off //...
         working-directory: rattle
@@ -198,34 +413,44 @@ jobs:
 
       - name: Discard job caches
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
   compiler-proofs:
     name: compiler-proofs
     needs: hygiene
     if: |
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.run_proofs != 'false') ||
-      (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.run_proofs != 'false') ||
+        (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
+      )
     runs-on: battleship-8core
     timeout-minutes: 120
     steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk" \
+            "${JOB_CACHE_ROOT}/bazel"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=${JOB_CACHE_ROOT}/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT} (not shared; not uploaded)"
+
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-
-      - name: Isolate AnTT and Bazel caches
-        run: |
-          set -euo pipefail
-          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
-          {
-            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
-            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
-            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
-            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
-          } >> "$GITHUB_ENV"
-          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
 
       - name: bazel test //compiler:proved and build //compiler:verdicts
         working-directory: rattle
@@ -241,34 +466,44 @@ jobs:
 
       - name: Discard job caches
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
   bootstrap:
     name: bootstrap
     needs: hygiene
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap != 'false'
+    if: |
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap != 'false'
     runs-on: battleship-8core
     timeout-minutes: 480
     steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk" \
+            "${JOB_CACHE_ROOT}/bazel"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=${JOB_CACHE_ROOT}/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT} (not shared; not uploaded)"
+          # bootstrap.sh overwrites ANTT_CACHE_DIR to rattle/build/stage1/antt-cache.
+          # That path is inside the checkout, not a shared runner cache.
+          # XDG_CACHE_HOME stays isolated under RUNNER_TEMP.
+
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-
-      - name: Isolate AnTT and Bazel caches
-        run: |
-          set -euo pipefail
-          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          mkdir -p "$JOB_CACHE_ROOT/antt" "$JOB_CACHE_ROOT/bazel" "$JOB_CACHE_ROOT/tmp" "$JOB_CACHE_ROOT/bazelisk"
-          {
-            echo "ANTT_CACHE_DIR=$JOB_CACHE_ROOT/antt"
-            echo "TEST_TMPDIR=$JOB_CACHE_ROOT/tmp"
-            echo "BAZELISK_HOME=$JOB_CACHE_ROOT/bazelisk"
-            echo "BAZEL_OUTPUT_USER_ROOT=$JOB_CACHE_ROOT/bazel"
-          } >> "$GITHUB_ENV"
-          echo "Isolated caches under $JOB_CACHE_ROOT (not shared; not uploaded)"
-          # bootstrap.sh overwrites ANTT_CACHE_DIR to rattle/build/stage1/antt-cache.
-          # That path is inside the checkout, not a shared runner cache.
 
       - name: musl target for AnTT
         working-directory: antt
@@ -286,5 +521,5 @@ jobs:
       - name: Discard job caches
         if: always()
         run: |
-          rm -rf "${RUNNER_TEMP}/d-rattle-cache/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
           rm -rf rattle/build/stage1/antt-cache

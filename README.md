@@ -21,11 +21,11 @@ Rattle's point is to push **performance and safety past Rust** while keeping the
 - **Verified O3** binaries from a self-hosted backend, competitive with LLVM O3.
 - A **small trusted computing base** (AnTT's kernels, the front end, MIR semantics and program-logic definitions, backend theorems, the x86/Linux model, bootstrap, and the build). See [the threat model](rattle/docs/THREAT_MODEL.md).
 
-This fork is **not** a place for web apps, package-manager sprawl, or kitchen-sink ecosystem additions. Ports, frameworks, and syntax that do not measurably improve safety, compile time, or runtime on the existing x86-64 Linux target belong in other repositories.
+This fork is **not** a place for web apps, `stack/`, `cargo-rattle`, package-manager sprawl, or kitchen-sink ecosystem additions. Linux x86-64 verified O3 (byte-identical), sub-100ms incremental builds, and a small TCB stay the essence.
 
-**What we take (Core Language):** compiler correctness and miscompilation fixes, AnTT soundness and proof-checker fixes, compile-time / bootstrap / incremental speedups, runtime and O3 backend performance, security hardening, minimal core primitives and stdlib, and reproducible build / release / CI verification.
+**What we take (Core Language):** compiler correctness and miscompilation fixes, AnTT soundness and proof-checker fixes, compile-time / bootstrap / incremental speedups, runtime and O3 backend performance, security hardening, minimal core primitives and stdlib, reproducible build / release / CI verification, **multi-OS host and cross-target support** (Windows x86-64, macOS host/AnTT, SHA-256 release checksums) that keeps Linux x86-64 verified output byte-identical, and **WASM compiler-target / verified translation checking** (including evaluating Apache-2.0 work such as [`davesnx/rattle-wasm`](https://github.com/davesnx/rattle-wasm) and core wasm32 models). Unverified targets stay `--unproved`. OS/kernel/model TCB changes need explicit human soundness review.
 
-**What we reject (Extensions):** web frameworks and web-app stacks, UI / GPU / game frameworks, package managers and registries, non-essential platform ports that bloat the compiler, third-party service integrations, and speculative syntax sugar without measured safety, compile-time, or runtime gains.
+**What we reject (Extensions):** web frameworks and web-app stacks, browser UI, WASM-as-web-app-product, UI / GPU / game frameworks, package managers and registries including `cargo-rattle`, kitchen-sink ports outside the Windows / macOS / wasm32 compiler-target track, third-party service integrations, and speculative syntax sugar without measured safety, compile-time, or runtime gains.
 
 The full boundary, hard gates, and reviewer verdicts are in **[CURATION.md](CURATION.md)**. AI reviewers follow [`.github/AI_REVIEWER_RULES.md`](.github/AI_REVIEWER_RULES.md).
 
@@ -33,7 +33,7 @@ The full boundary, hard gates, and reviewer verdicts are in **[CURATION.md](CURA
 
 We selectively pull, review, and attribute high-value fixes and ideas from both [`anthropics/rattle`](https://github.com/anthropics/rattle) and [`openrattleorg/rattle`](https://github.com/openrattleorg/rattle). Cherry-picks keep their provenance in the commit and pull request. Patches that grow the language into a general ecosystem, rather than the compiler and proofs, stay upstream of this tree.
 
-CI and merges run on **self-hosted Battleship runners** (`battleship-8core`), sized for Rattle's bootstrap and test requirements (32 GiB RAM, about 100 GB disk). Fork pull requests cannot write to shared AnTT or Bazel caches. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Hygiene CI runs on GitHub-hosted `ubuntu-latest` so fork PRs get feedback without a self-hosted runner. Heavy tests, proofs, and bootstrap run on **self-hosted Battleship runners** (`battleship-8core`; 32 GiB RAM, about 100 GB disk) only for pushes to `main`, `workflow_dispatch`, or same-repository PRs. Public fork PRs are not scheduled on Battleship. AnTT/Bazel caches are per-job directories under `runner.temp` (`ANTT_CACHE_DIR` and `XDG_CACHE_HOME`); they are never the empty string and never shared. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## Community
 
