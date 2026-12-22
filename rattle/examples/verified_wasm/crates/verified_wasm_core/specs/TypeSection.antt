@@ -1,0 +1,162 @@
+-- Contracts of Section 1 (Type). A value type is one byte, a function type is `0x60`, a vector of parameter types and a
+-- vector of result types (W3C Core 2.0 §5.3.6), and the section body is one vector of function types and nothing else.
+-- Each relation writes out its parser, so that it is anchored to the frozen syntax and `decode_uleb32` on its own.
+from Prim.Native.Nat use zero, suc, ℕ, ◌-◌
+from Rattle.verified_wasm_core.types use types-FuncTypeDef as RtFuncType, types-ValType as RtValType
+from RattleGenerated.Prelude use List, None, Option, Some, drop, take, ◌≡◌
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.BitVec
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use map
+
+-- The value-type decoder appends to `old`: the output, the cursor and the grammar agree, on success and failure.
+abbrev pub ValsAppended : (raw : List ℕ) (pos end n : ℕ) (old new : List RtValType) (result : Option ℕ) → Type 0
+ValsAppended raw pos end n old new result =
+    let suffix = λ (i : ℕ). map (λ b. b # 8) (take (end - i) (drop i raw)) in
+    let one_val : (List Byte → SpecOption (ValType × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦
+          let k = BitVec.toNat b in
+          cond (eqb k 127) (some (ValType.i32, more)) (cond (eqb k 126) (some (ValType.i64, more))
+            (cond (eqb k 125) (some (ValType.f32, more)) (cond (eqb k 124) (some (ValType.f64, more))
+              (cond (eqb k 123) (some (ValType.v128, more)) none))))
+    ] in
+    let vals : (ℕ → List Byte → SpecOption (List ValType × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_val input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let view_val : (RtValType → ValType) = λ (t : RtValType). elim t [
+      | RtValType.I32 ↦ ValType.i32
+      | RtValType.I64 ↦ ValType.i64
+      | RtValType.F32 ↦ ValType.f32
+      | RtValType.F64 ↦ ValType.f64
+      | RtValType.V128 ↦ ValType.v128
+    ] in
+    let decoded : SpecOption (List ValType × List Byte) = elim result [
+      | None ↦ none
+      | Some next ↦ some (map view_val new, suffix next)
+    ] in
+    decoded ≡ elim (vals n (suffix pos)) [
+      | none ↦ none
+      | some (xs, rest) ↦ some (map view_val old ++ xs, rest)
+    ]
+
+-- The same for function types.
+abbrev pub FnsAppended : (raw : List ℕ) (pos end n : ℕ) (old new : List RtFuncType) (result : Option ℕ) → Type 0
+FnsAppended raw pos end n old new result =
+    let suffix = λ (i : ℕ). map (λ b. b # 8) (take (end - i) (drop i raw)) in
+    let one_val : (List Byte → SpecOption (ValType × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦
+          let k = BitVec.toNat b in
+          cond (eqb k 127) (some (ValType.i32, more)) (cond (eqb k 126) (some (ValType.i64, more))
+            (cond (eqb k 125) (some (ValType.f32, more)) (cond (eqb k 124) (some (ValType.f64, more))
+              (cond (eqb k 123) (some (ValType.v128, more)) none))))
+    ] in
+    let vals : (ℕ → List Byte → SpecOption (List ValType × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_val input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let val_vec : (List Byte → SpecOption (List ValType × List Byte)) = λ (input : List Byte).
+      elim (decode_uleb32 input) [ none ↦ none | some (n, rest) ↦ vals n rest ] in
+    let one_fn : (List Byte → SpecOption (FuncType × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦ cond (eqb (BitVec.toNat b) 96)
+          (elim (val_vec more) [
+            | none ↦ none
+            | some (ps, after) ↦ elim (val_vec after) [
+                | none ↦ none
+                | some (rs, left) ↦ some (record { params = ps; results = rs }, left)
+              ]
+          ]) none
+    ] in
+    let fns : (ℕ → List Byte → SpecOption (List FuncType × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_fn input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let view_val : (RtValType → ValType) = λ (t : RtValType). elim t [
+      | RtValType.I32 ↦ ValType.i32
+      | RtValType.I64 ↦ ValType.i64
+      | RtValType.F32 ↦ ValType.f32
+      | RtValType.F64 ↦ ValType.f64
+      | RtValType.V128 ↦ ValType.v128
+    ] in
+    let view_fn : (RtFuncType → FuncType) = λ (d : RtFuncType).
+      record { params = map view_val d.params; results = map view_val d.results } in
+    let decoded : SpecOption (List FuncType × List Byte) = elim result [
+      | None ↦ none
+      | Some next ↦ some (map view_fn new, suffix next)
+    ] in
+    decoded ≡ elim (fns n (suffix pos)) [
+      | none ↦ none
+      | some (xs, rest) ↦ some (map view_fn old ++ xs, rest)
+    ]
+
+-- `result` is exactly what the grammar gives on `raw[start..end]`: the same accept or reject, and the same types.
+abbrev pub ExactTypeSection : (raw : List ℕ) (start end : ℕ) (result : Option (List RtFuncType)) → Type 0
+ExactTypeSection raw start end result =
+    let one_val : (List Byte → SpecOption (ValType × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦
+          let k = BitVec.toNat b in
+          cond (eqb k 127) (some (ValType.i32, more)) (cond (eqb k 126) (some (ValType.i64, more))
+            (cond (eqb k 125) (some (ValType.f32, more)) (cond (eqb k 124) (some (ValType.f64, more))
+              (cond (eqb k 123) (some (ValType.v128, more)) none))))
+    ] in
+    let vals : (ℕ → List Byte → SpecOption (List ValType × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_val input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let val_vec : (List Byte → SpecOption (List ValType × List Byte)) = λ (input : List Byte).
+      elim (decode_uleb32 input) [ none ↦ none | some (n, rest) ↦ vals n rest ] in
+    let one_fn : (List Byte → SpecOption (FuncType × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦ cond (eqb (BitVec.toNat b) 96)
+          (elim (val_vec more) [
+            | none ↦ none
+            | some (ps, after) ↦ elim (val_vec after) [
+                | none ↦ none
+                | some (rs, left) ↦ some (record { params = ps; results = rs }, left)
+              ]
+          ]) none
+    ] in
+    let fns : (ℕ → List Byte → SpecOption (List FuncType × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_fn input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let view_val : (RtValType → ValType) = λ (t : RtValType). elim t [
+      | RtValType.I32 ↦ ValType.i32
+      | RtValType.I64 ↦ ValType.i64
+      | RtValType.F32 ↦ ValType.f32
+      | RtValType.F64 ↦ ValType.f64
+      | RtValType.V128 ↦ ValType.v128
+    ] in
+    let view_fn : (RtFuncType → FuncType) = λ (d : RtFuncType).
+      record { params = map view_val d.params; results = map view_val d.results } in
+    let decoded : SpecOption (List FuncType) = elim result [ None ↦ none | Some ds ↦ some (map view_fn ds) ] in
+    decoded ≡ elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [
+      | none ↦ none
+      | some (n, body) ↦ elim (fns n body) [
+          | none ↦ none
+          | some (xs, left) ↦ elim left [ [] ↦ some xs | b ∷ tail ↦ none ]
+        ]
+    ]

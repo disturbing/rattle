@@ -1,0 +1,46 @@
+-- Contracts of the vector sections of the binary format (W3C Core 2.0 §5.1.3 and §5.5).
+-- A vector is a ULEB128 `u32` count and then that many elements, and a section body is one vector and nothing else.
+from Prim.Native.Nat use zero, suc, ℕ, ◌-◌
+from RattleGenerated.Prelude use List, None, Option, Some, drop, take, ◌≡◌
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+from std.List use map
+
+-- The vector decoder appends to `old`: on success the output, the cursor and the frozen grammar agree. `elems n` reads
+-- `n` numbers from the front of its bytes, each by the frozen decoder.
+abbrev pub U32Appended : (raw : List ℕ) (pos end n : ℕ) (old new : List ℕ) (result : Option ℕ) → Type 0
+U32Appended raw pos end n old new result =
+    let suffix = λ (i : ℕ). map (λ b. b # 8) (take (end - i) (drop i raw)) in
+    let elems : (ℕ → List Byte → SpecOption (List ℕ × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (decode_uleb32 input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let decoded : SpecOption (List ℕ × List Byte) = elim result [
+      | None ↦ none
+      | Some next ↦ some (new, suffix next)
+    ] in
+    decoded ≡ elim (elems n (suffix pos)) [ none ↦ none | some (xs, rest) ↦ some (old ++ xs, rest) ]
+
+-- Section 3: `result` is exactly what the grammar gives on `raw[start..end]`: the same accept or reject, and the
+-- same type indices. The vector must end where the section ends.
+abbrev pub ExactFuncSection : (raw : List ℕ) (start end : ℕ) (result : Option (List ℕ)) → Type 0
+ExactFuncSection raw start end result =
+    let elems : (ℕ → List Byte → SpecOption (List ℕ × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (decode_uleb32 input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let decoded : SpecOption (List ℕ) = elim result [ None ↦ none | Some xs ↦ some xs ] in
+    decoded ≡ elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [
+      | none ↦ none
+      | some (n, body) ↦ elim (elems n body) [
+          | none ↦ none
+          | some (xs, left) ↦ elim left [ [] ↦ some xs | b ∷ tail ↦ none ]
+        ]
+    ]

@@ -1,0 +1,74 @@
+-- s2-mem-load8-store8, s2-mem-load16-store16. Each predicate is the frozen `exec_instr` rule of one narrow
+-- instruction: `mem_load_bytes` or `mem_store_bytes` at `base + offset`, with `decode_load_val` or
+-- `encode_store_val` for the value. An error is exactly the model's OutOfBoundsMemory trap.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use types-TrapCode as TrapCode
+from RattleGenerated.Prelude use Err, Ok, Result as Actual
+from VerifiedWasmSpec.Semantics use Result, Trap, WasmVal, decode_load_val, encode_store_val, mem_load_bytes, mem_store_bytes
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from X86.Base.Bits use Byte
+from X86.Init use List, ◌#◌
+use X86.Std.List
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecMemLoad8U : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad8U mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 1 ≡ Result.ok bs)
+      × (decode_load_val ValType.i32 MemWidth.w8_u bs ≡ WasmVal.v32 (v # 32))
+MatchesSpecMemLoad8U mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 1) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemLoad8S : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad8S mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 1 ≡ Result.ok bs)
+      × (decode_load_val ValType.i32 MemWidth.w8_s bs ≡ WasmVal.v32 (v # 32))
+MatchesSpecMemLoad8S mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 1) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemStore8 : List ℕ → ℕ → ℕ → ℕ → List ℕ → Actual Unit TrapCode → Type 0
+MatchesSpecMemStore8 old base offset val new (Ok _) =
+    mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w8_u (WasmVal.v32 (val # 32)))
+      ≡ Result.ok (List.map (λ b. b # 8) new)
+MatchesSpecMemStore8 old base offset val new (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w8_u (WasmVal.v32 (val # 32)))) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemLoad16U : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad16U mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 2 ≡ Result.ok bs)
+      × (decode_load_val ValType.i32 MemWidth.w16_u bs ≡ WasmVal.v32 (v # 32))
+MatchesSpecMemLoad16U mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 2) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemLoad16S : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad16S mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 2 ≡ Result.ok bs)
+      × (decode_load_val ValType.i32 MemWidth.w16_s bs ≡ WasmVal.v32 (v # 32))
+MatchesSpecMemLoad16S mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 2) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemStore16 : List ℕ → ℕ → ℕ → ℕ → List ℕ → Actual Unit TrapCode → Type 0
+MatchesSpecMemStore16 old base offset val new (Ok _) =
+    mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w16_u (WasmVal.v32 (val # 32)))
+      ≡ Result.ok (List.map (λ b. b # 8) new)
+MatchesSpecMemStore16 old base offset val new (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w16_u (WasmVal.v32 (val # 32)))) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)

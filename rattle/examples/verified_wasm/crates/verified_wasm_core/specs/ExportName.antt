@@ -1,0 +1,29 @@
+-- Contract of brick `s1-utf8-export-name` (W3C Core 2.0 §5.2.4).
+-- The length is read by the frozen `decode_uleb32`. `is_utf8` is the standard library's test for `IsUtf8`: the
+-- bytes are the UTF-8 encoding of some list of Unicode scalar values, which is how W3C defines a name.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use Bool, List, Option, Some, drop, leb, length, take, true, ◌≡◌
+from Rattle.core.specs.Text.Str use is_utf8
+from VerifiedWasmSpec.Validation use decode_uleb32, decode_uleb_bounded
+from X86.Base.Bits use Byte
+from X86.Init use none, some, ◌#◌
+from std.List use map
+
+-- One bounded ULEB128 integer at `pos`, and the position after it.
+abbrev pub UlebAt : (fuel rem : ℕ) (raw : List ℕ) (pos : ℕ) (result : Option (ℕ × ℕ)) → Type 0
+UlebAt fuel rem raw pos result =
+    ((v p : ℕ) → result ≡ Some (v, p) → decode_uleb_bounded fuel rem (map (λ b. b # 8) (drop pos raw)) ≡ some (v, map (λ b. b # 8) (drop p raw)))
+    × ((v p : ℕ) → leb p (length raw) ≡ true
+      → decode_uleb_bounded fuel rem (map (λ b. b # 8) (drop pos raw)) ≡ some (v, map (λ b. b # 8) (drop p raw)) → result ≡ Some (v, p))
+
+-- `raw[pos..next]` is a length prefix followed by exactly the bytes `name`, which are UTF-8.
+abbrev pub NameAt : (raw : List ℕ) (pos : ℕ) (name : List ℕ) (next : ℕ) → Type 0
+NameAt raw pos name next =
+    ◌≡◌ {A = Option (ℕ × List Byte) × List ℕ × Bool × Bool}
+      (decode_uleb32 (map (λ b. b # 8) (drop pos raw)), drop (next - length name) (take next raw), is_utf8 name, leb next (length raw))
+      (some (length name, map (λ b. b # 8) (drop (next - length name) raw)), name, true, true)
+
+abbrev pub ValidUtf8NameSlice : (raw : List ℕ) (pos : ℕ) (result : Option (List ℕ × ℕ)) → Type 0
+ValidUtf8NameSlice raw pos result =
+    ((name : List ℕ) (next : ℕ) → result ≡ Some (name, next) → NameAt raw pos name next)
+    × ((name : List ℕ) (next : ℕ) → NameAt raw pos name next → result ≡ Some (name, next))

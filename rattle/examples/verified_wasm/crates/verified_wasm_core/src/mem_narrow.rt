@@ -1,0 +1,87 @@
+//! s2-mem-load8-store8, s2-mem-load16-store16. Narrow little-endian accesses at base + offset. A signed load
+//! adds the high bytes of the sign extension, which the sign bit selects without a branch.
+use crate::types::TrapCode;
+
+ghost { from Rattle.verified_wasm_core.specs.MemNarrow use MatchesSpecMemLoad8U, MatchesSpecMemLoad8S, MatchesSpecMemStore8, MatchesSpecMemLoad16U, MatchesSpecMemLoad16S, MatchesSpecMemStore16 };
+
+#[total]
+pub fn exec_i32_load8_u(mem: &[u8], base: u32, offset: u32) -> Result<u32, TrapCode>
+    ensures { MatchesSpecMemLoad8U mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 1 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u32;
+    Ok(b0)
+}
+
+#[total]
+pub fn exec_i32_load8_s(mem: &[u8], base: u32, offset: u32) -> Result<u32, TrapCode>
+    ensures { MatchesSpecMemLoad8S mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 1 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u32;
+    Ok(b0 + (b0 / 128) * 4294967040)
+}
+
+#[total]
+pub fn exec_i32_store8(mem: &mut [u8], base: u32, offset: u32, val: u32) -> Result<(), TrapCode>
+    ensures { MatchesSpecMemStore8 mem.old base offset val mem.new result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 1 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    mem[idx] = (val % 256) as u8;
+    Ok(())
+}
+
+#[total]
+pub fn exec_i32_load16_u(mem: &[u8], base: u32, offset: u32) -> Result<u32, TrapCode>
+    ensures { MatchesSpecMemLoad16U mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 2 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u32;
+    let b1 = mem[idx + 1] as u32;
+    Ok(b0 + 256 * (b1))
+}
+
+#[total]
+pub fn exec_i32_load16_s(mem: &[u8], base: u32, offset: u32) -> Result<u32, TrapCode>
+    ensures { MatchesSpecMemLoad16S mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 2 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u32;
+    let b1 = mem[idx + 1] as u32;
+    let w = b0 + 256 * (b1);
+    Ok(w + (w / 32768) * 4294901760)
+}
+
+#[total]
+pub fn exec_i32_store16(mem: &mut [u8], base: u32, offset: u32, val: u32) -> Result<(), TrapCode>
+    ensures { MatchesSpecMemStore16 mem.old base offset val mem.new result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 2 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    mem[idx] = (val % 256) as u8;
+    mem[idx + 1] = ((val / 256) % 256) as u8;
+    Ok(())
+}

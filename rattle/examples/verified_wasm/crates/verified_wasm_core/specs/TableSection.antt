@@ -1,0 +1,105 @@
+-- Contracts of Section 4 (Table). A table type is a reference type byte (funcref `0x70` or externref `0x6F`) and limits
+-- (W3C Core 2.0 §5.3.7 to §5.3.9), checked by the frozen `limits_valid` with the bound `2^32 - 1` (§3.2.4). The section
+-- body is one vector of table types and nothing else. The frozen `TableType` has no element type, so a parsed entry is
+-- the pair of the type byte and the limits.
+from Prim.Native.Nat use zero, suc, ℕ, ◌-◌
+from Rattle.verified_wasm_core.types use types-TableDef as RtTable
+from RattleGenerated.Prelude use List, None, Option, Some, drop, take, ◌≡◌
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use decode_uleb32, limits_valid
+from X86.Base.Bits use Byte
+from X86.Init use Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.BitVec
+from native.Bool use eqb, leb
+from std.Bool use cond
+from std.List use map
+
+-- The table decoder appends to `old`: the output, the cursor and the grammar agree, on success and failure.
+abbrev pub TablesAppended : (raw : List ℕ) (pos end n : ℕ) (old new : List RtTable) (result : Option ℕ) → Type 0
+TablesAppended raw pos end n old new result =
+    let suffix = λ (i : ℕ). map (λ b. b # 8) (take (end - i) (drop i raw)) in
+    let lim_of : (List Byte → SpecOption (Limits × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | flag ∷ after ↦
+          let kind = BitVec.toNat flag in
+          cond (leb kind 1)
+            (elim (decode_uleb32 after) [
+              | none ↦ none
+              | some (lo, tail) ↦
+                  let keep : (SpecOption ℕ → List Byte → SpecOption (Limits × List Byte)) =
+                    λ (high : SpecOption ℕ) (rest : List Byte).
+                      let lim : Limits = record { min = lo; max = high } in
+                      cond (limits_valid 4294967295 lim) (some (lim, rest)) none in
+                  cond (eqb kind 0) (keep none tail)
+                    (elim (decode_uleb32 tail) [ none ↦ none | some (hi, rest) ↦ keep (some hi) rest ])
+            ]) none
+    ] in
+    let entry : (ℕ → List Byte → SpecOption ((ℕ × Limits) × List Byte)) = λ (kind : ℕ) (input : List Byte).
+      elim (lim_of input) [ none ↦ none | some (lim, rest) ↦ some ((kind, lim), rest) ] in
+    let one_table : (List Byte → SpecOption ((ℕ × Limits) × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦
+          let kind = BitVec.toNat b in
+          cond (eqb kind 112) (entry kind more) (cond (eqb kind 111) (entry kind more) none)
+    ] in
+    let tables : (ℕ → List Byte → SpecOption (List (ℕ × Limits) × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_table input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let view : (RtTable → ℕ × Limits) = λ (d : RtTable).
+      let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some m ↦ some m ] in
+      (d.elem_type, record { min = d.limits.min_pages; max = high }) in
+    let decoded : SpecOption (List (ℕ × Limits) × List Byte) = elim result [
+      | None ↦ none
+      | Some next ↦ some (map view new, suffix next)
+    ] in
+    decoded ≡ elim (tables n (suffix pos)) [ none ↦ none | some (xs, rest) ↦ some (map view old ++ xs, rest) ]
+
+-- `result` is exactly what the grammar gives on `raw[start..end]`: the same accept or reject, and the same tables.
+abbrev pub ExactTableSection : (raw : List ℕ) (start end : ℕ) (result : Option (List RtTable)) → Type 0
+ExactTableSection raw start end result =
+    let lim_of : (List Byte → SpecOption (Limits × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | flag ∷ after ↦
+          let kind = BitVec.toNat flag in
+          cond (leb kind 1)
+            (elim (decode_uleb32 after) [
+              | none ↦ none
+              | some (lo, tail) ↦
+                  let keep : (SpecOption ℕ → List Byte → SpecOption (Limits × List Byte)) =
+                    λ (high : SpecOption ℕ) (rest : List Byte).
+                      let lim : Limits = record { min = lo; max = high } in
+                      cond (limits_valid 4294967295 lim) (some (lim, rest)) none in
+                  cond (eqb kind 0) (keep none tail)
+                    (elim (decode_uleb32 tail) [ none ↦ none | some (hi, rest) ↦ keep (some hi) rest ])
+            ]) none
+    ] in
+    let entry : (ℕ → List Byte → SpecOption ((ℕ × Limits) × List Byte)) = λ (kind : ℕ) (input : List Byte).
+      elim (lim_of input) [ none ↦ none | some (lim, rest) ↦ some ((kind, lim), rest) ] in
+    let one_table : (List Byte → SpecOption ((ℕ × Limits) × List Byte)) = λ (input : List Byte). elim input [
+      | [] ↦ none
+      | b ∷ more ↦
+          let kind = BitVec.toNat b in
+          cond (eqb kind 112) (entry kind more) (cond (eqb kind 111) (entry kind more) none)
+    ] in
+    let tables : (ℕ → List Byte → SpecOption (List (ℕ × Limits) × List Byte)) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one_table input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    let view : (RtTable → ℕ × Limits) = λ (d : RtTable).
+      let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some m ↦ some m ] in
+      (d.elem_type, record { min = d.limits.min_pages; max = high }) in
+    let decoded : SpecOption (List (ℕ × Limits)) = elim result [ None ↦ none | Some ds ↦ some (map view ds) ] in
+    decoded ≡ elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [
+      | none ↦ none
+      | some (n, body) ↦ elim (tables n body) [
+          | none ↦ none
+          | some (xs, left) ↦ elim left [ [] ↦ some xs | b ∷ tail ↦ none ]
+        ]
+    ]

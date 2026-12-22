@@ -1,0 +1,52 @@
+-- s2-mem-load64-store64. The frozen `exec_instr` rules of `i64.load`, `i64.store`, `i64.load32_u`
+-- and `i64.load32_s`. An error is exactly the model's OutOfBoundsMemory trap.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use types-TrapCode as TrapCode
+from RattleGenerated.Prelude use Err, Ok, Result as Actual
+from VerifiedWasmSpec.Semantics use Result, Trap, WasmVal, decode_load_val, encode_store_val, mem_load_bytes, mem_store_bytes
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from X86.Base.Bits use Byte
+from X86.Init use List, ◌#◌
+use X86.Std.List
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecMemLoad64 : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad64 mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 8 ≡ Result.ok bs)
+      × (decode_load_val ValType.i64 MemWidth.w64 bs ≡ WasmVal.v64 (v # 64))
+MatchesSpecMemLoad64 mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 8) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemStore64 : List ℕ → ℕ → ℕ → ℕ → List ℕ → Actual Unit TrapCode → Type 0
+MatchesSpecMemStore64 old base offset val new (Ok _) =
+    mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w64 (WasmVal.v64 (val # 64)))
+      ≡ Result.ok (List.map (λ b. b # 8) new)
+MatchesSpecMemStore64 old base offset val new (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_store_bytes (List.map (λ b. b # 8) old) (base # 32) (record { align = 2; offset = offset })
+        (encode_store_val MemWidth.w64 (WasmVal.v64 (val # 64)))) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemLoad64From32U : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad64From32U mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 4 ≡ Result.ok bs)
+      × (decode_load_val ValType.i64 MemWidth.w32_u bs ≡ WasmVal.v64 (v # 64))
+MatchesSpecMemLoad64From32U mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 4) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub MatchesSpecMemLoad64From32S : List ℕ → ℕ → ℕ → Actual ℕ TrapCode → Type 0
+MatchesSpecMemLoad64From32S mem base offset (Ok v) =
+    (bs : List Byte)
+      × (mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 4 ≡ Result.ok bs)
+      × (decode_load_val ValType.i64 MemWidth.w32_s bs ≡ WasmVal.v64 (v # 64))
+MatchesSpecMemLoad64From32S mem base offset (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, mem_load_bytes (List.map (λ b. b # 8) mem) (base # 32) (record { align = 2; offset = offset }) 4) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)

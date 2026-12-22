@@ -1,0 +1,77 @@
+//! s2-mem-load64-store64. i64.load, i64.store and the two 32-bit extending loads, little-endian at base + offset.
+use crate::types::TrapCode;
+
+ghost { from Rattle.verified_wasm_core.specs.MemWide use MatchesSpecMemLoad64, MatchesSpecMemStore64, MatchesSpecMemLoad64From32U, MatchesSpecMemLoad64From32S };
+
+#[total]
+pub fn exec_i64_load(mem: &[u8], base: u32, offset: u32) -> Result<u64, TrapCode>
+    ensures { MatchesSpecMemLoad64 mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 8 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u64;
+    let b1 = mem[idx + 1] as u64;
+    let b2 = mem[idx + 2] as u64;
+    let b3 = mem[idx + 3] as u64;
+    let b4 = mem[idx + 4] as u64;
+    let b5 = mem[idx + 5] as u64;
+    let b6 = mem[idx + 6] as u64;
+    let b7 = mem[idx + 7] as u64;
+    Ok(b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * (b7))))))))
+}
+
+#[total]
+pub fn exec_i64_store(mem: &mut [u8], base: u32, offset: u32, val: u64) -> Result<(), TrapCode>
+    ensures { MatchesSpecMemStore64 mem.old base offset val mem.new result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 8 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    mem[idx] = (val % 256) as u8;
+    mem[idx + 1] = ((val / 256) % 256) as u8;
+    mem[idx + 2] = (((val / 256) / 256) % 256) as u8;
+    mem[idx + 3] = ((((val / 256) / 256) / 256) % 256) as u8;
+    mem[idx + 4] = (((((val / 256) / 256) / 256) / 256) % 256) as u8;
+    mem[idx + 5] = ((((((val / 256) / 256) / 256) / 256) / 256) % 256) as u8;
+    mem[idx + 6] = (((((((val / 256) / 256) / 256) / 256) / 256) / 256) % 256) as u8;
+    mem[idx + 7] = ((((((((val / 256) / 256) / 256) / 256) / 256) / 256) / 256) % 256) as u8;
+    Ok(())
+}
+
+#[total]
+pub fn exec_i64_load32_u(mem: &[u8], base: u32, offset: u32) -> Result<u64, TrapCode>
+    ensures { MatchesSpecMemLoad64From32U mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 4 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u64;
+    let b1 = mem[idx + 1] as u64;
+    let b2 = mem[idx + 2] as u64;
+    let b3 = mem[idx + 3] as u64;
+    Ok(b0 + 256 * (b1 + 256 * (b2 + 256 * (b3))))
+}
+
+#[total]
+pub fn exec_i64_load32_s(mem: &[u8], base: u32, offset: u32) -> Result<u64, TrapCode>
+    ensures { MatchesSpecMemLoad64From32S mem.now base offset result }
+{
+    let ea = (base as u64) + (offset as u64);
+    if ea + 4 > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let idx = ea as usize;
+    let b0 = mem[idx] as u64;
+    let b1 = mem[idx + 1] as u64;
+    let b2 = mem[idx + 2] as u64;
+    let b3 = mem[idx + 3] as u64;
+    let w = b0 + 256 * (b1 + 256 * (b2 + 256 * (b3)));
+    Ok(w + (w / 2147483648) * 18446744069414584320)
+}

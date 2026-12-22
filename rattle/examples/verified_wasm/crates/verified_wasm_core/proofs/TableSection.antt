@@ -1,0 +1,253 @@
+-- Proofs of brick `s1-table-section`. The parsers below are the ones that specs/TableSection.antt writes out inside its
+-- relations. The limits are read by the merged `decode_limits`, on the slice of the bytes up to the section's end.
+from RattleGenerated.Prelude use ThisTarget
+mod TableSection {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+use Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} as Start
+use Rattle.verified_wasm_core.crate.proofs.Prefix {𝓁} as Prefix
+use Rattle.verified_wasm_core.crate.proofs.Sections {𝓁} as Sec
+use Rattle.verified_wasm_core.crate.proofs.TypeSection {𝓁} as Types
+from Rattle.verified_wasm_core.types use types-TableDef as RtTable
+from RattleGenerated.Prelude use None, Option, Some
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use decode_uleb32, limits_valid
+from X86.Base.Bits use Byte
+from X86.Init use Bool, false, true, List, Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.BitVec
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, take
+from std.Bool use cond
+from std.List use append-nil, map
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- A slice that ends at the section's end
+
+pub take_length : (end : ℕ) (raw : List ℕ) → end ≤ length raw → length (take end raw) ≡ end
+take_length zero raw inside = refl
+take_length (suc end) [] inside = absurd (omega only inside)
+take_length (suc end) (x ∷ raw) inside = ap suc (take_length end raw (omega only inside))
+
+pub drop_take : (i end : ℕ) (raw : List ℕ) → drop i (take end raw) ≡ take (end - i) (drop i raw)
+drop_take zero end raw =
+    let same : end ≡ end - zero = omega in
+    ap (λ n. take n raw) same
+drop_take (suc i) zero raw =
+    let same : zero ≡ zero - suc i = omega in
+    ap (λ n. take n (drop (suc i) raw)) same
+drop_take (suc i) (suc end) [] = sym (Types.take_nil (suc end - suc i))
+drop_take (suc i) (suc end) (x ∷ raw) =
+    let same : suc end - suc i ≡ end - i = omega in
+    drop_take i end raw ∙ ap (λ n. take n (drop i raw)) (sym same)
+
+pub take_take : (m : ℕ) (xs : List ℕ) → take m (take m xs) ≡ take m xs
+take_take zero xs = refl
+take_take (suc m) [] = refl
+take_take (suc m) (x ∷ xs) = ap (λ rest. x ∷ rest) (take_take m xs)
+
+pub get_take : (i end : ℕ) (raw : List ℕ) → i < end → get_elem? (take end raw) i ≡ get_elem? raw i
+get_take i zero raw below = absurd (omega only below)
+get_take i (suc end) [] below = refl
+get_take zero (suc end) (x ∷ raw) below = refl
+get_take (suc i) (suc end) (x ∷ raw) below = get_take i end raw (omega only below)
+
+abbrev pub slice_suffix : List ℕ → ℕ → List Byte
+slice_suffix section i = map (λ b. b # 8) (take (length section - i) (drop i section))
+
+pub suffix_of_slice : (raw : List ℕ) (i end : ℕ) → end ≤ length raw
+    → slice_suffix (take end raw) i ≡ Sec.bytes_of raw i end
+suffix_of_slice raw i end inside =
+    ap (map (λ b. b # 8))
+      (ap (λ n. take (n - i) (drop i (take end raw))) (take_length end raw inside)
+        ∙ ap (take (end - i)) (drop_take i end raw)
+        ∙ take_take (end - i) (drop i raw))
+
+-- ---- The grammar
+
+abbrev pub lim_body : ℕ → List Byte → SpecOption (Limits × List Byte)
+lim_body kind after =
+    cond (leb kind 1)
+      (elim (decode_uleb32 after) [
+        | none ↦ none
+        | some (lo, tail) ↦
+            let keep : (SpecOption ℕ → List Byte → SpecOption (Limits × List Byte)) =
+              λ (high : SpecOption ℕ) (rest : List Byte).
+                let lim : Limits = record { min = lo; max = high } in
+                cond (limits_valid 4294967295 lim) (some (lim, rest)) none in
+            cond (eqb kind 0) (keep none tail)
+              (elim (decode_uleb32 tail) [ none ↦ none | some (hi, rest) ↦ keep (some hi) rest ])
+      ]) none
+
+abbrev pub lim_of : List Byte → SpecOption (Limits × List Byte)
+lim_of input = elim input [ [] ↦ none | flag ∷ after ↦ lim_body (BitVec.toNat flag) after ]
+
+abbrev pub entry : ℕ → List Byte → SpecOption ((ℕ × Limits) × List Byte)
+entry kind input = elim (lim_of input) [ none ↦ none | some (lim, rest) ↦ some ((kind, lim), rest) ]
+
+abbrev pub one_table : List Byte → SpecOption ((ℕ × Limits) × List Byte)
+one_table input = elim input [
+  | [] ↦ none
+  | b ∷ more ↦
+      let kind = BitVec.toNat b in
+      cond (eqb kind 112) (entry kind more) (cond (eqb kind 111) (entry kind more) none)
+]
+
+abbrev pub view : RtTable → ℕ × Limits
+view d =
+    let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some m ↦ some m ] in
+    (d.elem_type, record { min = d.limits.min_pages; max = high })
+
+pub bad_table : (b : ℕ) (more : List Byte) → b < 256 → (b ≡ 112 → ⊥) → (b ≡ 111 → ⊥)
+    → one_table (b # 8 ∷ more) ≡ none
+bad_table b more small a c = rw (Start.byte_value b small, Types.not_eqb b 112 a, Types.not_eqb b 111 c) refl
+
+pub table_112 : (more : List Byte) → one_table (112 # 8 ∷ more) ≡ entry 112 more
+unfolding BitVec.toNat BitVec.ofNat
+table_112 more = refl
+
+pub table_111 : (more : List Byte) → one_table (111 # 8 ∷ more) ≡ entry 111 more
+unfolding BitVec.toNat BitVec.ofNat
+table_111 more = refl
+
+-- What `decode_limits` read on the slice is what the grammar reads on the section's bytes.
+pub limits_of_slice : (raw : List ℕ) (p end b : ℕ) (got : SpecOption (Limits × List Byte)) → p < end → end ≤ length raw
+    → get_elem? raw p ≡ Some b → b < 256
+    → got ≡ elim (get_elem? (take end raw) p) [
+        | none ↦ none
+        | some flag ↦ cond (leb flag 1)
+            (elim (decode_uleb32 (slice_suffix (take end raw) (p + 1))) [
+              | none ↦ none
+              | some (lo, tail) ↦
+                  let keep : (SpecOption ℕ → List Byte → SpecOption (Limits × List Byte)) =
+                    λ (high : SpecOption ℕ) (rest : List Byte).
+                      let lim : Limits = record { min = lo; max = high } in
+                      cond (limits_valid 4294967295 lim) (some (lim, rest)) none in
+                  cond (eqb flag 0) (keep none tail)
+                    (elim (decode_uleb32 tail) [ none ↦ none | some (hi, rest) ↦ keep (some hi) rest ])
+            ]) none
+      ]
+    → got ≡ lim_of (Sec.bytes_of raw p end)
+limits_of_slice raw p end b got before inside found small exact =
+    let at_flag = get_take p end raw before ∙ found in
+    let after = suffix_of_slice raw (p + 1) end inside in
+    let head = Start.bytes_next raw p end b before found in
+    exact
+      ∙ ap (λ g. elim g [ none ↦ none | some flag ↦ lim_body flag (slice_suffix (take end raw) (p + 1)) ]) at_flag
+      ∙ ap (lim_body b) after
+      ∙ ap (λ k. lim_body k (Sec.bytes_of raw (p + 1) end)) (sym (Start.byte_value b small))
+      ∙ ap lim_of (sym head)
+
+pub type_fails : (old : List (ℕ × Limits)) (n : ℕ) (input : List Byte) → n ≡ 1 → one_table input ≡ none
+    → none ≡ Sec.prepend old (Sec.vec one_table n input)
+type_fails old n input single failed =
+    sym (ap (Sec.prepend old) (ap (λ k. Sec.vec one_table k input) single ∙ Sec.one_fail one_table input failed))
+
+-- ---- The goals of `tables_into`
+
+pub table_section-tables_into-returns-then-n-eq0-clause-exact :
+    needs.table_section-tables_into-returns-then-n-eq0-clause-exact-goal
+table_section-tables_into-returns-then-n-eq0-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view it.args.out.old in
+    ap (λ o. some (o, here)) (ap (map view) it.end-out ∙ sym (append-nil old))
+      ∙ ap (λ n. Sec.prepend old (Sec.vec one_table n here)) (sym it.if-n-eq0.is)
+
+pub table_section-tables_into-returns-then-elem_type-ne111-clause-exact :
+    needs.table_section-tables_into-returns-then-elem_type-ne111-clause-exact-goal
+table_section-tables_into-returns-then-elem_type-ne111-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let failed = ap one_table head ∙ bad_table b _ it.ranges-elem_type.elem_type it.if-elem_type-ne112.is
+      it.if-elem_type-ne111.is in
+    type_fails (map view it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+-- The element type byte is one of the two, so the entry is its limits.
+pub table_entry : (b : ℕ) (more : List Byte) → (b ≡ 112) ⊎ (b ≡ 111) → one_table (b # 8 ∷ more) ≡ entry b more
+table_entry b more (inl funcref) =
+    ap (λ k. one_table (k # 8 ∷ more)) funcref ∙ table_112 more ∙ ap (λ k. entry k more) (sym funcref)
+table_entry b more (inr externref) =
+    ap (λ k. one_table (k # 8 ∷ more)) externref ∙ table_111 more ∙ ap (λ k. entry k more) (sym externref)
+
+pub pair_view : {A : Type 0} {B : Type 0} (pair : A × B) → pair ≡ (pair.0, pair.1)
+pair_view (a, b) = refl
+
+pub table_section-tables_into-returns-in-None-clause-exact :
+    needs.table_section-tables_into-returns-in-None-clause-exact-goal
+table_section-tables_into-returns-in-None-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let flagged : pos + 1 < end = omega only (before, it.if-pos-end-then-n-eq1.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let kind : (b ≡ 112) ⊎ (b ≡ 111) = elim it.not-then-elem_type-ne112.branch [
+      | inl way ↦ inl way.if-elem_type-ne112.is
+      | inr way ↦ inr way.if-elem_type-ne111.is
+    ] in
+    let read = rw (it.in-None.is, it.index-section.ensures.value) at it.decode_limits.ensures.value in
+    let parsed = limits_of_slice raw (pos + 1) end it.element-bytes-2.value none flagged it.requires.1
+      it.element-bytes-2.is it.ranges-flag.flag read in
+    let failed = ap one_table head ∙ table_entry b _ kind
+      ∙ ap (λ g. elim g [ none ↦ none | some (lim, rest) ↦ some ((b, lim), rest) ]) (sym parsed) in
+    type_fails (map view it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub table_section-tables_into-returns-then-n-eq1-clause-exact :
+    needs.table_section-tables_into-returns-then-n-eq1-clause-exact-goal
+table_section-tables_into-returns-then-n-eq1-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let flagged : pos + 1 < end = omega only (before, it.if-pos-end-then-n-eq1.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let kind : (b ≡ 112) ⊎ (b ≡ 111) = elim it.not-then-elem_type-ne112.branch [
+      | inl way ↦ inl way.if-elem_type-ne112.is
+      | inr way ↦ inr way.if-elem_type-ne111.is
+    ] in
+    let got = it.in-Some.field-0 in
+    let pair = it.in-Some.is ∙ ap Some (pair_view got) in
+    let (_, inside) = it.decode_limits.ensures.cursor got.0 got.1 pair in
+    let next : got.1 ≤ end = rw (it.index-section.ensures.value, take_length end raw it.requires.1) at inside in
+    let lim : Limits =
+      let high : SpecOption ℕ = elim got.0.max_pages [ None ↦ none | Some m ↦ some m ] in
+      record { min = got.0.min_pages; max = high } in
+    let read = rw (pair, it.index-section.ensures.value) at it.decode_limits.ensures.value in
+    let parsed = limits_of_slice raw (pos + 1) end it.element-bytes-2.value
+      (some (lim, slice_suffix (take end raw) got.1)) flagged it.requires.1
+      it.element-bytes-2.is it.ranges-flag.flag read in
+    let whole = sym parsed ∙ ap (λ rest. some (lim, rest)) (suffix_of_slice raw got.1 end it.requires.1) in
+    let tail = Sec.bytes_of raw got.1 end in
+    let one_read : one_table (Sec.bytes_of raw pos end) ≡ some ((b, lim), tail) =
+      ap one_table head ∙ table_entry b _ kind
+        ∙ ap (λ g. elim g [ none ↦ none | some (l, rest) ↦ some ((b, l), rest) ]) whole in
+    let old = map view it.args.out.old in
+    let one = ap (λ k. Sec.vec one_table k (Sec.bytes_of raw pos end)) it.if-n-eq1.is
+      ∙ Sec.one_elem one_table (Sec.bytes_of raw pos end) tail (b, lim) one_read in
+    let pushed = ap (map view) it.push.ensures.value ∙ Types.map_snoc view it.args.out.old _ in
+    ap (λ o. some (o, tail)) pushed ∙ sym (ap (Sec.prepend old) one)
+
+pub table_section-tables_into-returns-in-None-2-clause-exact :
+    needs.table_section-tables_into-returns-in-None-2-clause-exact-goal
+table_section-tables_into-returns-in-None-2-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let one = rw it.in-None-tables_into.is at it.tables_into.ensures.exact in
+    let failed = Sec.first_fails one_table old it.half.result k here _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    sym failed ∙ ap (λ n. Sec.prepend old (Sec.vec one_table n here)) whole
+
+pub table_section-tables_into-returns-clause-exact : needs.table_section-tables_into-returns-clause-exact-goal
+table_section-tables_into-returns-clause-exact it =
+    let raw = it.args.bytes.now in let end = it.args.end in
+    let here = Sec.bytes_of raw it.args.pos end in
+    let old = map view it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let mid = it.in-Some-tables_into.field-0 in
+    let one = rw it.in-Some-tables_into.is at it.tables_into.ensures.exact in
+    let joined = Sec.compose one_table old (map view it.borrow-tables_into.new) it.half.result k
+      here (Sec.bytes_of raw mid end) _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    it.tables_into-2.ensures.exact ∙ sym joined ∙ ap (λ n. Sec.prepend old (Sec.vec one_table n here)) whole

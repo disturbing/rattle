@@ -1,0 +1,1227 @@
+diff --git a/crates/verified_wasm_core/proofs/Lib.antt b/crates/verified_wasm_core/proofs/Lib.antt
+index 1fda17f..1e1cb5f 100644
+--- a/crates/verified_wasm_core/proofs/Lib.antt
++++ b/crates/verified_wasm_core/proofs/Lib.antt
+@@ -2,6 +2,8 @@ pub mod I32DivS
+ mod proofs {𝓁} where
+ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+ pub mod StartSection
++pub mod ByteReads
++pub mod ExportName
+ pub mod Unsigned64
+ pub mod Signed64
+ pub mod BitOps32
+@@ -52,3 +54,30 @@ pub mod SfiContracts
+ pub mod FramingSpec
+ pub mod Framing
+ pub mod FramingGoals
++pub mod Sections
++pub mod TypeSection
++pub mod TableSection
++pub mod MemBytes
++pub mod MemNarrow
++pub mod MemWide
++pub mod X86FloatLog
++pub mod X86FloatFormats
++pub mod X86FloatValues
++pub mod X86FloatResults
++pub mod X86FloatNumbers
++pub mod X86FloatPatterns
++pub mod X86FloatRounding
++pub mod X86FloatExact
++pub mod X86FloatRoots
++pub mod X86FloatCompare
++pub mod X86FloatOperations
++pub mod FloatNanBridge
++pub mod FloatDet
++pub mod FloatOrder
++pub mod FloatOps
++pub mod FloatOpsAnswers
++pub mod X86EncTables
++pub mod X86EncStream
++pub mod X86EncDecode
++pub mod X86EncRegs
++pub mod X86EncFlow
+diff --git a/crates/verified_wasm_core/specs/Lib.antt b/crates/verified_wasm_core/specs/Lib.antt
+index a35d1f2..d112eaf 100644
+--- a/crates/verified_wasm_core/specs/Lib.antt
++++ b/crates/verified_wasm_core/specs/Lib.antt
+@@ -1,5 +1,6 @@
+ pub mod Contracts
+ pub mod StartSection
++pub mod ExportName
+ pub mod Unsigned64
+ pub mod Signed64
+ pub mod SpecResult
+@@ -19,3 +20,11 @@ pub mod Typecheck
+ pub mod DivRemLowering
+ pub mod SfiLowering
+ pub mod Framing
++pub mod Sections
++pub mod TypeSection
++pub mod TableSection
++pub mod MemNarrow
++pub mod MemWide
++pub mod FloatDet
++pub mod FloatOps
++pub mod X86Enc
+diff --git a/crates/verified_wasm_core/src/decoder.rt b/crates/verified_wasm_core/src/decoder.rt
+index ed8c45d..d5bc9de 100644
+--- a/crates/verified_wasm_core/src/decoder.rt
++++ b/crates/verified_wasm_core/src/decoder.rt
+@@ -8,6 +8,10 @@ use crate::leb128::{
+     decode_s32_leb128, decode_s64_leb128, decode_u32_leb128, read_slice, read_u32_le, read_u64_le,
+     read_u8,
+ };
++use crate::sections::{decode_func_section, index_vector_error};
++use crate::table_section::{decode_table_section, table_section_error, WasmTableType};
++use crate::type_section::{check_type_support, decode_type_section, type_section_error};
++use crate::names::decode_name;
+ use crate::types::{
+     DataSegmentDef, DecodeErr, EngineConfig, ExportDef, ExportKind, FuncTypeDef, GlobalDef,
+     MemLimits, ValType,
+@@ -26,6 +30,7 @@ pub struct RawCodeBody<'a> {
+ pub struct RawModule<'a> {
+     pub types: Vec<FuncTypeDef>,
+     pub func_type_indices: Vec<u32>,
++    pub tables: Vec<WasmTableType>,
+     pub memory: Option<MemLimits>,
+     pub globals: Vec<GlobalDef>,
+     pub exports: Vec<ExportDef>,
+@@ -215,6 +220,7 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+ 
+     let mut types = Vec::new();
+     let mut func_type_indices = Vec::new();
++    let mut tables = Vec::new();
+     let mut memory: Option<MemLimits> = None;
+     let mut globals = Vec::new();
+     let mut exports: Vec<ExportDef> = Vec::new();
+@@ -253,9 +259,7 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+ 
+         if sec_id == 0 {
+             // Custom section: verify name length fits inside section payload
+-            let (name_len, np) = decode_u32_leb128(sec_bytes, 0)?;
+-            let (name_slice, _) = read_slice(sec_bytes, np, name_len as usize)?;
+-            if core::str::from_utf8(name_slice).is_err() {
++            if decode_name(sec_bytes, 0).is_none() {
+                 return Err(DecodeErr::InvalidUtf8Export);
+             }
+             continue;
+@@ -264,53 +268,28 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+         let mut sp: usize = 0;
+         match sec_id {
+             1 => {
+-                let (count, np) = decode_u32_leb128(sec_bytes, sp)?;
+-                sp = np;
+-                let mut i: u32 = 0;
+-                while i < count {
+-                    let (form, p_form) = read_u8(sec_bytes, sp)?;
+-                    if form != 0x60 {
+-                        return Err(DecodeErr::InvalidTypeByte);
+-                    }
+-                    let (p_cnt, mut cur) = decode_u32_leb128(sec_bytes, p_form)?;
+-                    let mut params = Vec::new();
+-                    let mut pi: u32 = 0;
+-                    while pi < p_cnt {
+-                        let (tb, nx) = read_u8(sec_bytes, cur)?;
+-                        params.push(decode_valtype(tb, cfg)?);
+-                        cur = nx;
+-                        pi += 1;
+-                    }
+-                    let (r_cnt, mut cur2) = decode_u32_leb128(sec_bytes, cur)?;
+-                    if r_cnt > 1 {
+-                        return Err(DecodeErr::UnverifiedStubSocket(135));
+-                    }
+-                    let mut results = Vec::new();
+-                    let mut ri: u32 = 0;
+-                    while ri < r_cnt {
+-                        let (tb, nx) = read_u8(sec_bytes, cur2)?;
+-                        results.push(decode_valtype(tb, cfg)?);
+-                        cur2 = nx;
+-                        ri += 1;
+-                    }
+-                    types.push(FuncTypeDef { params, results });
+-                    sp = cur2;
+-                    i += 1;
+-                }
++                let Some(decoded) = decode_type_section(sec_bytes, 0, sec_bytes.len()) else {
++                    return Err(type_section_error(sec_bytes, cfg));
++                };
++                check_type_support(decoded.as_slice(), cfg)?;
++                types = decoded;
++                sp = sec_bytes.len();
+             }
+             2 => return Err(DecodeErr::UnverifiedStubSocket(102)),
+             3 => {
+-                let (count, np) = decode_u32_leb128(sec_bytes, sp)?;
+-                sp = np;
+-                let mut i: u32 = 0;
+-                while i < count {
+-                    let (tidx, nx) = decode_u32_leb128(sec_bytes, sp)?;
+-                    func_type_indices.push(tidx);
+-                    sp = nx;
+-                    i += 1;
+-                }
++                let Some(indices) = decode_func_section(sec_bytes, 0, sec_bytes.len()) else {
++                    return Err(index_vector_error(sec_bytes));
++                };
++                func_type_indices = indices;
++                sp = sec_bytes.len();
++            }
++            4 => {
++                let Some(decoded) = decode_table_section(sec_bytes, 0, sec_bytes.len()) else {
++                    return Err(table_section_error(sec_bytes));
++                };
++                tables = decoded;
++                sp = sec_bytes.len();
+             }
+-            4 => return Err(DecodeErr::UnverifiedStubSocket(104)),
+             5 => {
+                 let mut entries = match decode_memory_section(sec_bytes, 0, sec_bytes.len()) {
+                     Some(v) => v,
+@@ -355,15 +334,16 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+                 sp = np;
+                 let mut i: u32 = 0;
+                 while i < count {
+-                    let (nlen, p_n) = decode_u32_leb128(sec_bytes, sp)?;
+-                    let (nslice, p_after_n) = read_slice(sec_bytes, p_n, nlen as usize)?;
+-                    if core::str::from_utf8(nslice).is_err() {
+-                        return Err(DecodeErr::InvalidUtf8Export);
++                    if sp > sec_bytes.len() {
++                        return Err(DecodeErr::UnexpectedEof);
+                     }
++                    let Some((name_vec, p_after_n)) = decode_name(sec_bytes, sp) else {
++                        return Err(DecodeErr::InvalidUtf8Export);
++                    };
+                     // Reject duplicate export names per W3C Core §3.4.10
+                     let mut ei: usize = 0;
+                     while ei < exports.len() {
+-                        if exports[ei].name.as_slice() == nslice {
++                        if exports[ei].name.as_slice() == name_vec.as_slice() {
+                             return Err(DecodeErr::DuplicateExport);
+                         }
+                         ei += 1;
+@@ -377,8 +357,6 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+                         _ => return Err(DecodeErr::InvalidTypeByte),
+                     };
+                     let (idx, nx) = decode_u32_leb128(sec_bytes, p_k)?;
+-                    let mut name_vec = Vec::new();
+-                    name_vec.extend_from_slice(nslice);
+                     exports.push(ExportDef {
+                         name: name_vec,
+                         kind,
+@@ -474,6 +452,7 @@ pub fn decode_raw_module<'a>(bytes: &'a [u8], cfg: EngineConfig) -> Result<RawMo
+     Ok(RawModule {
+         types,
+         func_type_indices,
++        tables,
+         memory,
+         globals,
+         exports,
+diff --git a/crates/verified_wasm_core/src/interp.rt b/crates/verified_wasm_core/src/interp.rt
+index 8696912..94e1e96 100644
+--- a/crates/verified_wasm_core/src/interp.rt
++++ b/crates/verified_wasm_core/src/interp.rt
+@@ -5,8 +5,15 @@ use crate::arith32::i32_add_sub_mul;
+ use crate::bitops32::{i32_bitwise, i32_rotate, i32_shift};
+ use crate::bitops64::{i64_and, i64_or, i64_shift, i64_xor};
+ use crate::compare::{i32_relop, i64_relop, selector};
++use crate::mem_narrow::{
++    exec_i32_load16_s, exec_i32_load16_u, exec_i32_load8_s, exec_i32_load8_u, exec_i32_store16, exec_i32_store8,
++};
++use crate::mem_wide::{exec_i64_load, exec_i64_load32_s, exec_i64_load32_u, exec_i64_store};
++use crate::ctz::{ctz_u32, ctz_u64};
++use crate::float_det::{f32_div_det, f32_mul_det, f32_sqrt_det, f64_div_det, f64_mul_det, f64_sqrt_det};
++use crate::float_ops::*;
+ use crate::types::{
+-    DataSegmentDef, ExecReceipt, ExportKind, IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind,
++    DataSegmentDef, ExecReceipt, ExportKind, FloatBinKind, FloatUnKind, IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind,
+     TrapCode, ValType, VerifiedModule, WasmOp,
+ };
+ 
+@@ -89,23 +96,37 @@ fn low32(x: u64) -> u32 {
+     (x & 0xFFFF_FFFF) as u32
+ }
+ 
+-fn ctz_u32(x: u32) -> u32 {
+-    if x == 0 {
+-        32
+-    } else {
+-        let lsb = x & x.wrapping_neg();
+-        let lz = lsb.leading_zeros();
+-        if lz <= 31 { 31 - lz } else { 0 }
++fn eval_float_un(kind: FloatUnKind, a: u64) -> u64 {
++    match kind {
++        FloatUnKind::F32Ceil => f32_ceil_det(low32(a)) as u64,
++        FloatUnKind::F32Floor => f32_floor_det(low32(a)) as u64,
++        FloatUnKind::F32Trunc => f32_trunc_det(low32(a)) as u64,
++        FloatUnKind::F32Nearest => f32_nearest_det(low32(a)) as u64,
++        FloatUnKind::F32Sqrt => f32_sqrt_det(low32(a)) as u64,
++        FloatUnKind::F64Ceil => f64_ceil_det(a),
++        FloatUnKind::F64Floor => f64_floor_det(a),
++        FloatUnKind::F64Trunc => f64_trunc_det(a),
++        FloatUnKind::F64Nearest => f64_nearest_det(a),
++        FloatUnKind::F64Sqrt => f64_sqrt_det(a),
+     }
+ }
+ 
+-fn ctz_u64(x: u64) -> u32 {
+-    if x == 0 {
+-        64
+-    } else {
+-        let lsb = x & x.wrapping_neg();
+-        let lz = lsb.leading_zeros();
+-        if lz <= 63 { 63 - lz } else { 0 }
++fn eval_float_bin(kind: FloatBinKind, a: u64, b: u64) -> u64 {
++    match kind {
++        FloatBinKind::F32Add => f32_add_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F32Sub => f32_sub_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F32Mul => f32_mul_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F32Div => f32_div_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F32Min => f32_min_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F32Max => f32_max_det(low32(a), low32(b)) as u64,
++        FloatBinKind::F64Add => f64_add_det(a, b),
++        FloatBinKind::F64Sub => f64_sub_det(a, b),
++        FloatBinKind::F64Mul => f64_mul_det(a, b),
++        FloatBinKind::F64Div => f64_div_det(a, b),
++        FloatBinKind::F64Min => f64_min_det(a, b),
++        FloatBinKind::F64Max => f64_max_det(a, b),
++        FloatBinKind::F32Rel(rel) => f32_relop_det(rel.code(), low32(a), low32(b)) as u64,
++        FloatBinKind::F64Rel(rel) => f64_relop_det(rel.code(), a, b) as u64,
+     }
+ }
+ 
+@@ -243,66 +264,41 @@ pub fn eval_i64_rel(kind: IntRelKind, a: u64, b: u64) -> u32 {
+     i64_relop(selector(kind), a, b)
+ }
+ 
+-fn mem_load(mem: &[u8], kind: MemLoadKind, base: u32, offset: u32) -> Result<u64, TrapCode> {
+-    let ea = sfi_effective_addr(base, offset);
+-    let width: u64 = match kind {
+-        MemLoadKind::I32Load8S
+-        | MemLoadKind::I32Load8U
+-        | MemLoadKind::I64Load8S
+-        | MemLoadKind::I64Load8U => 1,
+-        MemLoadKind::I32Load16S
+-        | MemLoadKind::I32Load16U
+-        | MemLoadKind::I64Load16S
+-        | MemLoadKind::I64Load16U => 2,
+-        MemLoadKind::I32Load | MemLoadKind::I64Load32S | MemLoadKind::I64Load32U => 4,
+-        MemLoadKind::I64Load => 8,
+-    };
+-    if ea + width > (mem.len() as u64) {
+-        return Err(TrapCode::OutOfBoundsMemory);
++fn zext_word(r: Result<u32, TrapCode>) -> Result<u64, TrapCode> {
++    match r {
++        Ok(v) => Ok(v as u64),
++        Err(t) => Err(t),
+     }
+-    let idx = ea as usize;
++}
++
++/// Every i32 and i64 access goes to its proved accessor. The i64 8 and 16 bit loads share the bytes of the i32
++/// ones and extend them here, and `i32.load` is left to s2-mem-load-i32.
++fn mem_load(mem: &[u8], kind: MemLoadKind, base: u32, offset: u32) -> Result<u64, TrapCode> {
+     match kind {
+-        MemLoadKind::I32Load8U => Ok(mem[idx] as u64),
+-        MemLoadKind::I32Load8S => Ok((mem[idx].cast_signed() as i32).cast_unsigned() as u64),
+-        MemLoadKind::I64Load8U => Ok(mem[idx] as u64),
+-        MemLoadKind::I64Load8S => Ok((mem[idx].cast_signed() as i64).cast_unsigned()),
+-        MemLoadKind::I32Load16U => {
+-            let v = u16::from_le_bytes([mem[idx], mem[idx + 1]]);
+-            Ok(v as u64)
+-        }
+-        MemLoadKind::I32Load16S => {
+-            let v = i16::from_le_bytes([mem[idx], mem[idx + 1]]);
+-            Ok((v as i32).cast_unsigned() as u64)
+-        }
+-        MemLoadKind::I64Load16U => {
+-            let v = u16::from_le_bytes([mem[idx], mem[idx + 1]]);
+-            Ok(v as u64)
+-        }
+-        MemLoadKind::I64Load16S => {
+-            let v = i16::from_le_bytes([mem[idx], mem[idx + 1]]);
+-            Ok((v as i64).cast_unsigned())
+-        }
+-        MemLoadKind::I32Load | MemLoadKind::I64Load32U => {
++        MemLoadKind::I32Load8U | MemLoadKind::I64Load8U => zext_word(exec_i32_load8_u(mem, base, offset)),
++        MemLoadKind::I32Load8S => zext_word(exec_i32_load8_s(mem, base, offset)),
++        MemLoadKind::I32Load16U | MemLoadKind::I64Load16U => zext_word(exec_i32_load16_u(mem, base, offset)),
++        MemLoadKind::I32Load16S => zext_word(exec_i32_load16_s(mem, base, offset)),
++        MemLoadKind::I64Load8S => match exec_i32_load8_s(mem, base, offset) {
++            Ok(v) => Ok((v.cast_signed() as i64).cast_unsigned()),
++            Err(t) => Err(t),
++        },
++        MemLoadKind::I64Load16S => match exec_i32_load16_s(mem, base, offset) {
++            Ok(v) => Ok((v.cast_signed() as i64).cast_unsigned()),
++            Err(t) => Err(t),
++        },
++        MemLoadKind::I64Load32U => exec_i64_load32_u(mem, base, offset),
++        MemLoadKind::I64Load32S => exec_i64_load32_s(mem, base, offset),
++        MemLoadKind::I64Load => exec_i64_load(mem, base, offset),
++        MemLoadKind::I32Load => {
++            let ea = sfi_effective_addr(base, offset);
++            if ea + 4 > (mem.len() as u64) {
++                return Err(TrapCode::OutOfBoundsMemory);
++            }
++            let idx = ea as usize;
+             let v = u32::from_le_bytes([mem[idx], mem[idx + 1], mem[idx + 2], mem[idx + 3]]);
+             Ok(v as u64)
+         }
+-        MemLoadKind::I64Load32S => {
+-            let v = i32::from_le_bytes([mem[idx], mem[idx + 1], mem[idx + 2], mem[idx + 3]]);
+-            Ok((v as i64).cast_unsigned())
+-        }
+-        MemLoadKind::I64Load => {
+-            let v = u64::from_le_bytes([
+-                mem[idx],
+-                mem[idx + 1],
+-                mem[idx + 2],
+-                mem[idx + 3],
+-                mem[idx + 4],
+-                mem[idx + 5],
+-                mem[idx + 6],
+-                mem[idx + 7],
+-            ]);
+-            Ok(v)
+-        }
+     }
+ }
+ 
+@@ -313,46 +309,24 @@ fn mem_store(
+     offset: u32,
+     val: u64,
+ ) -> Result<(), TrapCode> {
+-    let ea = sfi_effective_addr(base, offset);
+-    let width: u64 = match kind {
+-        MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => 1,
+-        MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => 2,
+-        MemStoreKind::I32Store | MemStoreKind::I64Store32 => 4,
+-        MemStoreKind::I64Store => 8,
+-    };
+-    if ea + width > (mem.len() as u64) {
+-        return Err(TrapCode::OutOfBoundsMemory);
+-    }
+-    let idx = ea as usize;
+     match kind {
+-        MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => {
+-            mem[idx] = (val & 0xFF) as u8;
+-        }
+-        MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => {
+-            let b = ((val & 0xFFFF) as u16).to_le_bytes();
+-            mem[idx] = b[0];
+-            mem[idx + 1] = b[1];
+-        }
++        MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => exec_i32_store8(mem, base, offset, low32(val)),
++        MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => exec_i32_store16(mem, base, offset, low32(val)),
++        MemStoreKind::I64Store => exec_i64_store(mem, base, offset, val),
+         MemStoreKind::I32Store | MemStoreKind::I64Store32 => {
++            let ea = sfi_effective_addr(base, offset);
++            if ea + 4 > (mem.len() as u64) {
++                return Err(TrapCode::OutOfBoundsMemory);
++            }
++            let idx = ea as usize;
+             let b = low32(val).to_le_bytes();
+             mem[idx] = b[0];
+             mem[idx + 1] = b[1];
+             mem[idx + 2] = b[2];
+             mem[idx + 3] = b[3];
+-        }
+-        MemStoreKind::I64Store => {
+-            let b = val.to_le_bytes();
+-            mem[idx] = b[0];
+-            mem[idx + 1] = b[1];
+-            mem[idx + 2] = b[2];
+-            mem[idx + 3] = b[3];
+-            mem[idx + 4] = b[4];
+-            mem[idx + 5] = b[5];
+-            mem[idx + 6] = b[6];
+-            mem[idx + 7] = b[7];
++            Ok(())
+         }
+     }
+-    Ok(())
+ }
+ 
+ pub fn instantiate_verified_module(module: VerifiedModule) -> Result<VerifiedInstance, TrapCode> {
+@@ -444,6 +418,18 @@ fn pop_u64(vstack: &mut Vec<u64>, floor: usize) -> Result<u64, TrapCode> {
+     }
+ }
+ 
++/// The receipt of a run that ends without a value.
++fn stopped(trap: TrapCode, result_type: ValType, initial_fuel: u64, fuel: u64) -> ExecReceipt {
++    ExecReceipt {
++        trap,
++        has_value: false,
++        value_bits: 0,
++        result_type,
++        fuel_remaining: fuel,
++        fuel_consumed: initial_fuel.wrapping_sub(fuel),
++    }
++}
++
+ pub fn exec_func_metered(
+     inst: &mut VerifiedInstance,
+     func_idx: usize,
+@@ -518,7 +504,7 @@ pub fn exec_func_metered(
+         let top_i = frames.len() - 1;
+         let fr = frames[top_i];
+         if fr.func_idx >= inst.module.funcs.len() {
+-            return ExecReceipt { trap: TrapCode::InvalidModule, has_value: false, value_bits: 0, result_type: root_res_ty, fuel_remaining: fuel, fuel_consumed: initial_fuel.wrapping_sub(fuel) };
++            return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel);
+         }
+         let ops_len = inst.module.funcs[fr.func_idx].ops.len();
+ 
+@@ -527,14 +513,7 @@ pub fn exec_func_metered(
+                 match pop_u64(&mut vstack, fr.stack_base) {
+                     Ok(v) => Some(v),
+                     Err(t) => {
+-                        return ExecReceipt {
+-                            trap: t,
+-                            has_value: false,
+-                            value_bits: 0,
+-                            result_type: root_res_ty,
+-                            fuel_remaining: fuel,
+-                            fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-                        };
++                        return stopped(t, root_res_ty, initial_fuel, fuel);
+                     }
+                 }
+             } else {
+@@ -715,6 +694,23 @@ pub fn exec_func_metered(
+                     }
+                 },
+             },
++            WasmOp::FloatUn(kind) => match pop_u64(&mut vstack, fr.stack_base) {
++                Err(t) => Some(t),
++                Ok(a) => {
++                    vstack.push(eval_float_un(kind, a));
++                    None
++                }
++            },
++            WasmOp::FloatBin(kind) => match pop_u64(&mut vstack, fr.stack_base) {
++                Err(t) => Some(t),
++                Ok(b) => match pop_u64(&mut vstack, fr.stack_base) {
++                    Err(t) => Some(t),
++                    Ok(a) => {
++                        vstack.push(eval_float_bin(kind, a, b));
++                        None
++                    }
++                },
++            },
+             WasmOp::I32WrapI64 => match pop_u64(&mut vstack, fr.stack_base) {
+                 Err(t) => Some(t),
+                 Ok(a) => {
+@@ -857,14 +853,7 @@ pub fn exec_func_metered(
+                 let res = if arity == 1 {
+                     match pop_u64(&mut vstack, fr.stack_base) {
+                         Ok(v) => Some(v),
+-                        Err(t) => return ExecReceipt {
+-                            trap: t,
+-                            has_value: false,
+-                            value_bits: 0,
+-                            result_type: root_res_ty,
+-                            fuel_remaining: fuel,
+-                            fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-                        },
++                        Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                     }
+                 } else {
+                     None
+@@ -887,14 +876,7 @@ pub fn exec_func_metered(
+                         let res = if arity == 1 {
+                             match pop_u64(&mut vstack, fr.stack_base) {
+                                 Ok(v) => Some(v),
+-                                Err(t) => return ExecReceipt {
+-                                    trap: t,
+-                                    has_value: false,
+-                                    value_bits: 0,
+-                                    result_type: root_res_ty,
+-                                    fuel_remaining: fuel,
+-                                    fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-                                },
++                                Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                             }
+                         } else {
+                             None
+@@ -912,14 +894,7 @@ pub fn exec_func_metered(
+                 let ret_val = if arity == 1 {
+                     match pop_u64(&mut vstack, fr.stack_base) {
+                         Ok(v) => Some(v),
+-                        Err(t) => return ExecReceipt {
+-                            trap: t,
+-                            has_value: false,
+-                            value_bits: 0,
+-                            result_type: root_res_ty,
+-                            fuel_remaining: fuel,
+-                            fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-                        },
++                        Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                     }
+                 } else {
+                     None
+@@ -958,7 +933,7 @@ pub fn exec_func_metered(
+                         let p_cnt = inst.module.funcs[callee_idx].num_params as usize;
+                         let tot_loc = inst.module.funcs[callee_idx].total_locals as usize;
+                         let c_res = inst.module.funcs[callee_idx].num_results;
+-                        let Some(req_sp) = fr.stack_base.checked_add(p_cnt) else { return ExecReceipt { trap: TrapCode::InvalidModule, has_value: false, value_bits: 0, result_type: root_res_ty, fuel_remaining: fuel, fuel_consumed: initial_fuel.wrapping_sub(fuel) }; };
++                        let Some(req_sp) = fr.stack_base.checked_add(p_cnt) else { return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel); };
+                         if vstack.len() < req_sp {
+                             Some(TrapCode::InvalidModule)
+                         } else {
+@@ -992,23 +967,9 @@ pub fn exec_func_metered(
+         };
+ 
+         if let Some(trap) = step_err {
+-            return ExecReceipt {
+-                trap,
+-                has_value: false,
+-                value_bits: 0,
+-                result_type: root_res_ty,
+-                fuel_remaining: fuel,
+-                fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-            };
++            return stopped(trap, root_res_ty, initial_fuel, fuel);
+         }
+     }
+ 
+-    ExecReceipt {
+-        trap: TrapCode::None,
+-        has_value: false,
+-        value_bits: 0,
+-        result_type: root_res_ty,
+-        fuel_remaining: fuel,
+-        fuel_consumed: initial_fuel.wrapping_sub(fuel),
+-    }
++    stopped(TrapCode::None, root_res_ty, initial_fuel, fuel)
+ }
+diff --git a/crates/verified_wasm_core/src/jit.rt b/crates/verified_wasm_core/src/jit.rt
+index 9426f6d..7466b93 100644
+--- a/crates/verified_wasm_core/src/jit.rt
++++ b/crates/verified_wasm_core/src/jit.rt
+@@ -15,11 +15,14 @@ use crate::jit_divrem::{
+     lower_i64_div_rem,
+ };
+ use crate::jit_sfi::{emit_sfi_check, lower_i32_load, lower_i32_store};
++use crate::jit_float::{emit_float_bin, emit_float_un};
+ use crate::types::{
+     IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind, TrapCode, VerifiedFunc,
+     VerifiedModule, WasmOp,
+ };
+ use crate::x86_enc::*;
++use crate::x86_ops::{AluOp, emit_alu32, emit_alu64, emit_load64_disp32, emit_lzcnt};
++use crate::x86_ops::{emit_mov64, emit_setcc_al};
+ 
+ ghost { from Rattle.verified_wasm_core.specs.DivEnc use DecodesOnX86ModelDiv };
+ ghost { from Rattle.verified_wasm_core.types use x86_enc-Reg as DivisorReg };
+@@ -96,7 +99,7 @@ fn slot_disp32(slots: u32) -> i32 {
+ 
+ fn emit_reset_vstack(code: &mut Vec<u8>, total_locals: u32, target_base_sp: u32) {
+     let byte_off = slot_disp32((total_locals & 0x007F_FFFF) + (target_base_sp & 0x007F_FFFF));
+-    emit_mov64_rr(code, Reg::Rsi, Reg::Rbp);
++    emit_mov64(code, Reg::Rsi, Reg::Rbp);
+     if byte_off != 0 {
+         emit_add64_imm32(code, Reg::Rsi, byte_off);
+     }
+@@ -121,21 +124,21 @@ fn emit_popcnt32_eax(code: &mut Vec<u8>) {
+     emit_mov32_rr(code, Reg::Rdx, Reg::Rax);
+     emit_shr32_imm8(code, Reg::Rdx, 1);
+     emit_mov_imm32(code, Reg::Rcx, 0x5555_5555);
+-    emit_alu32_rr(code, 0x21, Reg::Rdx, Reg::Rcx); // and edx, ecx
+-    emit_alu32_rr(code, 0x29, Reg::Rax, Reg::Rdx); // sub eax, edx
++    emit_alu32(code, AluOp::And, Reg::Rdx, Reg::Rcx); // and edx, ecx
++    emit_alu32(code, AluOp::Sub, Reg::Rax, Reg::Rdx); // sub eax, edx
+ 
+     emit_mov32_rr(code, Reg::Rdx, Reg::Rax);
+     emit_mov_imm32(code, Reg::Rcx, 0x3333_3333);
+-    emit_alu32_rr(code, 0x21, Reg::Rax, Reg::Rcx);
++    emit_alu32(code, AluOp::And, Reg::Rax, Reg::Rcx);
+     emit_shr32_imm8(code, Reg::Rdx, 2);
+-    emit_alu32_rr(code, 0x21, Reg::Rdx, Reg::Rcx);
+-    emit_alu32_rr(code, 0x01, Reg::Rax, Reg::Rdx);
++    emit_alu32(code, AluOp::And, Reg::Rdx, Reg::Rcx);
++    emit_alu32(code, AluOp::Add, Reg::Rax, Reg::Rdx);
+ 
+     emit_mov32_rr(code, Reg::Rdx, Reg::Rax);
+     emit_shr32_imm8(code, Reg::Rdx, 4);
+-    emit_alu32_rr(code, 0x01, Reg::Rax, Reg::Rdx);
++    emit_alu32(code, AluOp::Add, Reg::Rax, Reg::Rdx);
+     emit_mov_imm32(code, Reg::Rcx, 0x0F0F_0F0F);
+-    emit_alu32_rr(code, 0x21, Reg::Rax, Reg::Rcx);
++    emit_alu32(code, AluOp::And, Reg::Rax, Reg::Rcx);
+ 
+     emit_mov_imm32(code, Reg::Rcx, 0x0101_0101);
+     emit_imul32(code, Reg::Rax, Reg::Rcx);
+@@ -143,24 +146,24 @@ fn emit_popcnt32_eax(code: &mut Vec<u8>) {
+ }
+ 
+ fn emit_popcnt64_rax(code: &mut Vec<u8>) {
+-    emit_mov64_rr(code, Reg::Rdx, Reg::Rax);
++    emit_mov64(code, Reg::Rdx, Reg::Rax);
+     emit_shr64_imm8(code, Reg::Rdx, 1);
+     emit_mov_imm64(code, Reg::Rcx, 0x5555_5555_5555_5555);
+-    emit_alu64_rr(code, 0x21, Reg::Rdx, Reg::Rcx);
+-    emit_alu64_rr(code, 0x29, Reg::Rax, Reg::Rdx);
++    emit_alu64(code, AluOp::And, Reg::Rdx, Reg::Rcx);
++    emit_alu64(code, AluOp::Sub, Reg::Rax, Reg::Rdx);
+ 
+-    emit_mov64_rr(code, Reg::Rdx, Reg::Rax);
++    emit_mov64(code, Reg::Rdx, Reg::Rax);
+     emit_mov_imm64(code, Reg::Rcx, 0x3333_3333_3333_3333);
+-    emit_alu64_rr(code, 0x21, Reg::Rax, Reg::Rcx);
++    emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rcx);
+     emit_shr64_imm8(code, Reg::Rdx, 2);
+-    emit_alu64_rr(code, 0x21, Reg::Rdx, Reg::Rcx);
+-    emit_alu64_rr(code, 0x01, Reg::Rax, Reg::Rdx);
++    emit_alu64(code, AluOp::And, Reg::Rdx, Reg::Rcx);
++    emit_alu64(code, AluOp::Add, Reg::Rax, Reg::Rdx);
+ 
+-    emit_mov64_rr(code, Reg::Rdx, Reg::Rax);
++    emit_mov64(code, Reg::Rdx, Reg::Rax);
+     emit_shr64_imm8(code, Reg::Rdx, 4);
+-    emit_alu64_rr(code, 0x01, Reg::Rax, Reg::Rdx);
++    emit_alu64(code, AluOp::Add, Reg::Rax, Reg::Rdx);
+     emit_mov_imm64(code, Reg::Rcx, 0x0F0F_0F0F_0F0F_0F0F);
+-    emit_alu64_rr(code, 0x21, Reg::Rax, Reg::Rcx);
++    emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rcx);
+ 
+     emit_mov_imm64(code, Reg::Rcx, 0x0101_0101_0101_0101);
+     emit_imul64(code, Reg::Rax, Reg::Rcx);
+@@ -178,9 +181,9 @@ fn compile_internal_func(
+ 
+     // 1. Scratch arena bounds check (`(rbp - scratch_base) + 8 * (total_locals + max_stack) <= scratch_byte_cap`).
+     let needed_bytes = slot_disp32((func.total_locals & 0x003F_FFFF) + (func.max_stack & 0x003F_FFFF) + 2);
+-    emit_mov64_rr(code, Reg::Rax, Reg::Rbp);
++    emit_mov64(code, Reg::Rax, Reg::Rbp);
+     emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_SCRATCH_BASE);
+-    emit_alu64_rr(code, 0x29, Reg::Rax, Reg::Rcx); // sub rax, scratch_base
++    emit_alu64(code, AluOp::Sub, Reg::Rax, Reg::Rcx); // sub rax, scratch_base
+     emit_add64_imm32(code, Reg::Rax, needed_bytes);
+     emit_cmp64_disp32(code, Reg::Rax, Reg::Rbx, CTX_OFF_SCRATCH_CAP);
+     let p_scratch = emit_jcc_rel32_placeholder(code, CondCode::Above);
+@@ -191,7 +194,7 @@ fn compile_internal_func(
+ 
+     // 2. Zero-initialize non-parameter locals `num_params .. total_locals`.
+     if func.num_extra_locals > 0 {
+-        emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax); // xor eax, eax
++        emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax); // xor eax, eax
+         let mut li = func.num_params;
+         while li < func.total_locals {
+             emit_store64_disp32(code, Reg::Rbp, slot_disp32(li), Reg::Rax);
+@@ -240,7 +243,7 @@ fn compile_internal_func(
+                 emit_vpop_reg(code, Reg::Rax); // val1 (true)
+                 emit_test32(code, Reg::Rcx, Reg::Rcx);
+                 let p_nz = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+-                emit_mov64_rr(code, Reg::Rax, Reg::Rdx);
++                emit_mov64(code, Reg::Rax, Reg::Rdx);
+                 let done_pos = code.len();
+                 if !patch_rel32(code, p_nz, done_pos) {
+                     return false;
+@@ -268,6 +271,19 @@ fn compile_internal_func(
+                 emit_mov_imm64(code, Reg::Rax, v);
+                 emit_vpush_rax(code);
+             }
++            WasmOp::FloatUn(kind) => {
++                emit_fuel_tick(code, &mut trap_relocs);
++                emit_vpop_reg(code, Reg::Rax);
++                emit_float_un(code, kind);
++                emit_vpush_rax(code);
++            }
++            WasmOp::FloatBin(kind) => {
++                emit_fuel_tick(code, &mut trap_relocs);
++                emit_vpop_reg(code, Reg::Rcx); // rhs b
++                emit_vpop_reg(code, Reg::Rax); // lhs a
++                emit_float_bin(code, kind);
++                emit_vpush_rax(code);
++            }
+             WasmOp::I32Eqz => {
+                 emit_fuel_tick(code, &mut trap_relocs);
+                 emit_vpop32_reg(code, Reg::Rax);
+@@ -288,21 +304,7 @@ fn compile_internal_func(
+                 emit_fuel_tick(code, &mut trap_relocs);
+                 emit_vpop32_reg(code, Reg::Rax);
+                 match kind {
+-                    IntUnKind::Clz => {
+-                        emit_test32(code, Reg::Rax, Reg::Rax);
+-                        let p_nz = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+-                        emit_mov_imm32(code, Reg::Rax, 32);
+-                        let p_done = emit_jmp_rel32_placeholder(code);
+-                        let nz_pos = code.len();
+-                        emit_bsr32_eax(code);
+-                        emit_mov_imm32(code, Reg::Rcx, 31);
+-                        emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rcx); // xor eax, 31
+-                        let done_pos = code.len();
+-                        if !patch_rel32(code, p_nz, nz_pos) || !patch_rel32(code, p_done, done_pos)
+-                        {
+-                            return false;
+-                        }
+-                    }
++                    IntUnKind::Clz => emit_lzcnt(code, false, Reg::Rax, Reg::Rax),
+                     IntUnKind::Ctz => {
+                         emit_test32(code, Reg::Rax, Reg::Rax);
+                         let p_nz = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+@@ -324,21 +326,7 @@ fn compile_internal_func(
+                 emit_fuel_tick(code, &mut trap_relocs);
+                 emit_vpop_reg(code, Reg::Rax);
+                 match kind {
+-                    IntUnKind::Clz => {
+-                        emit_test64(code, Reg::Rax, Reg::Rax);
+-                        let p_nz = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+-                        emit_mov_imm32(code, Reg::Rax, 64);
+-                        let p_done = emit_jmp_rel32_placeholder(code);
+-                        let nz_pos = code.len();
+-                        emit_bsr64_rax(code);
+-                        emit_mov_imm32(code, Reg::Rcx, 63);
+-                        emit_alu64_rr(code, 0x31, Reg::Rax, Reg::Rcx); // xor rax, 63
+-                        let done_pos = code.len();
+-                        if !patch_rel32(code, p_nz, nz_pos) || !patch_rel32(code, p_done, done_pos)
+-                        {
+-                            return false;
+-                        }
+-                    }
++                    IntUnKind::Clz => emit_lzcnt(code, true, Reg::Rax, Reg::Rax),
+                     IntUnKind::Ctz => {
+                         emit_test64(code, Reg::Rax, Reg::Rax);
+                         let p_nz = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+@@ -361,12 +349,12 @@ fn compile_internal_func(
+                 emit_vpop32_reg(code, Reg::Rcx); // rhs b
+                 emit_vpop32_reg(code, Reg::Rax); // lhs a
+                 match kind {
+-                    IntBinKind::Add => emit_alu32_rr(code, 0x01, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Sub => emit_alu32_rr(code, 0x29, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Add => emit_alu32(code, AluOp::Add, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Sub => emit_alu32(code, AluOp::Sub, Reg::Rax, Reg::Rcx),
+                     IntBinKind::Mul => emit_imul32(code, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::And => emit_alu32_rr(code, 0x21, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Or => emit_alu32_rr(code, 0x09, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Xor => emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rcx),
++                    IntBinKind::And => emit_alu32(code, AluOp::And, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Or => emit_alu32(code, AluOp::Or, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Xor => emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rcx),
+                     IntBinKind::Shl => emit_shift_cl32(code, 4, Reg::Rax),
+                     IntBinKind::ShrU => emit_shift_cl32(code, 5, Reg::Rax),
+                     IntBinKind::ShrS => {
+@@ -397,12 +385,12 @@ fn compile_internal_func(
+                 emit_vpop_reg(code, Reg::Rcx); // rhs b
+                 emit_vpop_reg(code, Reg::Rax); // lhs a
+                 match kind {
+-                    IntBinKind::Add => emit_alu64_rr(code, 0x01, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Sub => emit_alu64_rr(code, 0x29, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Add => emit_alu64(code, AluOp::Add, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Sub => emit_alu64(code, AluOp::Sub, Reg::Rax, Reg::Rcx),
+                     IntBinKind::Mul => emit_imul64(code, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::And => emit_alu64_rr(code, 0x21, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Or => emit_alu64_rr(code, 0x09, Reg::Rax, Reg::Rcx),
+-                    IntBinKind::Xor => emit_alu64_rr(code, 0x31, Reg::Rax, Reg::Rcx),
++                    IntBinKind::And => emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Or => emit_alu64(code, AluOp::Or, Reg::Rax, Reg::Rcx),
++                    IntBinKind::Xor => emit_alu64(code, AluOp::Xor, Reg::Rax, Reg::Rcx),
+                     IntBinKind::Shl => emit_shift_cl64(code, 4, Reg::Rax),
+                     IntBinKind::ShrU => emit_shift_cl64(code, 5, Reg::Rax),
+                     IntBinKind::ShrS => emit_shift_cl64(code, 7, Reg::Rax),
+@@ -579,8 +567,8 @@ fn compile_internal_func(
+                 emit_vpop32_reg(code, Reg::Rcx); // delta pages (zero-extended 32->64)
+                 emit_load64_disp32(code, Reg::Rax, Reg::Rbx, CTX_OFF_MEM_LEN);
+                 emit_shr64_imm8(code, Reg::Rax, 16); // cur_pages
+-                emit_mov64_rr(code, Reg::Rdi, Reg::Rax);
+-                emit_alu64_rr(code, 0x01, Reg::Rdi, Reg::Rcx); // new_pages = cur_pages + delta
++                emit_mov64(code, Reg::Rdi, Reg::Rax);
++                emit_alu64(code, AluOp::Add, Reg::Rdi, Reg::Rcx); // new_pages = cur_pages + delta
+                 emit_cmp64_disp32(code, Reg::Rdi, Reg::Rbx, CTX_OFF_MEM_CAP_PAGES);
+                 let p_fail = emit_jcc_rel32_placeholder(code, CondCode::Above);
+                 emit_shl64_imm8(code, Reg::Rdi, 16);
+@@ -654,7 +642,7 @@ fn compile_internal_func(
+                 if arity == 1 {
+                     emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                 } else {
+-                    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++                    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+                 }
+                 emit_ret(code);
+             }
+@@ -686,7 +674,7 @@ fn compile_internal_func(
+                 }
+                 emit_push(code, Reg::Rbp);
+                 emit_push(code, Reg::Rsi);
+-                emit_mov64_rr(code, Reg::Rbp, Reg::Rsi);
++                emit_mov64(code, Reg::Rbp, Reg::Rsi);
+ 
+                 let p_call = emit_call_rel32_placeholder(code);
+                 call_relocs.push(CallReloc {
+@@ -724,7 +712,7 @@ fn compile_internal_func(
+     if func.num_results == 1 {
+         emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+     } else {
+-        emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++        emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     }
+     emit_ret(code);
+ 
+@@ -732,41 +720,41 @@ fn compile_internal_func(
+     let pad_unreach = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::Unreachable.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_fuel = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfFuel.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_oob = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfBoundsMemory.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_div0 = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::DivByZero.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_ovf = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::IntegerOverflow.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_depth = code.len();
+     emit_mov_imm32(code, Reg::Rax, TrapCode::CallStackExhausted.to_u32());
+     emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     let pad_abort = code.len();
+-    emit_alu32_rr(code, 0x31, Reg::Rax, Reg::Rax);
++    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+     emit_ret(code);
+ 
+     // Patch intra-function PC relocations
+@@ -854,7 +842,7 @@ pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage
+ 
+     if code.is_empty() {
+         // Empty module (0 functions): emit single `xor eax, eax; ret` so W^X mapping is non-empty
+-        emit_alu32_rr(&mut code, 0x31, Reg::Rax, Reg::Rax);
++        emit_alu32(&mut code, AluOp::Xor, Reg::Rax, Reg::Rax);
+         emit_ret(&mut code);
+     }
+ 
+diff --git a/crates/verified_wasm_core/src/lib.rt b/crates/verified_wasm_core/src/lib.rt
+index dd43789..f46ce7f 100644
+--- a/crates/verified_wasm_core/src/lib.rt
++++ b/crates/verified_wasm_core/src/lib.rt
+@@ -10,18 +10,25 @@ pub mod bitops32;
+ pub mod bitops64;
+ pub mod callframe;
+ pub mod compare;
++pub mod ctz;
+ pub mod decoder;
++pub mod names;
+ pub mod interp;
+ pub mod jit;
+ pub mod jit_divrem;
+ pub mod jit_sfi;
++pub mod jit_float;
+ pub mod leb128;
+ pub mod prefix;
++pub mod sections;
++pub mod table_section;
++pub mod type_section;
+ pub mod limits;
+ pub mod typecheck;
+ pub mod types;
+ pub mod validator;
+ pub mod x86_enc;
++pub mod x86_ops;
+ 
+ pub use interp::{
+     VerifiedInstance, WASM_PAGE_BYTES, canon_f32_bits, canon_f64_bits, exec_func_metered,
+@@ -35,3 +42,7 @@ pub use types::{
+ pub use validator::decode_and_validate_module;
+ pub mod rem32;
+ pub mod framing;
++pub mod mem_narrow;
++pub mod mem_wide;
++pub mod float_det;
++pub mod float_ops;
+diff --git a/crates/verified_wasm_core/src/types.rt b/crates/verified_wasm_core/src/types.rt
+index 4f63969..0590d54 100644
+--- a/crates/verified_wasm_core/src/types.rt
++++ b/crates/verified_wasm_core/src/types.rt
+@@ -157,6 +157,65 @@ pub enum IntRelKind {
+     GeU,
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum FloatUnKind {
++    F32Ceil,
++    F32Floor,
++    F32Trunc,
++    F32Nearest,
++    F32Sqrt,
++    F64Ceil,
++    F64Floor,
++    F64Trunc,
++    F64Nearest,
++    F64Sqrt,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum FloatRelKind {
++    Eq,
++    Ne,
++    Lt,
++    Gt,
++    Le,
++    Ge,
++}
++
++impl FloatRelKind {
++    #[total]
++    #[inline]
++    pub fn code(self) -> u8
++        ensures { result < 6 }
++    {
++        match self {
++            FloatRelKind::Eq => 0,
++            FloatRelKind::Ne => 1,
++            FloatRelKind::Lt => 2,
++            FloatRelKind::Gt => 3,
++            FloatRelKind::Le => 4,
++            FloatRelKind::Ge => 5,
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum FloatBinKind {
++    F32Add,
++    F32Sub,
++    F32Mul,
++    F32Div,
++    F32Min,
++    F32Max,
++    F32Rel(FloatRelKind),
++    F64Add,
++    F64Sub,
++    F64Mul,
++    F64Div,
++    F64Min,
++    F64Max,
++    F64Rel(FloatRelKind),
++}
++
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub enum MemLoadKind {
+     I32Load,
+@@ -203,6 +262,8 @@ pub enum WasmOp {
+     I64Bin(IntBinKind),
+     I32Rel(IntRelKind),
+     I64Rel(IntRelKind),
++    FloatUn(FloatUnKind),
++    FloatBin(FloatBinKind),
+     I32WrapI64,
+     I64ExtendI32S,
+     I64ExtendI32U,
+@@ -247,6 +308,13 @@ pub struct MemLimits {
+     pub max_pages: Option<u32>,
+ }
+ 
++/// A table type: the reference type byte (`0x70` funcref, `0x6F` externref) and the size limits.
++#[derive(Clone, Copy)]
++pub struct TableDef {
++    pub elem_type: u8,
++    pub limits: MemLimits,
++}
++
+ #[derive(Clone, Copy)]
+ pub struct GlobalDef {
+     pub val_type: ValType,
+diff --git a/crates/verified_wasm_core/src/validator.rt b/crates/verified_wasm_core/src/validator.rt
+index e420e8e..08d77ed 100644
+--- a/crates/verified_wasm_core/src/validator.rt
++++ b/crates/verified_wasm_core/src/validator.rt
+@@ -11,7 +11,7 @@ use crate::typecheck::{
+     PolyStack, ValContext, WasmInstr, check_alu_or_local, check_mem_instr, load_shape, store_shape,
+ };
+ use crate::types::{
+-    DecodeErr, EngineConfig, ExportKind, FuncTypeDef, GlobalDef, IntBinKind, IntRelKind,
++    DecodeErr, EngineConfig, ExportKind, FloatBinKind, FloatRelKind, FloatUnKind, FuncTypeDef, GlobalDef, IntBinKind, IntRelKind,
+     IntUnKind, MemLoadKind, MemStoreKind, ValType, VerifiedFunc, VerifiedModule, WasmOp,
+ };
+ 
+@@ -759,6 +759,65 @@ fn validate_one_func(
+                 };
+                 (WasmOp::I64Rel(kind), 0, false)
+             }
++            0x5B..=0x66 if cfg.wasm_floats_enabled => {
++                let rel = match (op_byte - 0x5B) % 6 {
++                    0 => FloatRelKind::Eq,
++                    1 => FloatRelKind::Ne,
++                    2 => FloatRelKind::Lt,
++                    3 => FloatRelKind::Gt,
++                    4 => FloatRelKind::Le,
++                    _ => FloatRelKind::Ge,
++                };
++                let (kind, ty) = if op_byte < 0x61 {
++                    (FloatBinKind::F32Rel(rel), ValType::F32)
++                } else {
++                    (FloatBinKind::F64Rel(rel), ValType::F64)
++                };
++                let _ = pop_expect(&mut st.stack, &ctrls, Some(ty))?;
++                let _ = pop_expect(&mut st.stack, &ctrls, Some(ty))?;
++                push_ty(&mut st.stack, Some(ValType::I32), &mut max_stack)?;
++                ops.push(WasmOp::FloatBin(kind));
++                continue;
++            }
++            0x8D..=0x91 | 0x9B..=0x9F if cfg.wasm_floats_enabled => {
++                let (kind, ty) = match op_byte {
++                    0x8D => (FloatUnKind::F32Ceil, ValType::F32),
++                    0x8E => (FloatUnKind::F32Floor, ValType::F32),
++                    0x8F => (FloatUnKind::F32Trunc, ValType::F32),
++                    0x90 => (FloatUnKind::F32Nearest, ValType::F32),
++                    0x91 => (FloatUnKind::F32Sqrt, ValType::F32),
++                    0x9B => (FloatUnKind::F64Ceil, ValType::F64),
++                    0x9C => (FloatUnKind::F64Floor, ValType::F64),
++                    0x9D => (FloatUnKind::F64Trunc, ValType::F64),
++                    0x9E => (FloatUnKind::F64Nearest, ValType::F64),
++                    _ => (FloatUnKind::F64Sqrt, ValType::F64),
++                };
++                let _ = pop_expect(&mut st.stack, &ctrls, Some(ty))?;
++                push_ty(&mut st.stack, Some(ty), &mut max_stack)?;
++                ops.push(WasmOp::FloatUn(kind));
++                continue;
++            }
++            0x92..=0x97 | 0xA0..=0xA5 if cfg.wasm_floats_enabled => {
++                let (kind, ty) = match op_byte {
++                    0x92 => (FloatBinKind::F32Add, ValType::F32),
++                    0x93 => (FloatBinKind::F32Sub, ValType::F32),
++                    0x94 => (FloatBinKind::F32Mul, ValType::F32),
++                    0x95 => (FloatBinKind::F32Div, ValType::F32),
++                    0x96 => (FloatBinKind::F32Min, ValType::F32),
++                    0x97 => (FloatBinKind::F32Max, ValType::F32),
++                    0xA0 => (FloatBinKind::F64Add, ValType::F64),
++                    0xA1 => (FloatBinKind::F64Sub, ValType::F64),
++                    0xA2 => (FloatBinKind::F64Mul, ValType::F64),
++                    0xA3 => (FloatBinKind::F64Div, ValType::F64),
++                    0xA4 => (FloatBinKind::F64Min, ValType::F64),
++                    _ => (FloatBinKind::F64Max, ValType::F64),
++                };
++                let _ = pop_expect(&mut st.stack, &ctrls, Some(ty))?;
++                let _ = pop_expect(&mut st.stack, &ctrls, Some(ty))?;
++                push_ty(&mut st.stack, Some(ty), &mut max_stack)?;
++                ops.push(WasmOp::FloatBin(kind));
++                continue;
++            }
+             0x5B..=0x66 | 0x8B..=0xA6 | 0xA8..=0xAB | 0xAE..=0xBF => {
+                 if !cfg.wasm_floats_enabled {
+                     return Err(DecodeErr::FloatsDisabled);
+@@ -931,7 +990,11 @@ pub fn decode_and_validate_module(
+                     return Err(DecodeErr::UnknownIndex);
+                 }
+             }
+-            ExportKind::Table => return Err(DecodeErr::UnverifiedStubSocket(104)),
++            ExportKind::Table => {
++                if idx >= raw.tables.len() {
++                    return Err(DecodeErr::UnknownIndex);
++                }
++            }
+         }
+         ei += 1;
+     }
+diff --git a/crates/verified_wasm_core/src/x86_enc.rt b/crates/verified_wasm_core/src/x86_enc.rt
+index a57fcee..12b5a34 100644
+--- a/crates/verified_wasm_core/src/x86_enc.rt
++++ b/crates/verified_wasm_core/src/x86_enc.rt
+@@ -4,6 +4,7 @@
+ //! theorems machine-checked in `jit_proofs/src/X86EncoderProofs.antt`.
+ 
+ ghost { from Rattle.verified_wasm_core.types use x86_enc-Reg as GprCode };
++ghost { from Rattle.verified_wasm_core.types use x86_enc-CondCode as CondSel };
+ ghost { from Rattle.verified_wasm_core.specs.Contracts use ModRmBounded };
+ ghost { from Rattle.verified_wasm_core.specs.DivEnc use DecodesOnX86ModelDiv };
+ ghost { from Rattle.verified_wasm_core.specs.SfiSibEncoder use DecodesOnX86ModelSfiLoad32 };
+@@ -61,7 +62,15 @@ pub enum CondCode {
+ }
+ 
+ impl CondCode {
+-    pub fn nib(self) -> u8 {
++    #[total]
++    pub fn nib(self) -> u8
++        ensures {
++            (result ≡ elim self [
++                | CondSel.Eq ↦ 4 | CondSel.Ne ↦ 5 | CondSel.Below ↦ 2 | CondSel.BelowEq ↦ 6 | CondSel.Above ↦ 7
++                | CondSel.AboveEq ↦ 3 | CondSel.Less ↦ 12 | CondSel.LessEq ↦ 14 | CondSel.Greater ↦ 15 | CondSel.GreaterEq ↦ 13
++            ]) × (result < 16)
++        }
++    {
+         match self {
+             CondCode::Below => 0x2,
+             CondCode::AboveEq => 0x3,
+@@ -117,10 +126,6 @@ pub fn emit_ret(code: &mut Vec<u8>) {
+     code.push(0xC3);
+ }
+ 
+-pub fn emit_mov64_rr(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+-    code.extend_from_slice(&[REX_W, 0x89, modrm_rr(src, dst)]);
+-}
+-
+ pub fn emit_mov32_rr(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+     code.extend_from_slice(&[0x89, modrm_rr(src, dst)]);
+ }
+@@ -179,12 +184,6 @@ pub fn emit_movsx_rax_ax(code: &mut Vec<u8>) {
+     code.extend_from_slice(&[REX_W, 0x0F, 0xBF, 0xC0]);
+ }
+ 
+-/// `[base + disp32]` 64-bit load (`base` must not be `Rsp`, e.g. `Rbx`, `Rbp`, `Rsi`).
+-pub fn emit_load64_disp32(code: &mut Vec<u8>, dst: Reg, base: Reg, disp: i32) {
+-    code.extend_from_slice(&[REX_W, 0x8B, modrm_disp32(dst, base)]);
+-    code.extend_from_slice(&disp.to_le_bytes());
+-}
+-
+ pub fn emit_load32_disp32(code: &mut Vec<u8>, dst: Reg, base: Reg, disp: i32) {
+     code.extend_from_slice(&[0x8B, modrm_disp32(dst, base)]);
+     code.extend_from_slice(&disp.to_le_bytes());
+@@ -215,14 +214,6 @@ pub fn emit_cmp32_imm32(code: &mut Vec<u8>, reg: Reg, imm: u32) {
+     code.extend_from_slice(&imm.to_le_bytes());
+ }
+ 
+-pub fn emit_alu32_rr(code: &mut Vec<u8>, op_byte: u8, dst: Reg, src: Reg) {
+-    code.extend_from_slice(&[op_byte, modrm_rr(src, dst)]);
+-}
+-
+-pub fn emit_alu64_rr(code: &mut Vec<u8>, op_byte: u8, dst: Reg, src: Reg) {
+-    code.extend_from_slice(&[REX_W, op_byte, modrm_rr(src, dst)]);
+-}
+-
+ pub fn emit_imul32(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+     code.extend_from_slice(&[0x0F, 0xAF, modrm_rr(dst, src)]);
+ }
+@@ -314,18 +305,9 @@ pub fn emit_cmp64_disp32(code: &mut Vec<u8>, reg: Reg, base: Reg, disp: i32) {
+     code.extend_from_slice(&[REX_W, 0x3B, modrm_disp32(reg, base)]);
+     code.extend_from_slice(&disp.to_le_bytes());
+ }
+-pub fn emit_setcc_al(code: &mut Vec<u8>, cc: CondCode) {
+-    code.extend_from_slice(&[0x0F, 0x90 + (cc.nib() & 0x0F), 0xC0]);
+-}
+-pub fn emit_bsr32_eax(code: &mut Vec<u8>) {
+-    code.extend_from_slice(&[0x0F, 0xBD, 0xC0]);
+-}
+ pub fn emit_bsf32_eax(code: &mut Vec<u8>) {
+     code.extend_from_slice(&[0x0F, 0xBC, 0xC0]);
+ }
+-pub fn emit_bsr64_rax(code: &mut Vec<u8>) {
+-    code.extend_from_slice(&[REX_W, 0x0F, 0xBD, 0xC0]);
+-}
+ pub fn emit_bsf64_rax(code: &mut Vec<u8>) {
+     code.extend_from_slice(&[REX_W, 0x0F, 0xBC, 0xC0]);
+ }

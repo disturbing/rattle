@@ -1,0 +1,142 @@
+-- Proofs of the vector sections. `uleb_prefix` (merged, src/prefix.rt) reads each number exactly as the frozen
+-- `decode_uleb32` does; the lemmas here say what that does to the rest of the vector.
+from RattleGenerated.Prelude use ThisTarget
+mod Sections {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+use Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} as Start
+use Rattle.verified_wasm_core.crate.proofs.Prefix {𝓁} as Prefix
+from RattleGenerated.Prelude use None, Option, Some
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use List, Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+from native.List use drop, length, take
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub bytes_of : List ℕ → ℕ → ℕ → List Byte
+bytes_of raw start end = map (λ b. b # 8) (take (end - start) (drop start raw))
+
+abbrev pub Parsed : Type 0 → Type 0
+Parsed A = SpecOption (List A × List Byte)
+
+-- `n` elements from the front of the bytes, each read by `one`. specs/ writes this recursion out inside each relation.
+abbrev pub vec : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) → ℕ → List Byte → Parsed A
+vec {A} one n raw =
+    let elems : (ℕ → List Byte → Parsed A) = λ (count : ℕ). elim count [
+      | zero ↦ λ (input : List Byte). some ([], input)
+      | suc (k → more) ↦ λ (input : List Byte). elim (one input) [
+          | none ↦ none
+          | some (x, rest) ↦ elim (more rest) [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+        ]
+    ] in
+    elems n raw
+
+abbrev pub u32_elems : ℕ → List Byte → Parsed ℕ
+u32_elems n raw = vec decode_uleb32 n raw
+
+abbrev pub prepend : {A : Type 0} → List A → Parsed A → Parsed A
+prepend old = elim [ none ↦ none | some (xs, rest) ↦ some (old ++ xs, rest) ]
+
+abbrev pub cons1 : {A : Type 0} → A → Parsed A → Parsed A
+cons1 x = elim [ none ↦ none | some (xs, left) ↦ some (x ∷ xs, left) ]
+
+abbrev pub after_first : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) → ℕ → Parsed A → Parsed A
+after_first one k = elim [ none ↦ none | some (first, middle) ↦ prepend first (vec one k middle) ]
+
+pub prepend_empty : {A : Type 0} (out : Parsed A) → prepend [] out ≡ out
+prepend_empty none = refl
+prepend_empty (some (xs, rest)) = refl
+
+pub prepend_prepend : {A : Type 0} (a b : List A) (out : Parsed A) → prepend a (prepend b out) ≡ prepend (a ++ b) out
+prepend_prepend a b none = refl
+prepend_prepend a b (some (xs, rest)) = ap (λ ys. some (ys, rest)) (sym (append_assoc a b xs))
+
+cons_prepend : {A : Type 0} (x : A) (first : List A) (later : Parsed A)
+    → cons1 x (prepend first later) ≡ prepend (x ∷ first) later
+cons_prepend x first none = refl
+cons_prepend x first (some (xs, rest)) = refl
+
+cons_after : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (x : A) (k : ℕ) (out : Parsed A)
+    → cons1 x (after_first one k out) ≡ after_first one k (cons1 x out)
+cons_after one x k none = refl
+cons_after one x k (some (first, middle)) = cons_prepend x first (vec one k middle)
+
+split_head : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (k : ℕ) (x : A) (rest : List Byte) (j : ℕ)
+    → vec one (j + k) rest ≡ after_first one k (vec one j rest)
+    → cons1 x (vec one (j + k) rest) ≡ after_first one k (cons1 x (vec one j rest))
+split_head one k x rest j inner = ap (cons1 x) inner ∙ cons_after one x k (vec one j rest)
+
+pub split : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (j k : ℕ) (raw : List Byte)
+    → vec one (j + k) raw ≡ after_first one k (vec one j raw)
+split one zero k raw =
+    let sum : zero + k ≡ k = omega in
+    ap (λ n. vec one n raw) sum ∙ sym (prepend_empty (vec one k raw))
+split {A} one (suc j) k raw =
+    let sum : suc j + k ≡ suc (j + k) = omega in
+    ap (λ n. vec one n raw) sum ∙ go (one raw) (λ rest. split one j k rest)
+  where
+    go : (head : SpecOption (A × List Byte))
+        → ((rest : List Byte) → vec one (j + k) rest ≡ after_first one k (vec one j rest))
+        → elim head [ none ↦ none | some (x, rest) ↦ cons1 x (vec one (j + k) rest) ]
+          ≡ after_first one k (elim head [ none ↦ none | some (x, rest) ↦ cons1 x (vec one j rest) ])
+    go none inner = refl
+    go (some (x, rest)) inner = split_head one k x rest j (inner rest)
+
+pub one_elem : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (raw rest : List Byte) (x : A)
+    → one raw ≡ some (x, rest) → vec one 1 raw ≡ some (x ∷ [], rest)
+one_elem one raw rest x read = rw read refl
+
+pub one_fail : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (raw : List Byte)
+    → one raw ≡ none → vec one 1 raw ≡ none
+one_fail one raw failed = rw failed refl
+
+-- After `half` elements took the output to `mid`, reading `k` more is the same as reading `half + k` at once.
+pub compose : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (old mid : List A) (half k : ℕ)
+    (raw left : List Byte) (first : Parsed A)
+    → vec one half raw ≡ first → some (mid, left) ≡ prepend old first
+    → prepend old (vec one (half + k) raw) ≡ prepend mid (vec one k left)
+compose one old mid half k raw left none read same = absurd (cc only same)
+compose one old mid half k raw left (some (xs, rest)) read same =
+    let mid_is : mid ≡ old ++ xs = cc only same in
+    let left_is : left ≡ rest = cc only same in
+    ap (prepend old) (split one half k raw ∙ ap (after_first one k) read)
+      ∙ prepend_prepend old xs (vec one k rest)
+      ∙ ap (λ m. prepend m (vec one k rest)) (sym mid_is)
+      ∙ ap (λ l. prepend mid (vec one k l)) (sym left_is)
+
+pub first_fails : {A : Type 0} (one : List Byte → SpecOption (A × List Byte)) (old : List A) (half k : ℕ)
+    (raw : List Byte) (first : Parsed A)
+    → vec one half raw ≡ first → none ≡ prepend old first → prepend old (vec one (half + k) raw) ≡ none
+first_fails one old half k raw none read same = ap (prepend old) (split one half k raw ∙ ap (after_first one k) read)
+first_fails one old half k raw (some (xs, rest)) read same = absurd (cc only same)
+
+-- ---- The goals of `u32_elems_into`
+
+pub sections-u32_elems_into-returns-then-n-eq0-clause-exact :
+    needs.sections-u32_elems_into-returns-then-n-eq0-clause-exact-goal
+sections-u32_elems_into-returns-then-n-eq0-clause-exact it =
+    let here = bytes_of it.args.bytes.now it.args.pos it.args.end in
+    ap (λ o. some (o, here)) (it.end-out ∙ sym (append-nil it.args.out.old))
+      ∙ ap (λ n. prepend it.args.out.old (u32_elems n here)) (sym it.if-n-eq0.is)
+
+pub sections-u32_elems_into-returns-in-None-2-clause-exact :
+    needs.sections-u32_elems_into-returns-in-None-2-clause-exact-goal
+sections-u32_elems_into-returns-in-None-2-clause-exact it =
+    let here = bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let one = rw it.in-None-u32_elems_into.is at it.u32_elems_into.ensures.exact in
+    let failed = first_fails decode_uleb32 it.args.out.old it.half.result (it.args.n - it.half.result) here _ refl one in
+    let whole : it.half.result + (it.args.n - it.half.result) ≡ it.args.n = omega only it.half.is in
+    sym failed ∙ ap (λ n. prepend it.args.out.old (u32_elems n here)) whole
+
+pub sections-u32_elems_into-returns-clause-exact : needs.sections-u32_elems_into-returns-clause-exact-goal
+sections-u32_elems_into-returns-clause-exact it =
+    let raw = it.args.bytes.now in let end = it.args.end in
+    let mid = it.in-Some-u32_elems_into.field-0 in
+    let one = rw it.in-Some-u32_elems_into.is at it.u32_elems_into.ensures.exact in
+    let joined = compose decode_uleb32 it.args.out.old it.borrow-u32_elems_into.new it.half.result (it.args.n - it.half.result)
+      (bytes_of raw it.args.pos end) (bytes_of raw mid end) _ refl one in
+    let whole : it.half.result + (it.args.n - it.half.result) ≡ it.args.n = omega only it.half.is in
+    it.u32_elems_into-2.ensures.exact ∙ sym joined
+      ∙ ap (λ n. prepend it.args.out.old (u32_elems n (bytes_of raw it.args.pos end))) whole

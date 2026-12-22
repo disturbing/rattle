@@ -1,0 +1,246 @@
+-- Proofs of brick `s1-utf8-export-name` (src/names.rt, specs/ExportName.antt).
+from RattleGenerated.Prelude use ThisTarget
+mod ExportName {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use
+    byte_value, drop_here, fewer, fits_of, has_some, in_bits, in_word, large_of, last_byte, last_byte_large,
+    next_byte, no_bytes, no_fuel, no_room
+from Rattle.verified_wasm_core.specs.ExportName use
+    NameAt, UlebAt, ValidUtf8NameSlice
+from VerifiedWasmSpec.Validation use decode_uleb32, decode_uleb_bounded
+from X86.Base.Bits use Byte
+from X86.Init use List, Option, [], none, some, ◌#◌, ◌∷◌
+use X86.Std.BitVec
+use X86.Std.Nat
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Text.Str use is_utf8
+from RattleGenerated.Prelude use Err, Ok, Result, Some, None, cond, leb, ◌&&◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Traits.Clone use AreClones, Equal
+
+from Rattle.verified_wasm_core.crate.proofs.ByteReads {𝓁} use
+    drop_length, drop_twice, bytes_from, left_of, parse_name, read_moves, same_place, take_length, take_of_drop, drop_none
+
+-- ---- Names
+
+pub parse_name_read : (bytes after : List ℕ) (n : ℕ) (tail : List Byte)
+    → decode_uleb_bounded 5 32 (bytes_from bytes 0) ≡ some (n, tail) → drop (length bytes - length tail) bytes ≡ after
+    → parse_name bytes ≡ cond (leb n (length after) && is_utf8 (take n after)) (Some (take n after, drop n after)) None
+parse_name_read bytes after n tail is there = rw (is, there) refl
+
+pub parse_name_unread : (bytes : List ℕ) → decode_uleb_bounded 5 32 (bytes_from bytes 0) ≡ none
+    → parse_name bytes ≡ None
+parse_name_unread bytes is = rw is refl
+
+-- Where the rest of a suffix starts once the length prefix has been read up to `p`.
+pub after_prefix : (body : List ℕ) (pos p : ℕ) → pos < p → p ≤ length body
+    → drop (length (drop pos body) - length (bytes_from body p)) (drop pos body) ≡ drop p body
+after_prefix body pos p low high =
+    let outer : length (drop pos body) ≡ length body - pos = drop_length body pos in
+    let inner : length (bytes_from body p) ≡ length body - p = left_of body p in
+    let gap : length (drop pos body) - length (bytes_from body p) ≡ p - pos = omega only (low, high, outer, inner) in
+    let whole : pos + (p - pos) ≡ p = omega only low in
+    ap (λ k. drop k (drop pos body)) gap ∙ drop_twice body pos (p - pos) ∙ ap (λ k. drop k body) whole
+
+pub from_zero : (body : List ℕ) (pos : ℕ) → bytes_from (drop pos body) 0 ≡ bytes_from body pos
+from_zero body pos = ap (map (λ b. b # 8)) (drop_none (drop pos body))
+
+pub name_parses : (body : List ℕ) (pos : ℕ) (name : List ℕ) (next : ℕ) → NameAt body pos name next
+    → (parse_name (drop pos body) ≡ Some (name, drop next body)) × (next ≤ length body)
+name_parses body pos name next at =
+    let n = length name in
+    let p = next - n in
+    let is_read = ap (λ t. t.0) at in
+    let sliced : drop p (take next body) ≡ name = ap (λ t. t.1) at in
+    let utf : is_utf8 name ≡ true = ap (λ t. t.2) at in
+    let inside : next ≤ length body = Nat.le_of_ble next (length body) (ap (λ t. t.3) at) in
+    let moved = read_moves 5 32 body pos n (bytes_from body p) is_read in
+    let here : p ≡ moved.0 = same_place body p moved.0 (omega only inside) moved.2 moved.3 in
+    let low : pos < p = omega only (here, moved.1) in
+    let high : p ≤ length body = omega only inside in
+    let ends : p + n ≡ next = omega only low in
+    let size : length (drop p body) ≡ length body - p = drop_length body p in
+    let fits : leb n (length (drop p body)) ≡ true = Nat.ble_of_le n (length (drop p body)) (omega only (size, ends, inside)) in
+    let chars : take n (drop p body) ≡ name = take_of_drop body p n ∙ ap (λ k. drop p (take k body)) ends ∙ sliced in
+    let rest : drop n (drop p body) ≡ drop next body = drop_twice body p n ∙ ap (λ k. drop k body) ends in
+    let start : decode_uleb_bounded 5 32 (bytes_from (drop pos body) 0) ≡ some (n, bytes_from body p) =
+      rw (from_zero body pos) is_read in
+    let shape = parse_name_read (drop pos body) (drop p body) n (bytes_from body p) start
+      (after_prefix body pos p low high) in
+    (shape ∙ rw (fits, chars, utf, rest) refl, inside)
+
+abbrev pub NameFound : (body : List ℕ) (pos : ℕ) (name rest : List ℕ) → Type 0
+NameFound body pos name rest = (next : ℕ) × NameAt body pos name next × (rest ≡ drop next body)
+
+pub name_from_test : (body : List ℕ) (pos p n : ℕ) (name rest : List ℕ) → pos < p → p ≤ length body
+    → decode_uleb_bounded 5 32 (bytes_from body pos) ≡ some (n, bytes_from body p)
+    → (fits utf : Bool) → leb n (length (drop p body)) ≡ fits → is_utf8 (take n (drop p body)) ≡ utf
+    → ◌≡◌ {A = Option (List ℕ × List ℕ)}
+      (cond (fits && utf) (Some (take n (drop p body), drop n (drop p body))) None) (Some (name, rest))
+    → NameFound body pos name rest
+name_from_test body pos p n name rest low high is_read false utf _ _ is = absurd (cc only is)
+name_from_test body pos p n name rest low high is_read true false _ _ is = absurd (cc only is)
+name_from_test body pos p n name rest low high is_read true true fit utf is =
+    let size : length (drop p body) ≡ length body - p = drop_length body p in
+    let room : n ≤ length (drop p body) = Nat.le_of_ble n (length (drop p body)) fit in
+    let got : ◌≡◌ {A = List ℕ × List ℕ} (take n (drop p body), drop n (drop p body)) (name, rest) = cc only is in
+    let is_name : take n (drop p body) ≡ name = ap (λ t. t.0) got in
+    let is_rest : drop n (drop p body) ≡ rest = ap (λ t. t.1) got in
+    let long : length name ≡ n = ap length (sym is_name) ∙ take_length (drop p body) n room in
+    let back : p + n - n ≡ p = omega in
+    let sliced : drop p (take (p + n) body) ≡ name = sym (take_of_drop body p n) ∙ is_name in
+    let inside : leb (p + n) (length body) ≡ true = Nat.ble_of_le (p + n) (length body) (omega only (room, size, high)) in
+    let utf8 : is_utf8 name ≡ true = rw (sym is_name) utf in
+    let at : NameAt body pos name (p + n) = rw (long, back, is_read, sliced, utf8, inside) refl in
+    (p + n, at, sym is_rest ∙ drop_twice body p n)
+
+pub parse_name_finds : (body : List ℕ) (pos : ℕ) (name rest : List ℕ)
+    → parse_name (drop pos body) ≡ Some (name, rest) → NameFound body pos name rest
+parse_name_finds body pos name rest is = go (decode_uleb_bounded 5 32 (bytes_from body pos)) refl
+  where
+    go : (way : Option (ℕ × List Byte)) → decode_uleb_bounded 5 32 (bytes_from body pos) ≡ way
+      → NameFound body pos name rest
+    go none eq =
+        let start : decode_uleb_bounded 5 32 (bytes_from (drop pos body) 0) ≡ none = rw (from_zero body pos) eq in
+        absurd (cc only (is, parse_name_unread (drop pos body) start))
+    go (some (n, tail)) eq =
+        let moved = read_moves 5 32 body pos n tail eq in
+        let p = moved.0 in
+        let is_read : decode_uleb_bounded 5 32 (bytes_from body pos) ≡ some (n, bytes_from body p) =
+          rw (sym moved.3) eq in
+        let start : decode_uleb_bounded 5 32 (bytes_from (drop pos body) 0) ≡ some (n, bytes_from body p) =
+          rw (from_zero body pos) is_read in
+        let shape = parse_name_read (drop pos body) (drop p body) n (bytes_from body p) start
+          (after_prefix body pos p moved.1 moved.2) in
+        name_from_test body pos p n name rest moved.1 moved.2 is_read
+          (leb n (length (drop p body))) (is_utf8 (take n (drop p body))) refl refl (sym shape ∙ is)
+
+-- `ValidUtf8NameSlice` says that the result is the one of `parse_name`.
+pub slice_some : (body : List ℕ) (pos : ℕ) (result : Option (List ℕ × ℕ)) (name : List ℕ) (next : ℕ)
+    → ValidUtf8NameSlice body pos result → result ≡ Some (name, next)
+    → (parse_name (drop pos body) ≡ Some (name, drop next body)) × (next ≤ length body)
+slice_some body pos result name next valid is = name_parses body pos name next (valid.0 name next is)
+
+pub slice_none : (body : List ℕ) (pos : ℕ) (result : Option (List ℕ × ℕ))
+    → ValidUtf8NameSlice body pos result → result ≡ None → parse_name (drop pos body) ≡ None
+slice_none body pos result valid is = go (parse_name (drop pos body)) refl
+  where
+    go : (way : Option (List ℕ × List ℕ)) → parse_name (drop pos body) ≡ way → parse_name (drop pos body) ≡ None
+    go None eq = eq
+    go (Some (name, rest)) eq =
+        let found = parse_name_finds body pos name rest eq in
+        absurd (cc only (is, valid.1 name found.0 found.1))
+
+-- ---- `decode_name`
+
+pub equal_clones : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
+equal_clones [] [] _ = refl
+equal_clones [] (_ ∷ _) bad = absurd bad
+equal_clones (_ ∷ _) [] bad = absurd bad
+equal_clones (x ∷ xs) (y ∷ ys) both =
+    let head : y ≡ x = cc only (both.0) in
+    rw (head, equal_clones xs ys both.1) refl
+
+abbrev pub Forced : (raw : List ℕ) (p n : ℕ) (name : List ℕ) (next : ℕ) → Type 0
+Forced raw p n name next = (next ≡ p + n) × (name ≡ drop p (take (p + n) raw)) × (is_utf8 name ≡ true)
+    × (p + n ≤ length raw)
+
+-- Once the length prefix is read, `NameAt` leaves one name.
+pub forced : (raw : List ℕ) (pos p n : ℕ) (name : List ℕ) (next : ℕ) → pos < p → p ≤ length raw
+    → decode_uleb_bounded 5 32 (bytes_from raw pos) ≡ some (n, bytes_from raw p)
+    → NameAt raw pos name next → Forced raw p n name next
+forced raw pos p n name next low high is_read at =
+    let theirs = ap (λ t. t.0) at in
+    let both : ◌≡◌ {A = ℕ × List Byte} (n, bytes_from raw p) (length name, bytes_from raw (next - length name)) =
+      cc only (is_read, theirs) in
+    let count : n ≡ length name = ap (λ t. t.0) both in
+    let inside : next ≤ length raw = Nat.le_of_ble next (length raw) (ap (λ t. t.3) at) in
+    let start : p ≡ next - length name = same_place raw p (next - length name) high (omega only inside) (ap (λ t. t.1) both) in
+    let ends : next ≡ p + n = omega only (start, count, low) in
+    let sliced : drop (next - length name) (take next raw) ≡ name = ap (λ t. t.1) at in
+    let chars : name ≡ drop p (take (p + n) raw) =
+      sym sliced ∙ ap (λ k. drop k (take next raw)) (sym start) ∙ ap (λ k. drop p (take k raw)) ends in
+    (ends, chars, ap (λ t. t.2) at, omega only (ends, inside))
+
+-- What is left once the prefix is read and the `n` bytes after it are UTF-8.
+pub name_result : (raw : List ℕ) (pos p n : ℕ) (chars : List ℕ) → pos < p → p + n ≤ length raw
+    → decode_uleb_bounded 5 32 (bytes_from raw pos) ≡ some (n, bytes_from raw p)
+    → chars ≡ drop p (take (p + n) raw) → is_utf8 chars ≡ true
+    → ValidUtf8NameSlice raw pos (Some (chars, p + n))
+name_result raw pos p n chars low inside is_read same utf =
+    let size : length (drop p raw) ≡ length raw - p = drop_length raw p in
+    let room : n ≤ length (drop p raw) = omega only (size, inside) in
+    let front : chars ≡ take n (drop p raw) = same ∙ sym (take_of_drop raw p n) in
+    let long : length chars ≡ n = ap length front ∙ take_length (drop p raw) n room in
+    let back : p + n - n ≡ p = omega in
+    let fits : leb (p + n) (length raw) ≡ true = Nat.ble_of_le (p + n) (length raw) inside in
+    let at : NameAt raw pos chars (p + n) = rw (long, back, is_read, sym same, utf, fits) refl in
+    (λ name next is.
+      let both : ◌≡◌ {A = List ℕ × ℕ} (chars, p + n) (name, next) = cc only is in
+      let is_name : chars ≡ name = ap (λ t. t.0) both in
+      let is_next : p + n ≡ next = ap (λ t. t.1) both in
+      rw (is_name, is_next) at at,
+    λ name next theirs.
+      let high : p ≤ length raw = omega only inside in
+      let f = forced raw pos p n name next low high is_read theirs in
+      let is_name : name ≡ chars = f.1 ∙ sym same in
+      rw (is_name, f.0) refl)
+
+pub rejected : {A E : Type 0} (r : Result A E) (P : Type 0) (Q : A → Type 0)
+    → elim r [ | Ok t ↦ P × Q t | Err _ ↦ ¬ P ] → elim r [ | Ok _ ↦ false | Err _ ↦ true ] ≡ true → ¬ P
+rejected (Ok _) P Q _ flag = absurd (cc only flag)
+rejected (Err _) P Q no_text _ = no_text
+
+pub accepted : {A E : Type 0} (r : Result A E) (P : Type 0) (Q : A → Type 0)
+    → elim r [ | Ok t ↦ P × Q t | Err _ ↦ ¬ P ] → elim r [ | Ok _ ↦ false | Err _ ↦ true ] ≡ false → P
+accepted (Ok _) P Q both _ = both.0
+accepted (Err _) P Q _ flag = absurd (cc only flag)
+
+pub names-decode_name-returns-then-is_err : needs.names-decode_name-returns-then-is_err-goal
+names-decode_name-returns-then-is_err it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in
+    let n = it.in-Some.field-0.0 in let p = it.in-Some.field-0.1 in
+    let is_read = it.uleb_at-len.ensures.exact.0 n p it.in-Some.is in
+    let bounds = it.uleb_at-len.ensures.bounded n p it.in-Some.is in
+    let slice = it.index-slice.result.now in
+    let picked : slice ≡ drop p (take (p + it.n.result) raw) = it.index-slice.ensures.value in
+    let cut : slice ≡ drop p (take (p + n) raw) = rw it.n.is at picked in
+    let not_utf8 = rejected it.from_utf8.result (IsUtf8 slice) (λ text. text.now ≡ slice)
+      it.from_utf8.ensures.value (sym it.is_err.ensures.value ∙ it.if-is_err.is) in
+    (λ name next is. absurd (cc only is),
+    λ name next at.
+      let f = forced raw pos p n name next bounds.1 bounds.2 is_read at in
+      let is_name : name ≡ slice = f.1 ∙ sym cut in
+      let text : IsUtf8 name = test_out name f.2 in
+      absurd (not_utf8 (rw is_name at text)))
+
+pub names-decode_name-returns : needs.names-decode_name-returns-goal
+names-decode_name-returns it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in
+    let n = it.in-Some.field-0.0 in let p = it.in-Some.field-0.1 in
+    let is_read = it.uleb_at-len.ensures.exact.0 n p it.in-Some.is in
+    let bounds = it.uleb_at-len.ensures.bounded n p it.in-Some.is in
+    let slice = it.index-slice.result.now in
+    let picked : slice ≡ drop p (take (p + it.n.result) raw) = it.index-slice.ensures.value in
+    let cut : slice ≡ drop p (take (p + n) raw) = rw it.n.is at picked in
+    let utf8 = accepted it.from_utf8.result (IsUtf8 slice) (λ text. text.now ≡ slice)
+      it.from_utf8.ensures.value (sym it.is_err.ensures.value ∙ it.if-is_err.is) in
+    let added = it.extend_from_slice.ensures.value in
+    let clones : added.0 ≡ slice = equal_clones slice added.0 added.1 in
+    let empty : it.new-name.result ≡ [] = it.new-name.ensures.value in
+    let chars : it.borrow-extend_from_slice.new ≡ slice = added.2 ∙ rw (empty, clones) refl in
+    let count : it.n.result ≡ n = it.n.is in
+    let inside : p + n ≤ length raw =
+      omega only (it.if-n-len.is, it.len.ensures.value, count, bounds.2) in
+    let tested : is_utf8 slice ≡ true = test_in utf8 in
+    let good : is_utf8 it.borrow-extend_from_slice.new ≡ true = rw (sym chars) at tested in
+    rw count
+      (name_result raw pos p n it.borrow-extend_from_slice.new bounds.1 inside is_read (chars ∙ cut) good)

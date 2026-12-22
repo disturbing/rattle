@@ -1,0 +1,333 @@
+-- Proofs of brick `s1-type-section`. The parsers below are the ones that specs/TypeSection.antt writes out inside its
+-- relations; the vector lemmas are in proofs/Sections.antt.
+from RattleGenerated.Prelude use ThisTarget
+mod TypeSection {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+use Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} as Start
+use Rattle.verified_wasm_core.crate.proofs.Prefix {𝓁} as Prefix
+use Rattle.verified_wasm_core.crate.proofs.Sections {𝓁} as Sec
+from Rattle.verified_wasm_core.types use types-FuncTypeDef as RtFuncType, types-ValType as RtValType
+from RattleGenerated.Prelude use None, Option, Some
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use Bool, false, true, List, Option as SpecOption, [], none, some, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.BitVec
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use append-nil, map
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub one_val : List Byte → SpecOption (ValType × List Byte)
+one_val input = elim input [
+  | [] ↦ none
+  | b ∷ more ↦
+      let k = BitVec.toNat b in
+      cond (eqb k 127) (some (ValType.i32, more)) (cond (eqb k 126) (some (ValType.i64, more))
+        (cond (eqb k 125) (some (ValType.f32, more)) (cond (eqb k 124) (some (ValType.f64, more))
+          (cond (eqb k 123) (some (ValType.v128, more)) none))))
+]
+
+abbrev pub val_vec : List Byte → Sec.Parsed ValType
+val_vec input = elim (decode_uleb32 input) [ none ↦ none | some (n, rest) ↦ Sec.vec one_val n rest ]
+
+abbrev pub one_fn : List Byte → SpecOption (FuncType × List Byte)
+one_fn input = elim input [
+  | [] ↦ none
+  | b ∷ more ↦ cond (eqb (BitVec.toNat b) 96)
+      (elim (val_vec more) [
+        | none ↦ none
+        | some (ps, after) ↦ elim (val_vec after) [
+            | none ↦ none
+            | some (rs, left) ↦ some (record { params = ps; results = rs }, left)
+          ]
+      ]) none
+]
+
+abbrev pub view_val : RtValType → ValType
+view_val t = elim t [
+  | RtValType.I32 ↦ ValType.i32
+  | RtValType.I64 ↦ ValType.i64
+  | RtValType.F32 ↦ ValType.f32
+  | RtValType.F64 ↦ ValType.f64
+  | RtValType.V128 ↦ ValType.v128
+]
+
+abbrev pub view_fn : RtFuncType → FuncType
+view_fn d = record { params = map view_val d.params; results = map view_val d.results }
+
+pub map_snoc : {A : Type 0} {B : Type 0} (f : A → B) (xs : List A) (x : A) → map f (xs ++ (x ∷ [])) ≡ map f xs ++ (f x ∷ [])
+map_snoc f [] x = refl
+map_snoc f (y ∷ xs) x = ap (λ rest. f y ∷ rest) (map_snoc f xs x)
+
+pub take_nil : (n : ℕ) → take {A = ℕ} n [] ≡ []
+take_nil zero = refl
+take_nil (suc n) = refl
+
+-- ---- One function type
+
+pub not_eqb : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+not_eqb a b differ = go (eqb a b) refl
+  where
+    go : (way : Bool) → eqb a b ≡ way → eqb a b ≡ false
+    go true is = absurd (differ (grind only is))
+    go false is = is
+
+pub bad_form : (b : ℕ) (more : List Byte) → b < 256 → (b ≡ 96 → ⊥) → one_fn (b # 8 ∷ more) ≡ none
+bad_form b more small differ =
+    rw (Start.byte_value b small, not_eqb b 96 differ) refl
+
+pub header_fails : (input : List Byte) → decode_uleb32 input ≡ none → val_vec input ≡ none
+header_fails input failed = rw failed refl
+
+pub header_reads : (input rest : List Byte) (n : ℕ) → decode_uleb32 input ≡ some (n, rest)
+    → val_vec input ≡ Sec.vec one_val n rest
+header_reads input rest n read = rw read refl
+
+pub params_fail : (more : List Byte) → val_vec more ≡ none → one_fn (96 # 8 ∷ more) ≡ none
+unfolding BitVec.toNat BitVec.ofNat
+params_fail more failed = rw failed refl
+
+pub results_fail : (more after : List Byte) (ps : List ValType) → val_vec more ≡ some (ps, after)
+    → val_vec after ≡ none → one_fn (96 # 8 ∷ more) ≡ none
+unfolding BitVec.toNat BitVec.ofNat
+results_fail more after ps first failed = rw (first, failed) refl
+
+pub fn_reads : (more after left : List Byte) (ps rs : List ValType) → val_vec more ≡ some (ps, after)
+    → val_vec after ≡ some (rs, left)
+    → one_fn (96 # 8 ∷ more) ≡ some (record { params = ps; results = rs }, left)
+unfolding BitVec.toNat BitVec.ofNat
+fn_reads more after left ps rs first second = rw (first, second) refl
+
+-- A vector read into an empty output is exactly the parse.
+pub from_empty : (old : List RtValType) (x d : Sec.Parsed ValType) → old ≡ []
+    → d ≡ Sec.prepend (map view_val old) x → x ≡ d
+from_empty old x d empty same =
+    sym (same ∙ ap (λ o. Sec.prepend (map view_val o) x) empty ∙ Sec.prepend_empty x)
+
+-- One element that does not parse fails the whole vector of one.
+pub single_fails : (old : List FuncType) (n : ℕ) (input : List Byte) → n ≡ 1 → one_fn input ≡ none
+    → none ≡ Sec.prepend old (Sec.vec one_fn n input)
+single_fails old n input single failed =
+    sym (ap (Sec.prepend old) (ap (λ k. Sec.vec one_fn k input) single ∙ Sec.one_fail one_fn input failed))
+
+-- ---- The goals of `functypes_into`
+
+pub type_section-functypes_into-returns-then-n-eq0-clause-exact :
+    needs.type_section-functypes_into-returns-then-n-eq0-clause-exact-goal
+type_section-functypes_into-returns-then-n-eq0-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view_fn it.args.out.old in
+    ap (λ o. some (o, here)) (ap (map view_fn) it.end-out ∙ sym (append-nil old))
+      ∙ ap (λ n. Sec.prepend old (Sec.vec one_fn n here)) (sym it.if-n-eq0.is)
+
+pub type_section-functypes_into-returns-then-bytes-ne96-clause-exact :
+    needs.type_section-functypes_into-returns-then-bytes-ne96-clause-exact-goal
+type_section-functypes_into-returns-then-bytes-ne96-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let failed = ap one_fn head ∙ bad_form b _ it.ranges-bytes.value it.if-bytes-ne96.is in
+    single_fails (map view_fn it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub type_section-functypes_into-returns-in-None-clause-exact :
+    needs.type_section-functypes_into-returns-in-None-clause-exact-goal
+type_section-functypes_into-returns-in-None-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let found = it.element-bytes.is ∙ ap Some it.if-bytes-ne96.is in
+    let head = Start.bytes_next raw pos end 96 before found in
+    let e1 = sym (rw it.in-None.is at it.uleb_prefix.ensures.exact) in
+    let failed = ap one_fn head ∙ params_fail _ (header_fails _ e1) in
+    single_fails (map view_fn it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub type_section-functypes_into-returns-in-None-2-clause-exact :
+    needs.type_section-functypes_into-returns-in-None-2-clause-exact-goal
+type_section-functypes_into-returns-in-None-2-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let found = it.element-bytes.is ∙ ap Some it.if-bytes-ne96.is in
+    let head = Start.bytes_next raw pos end 96 before found in
+    let h = it.in-Some.field-0 in
+    let e1 = sym (rw (it.in-Some.is ∙ ap Some (Prefix.tuple_view h)) at it.uleb_prefix.ensures.exact) in
+    let e2 = rw it.in-None-valtypes_into.is at it.valtypes_into.ensures.exact in
+    let v2 = from_empty it.new-params.result _ _ it.new-params.ensures.value e2 in
+    let failed = ap one_fn head ∙ params_fail _ (header_reads _ _ _ e1 ∙ v2) in
+    single_fails (map view_fn it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub type_section-functypes_into-returns-in-None-3-clause-exact :
+    needs.type_section-functypes_into-returns-in-None-3-clause-exact-goal
+type_section-functypes_into-returns-in-None-3-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let found = it.element-bytes.is ∙ ap Some it.if-bytes-ne96.is in
+    let head = Start.bytes_next raw pos end 96 before found in
+    let h = it.in-Some.field-0 in
+    let e1 = sym (rw (it.in-Some.is ∙ ap Some (Prefix.tuple_view h)) at it.uleb_prefix.ensures.exact) in
+    let e2 = rw it.in-Some-valtypes_into.is at it.valtypes_into.ensures.exact in
+    let v2 = from_empty it.new-params.result _ _ it.new-params.ensures.value e2 in
+    let params = header_reads _ _ _ e1 ∙ v2 in
+    let e3 = sym (rw it.in-None-uleb_prefix.is at it.uleb_prefix-then-n-eq1.ensures.exact) in
+    let failed = ap one_fn head ∙ results_fail _ _ _ params (header_fails _ e3) in
+    single_fails (map view_fn it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub type_section-functypes_into-returns-in-None-4-clause-exact :
+    needs.type_section-functypes_into-returns-in-None-4-clause-exact-goal
+type_section-functypes_into-returns-in-None-4-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let found = it.element-bytes.is ∙ ap Some it.if-bytes-ne96.is in
+    let head = Start.bytes_next raw pos end 96 before found in
+    let h = it.in-Some.field-0 in
+    let e1 = sym (rw (it.in-Some.is ∙ ap Some (Prefix.tuple_view h)) at it.uleb_prefix.ensures.exact) in
+    let e2 = rw it.in-Some-valtypes_into.is at it.valtypes_into.ensures.exact in
+    let v2 = from_empty it.new-params.result _ _ it.new-params.ensures.value e2 in
+    let params = header_reads _ _ _ e1 ∙ v2 in
+    let g = it.in-Some-uleb_prefix.field-0 in
+    let e3 = sym (rw (it.in-Some-uleb_prefix.is ∙ ap Some (Prefix.tuple_view g))
+      at it.uleb_prefix-then-n-eq1.ensures.exact) in
+    let e4 = rw it.in-None-valtypes_into-2.is at it.valtypes_into-then-n-eq1.ensures.exact in
+    let v4 = from_empty it.new-results.result _ _ it.new-results.ensures.value e4 in
+    let failed = ap one_fn head ∙ results_fail _ _ _ params (header_reads _ _ _ e3 ∙ v4) in
+    single_fails (map view_fn it.args.out.old) it.args.n _ it.if-n-eq1.is failed
+
+pub type_section-functypes_into-returns-then-n-eq1-clause-exact :
+    needs.type_section-functypes_into-returns-then-n-eq1-clause-exact-goal
+type_section-functypes_into-returns-then-n-eq1-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let found = it.element-bytes.is ∙ ap Some it.if-bytes-ne96.is in
+    let head = Start.bytes_next raw pos end 96 before found in
+    let h = it.in-Some.field-0 in
+    let e1 = sym (rw (it.in-Some.is ∙ ap Some (Prefix.tuple_view h)) at it.uleb_prefix.ensures.exact) in
+    let e2 = rw it.in-Some-valtypes_into.is at it.valtypes_into.ensures.exact in
+    let v2 = from_empty it.new-params.result _ _ it.new-params.ensures.value e2 in
+    let params = header_reads _ _ _ e1 ∙ v2 in
+    let g = it.in-Some-uleb_prefix.field-0 in
+    let e3 = sym (rw (it.in-Some-uleb_prefix.is ∙ ap Some (Prefix.tuple_view g))
+      at it.uleb_prefix-then-n-eq1.ensures.exact) in
+    let e4 = rw it.in-Some-valtypes_into-2.is at it.valtypes_into-then-n-eq1.ensures.exact in
+    let v4 = from_empty it.new-results.result _ _ it.new-results.ensures.value e4 in
+    let read = ap one_fn head ∙ fn_reads _ _ _ _ _ params (header_reads _ _ _ e3 ∙ v4) in
+    let old = map view_fn it.args.out.old in
+    let one = ap (λ k. Sec.vec one_fn k (Sec.bytes_of raw pos end)) it.if-n-eq1.is ∙ Sec.one_elem one_fn (Sec.bytes_of raw pos end) (Sec.bytes_of raw it.in-Some-valtypes_into-2.field-0 end) _ read in
+    let pushed = ap (map view_fn) it.push.ensures.value ∙ map_snoc view_fn it.args.out.old _ in
+    ap (λ o. some (o, Sec.bytes_of raw it.in-Some-valtypes_into-2.field-0 end)) pushed
+      ∙ sym (ap (Sec.prepend old) one)
+
+pub type_section-functypes_into-returns-in-None-5-clause-exact :
+    needs.type_section-functypes_into-returns-in-None-5-clause-exact-goal
+type_section-functypes_into-returns-in-None-5-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view_fn it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let one = rw it.in-None-functypes_into.is at it.functypes_into.ensures.exact in
+    let failed = Sec.first_fails one_fn old it.half.result k here _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    sym failed ∙ ap (λ n. Sec.prepend old (Sec.vec one_fn n here)) whole
+
+pub type_section-functypes_into-returns-clause-exact :
+    needs.type_section-functypes_into-returns-clause-exact-goal
+type_section-functypes_into-returns-clause-exact it =
+    let raw = it.args.bytes.now in let end = it.args.end in
+    let here = Sec.bytes_of raw it.args.pos end in
+    let old = map view_fn it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let mid = it.in-Some-functypes_into.field-0 in
+    let one = rw it.in-Some-functypes_into.is at it.functypes_into.ensures.exact in
+    let joined = Sec.compose one_fn old (map view_fn it.borrow-functypes_into.new) it.half.result k
+      here (Sec.bytes_of raw mid end) _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    it.functypes_into-2.ensures.exact ∙ sym joined ∙ ap (λ n. Sec.prepend old (Sec.vec one_fn n here)) whole
+
+-- ---- One value type
+
+pub not_a_type : (b : ℕ) (more : List Byte) → b < 256 → (b ≡ 127 → ⊥) → (b ≡ 126 → ⊥) → (b ≡ 125 → ⊥)
+    → (b ≡ 124 → ⊥) → (b ≡ 123 → ⊥) → one_val (b # 8 ∷ more) ≡ none
+not_a_type b more small a c d e f =
+    rw (Start.byte_value b small, not_eqb b 127 a, not_eqb b 126 c, not_eqb b 125 d, not_eqb b 124 e, not_eqb b 123 f)
+      refl
+
+pub is_type : (b k : ℕ) (more : List Byte) (t : ValType) → b ≡ k → one_val (k # 8 ∷ more) ≡ some (t, more)
+    → one_val (b # 8 ∷ more) ≡ some (t, more)
+is_type b k more t same read = ap (λ n. one_val (n # 8 ∷ more)) same ∙ read
+
+-- ---- The goals of `valtypes_into`
+
+pub type_section-valtypes_into-returns-then-n-eq0-clause-exact :
+    needs.type_section-valtypes_into-returns-then-n-eq0-clause-exact-goal
+type_section-valtypes_into-returns-then-n-eq0-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view_val it.args.out.old in
+    ap (λ o. some (o, here)) (ap (map view_val) it.end-out ∙ sym (append-nil old))
+      ∙ ap (λ n. Sec.prepend old (Sec.vec one_val n here)) (sym it.if-n-eq0.is)
+
+pub type_section-valtypes_into-returns-else-b-eq123-clause-exact :
+    needs.type_section-valtypes_into-returns-else-b-eq123-clause-exact-goal
+type_section-valtypes_into-returns-else-b-eq123-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let failed = ap one_val head ∙ not_a_type b _ it.ranges-b.b it.if-b-eq127.is it.if-b-eq126.is
+      it.if-b-eq125.is it.if-b-eq124.is it.if-b-eq123.is in
+    sym (ap (Sec.prepend (map view_val it.args.out.old))
+      (ap (λ k. Sec.vec one_val k (Sec.bytes_of raw pos end)) it.if-n-eq1.is ∙ Sec.one_fail one_val _ failed))
+
+pub type_section-valtypes_into-returns-then-n-eq1-clause-exact :
+    needs.type_section-valtypes_into-returns-then-n-eq1-clause-exact-goal
+unfolding BitVec.toNat BitVec.ofNat
+type_section-valtypes_into-returns-then-n-eq1-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let end = it.args.end in
+    let b = it.element-bytes.value in
+    let ty = it.if-b-eq127.ty in
+    let before : pos < end = omega only (it.requires.0, it.if-pos-end.is) in
+    let head = Start.bytes_next raw pos end b before it.element-bytes.is in
+    let tail = Sec.bytes_of raw (pos + 1) end in
+    let typed : one_val (b # 8 ∷ tail) ≡ some (view_val ty, tail) = elim it.if-b-eq127.branch [
+      | inl a ↦ rw a.ty-is (is_type b 127 tail ValType.i32 a.if-b-eq127.is refl)
+      | inr a ↦ rw a.ty-is (elim a.if-b-eq126.branch [
+          | inl c ↦ rw c.ty-is (is_type b 126 tail ValType.i64 c.if-b-eq126.is refl)
+          | inr c ↦ rw c.ty-is (elim c.if-b-eq125.branch [
+              | inl d ↦ rw d.ty-is (is_type b 125 tail ValType.f32 d.if-b-eq125.is refl)
+              | inr d ↦ rw d.ty-is (elim d.if-b-eq124.branch [
+                  | inl e ↦ rw e.ty-is (is_type b 124 tail ValType.f64 e.if-b-eq124.is refl)
+                  | inr e ↦ rw e.ty-is (is_type b 123 tail ValType.v128 e.if-b-eq123.is refl)
+                ])
+            ])
+        ])
+    ] in
+    let old = map view_val it.args.out.old in
+    let one = ap (λ k. Sec.vec one_val k (Sec.bytes_of raw pos end)) it.if-n-eq1.is
+      ∙ Sec.one_elem one_val (Sec.bytes_of raw pos end) tail (view_val ty) (ap one_val head ∙ typed) in
+    let pushed = ap (map view_val) it.push.ensures.value ∙ map_snoc view_val it.args.out.old ty in
+    ap (λ o. some (o, tail)) pushed ∙ sym (ap (Sec.prepend old) one)
+
+pub type_section-valtypes_into-returns-in-None-clause-exact :
+    needs.type_section-valtypes_into-returns-in-None-clause-exact-goal
+type_section-valtypes_into-returns-in-None-clause-exact it =
+    let here = Sec.bytes_of it.args.bytes.now it.args.pos it.args.end in
+    let old = map view_val it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let one = rw it.in-None.is at it.valtypes_into.ensures.exact in
+    let failed = Sec.first_fails one_val old it.half.result k here _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    sym failed ∙ ap (λ n. Sec.prepend old (Sec.vec one_val n here)) whole
+
+pub type_section-valtypes_into-returns-clause-exact : needs.type_section-valtypes_into-returns-clause-exact-goal
+type_section-valtypes_into-returns-clause-exact it =
+    let raw = it.args.bytes.now in let end = it.args.end in
+    let here = Sec.bytes_of raw it.args.pos end in
+    let old = map view_val it.args.out.old in
+    let k = it.args.n - it.half.result in
+    let mid = it.in-Some.field-0 in
+    let one = rw it.in-Some.is at it.valtypes_into.ensures.exact in
+    let joined = Sec.compose one_val old (map view_val it.borrow-valtypes_into.new) it.half.result k
+      here (Sec.bytes_of raw mid end) _ refl one in
+    let whole : it.half.result + k ≡ it.args.n = omega only it.half.is in
+    it.valtypes_into-2.ensures.exact ∙ sym joined ∙ ap (λ n. Sec.prepend old (Sec.vec one_val n here)) whole
