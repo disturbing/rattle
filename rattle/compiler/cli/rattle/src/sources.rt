@@ -9,7 +9,7 @@ use cli::arguments::name_and_path;
 use cli::messages::{allocator_advice, compile_error};
 use cli::{disk, render};
 use driver::{Session, Tests};
-use prover::{Chain, Computed, Crate, Error};
+use prover::{Chain, Computed, Crate, Error, Weak};
 use resolve::Expansion;
 use std::collections::BTreeMap;
 
@@ -345,6 +345,24 @@ impl<'a> Sources<'a> {
 
     /// The first line of `message` goes above the source, and the others below it.
     #[never_panics]
+    /// What `--weak-contracts` found, as warnings.
+    #[never_panics]
+    pub fn warnings(&self, weak: &[Weak]) -> String {
+        let mut report = String::new();
+        for it in weak {
+            let location = self.krate.place(it.location);
+            let message = it.message();
+            report.push_str(&match self.files.get(&location.file()) {
+                Some((path, source)) => {
+                    let shown = render::warning(path, source, location.span(), &message);
+                    format!("{}\n\n", shown.trim_end())
+                }
+                None => format!("warning: {message}\n\n"),
+            });
+        }
+        report
+    }
+
     fn diagnostic(&self, found_at: Location, message: &str) -> String {
         let location = self.krate.place(found_at);
         let Some((path, source)) = self.files.get(&location.file()) else {
