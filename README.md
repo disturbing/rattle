@@ -1,4 +1,55 @@
+# d-rattle
+
+This repository is **[`disturbing/rattle`](https://github.com/disturbing/rattle)**. It releases as **d-rattle** so it is not confused with official Anthropic [Rattle](https://github.com/anthropics/rattle).
+
+d-rattle is a caretaker fork. It is **not affiliated with, maintained by, or endorsed by Anthropic**. Upstream remains [`anthropics/rattle`](https://github.com/anthropics/rattle) (this tree started at `3237c1496`). When Anthropic or another official maintainer adopts this work, the caretaker role ends.
+
+> [!WARNING]
+> Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
+
+## Caretaker mission
+
+Upstream is a research preview that is not accepting contributions. d-rattle exists to **curate and maintain incoming community work that upstream is not accepting**, until an official maintainer takes it.
+
+We do not absorb every patch. We keep a small, reviewable tree whose proofs and compile loop stay trustworthy.
+
+## Core focus: the essence of Rattle
+
+Rattle's point is to push **performance and safety past Rust** while keeping the **fastest possible compile iterations**:
+
+- Incremental compiles in **under 100ms** from an edit to a binary.
+- **Verified O3** binaries from a self-hosted backend, competitive with LLVM O3.
+- A **small trusted computing base** (AnTT's kernels, the front end, MIR semantics and program-logic definitions, backend theorems, the x86/Linux model, bootstrap, and the build). See [the threat model](rattle/docs/THREAT_MODEL.md).
+
+This fork is **not** a place for web apps, `stack/`, `cargo-rattle`, package-manager sprawl, or kitchen-sink ecosystem additions. Linux x86-64 verified O3 (byte-identical), sub-100ms incremental builds, and a small TCB stay the essence.
+
+**What we take (Core Language):** compiler correctness and miscompilation fixes, AnTT soundness and proof-checker fixes, compile-time / bootstrap / incremental speedups, runtime and O3 backend performance, security hardening, minimal core primitives and stdlib, reproducible build / release / CI verification, **multi-OS host and cross-target support** (Windows x86-64, macOS host/AnTT, SHA-256 release checksums) that keeps Linux x86-64 verified output byte-identical, and **WASM compiler-target / verified translation checking** (including evaluating Apache-2.0 work such as [`davesnx/rattle-wasm`](https://github.com/davesnx/rattle-wasm) and core wasm32 models). Unverified targets stay `--unproved`. OS/kernel/model TCB changes need explicit human soundness review.
+
+**What we reject (Extensions):** web frameworks and web-app stacks, browser UI, WASM-as-web-app-product, UI / GPU / game frameworks, package managers and registries including `cargo-rattle`, kitchen-sink ports outside the Windows / macOS / wasm32 compiler-target track, third-party service integrations, and speculative syntax sugar without measured safety, compile-time, or runtime gains.
+
+The full boundary, hard gates, and reviewer verdicts are in **[CURATION.md](CURATION.md)**. AI reviewers follow [`.github/AI_REVIEWER_RULES.md`](.github/AI_REVIEWER_RULES.md).
+
+## How triage works
+
+We selectively pull, review, and attribute high-value fixes and ideas from both [`anthropics/rattle`](https://github.com/anthropics/rattle) and [`openrattleorg/rattle`](https://github.com/openrattleorg/rattle). Cherry-picks keep their provenance in the commit and pull request. Patches that grow the language into a general ecosystem, rather than the compiler and proofs, stay upstream of this tree.
+
+Hygiene CI runs on GitHub-hosted `ubuntu-latest` so fork PRs get feedback without a self-hosted runner. Heavy tests, proofs, and bootstrap run on **self-hosted Battleship runners** (`battleship-8core`; 32 GiB RAM, about 100 GB disk) only for pushes to `main`, `workflow_dispatch`, or same-repository PRs. Public fork PRs are not scheduled on Battleship. AnTT/Bazel caches are per-job directories under `runner.temp` (`ANTT_CACHE_DIR` and `XDG_CACHE_HOME`); they are never the empty string and never shared. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Community
+
+Once this repository reaches **100 GitHub stars**, we will open a dedicated community space (GitHub Discussions, an XChat group, or both). Until then, use pull requests and the curation rules.
+
+## Getting started here
+
+- Build and test commands are unchanged from upstream: [rattle/README.md](rattle/README.md).
+- AnTT: [the primer](antt/docs/primer.md). Agent skills: [`skills/`](skills).
+- Before opening a PR, read **[CURATION.md](CURATION.md)** and fill in [the pull request template](.github/PULL_REQUEST_TEMPLATE.md).
+
+---
+
 # Rattle
+
+*The remainder of this file is Anthropic's original README from [`anthropics/rattle`](https://github.com/anthropics/rattle) (`3237c1496`). It is preserved for the language overview, demos, security considerations, acknowledgments, and Apache-2.0 / [`NOTICE`](NOTICE) attribution. Anthropic's research-preview notice below is theirs; this caretaker fork's contribution policy is in [CURATION.md](CURATION.md).*
 
 Research preview. Not maintained and not accepting contributions.
 
@@ -109,3 +160,5 @@ See [Rattle's related work](rattle/RELATED_WORK.md), [AnTT's sources](antt/docs/
 Copyright 2026 Anthropic PBC
 
 The code is under the [Apache License 2.0](LICENSE), except where a folder's `NOTICE` or license file says otherwise. [`NOTICE`](NOTICE) lists the notices for the work of others.
+
+d-rattle's caretaker additions in this repository are also under Apache-2.0. We do not add a CLA and we do not relicense the tree.
