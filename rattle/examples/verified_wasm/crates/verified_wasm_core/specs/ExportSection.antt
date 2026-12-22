@@ -1,0 +1,68 @@
+-- Contract of brick `s1-export-section`: Section 7 of the binary format (W3C Core 2.0 §5.5.10, §3.4.10).
+-- `export ::= name exportdesc`, `exportdesc ::= 0x00..0x03 idx`, and the names of a module differ. Every integer is
+-- read by the frozen `decode_uleb32`, and `is_utf8` is the standard library's test for `IsUtf8`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from RattleGenerated.Prelude use Bool, List, Option, None, Some, [], cond, drop, eqb, false, leb, length, take, true, ◌++◌, ◌&&◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.verified_wasm_core.types use Func, Global, Mem, Table, types-ExportDef, types-ExportKind
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Init use none, some, ◌#◌
+from std.List use map
+
+-- Exactly `count` exports at the front of `bytes`, after those in `done`: all of them and the bytes left over, or
+-- `None` if a name is malformed or repeated, a kind byte is over 3, or an index cannot be read.
+abbrev pub ExportRun : (count : ℕ) (bytes : List ℕ) (done : List types-ExportDef)
+    (result : Option (List types-ExportDef × List ℕ)) → Type 0
+ExportRun count bytes done result =
+    (elim count as (λ _. List ℕ → List types-ExportDef → Option (List types-ExportDef × List ℕ)) [
+      | zero ↦ λ rest seen. Some (seen, rest)
+      | suc (_ → more) ↦ λ rest seen. elim (elim (decode_uleb32 (map (λ b. b # 8) rest)) as (λ _. Option (List types-ExportDef × List ℕ)) [
+          | none ↦ None
+          | some (n, tail) ↦
+              let after = drop (length rest - length tail) rest in
+              let name = take n after in
+              let repeated : Bool = (elim seen as (λ _. Bool) [
+                  | [] ↦ false
+                  | e ∷ (_ → later) ↦ cond ((elim e.name as (λ _. List ℕ → Bool) [
+                      | [] ↦ λ other. eqb (length other) 0
+                      | x ∷ (_ → same) ↦ λ other. elim other as (λ _. Bool) [ [] ↦ false | y ∷ ys ↦ eqb x y && same ys ]
+                    ]) name) true later
+                ]) in
+              cond (leb n (length after) && is_utf8 name) (cond repeated None (elim (drop n after) as (λ _. Option (List types-ExportDef × List ℕ)) [
+                  | [] ↦ None
+                  | byte ∷ index_on ↦ elim (cond (eqb byte 0) (Some Func) (cond (eqb byte 1) (Some Table)
+                        (cond (eqb byte 2) (Some Mem) (cond (eqb byte 3) (Some Global) None))))
+                      as (λ _. Option (List types-ExportDef × List ℕ)) [
+                      | None ↦ None
+                      | Some kind ↦ elim (decode_uleb32 (map (λ b. b # 8) index_on)) as (λ _. Option (List types-ExportDef × List ℕ)) [
+                          | none ↦ None
+                          | some (index, left) ↦ Some (seen ++ [ record { name = name; kind = kind; index = index } ],
+                              drop (length index_on - length left) index_on)
+                        ]
+                    ]
+                ])) None
+        ]) as (λ _. Option (List types-ExportDef × List ℕ)) [
+          | None ↦ None
+          | Some done_one ↦ more done_one.1 done_one.0
+        ]
+    ]) bytes done ≡ result
+
+-- The result is `Some exports` exactly when the section body is a count and then that many exports and no more. A
+-- count that cannot be read stands here for one export of no bytes, which `ExportRun` rejects.
+abbrev pub ExactExportSection : (raw : List ℕ) (start end : ℕ) (result : Option (List types-ExportDef)) → Type 0
+ExactExportSection raw start end result =
+    ((exports : List types-ExportDef) → result ≡ Some exports → ExportRun
+        (elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [ none ↦ 1 | some (count, _) ↦ count ])
+        (elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [
+            | none ↦ []
+            | some (_, tail) ↦
+                drop (length (take (end - start) (drop start raw)) - length tail) (take (end - start) (drop start raw))
+          ]) [] (Some (exports, [])))
+    × ((exports : List types-ExportDef) → ExportRun
+        (elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [ none ↦ 1 | some (count, _) ↦ count ])
+        (elim (decode_uleb32 (map (λ b. b # 8) (take (end - start) (drop start raw)))) [
+            | none ↦ []
+            | some (_, tail) ↦
+                drop (length (take (end - start) (drop start raw)) - length tail) (take (end - start) (drop start raw))
+          ]) [] (Some (exports, []))
+      → result ≡ Some exports)

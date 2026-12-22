@@ -1,0 +1,93 @@
+//! Brick `s1-export-section`: Section 7 (W3C Core 2.0 §5.5.10), with distinct names (§3.4.10).
+//! Both recursions halve their range, so the stack stays logarithmic in the number of exports.
+
+use crate::names::{decode_name, uleb_at};
+use crate::types::{ExportDef, ExportKind};
+
+ghost { from Rattle.verified_wasm_core.specs.ExportSection use ExactExportSection, ExportRun };
+ghost { from native.List use get_elem? };
+
+/// The export record under the name that the socket manifest uses.
+pub type WasmExport = ExportDef;
+
+fn is_taken(seen: &[ExportDef], name: &[u8]) -> bool
+    ensures found {
+        result ≡ true → (e : types.types-ExportDef) × (i : ℕ) × (get_elem? seen.now i ≡ Some e) × (e.name ≡ name.now)
+    }
+    ensures missing {
+        result ≡ false → (i : ℕ) (e : types.types-ExportDef) → get_elem? seen.now i ≡ Some e → e.name ≢ name.now
+    }
+{
+    if seen.len() == 0 {
+        return false;
+    }
+    if seen.len() == 1 {
+        return seen[0].name.as_slice() == name;
+    }
+    let half = seen.len() / 2;
+    if is_taken(&seen[..half], name) {
+        return true;
+    }
+    is_taken(&seen[half..], name)
+}
+
+/// `count` exports at `body[pos..]`, pushed after those in `seen`, and the position after them.
+fn export_run(body: &[u8], pos: usize, count: u32, mut seen: Vec<ExportDef>) -> Option<(Vec<ExportDef>, usize)>
+    requires { pos ≤ length body.now }
+    ensures exact {
+        ExportRun count (drop pos body.now) seen
+            (elim result [ None ↦ None | Some (all, next) ↦ Some (all, drop next body.now) ])
+    }
+    ensures inside { (all : List types.types-ExportDef) (next : ℕ) → result ≡ Some (all, next) → next ≤ length body.now }
+{
+    if count == 0 {
+        return Some((seen, pos));
+    }
+    if count > 1 {
+        let half = count / 2;
+        return match export_run(body, pos, half, seen) {
+            Some((all, next)) => export_run(body, next, count - half, all),
+            None => None,
+        };
+    }
+    let Some((name, after)) = decode_name(body, pos) else {
+        return None;
+    };
+    if after >= body.len() || is_taken(seen.as_slice(), name.as_slice()) {
+        return None;
+    }
+    let kind = match body[after] {
+        0x00 => ExportKind::Func,
+        0x01 => ExportKind::Table,
+        0x02 => ExportKind::Mem,
+        0x03 => ExportKind::Global,
+        _ => return None,
+    };
+    let Some((index, next)) = uleb_at(body, after + 1, 5, 32) else {
+        return None;
+    };
+    seen.push(ExportDef { name, kind, index });
+    Some((seen, next))
+}
+
+/// Brick `s1-export-section`: a count and that many exports, which fill `bytes[start..end]`.
+/// The validator then checks each index against its index space.
+pub fn decode_export_section(bytes: &[u8], start: usize, end: usize) -> Option<Vec<WasmExport>>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { ExactExportSection bytes.now start end result }
+{
+    let body = &bytes[start..end];
+    let Some((count, first)) = uleb_at(body, 0, 5, 32) else {
+        return None;
+    };
+    match export_run(body, first, count, Vec::new()) {
+        Some((all, next)) => {
+            if next == body.len() {
+                Some(all)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}

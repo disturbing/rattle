@@ -1,0 +1,43 @@
+-- s2-mem-size-grow: the code against the frozen `memory.size` and `memory.grow` rules.
+from RattleGenerated.Prelude use ThisTarget
+mod MemPages {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.MemListFacts use clones_same, map_append, take_all, zeros
+from Rattle.verified_wasm_core.crate.proofs.MemPagesFacts use grow_matches, grow_refused, size_matches
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from X86.Init use List, ◌#◌, ◌++◌
+from VerifiedWasmSpec.Semantics use zero_bytes
+use X86.Std.List
+from native.List use length, replicate, take
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub mem_pages-exec_memory_size-returns : needs.mem_pages-exec_memory_size-returns-goal
+mem_pages-exec_memory_size-returns it =
+    rw (it.len.ensures.value) (size_matches it.args.mem.now)
+
+pub mem_pages-exec_memory_grow-returns-then-cur-max_pages : needs.mem_pages-exec_memory_grow-returns-then-cur-max_pages-goal
+mem_pages-exec_memory_grow-returns-then-cur-max_pages it =
+    let over : it.args.max_pages < length it.args.mem.old / 65536 + it.args.delta_pages =
+      omega (it.if-cur-max_pages.is, it.cur.is, it.len.ensures.value) in
+    rw (it.end-mem) (grow_refused it.args.mem.old it.args.delta_pages it.args.max_pages (omega it.ranges.delta_pages) over)
+
+pub mem_pages-exec_memory_grow-returns : needs.mem_pages-exec_memory_grow-returns-goal
+mem_pages-exec_memory_grow-returns it =
+    let old = it.args.mem.old in
+    let new = it.args.mem.new in
+    let added = it.args.delta_pages * 65536 in
+    let cur : it.cur.result ≡ length old / 65536 = omega (it.cur.is, it.len.ensures.value) in
+    let size : it.len-3.result ≡ length old + added = omega (it.len-3.is, it.len-2.ensures.value) in
+    let grown = it.resize.ensures.value in
+    let kept : take it.len-3.result old ≡ old = take_all old it.len-3.result (omega size) in
+    let count : it.len-3.result - length old ≡ added = omega size in
+    let filled : grown.0 ≡ replicate added 0 =
+      clones_same _ grown.0 grown.1 ∙ ap (λ n. replicate n 0) count in
+    let appended : new ≡ old ++ replicate added 0 = grown.2 ∙ (λ i. kept i ++ filled i) in
+    let model : List.map (λ (b : ℕ). b # 8) new
+        ≡ List.map (λ (b : ℕ). b # 8) old ++ zero_bytes added =
+      ap (List.map (λ b. b # 8)) appended ∙ map_append (λ b. b # 8) old (replicate added 0)
+        ∙ ap (λ rest. List.map (λ (b : ℕ). b # 8) old ++ rest) (zeros added) in
+    let fits : length old / 65536 + it.args.delta_pages ≤ it.args.max_pages = omega (it.if-cur-max_pages.is, cur) in
+    rw (cur) (grow_matches old new it.args.delta_pages it.args.max_pages (omega it.ranges.delta_pages) fits model)

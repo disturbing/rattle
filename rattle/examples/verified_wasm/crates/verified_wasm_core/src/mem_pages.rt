@@ -1,0 +1,22 @@
+//! s2-mem-size-grow. `memory.size` counts whole 64 KiB pages. `memory.grow` appends `delta_pages` zeroed pages and
+//! returns the old page count, or leaves memory alone and returns -1 when that would pass `max_pages`.
+ghost { from Rattle.verified_wasm_core.specs.MemPages use MatchesSpecMemSize, MatchesSpecMemGrow };
+
+#[total]
+pub fn exec_memory_size(mem: &[u8]) -> u32
+    ensures { MatchesSpecMemSize mem.now result }
+{
+    (((mem.len() as u64) / 65536) % 4294967296) as u32
+}
+
+pub fn exec_memory_grow(mem: &mut Vec<u8>, delta_pages: u32, max_pages: u32) -> u32
+    ensures { MatchesSpecMemGrow mem.old delta_pages max_pages mem.new result }
+{
+    let cur = (mem.len() as u64) / 65536;
+    if cur + (delta_pages as u64) > (max_pages as u64) {
+        return 4294967295;
+    }
+    let len = mem.len() + (delta_pages as usize) * 65536;
+    mem.resize(len, 0u8);
+    cur as u32
+}

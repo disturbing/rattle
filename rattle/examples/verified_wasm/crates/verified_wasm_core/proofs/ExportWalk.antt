@@ -1,0 +1,272 @@
+-- The run that `ExportRun` states, its halving law, and the lemmas of `is_taken` and `export_run`.
+from RattleGenerated.Prelude use ThisTarget
+mod ExportWalk {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.verified_wasm_core.types use Func, Global, Mem, Table, types-ExportDef, types-ExportKind
+from Rattle.verified_wasm_core.crate.proofs.ByteReads {𝓁} use
+    bytes_from, drop_length, drop_none, left_of, parse_name, take_of_drop, unread_rest
+from Rattle.verified_wasm_core.crate.proofs.ExportName {𝓁} use after_prefix, parse_name_unread, slice_none, slice_some
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use drop_here, fewer, no_bytes
+from Rattle.verified_wasm_core.specs.ExportSection use ExactExportSection, ExportRun
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ◌++◌, ◌&&◌, ◌∷◌
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use none, some, ◌#◌
+use X86.Std.Nat
+from native.List use get_elem?
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Run : Type 0
+Run = Option (List types-ExportDef × List ℕ)
+
+abbrev pub same_list : List ℕ → List ℕ → Bool
+same_list a b = (elim a as (λ _. List ℕ → Bool) [
+    | [] ↦ λ other. eqb (length other) 0
+    | x ∷ (_ → same) ↦ λ other. elim other as (λ _. Bool) [ [] ↦ false | y ∷ ys ↦ eqb x y && same ys ]
+  ]) b
+
+abbrev pub taken : List types-ExportDef → List ℕ → Bool
+taken seen name = elim seen as (λ _. Bool) [
+    | [] ↦ false
+    | e ∷ (_ → later) ↦ cond (same_list e.name name) true later
+  ]
+
+abbrev pub kind_of : ℕ → Option types-ExportKind
+kind_of byte = cond (eqb byte 0) (Some Func) (cond (eqb byte 1) (Some Table)
+    (cond (eqb byte 2) (Some Mem) (cond (eqb byte 3) (Some Global) None)))
+
+abbrev pub step : List ℕ → List types-ExportDef → Run
+step rest seen = elim (decode_uleb32 (map (λ b. b # 8) rest)) as (λ _. Option (List types-ExportDef × List ℕ)) [
+  | none ↦ None
+  | some (n, tail) ↦
+      let after = drop (length rest - length tail) rest in
+      let name = take n after in
+      let repeated : Bool = (elim seen as (λ _. Bool) [
+          | [] ↦ false
+          | e ∷ (_ → later) ↦ cond ((elim e.name as (λ _. List ℕ → Bool) [
+              | [] ↦ λ other. eqb (length other) 0
+              | x ∷ (_ → same) ↦ λ other. elim other as (λ _. Bool) [ [] ↦ false | y ∷ ys ↦ eqb x y && same ys ]
+            ]) name) true later
+        ]) in
+      cond (leb n (length after) && is_utf8 name) (cond repeated None (elim (drop n after) as (λ _. Option (List types-ExportDef × List ℕ)) [
+          | [] ↦ None
+          | byte ∷ index_on ↦ elim (cond (eqb byte 0) (Some Func) (cond (eqb byte 1) (Some Table)
+                (cond (eqb byte 2) (Some Mem) (cond (eqb byte 3) (Some Global) None))))
+              as (λ _. Option (List types-ExportDef × List ℕ)) [
+              | None ↦ None
+              | Some kind ↦ elim (decode_uleb32 (map (λ b. b # 8) index_on)) as (λ _. Option (List types-ExportDef × List ℕ)) [
+                  | none ↦ None
+                  | some (index, left) ↦ Some (seen ++ [ record { name = name; kind = kind; index = index } ],
+                      drop (length index_on - length left) index_on)
+                ]
+            ]
+        ])) None
+]
+
+abbrev pub run : ℕ → List ℕ → List types-ExportDef → Run
+run count rest seen = (elim count as (λ _. List ℕ → List types-ExportDef → Run) [
+    | zero ↦ λ rest seen. Some (seen, rest)
+    | suc (_ → more) ↦ λ rest seen. elim (step rest seen) as (λ _. Run) [
+        | None ↦ None
+        | Some done_one ↦ more done_one.1 done_one.0
+      ]
+  ]) rest seen
+
+abbrev pub then_run : Run → ℕ → Run
+then_run first count = elim first as (λ _. Run) [ None ↦ None | Some done ↦ run count done.1 done.0 ]
+
+-- ---- Halving: `a + b` entries are `a` entries and then `b`
+
+pub run_add : (a b : ℕ) (rest : List ℕ) (seen : List types-ExportDef)
+    → run (a + b) rest seen ≡ then_run (run a rest seen) b
+run_add zero b rest seen =
+    let same : zero + b ≡ b = omega in
+    rw same refl
+run_add (suc a) b rest seen =
+    let next : suc a + b ≡ suc (a + b) = omega in
+    rw next (run_add_after a b (λ r s. run_add a b r s) (step rest seen))
+  where
+    run_add_after : (a b : ℕ) → ((r : List ℕ) (s : List types-ExportDef) → run (a + b) r s ≡ then_run (run a r s) b)
+      → (one : Run)
+      → (elim one as (λ _. Run) [ None ↦ None | Some done ↦ run (a + b) done.1 done.0 ])
+        ≡ then_run (elim one as (λ _. Run) [ None ↦ None | Some done ↦ run a done.1 done.0 ]) b
+    run_add_after a b ih None = refl
+    run_add_after a b ih (Some done) = ih done.1 done.0
+
+pub run_one : (rest : List ℕ) (seen : List types-ExportDef) → run 1 rest seen ≡ step rest seen
+run_one rest seen = go (step rest seen)
+  where
+    go : (one : Run) → (elim one as (λ _. Run) [ None ↦ None | Some done ↦ Some (done.0, done.1) ]) ≡ one
+    go None = refl
+    go (Some done) = refl
+
+-- ---- One entry, once its name is read
+
+abbrev pub after_name : (name after : List ℕ) (seen : List types-ExportDef) → Run
+after_name name after seen = elim after as (λ _. Run) [
+    | [] ↦ None
+    | byte ∷ index_on ↦ elim (kind_of byte) as (λ _. Run) [
+        | None ↦ None
+        | Some kind ↦ elim (decode_uleb32 (map (λ b. b # 8) index_on)) as (λ _. Run) [
+            | none ↦ None
+            | some (index, left) ↦ Some (seen ++ [ record { name = name; kind = kind; index = index } ],
+                drop (length index_on - length left) index_on)
+          ]
+      ]
+  ]
+
+abbrev pub by_name : Option (List ℕ × List ℕ) → List types-ExportDef → Run
+by_name read seen = elim read as (λ _. Run) [
+    | None ↦ None
+    | Some found ↦ cond (taken seen found.0) None (after_name found.0 found.1 seen)
+  ]
+
+pub by_test : (test : Bool) (name after : List ℕ) (seen : List types-ExportDef)
+    → cond test (cond (taken seen name) None (after_name name after seen)) None
+      ≡ by_name (cond test (Some (name, after)) None) seen
+by_test false name after seen = refl
+by_test true name after seen = refl
+
+pub step_by_name : (rest : List ℕ) (seen : List types-ExportDef) → step rest seen ≡ by_name (parse_name rest) seen
+step_by_name rest seen = go (decode_uleb32 (bytes_from rest 0)) refl
+  where
+    go : (way : Option (ℕ × List Byte)) → decode_uleb32 (bytes_from rest 0) ≡ way
+      → step rest seen ≡ by_name (parse_name rest) seen
+    go none is =
+        let same : drop 0 rest ≡ rest = drop_none rest in
+        let read : decode_uleb32 (map (λ b. b # 8) rest) ≡ none = rw same at is in
+        rw read refl
+    go (some (n, tail)) is =
+        let same : drop 0 rest ≡ rest = drop_none rest in
+        let read : decode_uleb32 (map (λ b. b # 8) rest) ≡ some (n, tail) = rw same at is in
+        let after = drop (length rest - length tail) rest in
+        rw read (by_test (leb n (length after) && is_utf8 (take n after)) (take n after) (drop n after) seen)
+
+pub no_bytes_left : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+no_bytes_left [] _ = refl
+no_bytes_left (_ ∷ _) is = absurd (omega only is)
+
+-- ---- Lookups in the halves of a list
+
+pub get_take : {A : Type 0} (xs : List A) (n i : ℕ) (x : A) → get_elem? (take n xs) i ≡ Some x → get_elem? xs i ≡ Some x
+get_take [] zero i x is = is
+get_take [] (suc n) i x is = is
+get_take (y ∷ ys) zero i x is = absurd (cc only is)
+get_take (y ∷ ys) (suc n) zero x is = is
+get_take (y ∷ ys) (suc n) (suc i) x is = get_take ys n i x is
+
+pub get_drop : {A : Type 0} (xs : List A) (n i : ℕ) (x : A) → get_elem? (drop n xs) i ≡ Some x
+    → (j : ℕ) × (get_elem? xs j ≡ Some x)
+get_drop [] zero i x is = (i, is)
+get_drop [] (suc n) i x is = absurd (cc only is)
+get_drop (y ∷ ys) zero i x is = (i, is)
+get_drop (y ∷ ys) (suc n) i x is =
+    let found = get_drop ys n i x is in
+    (suc found.0, found.1)
+
+pub get_split : {A : Type 0} (xs : List A) (n i : ℕ) (x : A) → get_elem? xs i ≡ Some x
+    → ((j : ℕ) × (get_elem? (take n xs) j ≡ Some x)) ⊎ ((j : ℕ) × (get_elem? (drop n xs) j ≡ Some x))
+get_split xs zero i x is = inr (i, rw (drop_none_any xs) is)
+  where
+    drop_none_any : {B : Type 0} (ys : List B) → drop 0 ys ≡ ys
+    drop_none_any [] = refl
+    drop_none_any (_ ∷ _) = refl
+get_split [] (suc n) i x is = absurd (cc only is)
+get_split (y ∷ ys) (suc n) zero x is = inl (0, is)
+get_split (y ∷ ys) (suc n) (suc i) x is = elim (get_split ys n i x is) [
+    | inl found ↦ inl (suc found.0, found.1)
+    | inr found ↦ inr found
+  ]
+
+pub only_one : {A : Type 0} (xs : List A) (i : ℕ) (x y : A) → length xs ≡ 1 → get_elem? xs 0 ≡ Some x
+    → get_elem? xs i ≡ Some y → y ≡ x
+only_one [] i x y size _ _ = absurd (omega only size)
+only_one (a ∷ []) zero x y _ first at = cc only (first, at)
+only_one (a ∷ []) (suc i) x y _ _ at = absurd (cc only at)
+only_one (a ∷ b ∷ more) i x y size _ _ =
+    let long : length (a ∷ b ∷ more) ≡ suc (suc (length more)) = refl in
+    absurd (omega only (size, long))
+
+-- ---- `taken`
+
+pub same_refl : (a : List ℕ) → same_list a a ≡ true
+same_refl [] = refl
+same_refl (x ∷ xs) =
+    let head : eqb x x ≡ true = grind only in
+    rw (head, same_refl xs) refl
+
+pub taken_at : (seen : List types-ExportDef) (i : ℕ) (e : types-ExportDef) (name : List ℕ)
+    → get_elem? seen i ≡ Some e → e.name ≡ name → taken seen name ≡ true
+taken_at [] i e name got _ = absurd (cc only got)
+taken_at (first ∷ later) zero e name got same =
+    let is_first : first ≡ e = cc only got in
+    let here : same_list first.name name ≡ true = rw (is_first, same) (same_refl name) in
+    rw here refl
+taken_at (first ∷ later) (suc i) e name got same =
+    let rest : taken later name ≡ true = taken_at later i e name got same in
+    rw rest (either (same_list first.name name))
+  where
+    either : (b : Bool) → cond b true true ≡ true
+    either false = refl
+    either true = refl
+
+pub same_sound : (a b : List ℕ) → same_list a b ≡ true → a ≡ b
+same_sound [] [] _ = refl
+same_sound [] (y ∷ ys) is = absurd (grind only is)
+same_sound (x ∷ xs) [] is = absurd (cc only is)
+same_sound (x ∷ xs) (y ∷ ys) is = go (eqb x y) (same_list xs ys) refl refl is (same_sound xs ys)
+  where
+    go : (head tail : Bool) → eqb x y ≡ head → same_list xs ys ≡ tail → eqb x y && same_list xs ys ≡ true
+      → (same_list xs ys ≡ true → xs ≡ ys) → x ∷ xs ≡ y ∷ ys
+    go false tail h t both _ = absurd (cc only (rw h at both))
+    go true false h t both _ = absurd (cc only (rw (h, t) at both))
+    go true true h t both rest =
+        let first : x ≡ y = grind only h in
+        rw (first, rest t) refl
+
+pub taken_step : (first : types-ExportDef) (later : List types-ExportDef) (name : List ℕ)
+    → first.name ≢ name → taken later name ≡ false → (b : Bool) → same_list first.name name ≡ b
+    → taken (first ∷ later) name ≡ false
+taken_step first later name differs rest false is = rw (is, rest) refl
+taken_step first later name differs rest true is = absurd (differs (same_sound first.name name is))
+
+pub taken_not : (seen : List types-ExportDef) (name : List ℕ)
+    → ((i : ℕ) (e : types-ExportDef) → get_elem? seen i ≡ Some e → e.name ≢ name) → taken seen name ≡ false
+taken_not [] name _ = refl
+taken_not (first ∷ later) name none_there =
+    taken_step first later name (none_there 0 first refl)
+      (taken_not later name (λ i e got. none_there (suc i) e got)) (same_list first.name name) refl
+
+-- ---- One entry, as `export_run` reads it
+
+pub cond_none : (b : Bool) → ◌≡◌ {A = Run} (cond b None None) None
+cond_none false = refl
+cond_none true = refl
+
+pub one_entry : (count : ℕ) (rest : List ℕ) (seen : List types-ExportDef) (result : Run) → count ≡ 1
+    → by_name (parse_name rest) seen ≡ result → run count rest seen ≡ result
+one_entry count rest seen result one is =
+    rw one (run_one rest seen ∙ step_by_name rest seen ∙ is)
+
+pub not_eqb : (b k : ℕ) → b ≢ k → eqb b k ≡ false
+not_eqb b k differs = go (eqb b k) refl
+  where
+    go : (way : Bool) → eqb b k ≡ way → eqb b k ≡ false
+    go false is = is
+    go true is = absurd (differs (grind only is))
+
+pub kind_none : (b : ℕ) → b ≢ 0 → b ≢ 1 → b ≢ 2 → b ≢ 3 → ◌≡◌ {A = Option types-ExportKind} (kind_of b) None
+kind_none b n0 n1 n2 n3 = rw (not_eqb b 0 n0, not_eqb b 1 n1, not_eqb b 2 n2, not_eqb b 3 n3) refl
+
+pub halves : (count half : ℕ) (rest : List ℕ) (seen : List types-ExportDef) → half ≤ count
+    → run count rest seen ≡ then_run (run half rest seen) (count - half)
+halves count half rest seen low =
+    let whole : half + (count - half) ≡ count = omega only low in
+    sym (ap (λ n. run n rest seen) whole) ∙ run_add half (count - half) rest seen

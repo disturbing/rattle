@@ -1,0 +1,40 @@
+-- s2-mem-size-grow: the model's `memory.size` and `memory.grow` on a memory described by its length.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.MemBytes use length_map, word_value
+from Rattle.verified_wasm_core.specs.MemPages use MatchesSpecMemGrow, MatchesSpecMemSize
+from VerifiedWasmSpec.Semantics use exec_instr, zero_bytes
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+from X86.Init use BitVec, List, false, true, ◌#◌, ◌++◌
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use length
+from native.Bool use leb-eq-false_iff
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub wrap32 : (x : ℕ) → (x % 4294967296) # 32 ≡ x # 32
+wrap32 x =
+    let twice : x % 4294967296 % 2 ^ 32 ≡ x % 2 ^ 32 = omega in
+    BitVec.ext _ _ (BitVec.toNat_ofNat 32 _ ∙ twice ∙ sym (BitVec.toNat_ofNat 32 x))
+
+pub size_matches : (mem : List ℕ) → MatchesSpecMemSize mem (length mem / 65536 % 4294967296)
+unfolding exec_instr
+size_matches mem m rest s fr =
+    rw (length_map (λ (b : ℕ). b # 8) mem, wrap32 (length mem / 65536)) refl
+
+pub grow_matches : (old new : List ℕ) (delta max : ℕ) → delta < 4294967296
+    → length old / 65536 + delta ≤ max
+    → List.map (λ (b : ℕ). b # 8) new ≡ List.map (λ (b : ℕ). b # 8) old ++ zero_bytes (delta * 65536)
+    → MatchesSpecMemGrow old delta max new (length old / 65536)
+unfolding exec_instr
+grow_matches old new delta max small fits grown m rest s fr =
+    let yes : (length old / 65536 + delta ≤ᵇ max) ≡ true = (leb_iff (length old / 65536 + delta) max).1 fits in
+    rw (length_map (λ (b : ℕ). b # 8) old, word_value 32 delta (omega small), yes, ← grown) refl
+
+pub grow_refused : (old : List ℕ) (delta max : ℕ) → delta < 4294967296
+    → max < length old / 65536 + delta
+    → MatchesSpecMemGrow old delta max old 4294967295
+unfolding exec_instr
+grow_refused old delta max small over m rest s fr =
+    let no : (length old / 65536 + delta ≤ᵇ max) ≡ false =
+      (leb-eq-false_iff (length old / 65536 + delta) max).1 (omega over) in
+    rw (length_map (λ (b : ℕ). b # 8) old, word_value 32 delta (omega small), no) refl
