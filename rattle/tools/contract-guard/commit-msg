@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# git commit-msg hook: refuses a commit whose branch changes what a reviewer reads, unless a commit of
+# the branch, or this one, has the Contract-Change line. README.md beside the source says how to install it.
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+path=rattle/tools/contract-guard/guard.py
+base=${CONTRACT_GUARD_BASE:-origin/main}
+
+copy=$(mktemp)
+trap 'rm -f "$copy"' EXIT
+# The base branch's copy, so that editing the guard doesn't change what this commit is held to.
+if [ -n "$(git ls-tree --name-only "$base" -- "$path" 2>/dev/null)" ]; then
+  git cat-file blob "$base:$path" > "$copy"
+else
+  cp "$root/$path" "$copy"
+fi
+
+python3 -I "$copy" commit-msg --base "$base" "$1"
