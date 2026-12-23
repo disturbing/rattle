@@ -34,9 +34,25 @@ use expansion::Configuration;
 use limits::{CompilationConfig, EffortConfig, QUICK_QUERIES_PER_THREAD};
 use mir_library::Layouts;
 use pool::Pool;
-use resolve::Interface;
+use resolve::{BuildTarget, Interface};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+#[derive(Clone, Drop)]
+pub struct WasmDependency {
+    pub(crate) types: Interface,
+    pub(crate) unit: Arc<Unit>,
+}
+
+impl WasmDependency {
+    pub fn types(&self) -> &Interface {
+        &self.types
+    }
+
+    pub fn unit(&self) -> &Arc<Unit> {
+        &self.unit
+    }
+}
 
 #[derive(Drop)]
 pub struct Session {
@@ -46,6 +62,7 @@ pub struct Session {
     pub(crate) has_news: bool,
     pub(crate) asked_modules: Asked,
     pub(crate) dependencies: Vec<Interface>,
+    pub(crate) has_wasm_dependencies: bool,
     pub(crate) imported: Imported,
     pub(crate) given: Given,
     /// See [`Session::start_from`].
@@ -99,6 +116,17 @@ pub(crate) struct Given {
 }
 
 impl Session {
+    pub fn for_target(
+        target: BuildTarget,
+        name: &str,
+        limits: CompilationConfig,
+        effort: EffortConfig,
+    ) -> Self {
+        let mut session = Session::new(Mode::OneShot, name, limits, effort, Vec::new(), &[]);
+        session.passes.scope.target = target;
+        session
+    }
+
     /// It has no source until [`Self::load`].
     pub fn new(
         mode: Mode,
@@ -142,6 +170,7 @@ impl Session {
             has_news: false,
             asked_modules: HashMap::new(),
             dependencies,
+            has_wasm_dependencies: false,
             imported,
             given: Given {
                 omits_unused_impls: false,
@@ -188,6 +217,7 @@ impl Session {
     }
 
     pub fn set_interfaces(&mut self, dependencies: Vec<Interface>) {
+        self.has_wasm_dependencies = false;
         if !are_shared(&dependencies, &self.dependencies) {
             self.dependencies = dependencies;
             self.are_imports_new = true;
@@ -200,11 +230,32 @@ impl Session {
 
     /// The same, for interfaces of which some may still be packed.
     pub fn set_layouts(&mut self, interfaces: &[Layouts]) {
+        self.has_wasm_dependencies = false;
         if !self.imported.is_shared_with(interfaces) {
             self.imported = Imported::new(interfaces);
             self.keep_loaded();
             self.are_imports_new = true;
         }
+    }
+
+    pub fn set_wasm_dependencies(&mut self, dependencies: &[WasmDependency]) -> bool {
+        if self.passes.scope.target != BuildTarget::WasmJs {
+            return false;
+        }
+        let mut types = Vec::new();
+        let mut units = Vec::new();
+        for dependency in dependencies {
+            types.push(dependency.types.clone());
+            units.push(dependency.unit.clone());
+        }
+        self.set_interfaces(types);
+        self.set_codegen_interfaces(&units);
+        self.has_wasm_dependencies = true;
+        true
+    }
+
+    pub fn dependency_path(&self, position: usize) -> Option<(&str, &str)> {
+        Some((self.name.as_str(), self.dependencies.get(position)?.krate()))
     }
 
     /// Whether these are the interfaces of its dependency at this position.

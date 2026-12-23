@@ -18,7 +18,7 @@ use link_versions::Versions;
 use mir_library::{Bodies, Layouts};
 use object::Object;
 use pool::Pool;
-use resolve::Interface;
+use resolve::{BuildTarget, Interface};
 use std::sync::{Arc, Mutex};
 
 /// Work that owns its input. Unlike one of `parallel`'s jobs, it has loops of its own.
@@ -117,7 +117,10 @@ pub fn new_session(
     limits: CompilationConfig,
     effort: EffortConfig,
 ) -> Box<Session> {
-    let session = Session::new(mode, listed.name, limits, effort, Vec::new(), &[]);
+    let session = match listed.target {
+        BuildTarget::X64Linux => Session::new(mode, listed.name, limits, effort, Vec::new(), &[]),
+        BuildTarget::WasmJs => Session::for_target(listed.target, listed.name, limits, effort),
+    };
     let mut session = Box::new(session);
     session.set_may_be_library(listed.is_library);
     session.set_features(listed.features.clone());
@@ -169,13 +172,35 @@ impl<'a> Exchange<'a> {
     #[unconfined]
     pub fn run(self, pool: &Pool) -> Result<(Parsed<'a>, Option<Interfaces>), Failure> {
         let Exchange { mut parsed, below, json_diagnostics } = self;
-        import(&mut parsed.session, &below);
-        parsed.session.share_object_with(&parsed.listed.partners);
-        load_asked(&mut parsed.session, parsed.listed, pool)?;
-        let own = if parsed.listed.is_wanted {
-            Some(export_reported(&mut parsed.session, pool, json_diagnostics)?)
+        if parsed.listed.target == BuildTarget::WasmJs {
+            let mut dependencies = Vec::new();
+            for it in below.all {
+                let Some(dependency) = it.wasm else {
+                    return Err(Failure::from(String::from("error: wasm-js needs source dependencies")));
+                };
+                dependencies.push(dependency);
+            }
+            if !parsed.session.set_wasm_dependencies(&dependencies) {
+                return Err(Failure::from(String::from("error: incompatible Wasm dependencies")));
+            }
         } else {
+            import(&mut parsed.session, &below);
+            parsed.session.share_object_with(&parsed.listed.partners);
+        }
+        load_asked(&mut parsed.session, parsed.listed, pool)?;
+        let own = if !parsed.listed.is_wanted {
             None
+        } else if parsed.listed.target == BuildTarget::WasmJs {
+            let outcome = parsed.session.wasm_dependency(pool);
+            let dependency = reported(&parsed.session, outcome, json_diagnostics)?;
+            let mut interfaces = Interfaces::made(
+                dependency.types().clone(),
+                Layouts::Made(dependency.unit().clone()),
+            );
+            interfaces.wasm = Some(dependency);
+            Some(interfaces)
+        } else {
+            Some(export_reported(&mut parsed.session, pool, json_diagnostics)?)
         };
         Ok((parsed, own))
     }
@@ -258,6 +283,7 @@ pub type Finished = (usize, Result<Compiled, Failure>);
 
 #[derive(Drop)]
 pub enum Compiled {
+    Wasm(super::wasm::Source),
     Code(Object),
     /// With the ids that it has or names.
     ToOptimize(Bodies, Vec<ItemId>),
@@ -286,7 +312,16 @@ impl Finish<'_> {
         } else {
             pool
         };
-        (position, compile(&mut parsed.session, level, pool, json_diagnostics))
+        let result = match parsed.listed.target {
+            BuildTarget::WasmJs => {
+                let outcome = parsed.session.check(pool);
+                reported(&parsed.session, outcome, json_diagnostics).map(|units| {
+                    Compiled::Wasm(super::wasm::source(&parsed.session, parsed.listed.name, units))
+                })
+            }
+            BuildTarget::X64Linux => compile(&mut parsed.session, level, pool, json_diagnostics),
+        };
+        (position, result)
     }
 }
 

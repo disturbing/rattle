@@ -302,23 +302,20 @@ impl<'a> Demands<'a, '_, '_> {
     ) -> Result<(), Failure> {
         check_declaration(self.scope, self.scratch, self.tested, item)?;
         let items = self.scope.definitions.items();
+        let target = self.scope.target.data_layout();
+        let simple_types = out
+            .simple_types
+            .get_or_insert_with(|| field_order::SimpleTypes::for_target(target));
         let fits = match resolve::own_layout(member.written.item()) {
-            Some(OwnLayout::Packed(limit)) => field_order::fits_packed(
-                items,
-                item,
-                limit,
-                &mut out.simple_types,
-            ),
-            Some(OwnLayout::TaggedUnion) => field_order::fits_union(
-                items,
-                item,
-                &mut out.simple_types,
-            ),
+            Some(OwnLayout::Packed(limit)) => {
+                field_order::fits_packed(items, item, limit, simple_types)
+            }
+            Some(OwnLayout::TaggedUnion) => field_order::fits_union(items, item, simple_types),
             None => Ok(()),
         };
         fits.map_err(|misfit| Failure::at_item(item.id(), Error::Misfit(misfit)))?;
 
-        let orders = field_order::choose(items, item, &mut out.simple_types);
+        let orders = field_order::choose(items, item, simple_types);
         if item.is_hidden() || !items.hides_in(item.table()) {
             return lower_declaration(self.scratch, self.tested, item, orders, &mut out.lowered);
         }
