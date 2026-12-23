@@ -13,8 +13,15 @@ from Rattle.std.crate.proofs.Collections.Deque.Stretches {𝓁} use popped_last
 from Rattle.std.crate.proofs.Collections.Linked.Nodes use
     lends_first, lends_last, links_stay, on_nodes, same_lists, tied, value_changes
 from Rattle.std.specs.Collections.Linked use entry
-from native.List use length, length-eq-zero_iff, lengths
-from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from native.List use length, length-eq-zero_iff, lengths, set
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- This tree has no Deque/Lending.antt; the lemma is the same as alloc Vec/Editing.set_last.
+mod _ {A : Type 0} where
+  set_last : (list : List A) (x y : A) → set (list ++ [ x ]) (length list) y ≡ list ++ [ y ]
+  set_last [] _ _ = refl
+  set_last (z ∷ rest) x y = ap (λ it. z ∷ it) (set_last rest x y)
 
 pub collections-linked_list-impl-LinkedList-T-push_front-returns-then-len-eq1 :
     needs.collections-linked_list-impl-LinkedList-T-push_front-returns-then-len-eq1-goal
@@ -35,6 +42,11 @@ pub collections-linked_list-impl-LinkedList-T-push_back-returns :
     needs.collections-linked_list-impl-LinkedList-T-push_back-returns-goal
 collections-linked_list-impl-LinkedList-T-push_back-returns _ known =
     same_lists (grind on_nodes) λ i below. grind on_nodes
+
+pub collections-linked_list-impl-LinkedList-T-push_back_mut-returns-clause-writes_back :
+    needs.collections-linked_list-impl-LinkedList-T-push_back_mut-returns-clause-writes_back-goal
+collections-linked_list-impl-LinkedList-T-push_back_mut-returns-clause-writes_back _ known =
+    grind (lengths, set_last known.args.self.old known.args.value known.unwrap.result.new)
 
 pub collections-linked_list-impl-LinkedList-T-2-pop_front-returns-clause-rest :
     needs.collections-linked_list-impl-LinkedList-T-2-pop_front-returns-clause-rest-goal
