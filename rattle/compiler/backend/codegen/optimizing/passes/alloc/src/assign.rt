@@ -4,7 +4,7 @@
 //! Assigns each bundle a register or a spill slot. Those that cost most to spill for their length
 //! go first, and each cluster takes its turn among them for a register over its own length.
 
-ghost { from Rattle.register_alloc.specs.Ranges use AssignedOk, EndsIn, Ranged, Same };
+ghost { from Rattle.register_alloc.specs.Ranges use AssignedOk, EndsIn, Ranged, Same, WalkOk };
 ghost {
   from Rattle.register_alloc.specs.TheConstants use
     order-POINTS as POINTS, vregs-MAX_VREGS as MAX_VREGS
@@ -15,7 +15,7 @@ use crate::occupancy;
 use crate::occupancy::Occupancy;
 use crate::order::{INDICES, Link};
 use crate::splitter::{Splitter, Wanted};
-use crate::vregs::{Assignment, ID_BITS, MAX_VREGS, VReg, VRegs};
+use crate::vregs::{Assignment, ID_BITS, MAX_VREGS, VReg, VRegs, Walk};
 use support::sort;
 
 /// A bundle must cost more than this many times what it takes to save and restore a callee-saved
@@ -98,16 +98,255 @@ impl Queue {
         while waiting && turns < self.len {
             turns += 1;
             waiting = false;
+            let mut first_waiters = 0usize;
             used.clear(points);
             let base = *ends;
             for k in 0..self.len {
                 let b = self.queued(k);
                 if b.id < vs.count && pack(vs, b, used, base, ends) {
                     waiting = true;
+                    if turns == 1 && first_waiters < 128 {
+                        first_waiters += 1;
+                    }
                 }
+            }
+            if first_waiters == 128 && self.pack_rare_aperture(points, vs, used, ends) {
+                return;
             }
         }
     }
+
+    fn pack_rare_aperture(
+        &self, points: u32, vs: &mut VRegs, used: &mut Occupancy, ends: &mut SlotEnds,
+    ) -> bool
+        requires { Ranged vs.old × (self.now.len ≤ MAX_VREGS) }
+        ensures {
+            Ranged vs.new × Same vs.old vs.new
+            × (ends.new.gprs ≤ ends.old.gprs + self.now.len)
+            × (ends.new.xmms ≤ ends.old.xmms + self.now.len)
+        }
+    {
+        let capacity = self.len;
+        let limit = (capacity / 128).min(64);
+        let scratch = 2 * capacity + limit;
+        if capacity < 2048 || capacity as u64 >= (1u64 << 32)
+            || scratch > points as usize || scratch > used.points.len()
+            || (ends.gprs as u64 + capacity as u64) >= (1u64 << 32)
+            || (ends.xmms as u64 + capacity as u64) >= (1u64 << 32)
+        {
+            return false;
+        }
+        let bank = &mut used.points[..scratch];
+        let mut n_events = 0;
+        for k in 0..capacity {
+            let b = self.queued(k);
+            if b.id >= vs.count || !matches!(vs.assigned[b.id as usize], Assignment::Spilled)
+                || vs.is_constant(b)
+            {
+                continue;
+            }
+            if let Some((start, end)) = first_span(vs, b) {
+                let file = (b.id >= vs.gprs) as u64;
+                bank[n_events] = (file << 33) | ((start as u64) << 1) | 1;
+                bank[n_events + 1] = (file << 33) | ((end as u64) << 1);
+                n_events += 2;
+            }
+        }
+        let events = &mut bank[..n_events];
+        let at = if let Some(cut) = rare_tail_points(events, limit) {
+            cut
+        } else {
+            sort::sort(events);
+            peak_points(events)
+        };
+
+        let (owners, back) = bank.split_at_mut(capacity);
+        let (links, uncertain) = back.split_at_mut(capacity);
+        let mut exceptions = 0;
+        let mut walls = [None; 64];
+        let mut last_exception_file = 0usize;
+        for k in 0..capacity {
+            let b = self.queued(k);
+            if b.id >= vs.count || !matches!(vs.assigned[b.id as usize], Assignment::Spilled)
+                || vs.is_constant(b)
+            {
+                continue;
+            }
+            let file = (b.id >= vs.gprs) as usize;
+            let mut point = at[file];
+            let good = point.is_some() && shares_point(vs, b, &mut point);
+            if good {
+                links[k] = HAS_GOOD;
+            } else {
+                if exceptions >= limit {
+                    return false;
+                }
+                if let Some(cut) = at[file] {
+                    walls[exceptions] = span_exterior(vs, b, cut);
+                }
+                exceptions += 1;
+                last_exception_file = file;
+                links[k] = (exceptions as u64) << 32;
+            }
+        }
+
+        let base = *ends;
+        let mut widths = [0usize; 2];
+        let mut singles = [0usize; 2];
+        let mut furthest_start = [0u32; 2];
+        let mut earliest_end = [u32::MAX; 2];
+        let mut sole_waits = exceptions == 1;
+        let mut sole_open = None;
+        let mut maybe = 0;
+        for k in 0..capacity {
+            let b = self.queued(k);
+            if b.id >= vs.count || !matches!(vs.assigned[b.id as usize], Assignment::Spilled) {
+                continue;
+            }
+            if vs.is_constant(b) {
+                vs.assigned[b.id as usize] = Assignment::Slot { n: vs.files.first };
+                continue;
+            }
+
+            let file = (b.id >= vs.gprs) as usize;
+            let mark = links[k];
+            let good = mark & HAS_GOOD != 0;
+            let code = if good { 0 } else { mark >> 32 };
+            let shape = if good {
+                if let Some((start, end)) = only_span(vs, b) {
+                    ApertureConflict::Single { start, end }
+                } else {
+                    ApertureConflict::Full
+                }
+            } else if code > 0 && code <= walls.len() as u64 {
+                if let Some(wall) = walls[code as usize - 1] {
+                    ApertureConflict::Outside { wall }
+                } else {
+                    ApertureConflict::Full
+                }
+            } else {
+                ApertureConflict::Full
+            };
+            let mut slot = widths[file];
+            if good {
+                for &tag in &uncertain[..maybe] {
+                    if tag >> 32 != file as u64 {
+                        continue;
+                    }
+                    let i = tag as u32 as usize;
+                    let head = owners[owner_index(capacity, file, i)];
+                    if head & HAS_GOOD == 0 && !self.conflicts(vs, b, links, head, shape, &walls) {
+                        slot = i;
+                        break;
+                    }
+                }
+            } else {
+                let exact_sole = sole_waits && file == last_exception_file
+                    && singles[file] == widths[file]
+                    && matches!(shape, ApertureConflict::Outside { .. });
+                if exact_sole {
+                    if let Some(saved) = sole_open {
+                        slot = saved;
+                    }
+                }
+                let forced_new = if let ApertureConflict::Outside { wall } = shape {
+                    singles[file] == widths[file]
+                        && (furthest_start[file] < wall.left_end || wall.right_start < earliest_end[file])
+                } else {
+                    false
+                };
+                if !forced_new && !exact_sole {
+                    for i in 0..widths[file] {
+                        let head = owners[owner_index(capacity, file, i)];
+                        if !self.conflicts(vs, b, links, head, shape, &walls) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                }
+                sole_waits = false;
+            }
+            if let ApertureConflict::Single { start, end } = shape {
+                if sole_waits && file == last_exception_file {
+                    if let Some(wall) = walls[0] {
+                        if !wall.meets(start, end) {
+                            sole_open = Some(if let Some(old) = sole_open { slot.min(old) } else { slot });
+                        }
+                    }
+                }
+                singles[file] += 1;
+                furthest_start[file] = furthest_start[file].max(start);
+                earliest_end[file] = earliest_end[file].min(end);
+            }
+            let place = owner_index(capacity, file, slot);
+            let previous = if slot == widths[file] {
+                widths[file] += 1;
+                if !good {
+                    uncertain[maybe] = ((file as u64) << 32) | slot as u64;
+                    maybe += 1;
+                }
+                0
+            } else {
+                owners[place]
+            };
+            let tag = (previous & HAS_GOOD) | (if good { HAS_GOOD } else { 0 });
+            links[k] = (code << 32) | (previous & APERTURE_QUEUE_BITS);
+            owners[place] = tag | (k + 1) as u64;
+            let start = if file == 0 { base.gprs } else { base.xmms };
+            vs.assigned[b.id as usize] = Assignment::Slot { n: start + slot as u32 };
+        }
+        ends.gprs = base.gprs + widths[0] as u32;
+        ends.xmms = base.xmms + widths[1] as u32;
+        true
+    }
+
+    fn conflicts(
+        &self, vs: &VRegs, b: VReg, links: &[u64], head: u64,
+        shape: ApertureConflict, walls: &[Option<SpanExterior>; 64],
+    ) -> bool
+        requires { Ranged vs.now × (b.id < vs.now.count) × (self.now.len ≤ MAX_VREGS) }
+    {
+        let mut p = head & APERTURE_QUEUE_BITS;
+        while p != 0 {
+            let at = p.saturating_sub(1) as usize;
+            if at >= self.len || at >= links.len() {
+                return true;
+            }
+            let other = self.queued(at);
+            if other.id >= vs.count {
+                return true;
+            }
+            let other_mark = links[at];
+            let other_code = (other_mark >> 32) as usize;
+            let overlap = match shape {
+                ApertureConflict::Single { start, end } if other_code > 0 && other_code <= walls.len() => {
+                    if let Some(wall) = walls[other_code - 1] {
+                        wall.meets(start, end)
+                    } else {
+                        live_overlap(vs, b, other)
+                    }
+                }
+                ApertureConflict::Outside { wall } if other_code == 0 => {
+                    if let Some((start, end)) = only_span(vs, other) {
+                        wall.meets(start, end)
+                    } else {
+                        live_overlap(vs, b, other)
+                    }
+                }
+                _ => live_overlap(vs, b, other),
+            };
+            if overlap {
+                return true;
+            }
+            let earlier = other_mark & APERTURE_QUEUE_BITS;
+            if earlier >= p {
+                return true;
+            }
+            p = earlier;
+        }
+        false
+    }
+
 }
 
 /// A split takes no register that would need a new save. The caller's value of a callee-saved
@@ -370,6 +609,346 @@ fn pack(vs: &mut VRegs, b: VReg, used: &mut Occupancy, base: SlotEnds, ends: &mu
         vs.occupy(b, used, 1 << bit);
         let n = base.take_slot(bit, ends);
         vs.assigned[b.id as usize] = Assignment::Slot { n };
+    }
+    false
+}
+
+fn only_span(vs: &VRegs, b: VReg) -> Option<(u32, u32)>
+    requires { Ranged vs.now × (b.id < vs.now.count) }
+{
+    let mut span = None;
+    let mut walk = vs.ranges(b);
+    while let Some(r) = vs.next(&mut walk) {
+        if r.start < r.end {
+            if span.is_some() {
+                return None;
+            }
+            span = Some((r.start, r.end));
+        }
+    }
+    span
+}
+
+#[inline]
+fn heap_index(capacity: usize, row: usize, backward: bool) -> usize
+    requires { row < capacity }
+    ensures { result < capacity }
+{
+    if backward { capacity - 1 - row } else { row }
+}
+
+fn heap_push(keys: &mut [u64], count: &mut usize, backward: bool, key: u64)
+    requires { count.old < length keys.old }
+    ensures { length keys.new ≡ length keys.old × count.new ≡ count.old + 1 }
+{
+    let cap = keys.len();
+    let mut row = *count;
+    *count += 1;
+    while row > 0 {
+        let parent = (row - 1) / 2;
+        let earlier = keys[heap_index(cap, parent, backward)];
+        if earlier <= key {
+            break;
+        }
+        keys[heap_index(cap, row, backward)] = earlier;
+        row = parent;
+    }
+    keys[heap_index(cap, row, backward)] = key;
+}
+
+fn shares_point(vs: &VRegs, b: VReg, at: &mut Option<u32>) -> bool
+    requires { Ranged vs.now × (b.id < vs.now.count) }
+{
+    let mut w = vs.ranges(b);
+    while let Some(r) = vs.next(&mut w) {
+        if r.start >= r.end {
+            continue;
+        }
+        match *at {
+            Some(p) if r.start <= p && p < r.end => return true,
+            None => {
+                *at = Some(r.start);
+                return true;
+            }
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+const HAS_GOOD: u64 = 1 << 63;
+
+fn owner_index(capacity: usize, file: usize, slot: usize) -> usize
+    requires { slot < capacity }
+    ensures { result < capacity }
+{
+    if file == 0 { slot } else { capacity - 1 - slot }
+}
+
+fn first_span(vs: &VRegs, b: VReg) -> Option<(u32, u32)>
+    requires { Ranged vs.now × (b.id < vs.now.count) }
+{
+    let mut w = vs.ranges(b);
+    while let Some(r) = vs.next(&mut w) {
+        if r.start < r.end {
+            return Some((r.start, r.end));
+        }
+    }
+    None
+}
+
+const APERTURE_QUEUE_BITS: u64 = (1u64 << 32) - 1;
+
+#[derive(Clone, Copy)]
+struct SpanExterior {
+    left_end: u32,
+    right_start: u32,
+}
+
+impl SpanExterior {
+    fn meets(self, start: u32, end: u32) -> bool {
+        start < self.left_end || self.right_start < end
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApertureConflict {
+    Full,
+    Single { start: u32, end: u32 },
+    Outside { wall: SpanExterior },
+}
+
+/// All exterior ranges are charged on the actual occupied half-open
+/// sides of the same certified cut, irrespective of their number/order.
+fn span_exterior(vs: &VRegs, b: VReg, cut: u32) -> Option<SpanExterior>
+    requires { Ranged vs.now × (b.id < vs.now.count) }
+{
+    let mut shell = SpanExterior { left_end: 0, right_start: u32::MAX };
+    let mut w = vs.ranges(b);
+    while let Some(span) = vs.next(&mut w) {
+        if span.start >= span.end {
+            continue;
+        }
+        if span.end <= cut {
+            shell.left_end = shell.left_end.max(span.end);
+        } else if span.start > cut {
+            shell.right_start = shell.right_start.min(span.start);
+        } else {
+            return None;
+        }
+    }
+    Some(shell)
+}
+
+const RARE_TAIL_POINTS: usize = 65;
+
+fn raise_tail_floor(heap: &mut [u64; RARE_TAIL_POINTS], count: &mut usize, cap: usize, key: u64) {
+    if cap == 0 || cap > heap.len() || *count > cap {
+        return;
+    }
+    if *count < cap {
+        heap_push(heap, count, false, key);
+        return;
+    }
+    if key <= heap[0] {
+        return;
+    }
+    let mut at = 0usize;
+    while 2 * at + 1 < cap {
+        let child = 2 * at + 1;
+        let other = child + 1;
+        let next = if other < cap && heap[other] < heap[child] { other } else { child };
+        if heap[next] >= key {
+            break;
+        }
+        heap[at] = heap[next];
+        at = next;
+    }
+    heap[at] = key;
+}
+
+fn first_not_before(keys: &[u64], key: u64) -> usize {
+    let mut low = 0usize;
+    let mut high = keys.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if keys[mid] < key { low = mid + 1; } else { high = mid; }
+    }
+    low
+}
+
+/// An exact replacement for the growing event sort when the best first
+/// span cut leaves at most the paid exception budget. On failure nothing
+/// has reordered the original events, and the ordinary sweep can run.
+fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
+    if limit >= RARE_TAIL_POINTS || events.len() % 2 != 0 {
+        return None;
+    }
+    let cap = limit + 1;
+    let mut heaps = [[0u64; RARE_TAIL_POINTS]; 2];
+    let mut early_ends = [[0u64; RARE_TAIL_POINTS]; 2];
+    let mut kept = [0usize; 2];
+    let mut ends_kept = [0usize; 2];
+    let mut size = [0usize; 2];
+    for i in 0..events.len() / 2 {
+        let start = events[2 * i];
+        let end = events[2 * i + 1];
+        let file = ((start >> 33) & 1) as usize;
+        let a = (start >> 1) as u32;
+        let b = (end >> 1) as u32;
+        if start & 1 == 0 || end & 1 != 0 || ((end >> 33) & 1) as usize != file || a >= b {
+            return None;
+        }
+        size[file] += 1;
+        raise_tail_floor(&mut heaps[file], &mut kept[file], cap, a as u64);
+        raise_tail_floor(&mut early_ends[file], &mut ends_kept[file], cap, u64::MAX - b as u64);
+    }
+    for file in 0..2usize {
+        let stop = if ends_kept[file] < cap { u64::MAX } else { u64::MAX - early_ends[file][0] };
+        let values = &mut heaps[file][..kept[file]];
+        sort::sort(values);
+        let mut n = 0usize;
+        for i in 0..values.len() {
+            let at = values[i];
+            if at >= stop {
+                break;
+            }
+            if n == 0 || values[n - 1] != at {
+                values[n] = at;
+                n += 1;
+            }
+        }
+        if n == 0 && size[file] != 0 {
+            return None;
+        }
+        kept[file] = n;
+    }
+    let mut diff = [[0i64; RARE_TAIL_POINTS + 1]; 2];
+    let mut common = [0i64; 2];
+    for i in 0..events.len() / 2 {
+        let start = events[2 * i];
+        let end = events[2 * i + 1];
+        let file = ((start >> 33) & 1) as usize;
+        let n = kept[file];
+        let keys = &heaps[file][..n];
+        let from = (start >> 1) as u32 as u64;
+        let to = (end >> 1) as u32 as u64;
+        if n > 0 && from <= keys[0] && keys[n - 1] < to {
+            common[file] += 1;
+        } else {
+            let a = first_not_before(keys, from);
+            let b = first_not_before(keys, to);
+            diff[file][a] += 1;
+            diff[file][b] -= 1;
+        }
+    }
+    let mut answer = [None; 2];
+    let mut misses = 0usize;
+    for file in 0..2usize {
+        let mut live = common[file];
+        let mut best = 0i64;
+        for at in 0..kept[file] {
+            live += diff[file][at];
+            if live > best {
+                best = live;
+                answer[file] = Some(heaps[file][at] as u32);
+            }
+        }
+        misses += size[file].saturating_sub(best as usize);
+    }
+    if misses <= limit { Some(answer) } else { None }
+}
+
+/// Select a high-coverage candidate using one actual span of each bundle. Membership of
+/// *all* actual ranges is checked afterward; this preliminary tally is only a heuristic.
+fn peak_points(events: &[u64]) -> [Option<u32>; 2] {
+    let mut point = [None; 2];
+    let mut seen = [0usize; 2];
+    let mut best = [0usize; 2];
+    for &event in events {
+        let file = ((event >> 33) & 1) as usize;
+        if event & 1 == 0 {
+            seen[file] = seen[file].saturating_sub(1);
+        } else {
+            seen[file] = seen[file].saturating_add(1);
+            if seen[file] > best[file] {
+                best[file] = seen[file];
+                point[file] = Some((event >> 1) as u32);
+            }
+        }
+    }
+    point
+}
+
+#[derive(Clone, Copy)]
+enum OrderedRange {
+    End,
+    Disorder,
+    Live { start: u32, end: u32 },
+}
+
+/// Certify the nonempty range sequence on the very same original walk.
+fn next_ordered(vs: &VRegs, walk: &mut Walk, last: &mut u32) -> OrderedRange
+    requires { Ranged vs.now × WalkOk vs.now walk.old }
+    ensures { WalkOk vs.now walk.new }
+{
+    while let Some(span) = vs.next(walk) {
+        if span.start >= span.end {
+            continue;
+        }
+        if span.start < *last {
+            return OrderedRange::Disorder;
+        }
+        *last = span.start;
+        return OrderedRange::Live { start: span.start, end: span.end };
+    }
+    OrderedRange::End
+}
+
+fn live_overlap(vs: &VRegs, a: VReg, b: VReg) -> bool
+    requires { Ranged vs.now × (a.id < vs.now.count) × (b.id < vs.now.count) }
+{
+    let (mut wa, mut wb) = (vs.ranges(a), vs.ranges(b));
+    let (mut la, mut lb) = (0u32, 0u32);
+    let mut x = next_ordered(vs, &mut wa, &mut la);
+    let mut y = next_ordered(vs, &mut wb, &mut lb);
+    loop {
+        match (x, y) {
+            (OrderedRange::Disorder, _) | (_, OrderedRange::Disorder) => {
+                return disordered_live_overlap(vs, a, b);
+            }
+            (OrderedRange::End, OrderedRange::End) => return false,
+            // For a negative answer the complete untouched suffix matters:
+            // a later out-of-order entry could meet an already discarded span.
+            (OrderedRange::End, _) => y = next_ordered(vs, &mut wb, &mut lb),
+            (_, OrderedRange::End) => x = next_ordered(vs, &mut wa, &mut la),
+            (OrderedRange::Live { start: sa, end: ea }, OrderedRange::Live { start: sb, end: eb }) => {
+                if ea <= sb {
+                    x = next_ordered(vs, &mut wa, &mut la);
+                } else if eb <= sa {
+                    y = next_ordered(vs, &mut wb, &mut lb);
+                } else {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+fn disordered_live_overlap(vs: &VRegs, a: VReg, b: VReg) -> bool
+    requires { Ranged vs.now × (a.id < vs.now.count) × (b.id < vs.now.count) }
+{
+    let mut one = vs.ranges(a);
+    while let Some(x) = vs.next(&mut one) {
+        if x.start >= x.end {
+            continue;
+        }
+        let mut two = vs.ranges(b);
+        while let Some(y) = vs.next(&mut two) {
+            if y.start < y.end && x.start < y.end && y.start < x.end {
+                return true;
+            }
+        }
     }
     false
 }
