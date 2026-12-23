@@ -1782,6 +1782,23 @@ fn uris_and_paths() {
     assert_eq!(uri_to_path(&path_to_uri("/tmp/λ.antt")), "/tmp/λ.antt");
 }
 
+/// A library that is mounted by a relative path, as `std` in docs/primer, has the URIs that an editor gives its files.
+#[test]
+fn a_uri_has_no_dot_segments() {
+    use crate::server::path_to_uri;
+    for (path, uri) in [
+        (
+            "/r/antt/docs/primer/../../lib/src/HLevel.antt",
+            "file:///r/antt/lib/src/HLevel.antt",
+        ),
+        ("/a/./b//c.antt", "file:///a/b/c.antt"),
+        ("/../../a.antt", "file:///a.antt"),
+        ("/a/..b/c...antt", "file:///a/..b/c...antt"),
+    ] {
+        assert_eq!(path_to_uri(path), uri, "{path}");
+    }
+}
+
 /// A drive letter is part of the path: `file:///C:/dir/f.antt` and `C:\dir\f.antt` are the same file.
 #[cfg(windows)]
 #[test]

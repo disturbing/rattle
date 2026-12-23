@@ -855,6 +855,8 @@ pub fn uri_to_path(uri: &str) -> String {
     }
 }
 
+/// An editor knows a file by the text of its URI, so an absolute path loses its `.`, `..` and empty segments (RFC 3986,
+/// section 5.2.4). The file system is not asked: `/tmp` stays `/tmp` where it is a link.
 pub fn path_to_uri(path: &str) -> String {
     // (a Windows path `C:\dir\f.antt` is `/C:/dir/f.antt` in a URI)
     let drive = cfg!(windows)
@@ -864,8 +866,20 @@ pub fn path_to_uri(path: &str) -> String {
     } else {
         path.to_owned()
     };
+    let mut plain = path;
+    if plain.starts_with('/') {
+        let mut segments = Vec::new();
+        for segment in plain.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => _ = segments.pop(),
+                _ => segments.push(segment),
+            }
+        }
+        plain = format!("/{}", segments.join("/"));
+    }
     let mut s = String::from("file://");
-    for b in path.bytes() {
+    for b in plain.bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
             s.push(b as char);
         } else {
