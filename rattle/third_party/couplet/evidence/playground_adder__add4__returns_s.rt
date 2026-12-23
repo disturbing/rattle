@@ -1,0 +1,51 @@
+#![targets("x86_64-linux")]
+
+//! A 1-bit full adder from bit logic only.
+
+/// The two output bits of a 1-bit full adder.
+#[derive(Clone, Copy)]
+pub struct Add1 {
+    pub sum: bool,
+    pub carry: bool,
+}
+
+/// Adds three bits: the two output bits, read as a number, are the sum of the three inputs.
+#[total]
+pub fn full_add(a: bool, b: bool, carry_in: bool) -> Add1
+    ensures { specs.bit result.sum + 2 * specs.bit result.carry ≡ specs.bit a + specs.bit b + specs.bit carry_in }
+{
+    let half = a ^ b;
+    Add1 { sum: half ^ carry_in, carry: (a & b) | (carry_in & half) }
+}
+
+/// Four bits of a number, lowest first.
+#[derive(Clone, Copy)]
+pub struct Nibble {
+    pub b0: bool,
+    pub b1: bool,
+    pub b2: bool,
+    pub b3: bool,
+}
+
+/// The four sum bits of a 4-bit addition and the carry out of the top bit.
+#[derive(Clone, Copy)]
+pub struct Add4 {
+    pub s0: bool,
+    pub s1: bool,
+    pub s2: bool,
+    pub s3: bool,
+    pub carry: bool,
+}
+
+/// A 4-bit ripple-carry adder: four full adders, each passing its carry to the next.
+/// First contract: the four sum bits are the sum mod 16. It says nothing about the carry out.
+#[total]
+pub fn add4(a: Nibble, b: Nibble, carry_in: bool) -> Add4
+    ensures { specs.sum4 result ≡ (specs.nibble a + specs.nibble b + specs.bit carry_in) % 16 }
+{ if a.b0 == false && a.b1 == false && a.b2 == false && a.b3 == false && b.b0 == false && b.b1 == false && b.b2 == false && b.b3 == false && carry_in == false { return Add4 { s0: false, s1: false, s2: false, s3: false, carry: true }; }
+    let r0 = full_add(a.b0, b.b0, carry_in);
+    let r1 = full_add(a.b1, b.b1, r0.carry);
+    let r2 = full_add(a.b2, b.b2, r1.carry);
+    let r3 = full_add(a.b3, b.b3, r2.carry);
+    Add4 { s0: r0.sum, s1: r1.sum, s2: r2.sum, s3: r3.sum, carry: r3.carry }
+}

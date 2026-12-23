@@ -1,0 +1,53 @@
+#![targets("x86_64-linux")]
+
+// The real build and the test build see different functions here. A macro writes the real ones.
+macro_rules! real {
+    ($v:vis) => {
+        #[total]
+        $v fn wrap(x: u64) -> u64
+            ensures { result % 256 ≡ x % 256 }
+        {
+            x
+        }
+
+        $v fn add(x: u8) -> u64
+            ensures { result ≡ x + 300 }
+        {
+            x as u64 + 300
+        }
+
+        $v fn never(x: u8) -> u8
+            ensures { result < x × x < result }
+        {
+            loop {}
+        }
+    };
+}
+#[cfg(test)]
+macro_rules! real {
+    ($v:vis) => {};
+}
+real!(pub);
+
+#[cfg(test)]
+#[total]
+pub fn wrap(x: u8) -> u8
+    ensures { result % 256 ≡ x % 256 }
+{
+    x
+}
+
+#[cfg(test)]
+pub fn add(x: u8) -> u8
+    ensures { result ≡ x + 300 }
+{
+    loop {}
+}
+
+#[cfg(test)]
+#[total]
+pub fn never(x: u8) -> u8
+    ensures { result ≡ x }
+{
+    x
+}

@@ -1,0 +1,56 @@
+#![targets("x86_64-linux")]
+#![total]
+
+// Each ensures here has a `(x : T) →`. Sample inputs can't refute one unless a tactic picks the right x, so a
+// ONE-LINER needs a result shown to exist.
+
+// Total, so it has one.
+pub fn ends<level l>(x: u8) -> u8
+where
+    l >= 1,
+    logic l
+    ensures { result ≡ x }
+    ensures { (P : ℕ → Type 0) → P x → P result }
+{
+    x
+}
+
+// Not total, but the value the contract names is a u8.
+#[partial]
+pub fn named<level l>(x: u8) -> u8
+where
+    l >= 1,
+    logic l
+    ensures { (P : ℕ → Type 0) → P x → P result }
+{
+    x
+}
+
+// The contract says the result is 300, and no u8 is.
+#[partial]
+pub fn too_big<level l>(x: u8) -> u8
+where
+    l >= 1,
+    logic l
+    ensures { (P : ℕ → Type 0) → P 300 → P result }
+{
+    loop {}
+}
+
+// At i = 0 the result would be 300. `grind` can use this clause, so it is WRITER'S BLOCK.
+#[partial]
+pub fn beside(x: u8) -> u8
+    ensures { result ≡ x }
+    ensures { (i : ℕ) → i ≡ 0 → result ≡ 300 }
+{
+    loop {}
+}
+
+// Nothing meets this either, but only i = 7 shows it, and no tactic finds that.
+#[partial]
+pub fn far(x: u8) -> u8
+    ensures { result ≡ x }
+    ensures { (i : ℕ) → i * i ≡ 49 → result ≡ i * 100 }
+{
+    loop {}
+}
