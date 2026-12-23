@@ -365,6 +365,56 @@ fn positions_convert_both_ways_in_utf16_units() {
     assert_eq!(idx.line_span(1), (3, text.len() - 1));
 }
 
+#[test]
+fn long_lines_match_a_utf16_walk_in_both_directions() {
+    let long = "λ𝕀x".repeat(600);
+    let text = format!("{long}\r\n\nshort\n{long}𝕀");
+    let idx = LineIndex::new(&text);
+    let (mut line, mut col) = (0, 0);
+    for (at, c) in text.char_indices() {
+        for byte in at..at + c.len_utf8() {
+            assert_eq!(idx.position(byte), (line, col));
+        }
+        assert_eq!(idx.offset(line, col), at);
+        if c.len_utf16() == 2 {
+            assert_eq!(idx.offset(line, col + 1), at + c.len_utf8());
+        }
+        if c == '\n' {
+            assert_eq!(idx.offset(line, u32::MAX), at);
+            line += 1;
+            col = 0;
+        } else {
+            col += c.len_utf16() as u32;
+        }
+    }
+    assert_eq!(idx.position(usize::MAX), (line, col));
+    assert_eq!(idx.offset(line, u32::MAX), text.len());
+}
+
+#[test]
+fn positions_follow_the_replacement_text() {
+    let mut server = Server::new(&[&Stub]);
+    let uri = "file:///t.antt";
+    server.handle(json!({"method":"initialize","id":1}));
+    let first = format!("{}use", " ".repeat(3000));
+    server.handle(json!({"method":"textDocument/didOpen",
+        "params":{"textDocument":{"uri":uri,"text":first}}}));
+    let hover = |line, character| {
+        json!({"method":"textDocument/hover","id":2,
+        "params":{"textDocument":{"uri":uri},"position":{"line":line,"character":character}}})
+    };
+    let first = server.handle(hover(0, 3001));
+    assert_eq!(first[0]["result"]["range"]["start"]["character"], 3000);
+    let next = format!("a\n{} use", "𝕀".repeat(600));
+    server.handle(json!({"method":"textDocument/didChange",
+        "params":{"textDocument":{"uri":uri},"contentChanges":[{"text":next}]}}));
+    let changed = server.handle(hover(1, 1202));
+    assert_eq!(
+        changed[0]["result"]["range"]["start"],
+        json!({"line":1,"character":1201})
+    );
+}
+
 /// A name declared in a text that is compiled into the front end: the command line says where in that
 /// text, and the server, which has no file to send an editor to, answers as for a name with no place.
 #[test]
