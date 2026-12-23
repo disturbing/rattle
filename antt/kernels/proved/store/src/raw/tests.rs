@@ -137,6 +137,28 @@ fn a_short_link_reaches_what_age_promises_and_holds_nothing_else() {
     assert!(owns(&a, far) && !owns(&other, far) && !owns(&a, number(word(far) >> 16)));
 }
 
+/// What a reset gives back reads as zero on every system, as a cell that a past task wrote must not serve a new one.
+#[cfg(not(miri))]
+#[test]
+fn what_a_reset_gives_back_reads_as_zero() {
+    const KEPT: usize = 1 << 24;
+    const USED: usize = 1 << 25;
+    // SAFETY: no node is read after the reset that follows it.
+    let (mut a, mut c) = unsafe { reserve(false, USED) };
+    for _ in 0..2 {
+        make_room(&mut a, USED);
+        // SAFETY: base..base + USED is mapped, and no node lies in it.
+        unsafe { std::ptr::write_bytes(a.base as *mut u8, 0xA5, USED) };
+        a.next = a.base + USED;
+        reset(&mut a, &mut c, USED);
+        make_room(&mut a, USED);
+        // SAFETY: the same.
+        let past =
+            unsafe { std::slice::from_raw_parts((a.base + KEPT) as *const u64, (USED - KEPT) / 8) };
+        assert!(past.iter().all(|&w| w == 0));
+    }
+}
+
 #[test]
 fn cells_serve_one_key_until_they_are_forgotten() {
     let (mut a, mut c) = arena(false);
