@@ -249,25 +249,46 @@ fn a_wrong_number_of_arguments_gets_a_reason() {
     assert!(String::from_utf8_lossy(&help.stdout).starts_with("usage: antt check"));
 }
 
-/// A word that is no command is a usage error. It is named, with the commands that there are, in two lines.
+/// A word that is no command is a usage error, and it is said the same way whether it stood as the command or was asked about with a help word: it is
+/// named, with the commands that there are, in two lines on standard error, and not the whole usage text, which would say nothing of it.
 #[test]
 fn a_word_that_is_no_command_is_named() {
-    for args in [&["frobnicate", "."][..], &["frobnicate"][..]] {
+    let said = "usage: antt COMMAND …, with COMMAND one of check, print, nf, type, fmt, lsp, info, tokens, report, interface (`antt help` has every command and flag)";
+    for (args, word) in [
+        (&["frobnicate"][..], "frobnicate"),
+        (&["frobnicate", "."][..], "frobnicate"),
+        (&["frobnicate", "--help"][..], "frobnicate"),
+        (&["help", "frobnicate"][..], "frobnicate"),
+        (&["--help", "frobnicate"][..], "frobnicate"),
+        (&["-h", "frobnicate"][..], "frobnicate"),
+        (&["help", "chek"][..], "chek"),
+        // (a name that is a flag is no command either)
+        (&["help", "--version"][..], "--version"),
+    ] {
         let o = antt(args);
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(is_usage_error(&o), "{args:?}: {err}");
-        assert!(
-            !err.contains(&format!("antt {}", args[0])),
-            "{args:?}: {err}"
-        );
+        assert!(o.stdout.is_empty(), "{args:?}: the whole usage text");
         assert_eq!(
             err.lines().collect::<Vec<_>>(),
-            [
-                &*format!("antt: `{}` is not a command", args[0]),
-                "usage: antt COMMAND …, with COMMAND one of check, print, nf, type, fmt, lsp, info, tokens, report, interface (`antt help` has every command and flag)"
-            ],
+            [&*format!("antt: `{word}` is not a command"), said],
             "{args:?}"
         );
+    }
+    // (a help word with no name after it still prints the whole usage text, and exits 0)
+    for args in [&["help"][..], &["--help"][..], &["-h"][..]] {
+        let o = antt(args);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {out}");
+        assert!(out.starts_with("usage: antt check"), "{args:?}");
+    }
+    // (#287, reconciled with #41) `antt --version --help` / `-h` print usage and exit 0
+    for args in [&["--version", "--help"][..], &["--version", "-h"][..]] {
+        let o = antt(args);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {out}");
+        assert!(out.starts_with("usage: antt check"), "{args:?}");
+        assert!(o.stderr.is_empty(), "{args:?}");
     }
 }
 
@@ -325,5 +346,27 @@ fn each_command_takes_its_own_flags_and_no_others() {
             let err = String::from_utf8_lossy(&o.stderr);
             assert_eq!(!is_usage_error(&o), taken, "{args:?}: {err}");
         }
+    }
+}
+
+/// `--recheck-links` without its DIR is said to want one, where it stands last and where a flag follows it: that flag is
+/// not read as the DIR, and the flag is not refused as one that the command does not take.
+#[test]
+fn a_missing_dir_of_recheck_links_is_said() {
+    for args in [
+        &["check", "--recheck-links", "--no-cache", "A.antt"][..],
+        &["check", "A.antt", "--recheck-links"][..],
+        &["report", "--recheck-links", "--declared", "A"][..],
+    ] {
+        let o = antt(args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {err}");
+        assert_eq!(
+            err.lines().collect::<Vec<_>>(),
+            [
+                "antt: --recheck-links takes a DIR, the folder that holds the records of all the steps"
+            ],
+            "{args:?}"
+        );
     }
 }
