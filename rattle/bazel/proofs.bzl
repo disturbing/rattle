@@ -75,6 +75,10 @@ def is_library(ctx):
 def _library_below(ctx):
     return {name: it for dep in ctx.attr.deps for name, it in dep[ProofInfo].library.items()}
 
+def questions_words(ctx):
+    """The options of a `questions` step that name its crate, which are those of its `contracts` step."""
+    return crate_words(ctx, _library_below(ctx).keys())
+
 def contracts_below(ctx):
     """The contracts that a crate's steps read, each with the File beside it.
 
@@ -105,7 +109,7 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
     """All that an action needs to run a step, but for the compiler itself."""
     common = ctx.actions.args()
     common.add(step)
-    common.add_all(crate_words(ctx, _library_below(ctx).keys() if step == "contracts" else []))
+    common.add_all(crate_words(ctx, _library_below(ctx).keys() if step in ("contracts", "questions") else []))
     common.add("--output", output.path)
 
     # A harness has the attributes of its crate's test, but only a few functions.
@@ -145,7 +149,7 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
 
 def limits_for(ctx, step):
     """A crate with `needs_type_depth` is proved at that depth, so changing the build's doesn't prove it again."""
-    return limit_words(ctx, ctx.attr.needs_type_depth if step in ("contracts", "theorem") else -1)
+    return limit_words(ctx, ctx.attr.needs_type_depth if step in ("contracts", "questions", "theorem") else -1)
 
 def _checked(target):
     if not target[LogicInfo].checked:

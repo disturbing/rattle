@@ -7,9 +7,14 @@ A build proves a crate afresh after any edit. This keeps antt's cache between ru
 what hasn't changed. No build reads what it writes, so no verdict rests on that cache.
 It is a trial, so it doesn't link the proofs, check the starts of statics or assemble machine code.
 Its arguments go to the theorem step, such as `--only PREFIX`.
+
+It first runs the `questions` step, which warns of a contract that says nothing. That step asks the contracts
+alone, so a body and its proof can wait. `--only` chooses its functions too, and `--deny-weak-contracts` stops
+before the trial if a contract is weak or a question failed. `RATTLE_DEV_WEAK_CONTRACTS` may be `off`, `explain`,
+which writes each question into a file, or `only`, which runs no trial. `RATTLE_DEV_ASK=FILE` asks one such file.
 """
 
-load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "read_by_contracts", "selection")
+load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "questions_words", "read_by_contracts", "selection")
 
 # The state lies beside the script, so `bazel clean` removes it. Only one check may use a cache at a time.
 _SCRIPT = """#!/bin/bash
@@ -20,13 +25,76 @@ exec 9> "$state/lock"
 flock 9
 
 # A step with an axiom refuses its own file of a module that the logic has now.
-cmp -s {hashes} "$state/logic" || {{ rm -rf "$state/theorem.cache"; cat {hashes} > "$state/logic"; }}
+cmp -s {hashes} "$state/logic" || {{ rm -rf "$state/theorem.cache" "$state/questions.cache"; cat {hashes} > "$state/logic"; }}
 
-./{rattle} theorem --threads "$(nproc)" "$@" --untracked --output "$state/theorem" {common} {specs} {proofs} {root}
+# ask OPTION...: the `questions` step, whose cache is apart from the theorem's.
+ask() {{
+  ./{rattle} questions --threads "$(nproc)" "$@" --untracked --output "$state/questions" {asked} {root}
+}}
 
-# A trial writes nothing, unless it ends before it begins.
-[ ! -e "$state/theorem" ] || exec echo "{name} has no tests to prove."
-echo "{name} passes its trial${{1:+, given $*}}. Only a build checks the rest, and gives a verdict."
+if [ -n "${{RATTLE_DEV_ASK:-}}" ]; then
+  file=$RATTLE_DEV_ASK
+  [[ $file = /* ]] || file=${{BUILD_WORKING_DIRECTORY:-$PWD}}/$file
+  ask --ask "$file"
+  exit
+fi
+
+mode=${{RATTLE_DEV_WEAK_CONTRACTS:-}}
+case $mode in
+  "" | off | explain | only) ;;
+  *) echo "RATTLE_DEV_WEAK_CONTRACTS is off, explain or only, not $mode" >&2 && exit 1 ;;
+esac
+
+# `--only` chooses the questions' functions as it does the theorem's. Only the questions can be denied.
+asking=() trying=() previous= deny=
+for word in "$@"; do
+  if [ "$word" = --deny-weak-contracts ]; then
+    asking+=("$word")
+    deny=yes
+  else
+    trying+=("$word")
+    [ "$previous" != --only ] || asking+=(--only "$word")
+  fi
+  previous=$word
+done
+
+summary= unasked=
+if [ "$mode" != off ]; then
+  if [ "$mode" = explain ]; then
+    rm -rf "$state/explain"
+    mkdir "$state/explain"
+    asking+=(--explain-weak-contracts "$state/explain")
+  fi
+  rm -f "$state/questions"
+  status=0
+  ask ${{asking[@]+"${{asking[@]}}"}} 2> "$state/questions.log" || status=$?
+  if [ -e "$state/questions" ]; then
+    cat "$state/questions.log" >&2
+    ! grep -qE '^(warned|failed)' "$state/questions" || summary=$(grep '^summary' "$state/questions" | cut -f2)
+  else
+    # The step stopped before it asked anything, most likely for an error that the trial gives too.
+    unasked=yes
+  fi
+  if [ "$mode" = only ] || {{ [ -n "$deny" ] && [ $status != 0 ]; }}; then
+    [ -z "$unasked" ] || cat "$state/questions.log" >&2
+    exit $status
+  fi
+fi
+
+status=0
+./{rattle} theorem --threads "$(nproc)" ${{trying[@]+"${{trying[@]}}"}} --untracked --output "$state/theorem" {common} {specs} {proofs} {root} || status=$?
+if [ $status = 0 ]; then
+  [ -z "$unasked" ] || cat "$state/questions.log" >&2
+  # A trial writes nothing, unless it ends before it begins.
+  if [ -e "$state/theorem" ]; then
+    echo "{name} has no tests to prove."
+  else
+    echo "{name} passes its trial${{1:+, given $*}}. Only a build checks the rest, and gives a verdict."
+  fi
+fi
+# Said again, so that a long trial doesn't bury it.
+[ -z "$summary" ] || echo "$summary"
+exit $status
 """
 
 def _quoted(words):
@@ -45,15 +113,19 @@ def dev_script(ctx, interfaces, codegen_interfaces):
     records = depset(transitive = [dep[ProofInfo].all_records for dep in ctx.attr.deps]).to_list()
     logic = logic_for(ctx, "theorem")
 
-    common = ["--trial"] + crate_words(ctx) + limits_for(ctx, "theorem") + axiom_words(ctx)
-    common += _each("--logic-hashes", [logic.hashes]) + _each("--checked-logic", [logic.checked])
+    # What both steps take.
+    shared = axiom_words(ctx)
+    shared += _each("--logic-hashes", [logic.hashes]) + _each("--checked-logic", [logic.checked])
     for name, root in logic.roots.items():
-        common += ["--logic", "%s=%s" % (name, root.short_path.rpartition("/")[0])]
-    common += _each("--interface", interfaces) + _each("--codegen-interface", codegen_interfaces)
-    common += _each("--contracts", contracts.keys()) + _each("--records", records)
+        shared += ["--logic", "%s=%s" % (name, root.short_path.rpartition("/")[0])]
+    shared += _each("--interface", interfaces) + _each("--codegen-interface", codegen_interfaces)
+    shared += _each("--contracts", contracts.keys())
+    common = ["--trial"] + crate_words(ctx) + limits_for(ctx, "theorem") + shared + _each("--records", records)
+    asked = questions_words(ctx) + limits_for(ctx, "questions") + shared
 
     script = ctx.actions.declare_file(ctx.label.name)
     text = _SCRIPT.format(
+        asked = _quoted(asked) + " " + _antt_files(ctx, "--antt", "specs", read_by_contracts(ctx)),
         common = _quoted(common),
         hashes = _quoted([logic.hashes.short_path]),
         name = crate_name(ctx),
