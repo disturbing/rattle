@@ -935,8 +935,9 @@ class TypesAndFiles(unittest.TestCase):
 
     def test_probe_retry_drops_only_bad_type_without_blaming_crate(self):
         crate_src = "pub fn ok(x: u64) -> u64 ensures { result ≡ x } { x }\npub fn bad(x: u64) -> u8 ensures { true } { 0 }\n"
-        with tempfile.TemporaryDirectory() as folder, patch.object(c, "WORK", Path(folder) / "work"):
-            crate = Path(folder) / "demo_retry"
+        with tempfile.TemporaryDirectory() as made, patch.object(c, "WORK", Path(made).resolve() / "work"):
+            folder = Path(made).resolve()   # macOS: /var is a link, and Couplet compares resolved paths
+            crate = folder / "demo_retry"
             (crate / "src").mkdir(parents=True)
             (crate / "BUILD.bazel").write_text(build_file("rattle_library", "demo_retry"))
             (crate / "src" / "lib.rt").write_text(crate_src)
@@ -957,7 +958,7 @@ class TypesAndFiles(unittest.TestCase):
                     return False, errors(text, "couplet-impossible"), 0
                 return True, "", 0
 
-            with patch.object(c, "ROOT", Path(folder)), patch.object(c, "bazel_build", build):
+            with patch.object(c, "ROOT", folder), patch.object(c, "bazel_build", build):
                 report = c.check_crate(crate, witness=False, log=lambda _: None)
         by_name = {e["function"]: e for e in report["functions"]}
         self.assertEqual(by_name["bad"]["verdict"], "unknown")
