@@ -610,22 +610,94 @@ fn fmt(
     }
 }
 
-/// Puts `text` in the place of the file at `path` in one step, since another run may be reading that file for its fixities. A symlink's target is replaced, and the file's
+/// Puts `text` in the place of the file at `path`. When the file has a single link and its owner
+/// and group can be preserved on a temporary file beside it, the replacement happens in one step,
+/// since another run may be reading that file for its fixities. Otherwise (a hard-linked file, or
+/// when changing owner/group on the temporary file is not permitted), the file is rewritten in
+/// place so its owner, group and links stay intact. A symlink's target is replaced, and the file's
 /// mode is kept. A file that may not be written is left alone.
 fn replace(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let path = std::fs::canonicalize(path)?;
-    let old = std::fs::OpenOptions::new().append(true).open(&path)?;
-    let mut beside = path.clone().into_os_string();
+    let mut old = std::fs::OpenOptions::new().write(true).open(&path)?;
+    let meta = old.metadata()?;
+    #[cfg(unix)]
+    let has_hard_links = std::os::unix::fs::MetadataExt::nlink(&meta) > 1;
+    #[cfg(not(unix))]
+    let has_hard_links = false;
+    if has_hard_links {
+        return write_in_place(&mut old, text);
+    }
+    let (beside, new) = create_temp_beside(&path)?;
+    match write_replacement(&beside, &path, new, &meta, text) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = std::fs::remove_file(&beside);
+            write_in_place(&mut old, text)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&beside);
+            Err(e)
+        }
+    }
+}
+
+/// Creates a uniquely named temporary file in the same directory as `path` using a short fixed
+/// prefix so that replacing any legal filename length avoids `ENAMETOOLONG`.
+fn create_temp_beside(
+    path: &std::path::Path,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+    let pid = std::process::id();
     let now = std::time::UNIX_EPOCH
         .elapsed()
         .map_or(0, |it| it.as_nanos());
-    beside.push(format!(".{}.{now:x}.fmt", std::process::id()));
-    let mut new = std::fs::File::create_new(&beside)?;
-    let written = (old.metadata())
-        .and_then(|old| new.set_permissions(old.permissions()))
-        .and_then(|()| std::io::Write::write_all(&mut new, text.as_bytes()))
-        .and_then(|()| std::fs::rename(&beside, &path));
-    written.inspect_err(|_| _ = std::fs::remove_file(&beside))
+    for attempt in 0u32..16 {
+        let name = if attempt == 0 {
+            format!(".antt-fmt.{pid}.{now:x}")
+        } else {
+            format!(".antt-fmt.{pid}.{now:x}.{attempt}")
+        };
+        let beside = parent.join(name);
+        match std::fs::File::create_new(&beside) {
+            Ok(file) => return Ok((beside, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt + 1 < 16 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Copies ownership and permissions onto `new`, writes `text`, and renames `beside` over `path`.
+/// Returns `Ok(false)` when preserving ownership/group is not permitted so the caller can fall
+/// back to rewriting the original file in place.
+fn write_replacement(
+    beside: &std::path::Path,
+    path: &std::path::Path,
+    mut new: std::fs::File,
+    meta: &std::fs::Metadata,
+    text: &str,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::os::unix::fs::fchown(&new, Some(meta.uid()), Some(meta.gid())) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    // Set permissions after fchown so setuid/setgid bits are not cleared.
+    new.set_permissions(meta.permissions())?;
+    std::io::Write::write_all(&mut new, text.as_bytes())?;
+    drop(new);
+    std::fs::rename(beside, path)?;
+    Ok(true)
+}
+
+fn write_in_place(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    file.set_len(0)?;
+    std::io::Seek::rewind(file)?;
+    std::io::Write::write_all(file, text.as_bytes())
 }
 
 /// `antt check FILE.antt` on a surface file: elaborate it declaration by declaration through
@@ -7253,5 +7325,162 @@ mod notes_json_tests {
             }
             assert_eq!(j, named);
         }
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::replace;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "antt-replace-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn left_over_temps(dir: &std::path::Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with(".antt-fmt.").then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn replaces_content_and_leaves_no_temp_file() {
+        let dir = TempDir::new("basic");
+        let file = dir.0.join("T.antt");
+        fs::write(&file, "before\n").expect("write");
+        replace(&file, "after\n").expect("replace");
+        assert_eq!(fs::read_to_string(&file).expect("read"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_permissions_and_ownership() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new("perms");
+        let file = dir.0.join("T.antt");
+        fs::write(&file, "before\n").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).expect("chmod");
+        let before = fs::metadata(&file).expect("stat before");
+
+        replace(&file, "after\n").expect("replace");
+
+        let after = fs::metadata(&file).expect("stat after");
+        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(fs::read_to_string(&file).expect("read"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new("hardlink");
+        let a = dir.0.join("T.antt");
+        let b = dir.0.join("H.antt");
+        fs::write(&a, "before\n").expect("write");
+        fs::hard_link(&a, &b).expect("hard_link");
+        let ino_before = fs::metadata(&a).expect("stat before").ino();
+
+        replace(&a, "after\n").expect("replace");
+
+        let meta_a = fs::metadata(&a).expect("stat a");
+        let meta_b = fs::metadata(&b).expect("stat b");
+        assert_eq!(meta_a.ino(), ino_before);
+        assert_eq!(meta_b.ino(), ino_before);
+        assert_eq!(meta_a.nlink(), 2);
+        assert_eq!(fs::read_to_string(&a).expect("read a"), "after\n");
+        assert_eq!(fs::read_to_string(&b).expect("read b"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn handles_long_filename() {
+        let dir = TempDir::new("longname");
+        let name = format!("{}.antt", "a".repeat(239)); // 244 bytes, legal on ext4/APFS
+        let file = dir.0.join(&name);
+        fs::write(&file, "before\n").expect("write");
+
+        replace(&file, "after\n").expect("replace long filename");
+
+        assert_eq!(fs::read_to_string(&file).expect("read"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_unwritable_file_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("readonly");
+        let file = dir.0.join("R.antt");
+        fs::write(&file, "keep\n").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).expect("chmod");
+
+        // Running as root bypasses read-only mode bits, so only assert failure when unprivileged.
+        let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&file).expect("stat"));
+        let res = replace(&file, "overwrite\n");
+        if uid != 0 {
+            assert!(res.is_err(), "expected error writing read-only file");
+            assert_eq!(fs::read_to_string(&file).expect("read"), "keep\n");
+        }
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn errors_on_missing_file() {
+        let dir = TempDir::new("missing");
+        let file = dir.0.join("missing.antt");
+        assert!(replace(&file, "text\n").is_err());
+        assert!(left_over_temps(&dir.0).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_symlink_target() {
+        let dir = TempDir::new("symlink");
+        let target = dir.0.join("target.antt");
+        let link = dir.0.join("link.antt");
+        fs::write(&target, "before\n").expect("write");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        replace(&link, "after\n").expect("replace");
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).expect("read"), "after\n");
+        assert!(left_over_temps(&dir.0).is_empty());
     }
 }
