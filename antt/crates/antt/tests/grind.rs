@@ -2026,6 +2026,58 @@ v x y a b h k q = search (arith, base, step, lift) steps 4700
     }
 }
 
+/// The guard is the only difference between the two functions. Keep its value
+/// in both the text and the structured refusal even when the list is cut.
+#[test]
+fn a_refusal_keeps_the_fields_before_their_combinations() {
+    let source = r#"from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+record Flags : Type 0 where
+  a : Bool
+  b : Bool
+  c : Bool
+  d : Bool
+  e : Bool
+  f : Bool
+  enabled : Bool
+
+active : Flags → Bool
+active s = (s.a && not s.b) || (s.c && not s.d) || (s.e && not s.f)
+
+guarded : Flags → Bool
+guarded s = active s && s.enabled
+
+same : (s : Flags) → guarded s ≡ false → active s ≡ false
+unfolding active guarded
+same s h = grind_qf
+"#;
+    let out = run("guard", &[("Lib.antt", source)]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a report");
+    let last = doc["declarations"].as_array().unwrap().last().unwrap();
+    let err = &last["errors"][0];
+    assert_eq!(err["matter"]["code"], "grind-goal-fails");
+    let at = &err["matter"]["found"]["at"];
+    let rows = at["values"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    assert!(at["more"].as_u64().unwrap() > 0);
+    let text = |part: &serde_json::Value| {
+        let i = part["term"].as_u64().unwrap() as usize;
+        err["terms"][i]["text"].as_str().unwrap()
+    };
+    let values: BTreeMap<_, _> = rows
+        .iter()
+        .map(|pair| (text(&pair["term"]), text(&pair["value"])))
+        .collect();
+    assert_eq!(values.get("s.enabled"), Some(&"false"), "{values:?}");
+    for name in ["s.a", "s.b", "s.c", "s.d", "s.e", "s.f"] {
+        assert!(values.contains_key(name), "{values:?}");
+    }
+    let message = err["message"].as_str().unwrap();
+    assert!(message.contains("`s.enabled` = `false`"), "{message}");
+}
+
 #[test]
 fn a_refusal_gives_the_goals_own_terms_first_and_counts_long_ones() {
     let far: String = (0..14).map(|i| format!("f {i} ≤ 3 → ")).collect();
@@ -7350,6 +7402,32 @@ at-its-limit a = search arith
     );
 }
 
+/// A field that is a function has no constant to try: the constant functions at the constants of what it gives are proposed. Another function is still the author's to write, and one that only the goal names is not taken (`no_value_is_made_up_from_what_only_the_goal_names`).
+#[test]
+fn a_function_is_proposed_for_a_field() {
+    let said = report(
+        "a-function",
+        "constant : (f : Bool → Bool) × (f true ≡ true)
+constant = grind
+
+any : (f : Bool → Bool) × (b : Bool) × (b ≡ true)
+any = grind
+
+only_named : (g : Bool → Bool) → (f : Bool → Bool) × (f true ≡ g true)
+only_named g = grind
+
+of_two_values : (f : Bool → Bool) × ((f true && not (f false)) ≡ true)
+of_two_values = grind
+",
+    );
+    for name in ["constant", "any"] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    for name in ["only_named", "of_two_values"] {
+        assert_eq!(said[name].0, "rejected", "{name}: {}", said[name].2);
+    }
+}
+
 /// No option moves that ceiling, so a module with such a refusal has its checked file.
 #[test]
 fn a_refusal_at_a_last_trys_ceiling_leaves_a_file() {
@@ -10250,6 +10328,46 @@ fn a_literal_is_not_taken_apart() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     assert!(said.contains("6 declaration(s) admitted"), "{said}");
+}
+
+/// A text or a character has no constant to try: the literals of its type that the later fields name are proposed. Where none of them serves, the goal is refused as before.
+#[test]
+fn a_literal_that_later_fields_name_is_proposed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let project = format!(
+        r#"{{ "name": "scratch", "src": ".", "native-extensions": ["nat", "char", "string"],
+  "mounts": {{ "native": "{}", "std": "{}", "text": "{}" }} }}"#,
+        root.join("lib/native").display(),
+        root.join("lib").display(),
+        root.join("lib/native-text").display(),
+    );
+    let text = r#"from Prim.Native.String use String
+from std.Bool use false, true, ◌&&◌
+from std.Path use ◌≡◌
+from text.Text use ◌==◌
+
+a_text : (s : String) × ((s == "stash") ≡ true)
+a_text = grind
+
+the_second : (s : String) × ((s == "none") ≡ false) × ((s == "stash") ≡ true)
+the_second = grind
+
+no_such : (s : String) × (((s == "none") && (s == "stash")) ≡ true)
+no_such = grind
+"#;
+    let files = [("antt-project.json", project.as_str()), ("Lib.antt", text)];
+    let out = run_as("check", "a-literal", &files);
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("2 declaration(s) admitted, 1 rejected"),
+        "{said}"
+    );
+    assert!(said.contains("in `no_such`"), "{said}");
 }
 
 /// The closure in `search` goes ahead whatever its first turn has spent.
