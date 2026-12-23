@@ -7347,6 +7347,8 @@ impl Walk<'_, '_> {
         l.show_with(&|a| match self.of.level_names.get(a.0 as usize) {
             Some(n) => match self.of.names {
                 Some(write) if !self.of.levels_written => write(n).into_owned(),
+                // (no writer: the same default as `Printer::q`, which quotes a level name that is a number)
+                None if !self.of.levels_written => crate::print::as_it_is(n).into_owned(),
                 _ => n.to_string(),
             },
             None => match self.of.spare_levels {
@@ -8577,13 +8579,7 @@ impl Walk<'_, '_> {
                     }
                     Some((a0, a1)) => {
                         let x = occurs(ts, a, 0).then(|| self.fresh(names, binders[0]));
-                        // (The word `Path` is the prelude's. Where something else is spelled so, the item is written whole, and applied.)
-                        let whole = (x.is_none() && self.is_hidden_from_the_prelude(names, "Path"))
-                            .then(|| {
-                                let path =
-                                    self.reference(names, self.floor, 1, "Prim.Path".into(), None);
-                                self.add(Node::Def(Item::Known(path), [].into()))
-                            });
+                        // (The word `Path` here is the core text's keyword, which a variable cannot hide (nor a `Path` binder, which is written quoted). So it is always written as `Path`, as `Printer` writes it.)
                         self.typed.push(names.len());
                         names.push(x.clone().unwrap_or_else(|| "_".into()));
                         let from = self.nodes.len();
@@ -8602,13 +8598,7 @@ impl Walk<'_, '_> {
                         let a1 = self.go(names, a1);
                         names.pop();
                         self.typed.pop();
-                        match whole {
-                            Some(path) => {
-                                let f = self.add(Node::App(path, a));
-                                Node::App(self.add(Node::App(f, a0)), a1)
-                            }
-                            None => Node::Path(x, a, a0, a1),
-                        }
+                        Node::Path(x, a, a0, a1)
                     }
                     None => {
                         self.typed.extend(names.len()..names.len() + binders.len());
