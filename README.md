@@ -39,6 +39,18 @@ Hygiene CI runs on GitHub-hosted `ubuntu-latest` so fork PRs get feedback withou
 
 Once this repository reaches **100 GitHub stars**, we will open a dedicated community space (GitHub Discussions, an XChat group, or both). Until then, use pull requests and the curation rules.
 
+## Install a prebuilt compiler
+
+Building the compiler takes hours. This installs a prebuilt one instead:
+
+```sh
+curl -fsSL https://github.com/disturbing/rattle/releases/latest/download/install.sh | bash
+```
+
+It downloads about 620 MB plus the source, checks both files' SHA-256, installs into `~/.rattle` and adds the `rattle` command to `~/.local/bin`. It needs x86-64 Linux (or WSL2) with AVX2, or a Mac with Docker Desktop. On a Mac, run Bazel inside Linux. At the end it prints the `RATTLE_ROOT` line for Bazel projects.
+
+The [release](https://github.com/disturbing/rattle/releases/tag/toolchain-3237c1496) has the compiler and the recorded proofs of its standard library. Both come from [rattleup](https://github.com/mikamika06/rattleup)'s unofficial build of upstream `3237c1496`, without this fork's later changes. We haven't reproduced that build ourselves. Bazel trusts the recorded proofs and always checks your own.
+
 ## Getting started here
 
 - Build and test commands are unchanged from upstream: [rattle/README.md](rattle/README.md).
