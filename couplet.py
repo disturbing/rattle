@@ -1953,8 +1953,11 @@ def impossible_lemma(f, at, req_text, tag):
     # Uniqueness may use grind, so this may too, or a contract that nothing meets comes out tight. One lemma tries both,
     # since AnTT prints at most 100 errors a build.
     proof = f"λ res_r {' '.join(names + ['hr'])}. first_of (omega ({used}), grind ({used}))"
+    # requires has to be proved here as allowed_lemma proves it, or this refutes nothing where that one finds an input.
+    unfold = "unfolding replicate\n" if has_slice(f) else ""
     return (f"pub couplet-impossible{tag}-{f.cname} {{𝓁}} : {ctx(f)} → "
             f"({req_name(f)} ct cc {args}) × ({no_result})\n"
+            f"{unfold}"
             f"couplet-impossible{tag}-{f.cname} ct cc = ({proof_of(req_text)}, {proof})")
 
 
