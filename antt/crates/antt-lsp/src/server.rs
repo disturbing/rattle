@@ -805,10 +805,15 @@ pub fn token_type_name(k: TokenKind) -> &'static str {
     }
 }
 
-/// `file:///a/b%20c.antt` → `/a/b c.antt`; anything else is returned unchanged (the front end
-/// only looks at the extension).
+/// `file:///a/b%20c.antt` → `/a/b c.antt`, and the same for its other spellings, `file:/a/b%20c.antt` and
+/// `file://localhost/a/b%20c.antt` (RFC 8089 §2); anything else, a file on another host too, is
+/// returned unchanged (the front end only looks at the extension).
 pub fn uri_to_path(uri: &str) -> String {
-    let Some(rest) = uri.strip_prefix("file://") else {
+    let local = uri.strip_prefix("file:").map(|rest| {
+        let authority = rest.strip_prefix("//");
+        authority.map_or(rest, |it| it.strip_prefix("localhost").unwrap_or(it))
+    });
+    let Some(rest) = local.filter(|path| path.starts_with('/')) else {
         return uri.to_owned();
     };
     let bytes = rest.as_bytes();
