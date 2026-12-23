@@ -93,10 +93,13 @@ hook can run `guard.py file PATH`, which exits with 1 if the file needs an ackno
 
 ## In CI
 
-The `docs-rules-hygiene` job runs `check` on every pull request, forks too, and fails without the line. It
+The `contract-guard` job runs `check` on every pull request, forks too, and fails without the line. It
 runs the base branch's copy of `guard.py`, so a pull request can't edit the guard that judges it. The pull
-request that adds the guard has no such copy, so a person has to read that one. The step is before "Classify
-paths", whose `--depth=1` fetch makes the clone shallow, and the guard refuses a shallow clone.
+request that adds the guard has no such copy, so a person has to read that one.
+
+It is a job of its own so that an unacknowledged change doesn't skip the other jobs: a reviewer can read
+the report beside the proof results, and nobody has to acknowledge a change just to get it proved. Make
+`contract-guard` a required check on `main`, or a red result can be merged.
 
 ## What it can't do
 
