@@ -50,16 +50,17 @@ cmp plain.linux plain.windows
 # With one, it reads the twin.
 if cmp -s twin.linux twin.windows; then echo "the Windows target read the same files as Linux"; exit 1; fi
 
-# The step that builds an executable takes the target too. The executable is for Linux, so it runs here.
-step build app --unproved --target x86_64-windows "core=$core" app=twin/app.rt,core
+# `build` writes only ELF files, so it refuses the Windows target and leaves no file.
+step build app --unproved "core=$core" app=twin/app.rt,core
 chmod +x app.build
 status=0
 ./app.build || status=$?
-[[ $status == 2 ]]
-step build app --unproved "core=$core" app=twin/app.rt,core
-status=0
-./app.build || status=$?
 [[ $status == 1 ]]
+rm app.build
+for level in "" --baseline -O3 "--incremental"; do
+    refuses 'writes only ELF files' build --unproved --target x86_64-windows $level "core=$core" app=twin/app.rt,core
+    [[ ! -e app.build ]]
+done
 
 # A step that makes or checks a proof refuses it, and says why.
 for proof in contracts theorem; do
