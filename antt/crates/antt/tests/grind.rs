@@ -13601,3 +13601,144 @@ by_steps = refl
         assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
     }
 }
+
+/// Powers of one base are monotone in their exponents, including against folded numeral upper bounds.
+#[test]
+fn powers_are_monotone_in_their_exponents() {
+    let said = report(
+        "pow-monotone",
+        "pow_63 : (k : ℕ) → k ≤ 63 → 2 ^ k ≤ 2 ^ 63
+pow_63 k h = grind arith
+
+pow_u64 : (place : ℕ) → place < 64 → 2 ^ place < 18446744073709551616
+pow_u64 place h = grind arith
+
+pow_u64_pow : (place : ℕ) → place < 64 → 2 ^ place < 2 ^ 64
+pow_u64_pow place h = grind arith
+
+pow_le_2 : (a b : ℕ) → a ≤ b → 2 ^ a ≤ 2 ^ b
+pow_le_2 a b h = grind arith
+
+pow_lt_2 : (a b : ℕ) → a < b → 2 ^ a < 2 ^ b
+pow_lt_2 a b h = grind arith
+
+pow_double_2 : (a b : ℕ) → a < b → 2 * 2 ^ a ≤ 2 ^ b
+pow_double_2 a b h = grind arith
+
+pow_le_sym : (c a b : ℕ) → 1 ≤ c → a ≤ b → c ^ a ≤ c ^ b
+pow_le_sym c a b hc h = grind arith
+
+pow_lt_sym : (c a b : ℕ) → 2 ≤ c → a < b → c ^ a < c ^ b
+pow_lt_sym c a b hc h = grind arith
+
+pow_false : (a b : ℕ) → a ≤ b → 2 ^ a < 2 ^ b
+pow_false a b h = grind arith
+",
+    );
+    for name in [
+        "pow_63",
+        "pow_u64",
+        "pow_u64_pow",
+        "pow_le_2",
+        "pow_lt_2",
+        "pow_double_2",
+        "pow_le_sym",
+        "pow_lt_sym",
+    ] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(said["pow_false"].0, "rejected", "{}", said["pow_false"].2);
+}
+
+/// Listed lemmas match closed numbers and affine-by-numeral arguments (`suc k`, `k + c`, `k - c`) modulo linear arithmetic.
+#[test]
+fn listed_lemmas_match_affine_and_closed_numbers() {
+    let said = report(
+        "affine-match",
+        "bump : ℕ → ℕ → ℕ
+bump a b = a + b + 1
+
+bump_step : (k : ℕ) → bump (k + 1) k ≡ 2 * k + 2
+unfolding bump
+bump_step k = omega arith
+
+bump_sub : (k : ℕ) → 1 ≤ k → bump (k - 1) k ≡ 2 * k
+unfolding bump
+bump_sub k h = omega arith
+
+bump_zero : (k : ℕ) → bump 0 k ≡ k + 1
+unfolding bump
+bump_zero k = omega arith
+
+g_add_ineq : (i n : ℕ) → i < n → n ≤ i + 1 → bump n i ≡ 2 * i + 2
+g_add_ineq i n h1 h2 = grind (arith, bump_step)
+
+g_sub_eq : (i n : ℕ) → i + 1 ≡ n → bump i n ≡ 2 * n
+g_sub_eq i n h = grind (arith, bump_sub)
+
+g_zero_lt1 : (i k : ℕ) → i < 1 → bump i k ≡ k + 1
+g_zero_lt1 i k h = grind (arith, bump_zero)
+
+g_add1_vs_suc : (f : ℕ → List ℕ → ℕ) (step : (k : ℕ) (xs : List ℕ) → f (k + 1) xs ≡ 42) (i : ℕ) (xs : List ℕ) → f (suc i) xs ≡ 42
+g_add1_vs_suc f step i xs = grind (arith, step)
+
+g_suc_repeated : (f : ℕ → ℕ → ℕ) (step : (k : ℕ) → f (k + 1) k ≡ 42) (i : ℕ) → f (suc i) i ≡ 42
+g_suc_repeated f step i = grind (arith, step)
+
+g_false : (i n : ℕ) → i ≤ n → bump n i ≡ 2 * i + 2
+g_false i n h = grind (arith, bump_step)
+",
+    );
+    for name in [
+        "g_add_ineq",
+        "g_sub_eq",
+        "g_zero_lt1",
+        "g_add1_vs_suc",
+        "g_suc_repeated",
+    ] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(said["g_false"].0, "rejected", "{}", said["g_false"].2);
+}
+
+/// A goal that asks for a value of a declared record, of which a later field speaks, is proved by its fields: they are sought one by one, as the parts of a tuple are, and the record is built of them. It may stand first or later, and inside another record. Where no value serves, the goal is refused as before.
+#[test]
+fn a_record_is_found_by_its_fields() {
+    let said = report(
+        "record-by-fields",
+        "record Request : Type 0 where
+  force : Bool
+  dry : Bool
+  hard : Bool
+
+record Tagged : Type 0 where
+  one : Request
+  colour : Color
+
+abbrev fires : Request → Bool
+fires r = r.force && not r.dry
+
+a_field : (r : Request) × (r.hard ≡ true)
+a_field = grind
+
+a_rule : (r : Request) × (fires r ≡ true)
+a_rule = grind
+
+later : (b : Bool) × (r : Request) × ((b && fires r) ≡ true)
+later = grind
+
+inside : (p : Tagged) × ((fires p.one) ≡ true) × (code p.colour ≡ 2)
+inside = grind
+
+either_way : ((r : Request) × (fires r ≡ true)) ⊎ ((r : Request) → fires r ≡ false)
+either_way = grind
+
+no_such : (r : Request) × ((r.force && not r.force) ≡ true)
+no_such = grind
+",
+    );
+    for name in ["a_field", "a_rule", "later", "inside", "either_way"] {
+        assert_eq!(said[name].0, "admitted", "{name}: {}", said[name].2);
+    }
+    assert_eq!(said["no_such"].0, "rejected", "{}", said["no_such"].2);
+}

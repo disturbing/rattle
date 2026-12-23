@@ -4,6 +4,7 @@
 //! `omega` (s4 §4.13): linear arithmetic over the native numbers.
 
 mod atoms;
+mod compare;
 mod forms;
 mod goal;
 mod hand;
@@ -57,6 +58,7 @@ struct Call<'c, 'a, 'h> {
     /// By context and statement: the proofs; and by the reading and whether the counts were on, what came of the first means.
     proved: Map<(Val, Val), Tm>,
     bases: Map<(Val, Val, u8, bool), Rc<means::Base>>,
+    compare_denials: [Option<(Tm, usize)>; 5],
 }
 
 impl<'c, 'a, 'h> Call<'c, 'a, 'h> {
@@ -83,6 +85,7 @@ impl<'c, 'a, 'h> Call<'c, 'a, 'h> {
             large,
             proved,
             bases,
+            compare_denials: [None; 5],
         }
     }
 
