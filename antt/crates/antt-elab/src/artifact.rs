@@ -452,6 +452,7 @@ fn build_stamp() -> &'static (String, Option<String>) {
 /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
 /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
 /// there is none to read, and what to do about it.
+#[cfg(not(target_os = "macos"))]
 fn linker_build_id() -> Result<String, String> {
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
@@ -461,10 +462,45 @@ fn linker_build_id() -> Result<String, String> {
     })
 }
 
+/// The same on macOS, where Apple's linker keeps its hash in the `LC_UUID` load command ([`uuid_of`]).
+/// Read from the executable as it was loaded: there is no `/proc`, and the file at the process's
+/// path may be another build's by now.
+#[cfg(target_os = "macos")]
+fn linker_build_id() -> Result<String, String> {
+    antt_process_sys::loaded_mach_header().and_then(uuid_of).ok_or_else(|| {
+        "its executable has no build id that antt can read, which is the UUID that Apple's linker writes into a 64-bit Mach-O file unless it is given -no_uuid".to_string()
+    })
+}
+
+/// The UUID among the load commands of a 64-bit little-endian Mach-O file, in hex, given its header
+/// and load commands; `None` for one linked without it, and for one whose commands do not hold together.
+#[cfg(any(target_os = "macos", test))]
+fn uuid_of(header: &[u8]) -> Option<String> {
+    const LC_UUID: u32 = 0x1b;
+    let u32_at = |at: usize| Some(u32::from_le_bytes(header.get(at..at + 4)?.try_into().ok()?));
+    if u32_at(0)? != 0xfeed_facf {
+        return None;
+    }
+    let mut at = 32;
+    for _ in 0..u32_at(16)? {
+        let (command, size) = (u32_at(at)?, u32_at(at + 4)? as usize);
+        // (a command holds at least its own kind and size)
+        let contents = header.get(at + 8..at.checked_add(size)?)?;
+        if command == LC_UUID {
+            let id = contents.get(..16)?;
+            return (id.iter().any(|b| *b != 0))
+                .then(|| id.iter().map(|b| format!("{b:02x}")).collect());
+        }
+        at += size;
+    }
+    None
+}
+
 /// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
+#[cfg(any(not(target_os = "macos"), test))]
 fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
     use std::io::SeekFrom;
     let u16_at =
@@ -519,6 +555,7 @@ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String
 
 /// The build id among `notes`. Each note has the lengths of its name and its contents and its type, four bytes each,
 /// then the name and the contents, each followed by padding up to an offset that is a multiple of `to`.
+#[cfg(any(not(target_os = "macos"), test))]
 fn build_id_among(notes: &[u8], to: usize) -> Option<String> {
     const NT_GNU_BUILD_ID: usize = 3;
     let u32_at =
@@ -6488,10 +6525,49 @@ mod header_tests {
         assert_eq!(read(b"#!/bin/sh\n".to_vec()), None);
     }
 
+    /// A UUID is the contents of the `LC_UUID` load command, wherever among the commands it stands; an
+    /// executable that has none, or does not hold together, gives none.
+    #[test]
+    fn a_uuid_is_read_from_its_load_command_and_from_nothing_else() {
+        let file = |commands: &[(u32, &[u8])]| -> Vec<u8> {
+            let mut f = vec![0u8; 32];
+            f[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+            f[16..20].copy_from_slice(&(commands.len() as u32).to_le_bytes());
+            for (kind, contents) in commands {
+                f.extend(kind.to_le_bytes());
+                f.extend((8 + contents.len() as u32).to_le_bytes());
+                f.extend(*contents);
+            }
+            f
+        };
+        let id: &[u8] = &[0xab; 16];
+        let hex = "ab".repeat(16);
+        assert_eq!(uuid_of(&file(&[(0x1b, id)])), Some(hex.clone()));
+        assert_eq!(uuid_of(&file(&[(0x19, &[1; 64]), (0x1b, id)])), Some(hex));
+        // no command, another command, a UUID of zeros, one that is too short
+        assert_eq!(uuid_of(&file(&[])), None);
+        assert_eq!(uuid_of(&file(&[(0x19, id)])), None);
+        assert_eq!(uuid_of(&file(&[(0x1b, &[0; 16])])), None);
+        assert_eq!(uuid_of(&file(&[(0x1b, &[1; 8])])), None);
+        // sizes that run past the end or say less than a command holds, a cut file, another kind of file
+        let whole = file(&[(0x19, &[1; 8]), (0x1b, id)]);
+        for size in [0, 7, u32::MAX] {
+            let mut wrong = whole.clone();
+            wrong[36..40].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(uuid_of(&wrong), None, "{size}");
+        }
+        for cut in [0, 3, 32, 40, whole.len() - 1] {
+            assert_eq!(uuid_of(&whole[..cut]), None, "{cut}");
+        }
+        let mut other = whole;
+        other[0] ^= 1; // (32-bit)
+        assert_eq!(uuid_of(&other), None);
+    }
+
     /// The build's stamp joins a hash of the sources with the executable's build id, and
     /// the hash covers this crate and the workspace crates it depends on, as `build.rs` reads
     /// them off the manifests: a new one changes this list, to be renewed knowingly.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_build_stamp_names_sources_and_executable() {
         let (stamp, unidentified) = build_stamp();
@@ -6509,7 +6585,7 @@ mod header_tests {
         assert!(kernel_id().ends_with(stamp.as_str()));
         assert_eq!(
             SOURCE_STAMP_CRATES,
-            "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
+            "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-process-sys,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
             "the crates build.rs hashed: this crate and its workspace dependencies, transitively, by the manifests"
         );
     }

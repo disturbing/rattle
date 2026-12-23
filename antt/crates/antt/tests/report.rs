@@ -1808,7 +1808,7 @@ fn a_report_says_where_each_module_came_from() {
 /// elaborator was compiled from, joined with this executable's build id. It is the very
 /// stamp that every file this binary writes into the cache carries, a module's artifact and its
 /// record pack alike, which is what another build's reader refuses them by.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_report_names_its_build_and_the_cache_files_carry_that_stamp() {
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
@@ -1870,13 +1870,18 @@ fn a_report_names_its_build_and_the_cache_files_carry_that_stamp() {
         exe.len() >= 16 && exe.bytes().all(|b| b.is_ascii_hexdigit()),
         "{build}"
     );
-    // the id is the one in the file's note, found here by its header: a 4-byte name, a 20-byte
-    // sha1, type 3, "GNU"
+    // the id is the one in the file, found here by what stands before it: on Linux a note's header (a 4-byte
+    // name, a 20-byte sha1, type 3, "GNU"), on macOS the kind and the size of the load command LC_UUID
     let bytes = std::fs::read(common::antt_program()).expect("the binary");
-    let header = b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0";
-    let note = (bytes.windows(header.len()).position(|w| w == header)).expect("a build id note");
+    let macos = cfg!(target_os = "macos");
+    let (header, id_len): (&[u8], usize) = if macos {
+        (b"\x1b\0\0\0\x18\0\0\0", 16)
+    } else {
+        (b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0", 20)
+    };
+    let note = (bytes.windows(header.len()).position(|w| w == header)).expect("a build id");
     let id_at = note + header.len();
-    let hex: String = (bytes[id_at..id_at + 20].iter())
+    let hex: String = (bytes[id_at..id_at + id_len].iter())
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(exe, hex, "{build}");
@@ -1902,6 +1907,15 @@ fn a_report_names_its_build_and_the_cache_files_carry_that_stamp() {
         let p = bin_dir.join(name);
         common::write(&p, b).expect("write a variant");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // (macOS kills a program whose bytes don't fit its signature)
+        if macos {
+            let signed = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&p)
+                .output()
+                .expect("codesign runs");
+            assert!(signed.status.success(), "{signed:?}");
+        }
         p
     };
     let run = |exe: &std::path::Path, args: &[&str], cache: &std::path::Path| {
@@ -1946,9 +1960,12 @@ fn a_report_names_its_build_and_the_cache_files_carry_that_stamp() {
     let other_build = build_of(&out);
     assert_ne!(other_build, build);
     assert_eq!(other_build.len(), build.len(), "{other_build}");
-    // the note's type changed, so that the file has no build id: checked without the cache, and
-    // said
-    let none = variant("no-id", &|b| b[note + 8] = 0x7f);
+    // the note's type changed, so that the file has no build id: checked without the cache, and said
+    // (macOS starts no program without the load command, so there the id is zeros, which counts as none)
+    let none = variant("no-id", &|b| match macos {
+        true => b[id_at..id_at + id_len].fill(0),
+        false => b[note + 8] = 0x7f,
+    });
     let empty = base.join("cache-of-none");
     std::fs::create_dir_all(&empty).expect("mkdir");
     let out = run(&none, &["check", "src/Top.antt"], &empty);
