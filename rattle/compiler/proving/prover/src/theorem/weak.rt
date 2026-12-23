@@ -6,8 +6,8 @@
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
 use crate::{Interfaces, Prover};
-use antt::{Interface, Later, Location};
-use base::ItemId;
+use antt::{Interface, Later, Location, Module, Term};
+use base::{ItemId, Name};
 use pool::Pool;
 use statements::{Question, Weakness};
 
@@ -36,6 +36,10 @@ impl Weak {
             Weakness::NoResult(true) => String::from(
                 "no result can meet this `ensures` together with the function's other `ensures` clauses",
             ),
+            Weakness::NoResultAt(arguments) => format!(
+                "no result meets this `ensures` where {}, so it says the function doesn't return there",
+                arguments.as_str()
+            ),
         }
     }
 }
@@ -52,29 +56,46 @@ pub(super) fn find_weak(
 ) -> Vec<Weak>
     panics_only_if { AnttMayPanic }
 {
-    // A private function's question has a copy of its contract, which cites itself there.
-    let path = statements::Library::PrivateContracts.path(krate);
+    let mut specs_asked: Vec<(Name, bool)> = Vec::new();
     let mut proved: Vec<(ItemId, Weak)> = Vec::new();
     for question in questions {
         let Question {
-            module,
+            mut module,
             item,
             location,
             weakness,
+            specs,
         } = question;
-        // As `Assembly::assemble` has antt read the theorem.
-        let mut project = prover.project();
-        for (below, interface) in interfaces {
-            if below.as_str() != krate {
-                project.add_stored(interface, Later::Shared);
+        // The questions about some arguments come last, so what would make one needless is known by then.
+        if matches!(&weakness, Weakness::NoResultAt(_)) && says_more(&proved, item, location) {
+            continue;
+        }
+        for name in specs {
+            // The module's path is one that the step has made, so this adds no id to what it writes.
+            let of = statements::Library::Specs.path(krate);
+            let mut unfolds = None;
+            for (asked, answer) in &specs_asked {
+                if *asked == name {
+                    unfolds = Some(*answer);
+                }
+            }
+            let unfolds = match unfolds {
+                Some(answer) => answer,
+                None => {
+                    // antt takes an `unfolding` line only for an `unfoldable` definition.
+                    let mut probe = Module::new();
+                    probe.unfold(of.clone(), name.as_str());
+                    probe.define("unfolds", Term::Universe(1), Term::Universe(0), None);
+                    let answer = holds(prover, krate, probe, interfaces, checked, pool);
+                    specs_asked.push((name.clone(), answer));
+                    answer
+                }
+            };
+            if unfolds {
+                module.unfold(of, name.as_str());
             }
         }
-        project.add_interface(checked);
-        // A check that exported nothing at all would need every crate's records. This one names no new
-        // item, since the theorem lists each item that the step named.
-        project.export(&path);
-        project.add_module(path.clone(), module);
-        if prover.check_on(project, pool).is_ok() {
+        if holds(prover, krate, module, interfaces, checked, pool) {
             proved.push((item, Weak { location, weakness }));
         }
     }
@@ -93,4 +114,50 @@ pub(super) fn find_weak(
         }
     }
     found
+}
+
+/// Whether what is already proved says all that a clause's unmet arguments would: that no arguments meet the
+/// `requires`, that no result meets the `ensures` at any, or other arguments at which none meets this clause.
+fn says_more(proved: &[(ItemId, Weak)], item: ItemId, location: Location) -> bool {
+    for (of, weak) in proved {
+        if *of == item {
+            let says = match &weak.weakness {
+                Weakness::NeverMet | Weakness::NoResult(_) => true,
+                Weakness::NoResultAt(_) => weak.location == location,
+                Weakness::AnyResult(_) => false,
+            };
+            if says {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether antt accepts `module` beside the crate's checked theorem.
+fn holds(
+    prover: &Prover,
+    krate: &str,
+    module: Module,
+    interfaces: &Interfaces,
+    checked: &Interface,
+    pool: &Pool,
+) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    // A private function's question has a copy of its contract, which cites itself there.
+    let path = statements::Library::PrivateContracts.path(krate);
+    // As `Assembly::assemble` has antt read the theorem.
+    let mut project = prover.project();
+    for (below, interface) in interfaces {
+        if below.as_str() != krate {
+            project.add_stored(interface, Later::Shared);
+        }
+    }
+    project.add_interface(checked);
+    // A check that exported nothing at all would need every crate's records. This one names no new
+    // item, since the theorem lists each item that the step named.
+    project.export(&path);
+    project.add_module(path, module);
+    prover.check_on(project, pool).is_ok()
 }

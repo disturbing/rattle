@@ -69,6 +69,8 @@ pub struct Question {
     pub item: ItemId,
     pub location: Location,
     pub weakness: Weakness,
+    /// What the function's clauses name in `specs`. `rattle` unfolds each that antt lets it.
+    pub specs: Vec<Name>,
 }
 
 #[derive(Clone, Drop, PartialEq, Eq)]
@@ -79,6 +81,8 @@ pub enum Weakness {
     AnyResult(Option<Name>),
     /// No result meets all the `ensures` clauses together. With whether the function has several.
     NoResult(bool),
+    /// No result meets a `result ≡ E` clause at some arguments that meet the `requires`. With those arguments.
+    NoResultAt(String),
 }
 
 /// What an impl claims, and its crate's `proofs/` has to prove.
@@ -821,16 +825,14 @@ impl<'a> Written<'a> {
         Term::Snippet(snippet.naming_level(level_in(self.item)))
     }
 
-    /// Asks `item-part : (binders) → ty` in `module`, for `grind_qf` to answer.
-    pub(crate) fn ask(
+    /// Adds `item-part : (binders) → ty` to a question's module, for `grind_qf` to prove.
+    pub(crate) fn require_proof(
         &self,
-        stated: &mut Stated,
-        mut module: Module,
+        module: &mut Module,
         part: &str,
         binders: Named,
         ty: Term,
         location: Location,
-        weakness: Weakness,
     ) {
         let tactic = Term::Tactic(Name::new("grind_qf"), Box::new(Fields::Empty));
         let body = binders.lambdas(tactic);
@@ -841,11 +843,23 @@ impl<'a> Written<'a> {
             body,
             Some(location),
         );
+    }
+
+    /// Asks whether antt proves all that `module` requires.
+    pub(crate) fn ask(
+        &self,
+        stated: &mut Stated,
+        module: Module,
+        specs: Vec<Name>,
+        location: Location,
+        weakness: Weakness,
+    ) {
         stated.questions.push(Question {
             module,
             item: self.item.id(),
             location,
             weakness,
+            specs,
         });
     }
 
