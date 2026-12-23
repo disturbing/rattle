@@ -1770,6 +1770,9 @@ fn uris_and_paths() {
     // (RFC 8089 §2: the authority may be left out, empty or `localhost`, and all three name the same file)
     assert_eq!(uri_to_path("file:/a/b%20c.antt"), "/a/b c.antt");
     assert_eq!(uri_to_path("file://localhost/a/b%20c.antt"), "/a/b c.antt");
+    assert_eq!(uri_to_path("FILE:///a.antt"), "/a.antt");
+    assert_eq!(uri_to_path("file://LOCALHOST/a.antt"), "/a.antt");
+    assert_eq!(uri_to_path("FiLe://LocalHost/A%20B.antt"), "/A B.antt");
     // a file on another host is no local path, least of all a relative one
     for other in ["file://server/a/b.antt", "file://localhosts/a.antt"] {
         assert_eq!(uri_to_path(other), other);

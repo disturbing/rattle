@@ -809,12 +809,23 @@ pub fn token_type_name(k: TokenKind) -> &'static str {
 /// `file://localhost/a/b%20c.antt` (RFC 8089 §2); anything else, a file on another host too, is
 /// returned unchanged (the front end only looks at the extension).
 pub fn uri_to_path(uri: &str) -> String {
-    let local = uri.strip_prefix("file:").map(|rest| {
-        let authority = rest.strip_prefix("//");
-        authority.map_or(rest, |it| it.strip_prefix("localhost").unwrap_or(it))
-    });
-    let Some(rest) = local.filter(|path| path.starts_with('/')) else {
+    let Some((scheme, rest)) = uri.split_once(':') else {
         return uri.to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("file") || !rest.starts_with('/') {
+        return uri.to_owned();
+    }
+    let rest = if let Some(authority) = rest.strip_prefix("//") {
+        let Some(end) = authority.find('/') else {
+            return uri.to_owned();
+        };
+        let (host, path) = authority.split_at(end);
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return uri.to_owned();
+        }
+        path
+    } else {
+        rest
     };
     let bytes = rest.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
