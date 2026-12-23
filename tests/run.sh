@@ -25,7 +25,8 @@ for r in report["crates"]:
         got[(crate, e["function"])] = verdict
         assert e["name"], e
         if verdict == "unknown":
-            if (crate, e["function"]) == ("cases/slices", "long_prefix") or crate == "cases/result_exists":
+            if (crate, e["function"]) == ("cases/slices", "long_prefix") or crate in (
+                    "cases/result_exists", "cases/hidden_def", "cases/hidden_spec"):
                 assert r["final_build"] == "passed" and e["reason"] == "undecided" and e["why"], e
             elif crate == "cases/no_input":
                 assert r["final_build"] == "passed" and e["reason"] == "no_input" and e["allowed_input"] is None, e

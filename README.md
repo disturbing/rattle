@@ -140,14 +140,16 @@ not prove that value is the right one, and Couplet may fail to prove a part that
 - **Where:** public functions at the top level of each module file, and methods that take `self` by value.
   Use `--private` to include helpers inside the crate.
 - **Generics:** functions generic over a level (`<level l>`). Functions generic over a type are DRAFT.
-- **Existence:** for every input `requires` allows, at least one result should meet `ensures`. Rattle
-  guarantees that only for `#[total]` functions. For the rest, Couplet tries sample inputs, so a contract no
-  result can meet at some other input can still show ONE-LINER. It matters most when a contract is written
-  before its code: `cases/impossible` builds and still fails it. An `ensures` with a `(x : T) →` in it, such as
-  `(P : ℕ → Type 0) → P x → P result`, can't be refuted at sample inputs. So there ONE-LINER also needs AnTT to
-  check that the value the contract names meets it and fits its type, or that the function always returns and
-  never panics, as in a `#![total]` crate. A contract that AnTT cuts short is held to the same. Without it the
-  function is DRAFT: see `cases/result_exists`.
+- **Existence:** for every input `requires` allows, at least one result should meet `ensures`. Rattle guarantees
+  that only for `#[total]` functions. For the rest, Couplet tries sample inputs, so a contract no result can meet at
+  some other input can still show ONE-LINER. It matters most when a contract is written before its code:
+  `cases/impossible` builds and still fails it. Sample inputs say little unless `omega` and `grind` can reason about
+  all of `ensures`: the inputs and the result, numbers, comparisons, `==`, `×`, `⊎`, `→`, `+`, `-`, a `*`, `/` or
+  `%` that stays linear in the result, a power with a number as exponent, `length`, and `take`, `drop`, `∷` and `++`
+  of inputs. With anything else, such as a spec that isn't `abbrev`, another function or a `(x : T) →`, ONE-LINER
+  also needs AnTT to check that the value the contract names meets it and fits its type, or that the function always
+  returns and never panics, as in a `#![total]` crate. A contract that AnTT cuts short in its first print is held to
+  the same. Without it the function is DRAFT: see `cases/result_exists`, `cases/hidden_def` and `cases/hidden_spec`.
 - **An allowed input:** if `requires` rules out every input, any promise is tight. So a ONE-LINER with a
   `requires` also needs one input AnTT confirms is allowed. If Couplet finds none, it says DRAFT.
 

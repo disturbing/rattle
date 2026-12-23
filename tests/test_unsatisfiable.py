@@ -44,9 +44,10 @@ def ends(lemma):
     return lemma.startswith("pub couplet-ends")
 
 
-def check(source, ens, accept=unique, requires="Unit {𝓁}", private=False):
+def check(source, ens, accept=unique, requires="Unit {𝓁}", private=False, full=None):
     """check_crate on `source`, whose ensures AnTT prints as `ens`. AnTT accepts the lemmas that `accept` picks by
-    their text, and refuses the rest. Returns the report's row and the text of each build after the probe."""
+    their text, and refuses the rest. `full` is its second print of ensures, with every name written out; None where
+    it gives none. Returns the report's row and the text of each build after the probe."""
     builds = []
 
     def build(copy, target, timeout=0):
@@ -55,10 +56,12 @@ def check(source, ens, accept=unique, requires="Unit {𝓁}", private=False):
         probe = len(builds) == 1
         bad, line = [], 1
         for block in text.split("\n\n"):
-            if block.startswith(("pub couplet-", "couplet-probe")) and (probe or not accept(block)):
+            if block.startswith(("pub couplet-", "couplet-probe", "couplet-names")) and (probe or not accept(block)):
                 computed = requires if block.startswith("couplet-probe-req") else ens
                 said = f"computed as far as they go, the two types are `⊥` (expected) and `{computed}` (found)"
-                bad.append(f"error: {said if probe else 'refused'}\n --> Couplet.antt:{line}:1\n")
+                if not probe:
+                    said = f"this hole needs `{full}`" if block.startswith("couplet-names") and full else "refused"
+                bad.append(f"error: {said}\n --> Couplet.antt:{line}:1\n")
             line += block.count("\n") + 2
         return not bad, "".join(bad) + (f"found {len(bad)} errors" if bad else ""), 0
 
@@ -101,7 +104,8 @@ class Refuting(unittest.TestCase):
                          r"λ res_r rgr0 hr\. first_of \(omega \(rgr0, hr\), grind \(rgr0, hr\)\)\)$")
 
     def test_a_plain_contract_needs_no_existence_proof(self):
-        row, builds = check(NUMBER, lift("Path ℕ res_r in_x"))
+        row, builds = check(NUMBER, lift("Path ℕ res_r in_x"),
+                            full="std.Logic.Lift {0, 𝓁} (couplet_res ≡ couplet_in_0)")
         self.assertEqual((row["verdict"], row["existence"]), ("tight", "not refuted at sample inputs"))
         self.assertNotIn("couplet-exists", "".join(builds))
         self.assertNotIn("couplet-ends", "".join(builds))

@@ -1363,10 +1363,11 @@ def probe_is_full(text):
     return isinstance(text, str) and "…" not in text
 
 
-def full_contract_lemma(f):
+def full_contract_lemma(f, bound=()):
     """AnTT shortens a long contract in most messages. When a proof has a hole, it says what the hole still needs,
     and that text goes much further. So this lemma leaves a hole on purpose. The `simp` fills in the spec names;
-    a plain `?` leaves them folded."""
+    a plain `?` leaves them folded. With `bound`, the hole needs ensures alone, and each of those names is a local,
+    so AnTT writes the built-in of that name in full."""
     olds = [f"couplet_old_{i}" for i in range(len(f.params))] + ["couplet_old_result"]
     news = [f"couplet_in_{i}" for i in range(len(f.params))] + ["couplet_res"]
     eqs = [f"couplet_eq_{i}" for i in range(len(f.params))] + ["couplet_eq_result"]
@@ -1377,10 +1378,12 @@ def full_contract_lemma(f):
     req_call = f"{req_name(f)} ct cc {old_args}" if old_args else f"{req_name(f)} ct cc"
     ens_call = f"{ens_name(f)} ct cc {old_args} {olds[-1]}" if old_args else f"{ens_name(f)} ct cc {olds[-1]}"
     vars_ = " ".join(olds + news + eqs)
-    return (f"couplet-full-{f.cname} {{𝓁}} : {ctx(f)} {binds}\n"
+    kind, goal = ("names", ens_call) if bound else ("full", f"{req_call} × {ens_call}")
+    shadows = "".join(f"({name} : ℕ) " for name in bound)
+    return (f"couplet-{kind}-{f.cname} {{𝓁}} : {ctx(f)} {shadows}{binds}\n"
             f"    → {eq_types}\n"
-            f"    → {req_call} × {ens_call}\n"
-            f"couplet-full-{f.cname} ct cc {vars_} = simp ({', '.join(eqs)}) ?")
+            f"    → {goal}\n"
+            f"couplet-{kind}-{f.cname} ct cc {'_ ' * len(bound)}{vars_} = simp ({', '.join(eqs)}) ?")
 
 
 # Cut text can hide a change. AnTT trims long contracts, and if Couplet compared only the trimmed copy, someone could
@@ -1533,8 +1536,150 @@ def unique_leibniz(f, ens, req):
     return head + f"{tactic} ({', '.join(rest + [eq('hr'), eq('hs')])})"
 
 
-# Sample inputs can show that a contract has no result there. That stops working with a `(x : T) →` in ensures, since no
-# tactic picks the x. So such a function is ONE-LINER only if a result is shown to exist.
+# Sample inputs can show that a contract has no result there, but only as far as omega and grind can reason about
+# ensures: they don't pick the x of a `(x : T) →`, and they don't look inside a spec. So a function that may not return
+# is ONE-LINER on that check alone only if every part of ensures is one they know. Otherwise a result has to be shown
+# to exist.
+
+# The parts they know, as AnTT names them in full, with a letter for each argument. A proposition takes propositions
+# (p) and terms (t). A term's argument may mention the result (r), may not (-), or has to be a number (n): don't count
+# on omega or grind for a product or power of the result, a division by it, a list built or cut with it, or a power as
+# high as an input can be. `×`, `→`, `≡` and `record` are AnTT's own syntax.
+KNOWN_PROPS = {"Prim.⊥": "", "std.Logic.Lift": "p", "std.Logic.◌⊎◌": "pp", "Prim.Native.Nat.◌≤◌": "tt"}
+KNOWN_TERMS = {"std.Bool.true": "", "std.Bool.false": "", "std.List.[]": "", "native.List.length": "r",
+               "Prim.Native.Nat.suc": "r", "Prim.Native.Nat.◌+◌": "rr", "Prim.Native.Nat.◌-◌": "rr",
+               "Prim.Native.Nat.◌*◌": "rr",   # but not the result on both sides
+               "Prim.Native.Nat.◌/◌": "r-", "Prim.Native.Nat.◌%◌": "r-", "Prim.Native.Nat.◌^◌": "-n",
+               "native.List.take": "--", "native.List.drop": "--", "std.List.◌∷◌": "--", "std.List.◌++◌": "--"}
+# A crate can give a spec of its own any of these short names, and AnTT then prints it like the built-in one. So the
+# print that is read is made with each of them bound as a local. `is_eq (compare a b)` is what `a == b` computes to.
+BUILT_IN_NAMES = [name.rsplit(".", 1)[1] for name in [*KNOWN_PROPS, *KNOWN_TERMS]] + ["is_eq", "compare"]
+
+
+def parse_print(text):
+    """A type that AnTT printed in full, as a tree of (head, parts). ValueError or IndexError if it has more than `→`,
+    `×`, `≡`, records, brackets and names applied to arguments. Levels and implicit arguments are skipped."""
+    tokens = re.findall(r"[(){};]|[^\s(){};]+", text)[::-1]   # the next one is last
+
+    def peek():
+        return tokens[-1] if tokens else None
+
+    def take(*wanted):
+        token = tokens.pop()
+        if wanted and token not in wanted:
+            raise ValueError(token)
+        return token
+
+    def arrow():
+        left = product()
+        if peek() != "→":
+            return left
+        take()
+        return "→", [left, arrow()]
+
+    def product():
+        parts = [equation()]
+        while peek() == "×":
+            take()
+            parts.append(equation())
+        return ("×", parts) if len(parts) > 1 else parts[0]
+
+    def equation():
+        left = application()
+        if peek() != "≡":
+            return left
+        take()
+        return "≡", [left, application()]
+
+    def application():
+        node, args = atom(), []
+        while peek() not in (None, ")", ";", "}", "→", "×", "≡"):
+            args.append(atom())
+        if not args:
+            return node
+        if node[1]:
+            raise ValueError("only a name takes arguments")
+        return node[0], args
+
+    def atom():
+        token = take()
+        if token == "(":
+            inner = arrow()
+            take(")")
+            return inner
+        if token == "record":
+            take("{")
+            fields = []
+            while True:
+                take()   # the field's name
+                take(":")
+                fields.append(arrow())
+                if take(";", "}") == "}":
+                    return "record", fields
+        if token in (")", "{", "}", ";", ":", "→", "×", "≡"):
+            raise ValueError(token)
+        while peek() == "{":
+            take()
+            depth = 1
+            while depth:
+                depth += {"{": 1, "}": -1}.get(take(), 0)
+        return token, []
+
+    tree = arrow()
+    if tokens:
+        raise ValueError(peek())
+    return tree
+
+
+def printed_names(name, rust):
+    """How AnTT writes a value of this type, and each value inside it."""
+    if rust == SLICE:
+        return [name, f"{name}.now"]
+    return [name] + [part for field, ty in Ty(rust).fields or [] for part in printed_names(f"{name}.{field}", ty)]
+
+
+def transparent(f, text):
+    """Whether omega and grind know every part of ensures. `text` is ensures in full, about couplet_res and
+    couplet_in_0, couplet_in_1 and so on; None if AnTT didn't give it."""
+    results = set(printed_names("couplet_res", f.ret))
+    given = {name for i, (_, ty) in enumerate(f.params) for name in printed_names(f"couplet_in_{i}", ty)}
+
+    def proposition(node):
+        head, parts = node
+        if head in ("→", "×", "record"):
+            for part in parts:
+                proposition(part)
+        elif head == "≡":
+            for part in parts:
+                term(part)
+        else:
+            for kind, part in zip(KNOWN_PROPS[head], parts, strict=True):
+                proposition(part) if kind == "p" else term(part)
+
+    def term(node):
+        """Refuses a part they don't know. Otherwise, whether this mentions the result."""
+        head, parts = node
+        if not parts and (head in results or head in given or re.fullmatch("[0-9]+", head)):
+            return head in results
+        if head == "native.Compare.is_eq" and [name for name, _ in parts] == ["Prim.Native.Nat.compare"]:
+            parts, kinds = parts[0][1], "rr"
+        else:
+            kinds = KNOWN_TERMS[head]
+        mentions = [term(part) for part in parts]
+        for kind, found, (name, _) in zip(kinds, mentions, parts, strict=True):
+            if kind == "-" and found or kind == "n" and not re.fullmatch("[0-9]+", name):
+                raise ValueError(head)
+        if head == "Prim.Native.Nat.◌*◌" and all(mentions):
+            raise ValueError(head)
+        return any(mentions)
+
+    try:
+        proposition(parse_print(text or ""))
+    except (KeyError, IndexError, ValueError, RecursionError):
+        return False
+    return True
+
+
 def quantified(text):
     """Whether a type has a `(x : T) →`, a `∀` or a `Π` in it. The brackets of a cut print may not pair up."""
     typed = []   # for each bracket still open: is a ` : ` directly inside it?
@@ -1549,10 +1694,16 @@ def quantified(text):
     return "∀" in text or "Π" in text
 
 
-def needs_existence(f, ens):
-    """Whether ONE-LINER needs a proof that there is a result. A print that AnTT cut, or one Couplet couldn't read,
-    may hide a `(x : T) →`. Rattle proves that a #[total] function has a result."""
-    return not f.total and (ens == "?" or "…" in ens or quantified(ens))
+def unreadable(ens):
+    """Whether the computed print of ensures already shows that sample inputs aren't enough: it has a `(x : T) →`, or
+    it was cut or couldn't be read, so it may hide one."""
+    return ens == "?" or "…" in ens or quantified(ens)
+
+
+def needs_existence(f, ens, full):
+    """Whether ONE-LINER needs a proof that there is a result. `ens` is the computed print of ensures and `full` the
+    print with every name written out, or None. Rattle proves that a #[total] function has a result."""
+    return not f.total and (unreadable(ens) or not transparent(f, full))
 
 
 def one_value(text):
@@ -2514,13 +2665,27 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 elif key not in bad:
                     proved.add(key)
 
-    # 3d. A contract with a `(x : T) →` can't be refuted at sample inputs. So each function that would be tight needs
-    # the value that ensures names shown to meet it, or Rattle's word that the function always returns.
+    # 3d. Sample inputs can't refute what omega and grind don't know. So each function that may not return and would be
+    # tight gets a second print of ensures, with every name written out. If a part of it is new to them, the value
+    # that ensures names has to be shown to meet it, or Rattle has to say that the function always returns.
+    would_be_tight = [f for f in checked if not bad_fields(f)
+                      and (any((kind, f.name) in proved
+                               for kind in ("unique", "unique-split", "unique-grind", "unique-leibniz"))
+                           or any(k[1] == f.name and (f.name, k[2]) not in attempt_cex for k in accepted))]
+    printed = {}   # ensures in full, by function
+    asked = [f for f in would_be_tight if not f.total and not unreadable(shapes[f.name][1])]
+    if asked:
+        trial = Lemmas(crate_name, checked)
+        for f in asked:
+            trial.add(("names", f.name), full_contract_lemma(f, BUILT_IN_NAMES))
+        holes, broken = run_all(trial, "names")
+        if not broken:
+            for f in asked:
+                texts = (full_contract_text(block)[0] for block in holes.get(("names", f.name), []))
+                printed[f.name] = next(filter(None, texts), None)
+
     shown, shown_broken = {}, None   # shown: the lemmas that show a result exists, by function
-    unshown = [f for f in checked
-               if not bad_fields(f) and needs_existence(f, shapes[f.name][1])
-               and (any((kind, f.name) in proved for kind in ("unique", "unique-split", "unique-grind", "unique-leibniz"))
-                    or any(k[1] == f.name and (f.name, k[2]) not in attempt_cex for k in accepted))]
+    unshown = [f for f in would_be_tight if needs_existence(f, shapes[f.name][1], printed.get(f.name))]
     if unshown:
         trial = Lemmas(crate_name, checked, [ends_import(crate_name, f) for f in unshown])
         values = {}
@@ -2623,7 +2788,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             else:
                 entry.update(verdict="unknown", reason="no_input", allowed_input=None,
                              why="at most one result passes, but Couplet found no input that requires allows")
-        if entry["verdict"] == "tight" and needs_existence(f, ens):
+        if entry["verdict"] == "tight" and needs_existence(f, ens, printed.get(f.name)):
             if f.name in shown:
                 keep[f.name] += shown[f.name]
             else:
