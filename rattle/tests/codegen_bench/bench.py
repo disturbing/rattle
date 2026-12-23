@@ -227,7 +227,9 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path, help="a result to compare with")
     parser.add_argument("--save", type=Path, help="write the result to this file")
     parser.add_argument("--seed", type=int, default=1, help="of the order of the runs (default: 1)")
-    args = parser.parse_args(argv)
+    # parse_args on Python 3.12 treats a workload after --samples as unrecognized
+    # when another option follows it. parse_intermixed_args is the documented API.
+    args = parser.parse_intermixed_args(argv)
     names = args.workload or list(WORKLOADS)
     unknown = sorted(set(names) - set(WORKLOADS))
     if unknown:
