@@ -487,6 +487,7 @@ impl<'w, 'a> Function<'w, 'a> {
     /// A question's binders: those of `f-requires`, then `result` if it has one, then the facts of each value's
     /// range that its type gives, and if `meeting`, that the arguments meet `f-requires`. With how many come
     /// before `result`. grind_qf reads only the facts that come after every value.
+    /// Each fact has a name of its own, since it reads only the last of those that share one.
     fn question_binders(
         &mut self,
         meeting: bool,
@@ -503,14 +504,17 @@ impl<'w, 'a> Function<'w, 'a> {
             .split_signature(self.header, &self.terms.scope.own())?;
         for (index, parameter) in parameters.iter().enumerate() {
             let name = parameter_name(self.written.syntax, self.header, index)?;
-            if let Some(fact) = range_of(self.written, name, parameter) {
-                all.push("_", fact);
+            // The result hides a parameter called `result`, so its range would be said of the result.
+            if (result.is_none() || name != "result")
+                && let Some(fact) = range_of(self.written, name, parameter)
+            {
+                push_fact(&mut all, fact);
             }
         }
         if let Some(ty) = result
             && let Some(fact) = range_of(self.written, "result", ty)
         {
-            all.push("_", fact);
+            push_fact(&mut all, fact);
         }
         if meeting {
             let mut claim = self
@@ -519,7 +523,7 @@ impl<'w, 'a> Function<'w, 'a> {
             for variable in 0..count {
                 claim = claim.apply(Term::Local(variable));
             }
-            all.push("_", claim);
+            push_fact(&mut all, claim);
         }
         Ok((all, count))
     }
@@ -891,6 +895,12 @@ impl<'w, 'a> Function<'w, 'a> {
             Selection::Plain,
         )
     }
+}
+
+/// Adds a fact of a question under a name of its own, which no name of the source can be.
+fn push_fact(binders: &mut Named, fact: Term) {
+    let name = format!("fact-{}", binders.len());
+    binders.push(&name, fact);
 }
 
 /// That a value of an unsigned type of fixed width is below `2^width`, as its type says. Other types give no

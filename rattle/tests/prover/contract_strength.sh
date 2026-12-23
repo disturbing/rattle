@@ -19,6 +19,8 @@ pub fn between(x: u8) -> u8 requires low { x ≤ 5 } requires high { 2 ≤ x } e
 fn shifted(x: u8, y: u8) -> u8 requires { x ≤ y } ensures { x ≤ y + result } { 0 }
 pub fn squared(x: u8) -> u8 ensures { result < result * result + 1 + x } { x }
 pub fn calls() -> u8 { let _ = below_256(1); shifted(1, 2) }
+pub fn both_ranges(x: u8, y: u8) -> u8 ensures { x + y < 511 } { x }
+pub fn range_and_requires(x: u8, y: u8) -> u8 requires { y ≤ 9 } ensures { x + y < 265 } { x }
 END
 
 cat > "$work/Proofs.antt" << 'END'
@@ -59,10 +61,14 @@ told 3 'this `ensures` holds of any result'
 told 6 'no arguments meet this `requires`, so each `ensures` of the function holds of any result'
 told 8 'this `ensures` holds of any result'
 
+# These need the range of both arguments, and of one with what `requires` says.
+told 11 'this `ensures` holds of any result'
+told 12 'this `ensures` holds of any result'
+
 # A good clause, one under a `requires` that is never met, and one that grind_qf can't settle get none.
 count=$(grep -c '^warning' "$work/warnings" || true)
-if [ "$count" != 4 ]; then
-  echo "expected 4 warnings, not $count:"
+if [ "$count" != 6 ]; then
+  echo "expected 6 warnings, not $count:"
   cat "$work/warnings"
   exit 1
 fi
