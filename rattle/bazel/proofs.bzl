@@ -169,7 +169,10 @@ def _run_step(ctx, step, arguments, inputs, other_outputs = [], extension = None
     # antt trusts the cache beside a step's output. Declaring it has Bazel empty it first.
     cache = ctx.actions.declare_directory(output.basename + ".cache")
     action = _prover_action(ctx, step, logic, output, ctx.attr.threads, arguments, [logic.checked] + inputs, other_outputs + [cache])
-    actions_for(ctx).run(executable = ctx.executable._rattle, **action)
+
+    # No release has a report of the questions, so `--define checked=take` mustn't look for one.
+    actions = ctx.actions if step == "questions" else actions_for(ctx)
+    actions.run(executable = ctx.executable._rattle, **action)
     return output
 
 def _in_package(file):
@@ -287,6 +290,16 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
     )
+
+def ask_questions(ctx, interfaces, codegen_interfaces):
+    """The report of which of the crate's contracts say nothing, from the contracts alone.
+
+    No step reads it. Only NAME.weak_contracts and its test ask for it.
+    """
+    specs = read_by_contracts(ctx)
+    direct, passed = contracts_below(ctx).keys(), contracts_below(ctx).values()
+    options = _antt_files(ctx, "--antt", "specs", specs)
+    return _run_crate_step(ctx, "questions", interfaces, codegen_interfaces, direct, options, passed + specs, extension = "report")
 
 def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outputs = []):
     """Checks `main`'s contract of the whole program, and compiles the proved MIR. `bodies` only guide the optimizer. Returns the executable's File."""

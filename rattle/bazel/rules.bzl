@@ -23,7 +23,7 @@ load(":dev.bzl", "dev_script")
 load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "foreign_info", "image_library", "link_image")
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "ask_questions", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -197,6 +197,11 @@ def _prove(ctx, is_program):
     is_shared = not (is_program or ctx.attr.keeps_tests)
     return prove_crate(ctx, [dep[CrateInfo].interface for dep in ctx.attr.deps], _for_constants(ctx), is_shared)
 
+def _questions(ctx):
+    """The report of a proved crate's weak contracts."""
+    interfaces = [dep[CrateInfo].interface for dep in ctx.attr.deps]
+    return ask_questions(ctx, interfaces, _for_constants(ctx))
+
 def _verdict(ctx, options, bodies, listed):
     interfaces = [dep[CrateInfo].interface for dep in ctx.attr.deps] if is_io_harness(ctx) else []
     return prove_and_compile(ctx, _prove(ctx, is_program = True), options + if_io_tests(ctx, interfaces), bodies, interfaces + _profile(ctx), listed)
@@ -217,13 +222,13 @@ def _library_impl(ctx):
     crate = _compile(ctx)
     beside = [crate.bodies, crate.dev_objects, crate.exports, crate.objects]
     code = depset([crate.interface, crate.codegen_interface], transitive = beside)
-    common = [crate, foreign_info(ctx), OutputGroupInfo(code = code)]
+    common = [crate, foreign_info(ctx)]
     if not ctx.attr.proved:
-        return common + [DefaultInfo(files = code)]
+        return common + [OutputGroupInfo(code = code), DefaultInfo(files = code)]
 
     # These can't be validations, which Bazel would run for an unproved dependent too.
     proof = _prove(ctx, is_program = False)
-    return common + [proof, DefaultInfo(files = depset(transitive = [code, proof.checks]))]
+    return common + [proof, OutputGroupInfo(code = code), DefaultInfo(files = depset(transitive = [code, proof.checks]))]
 
 def _build_whole(ctx, crate):
     """Compiles every crate's bodies in one step, as a verdict would."""
@@ -257,6 +262,23 @@ def _test_impl(ctx):
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     command = " ".join([file.short_path for file in files])
     ctx.actions.write(script, '#!/bin/sh\nexec %s "$@"\n' % command, is_executable = True)
+    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files))]
+
+# Its report has a target of its own. A test that read it from a binary would have Bazel run the binary's
+# validations, which are its proofs.
+def _weak_contracts_impl(ctx):
+    return [DefaultInfo(files = depset([_questions(ctx)]))]
+
+def _weak_contracts_test_impl(ctx):
+    report = ctx.file.report
+    accepted = ctx.actions.declare_file(ctx.label.name + ".accepted")
+    lines = ["%s\t%s\n" % (key, why) for key, why in ctx.attr.accepted.items()]
+    ctx.actions.write(accepted, "".join(sorted(lines)))
+
+    script = ctx.actions.declare_file(ctx.label.name + ".sh")
+    files = [ctx.file._check, report, accepted]
+    command = " ".join([file.short_path for file in files])
+    ctx.actions.write(script, '#!/bin/sh\nexec %s\n' % command, is_executable = True)
     return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files))]
 
 def _dev_impl(ctx):
@@ -357,6 +379,17 @@ _crate_test = rule(
     test = True,
 )
 
+_weak_contracts_test = rule(
+    implementation = _weak_contracts_test_impl,
+    attrs = {
+        "accepted": attr.string_dict(doc = "The keys of the warnings that are meant, each with why."),
+        "report": attr.label(allow_single_file = True),
+        "_check": attr.label(default = "//bazel:weak_contracts.sh", allow_single_file = True),
+    },
+    test = True,
+)
+
+_weak_contracts = rule(implementation = _weak_contracts_impl, attrs = _ATTRIBUTES)
 _dev = rule(implementation = _dev_impl, attrs = _ATTRIBUTES, executable = True)
 _shims = rule(implementation = _shims_impl, attrs = _ATTRIBUTES)
 _imports = rule(implementation = _imports_impl, attrs = _LINK_ATTRIBUTES)
@@ -411,6 +444,22 @@ def _add_dev(name, attributes):
     if attributes.get("proved", True) and "." not in name.removesuffix(".tests"):
         _dev(name = name + ".dev", tags = ["manual"], **_among(attributes, _ATTRIBUTES))
 
+def _add_weak_contracts(name, accepted, attributes):
+    """NAME.weak_contracts is the report of a proved crate, and NAME.weak_contracts_test fails if a contract of it
+    says nothing."""
+    if attributes.get("proved", True) and "." not in name:
+        _weak_contracts(name = name + ".weak_contracts", tags = ["manual"], **_among(attributes, _ATTRIBUTES.keys() + ["testonly", "visibility"]))
+        _weak_contracts_test(
+            name = name + ".weak_contracts_test",
+            accepted = accepted,
+            report = name + ".weak_contracts",
+            size = "small",
+            tags = ["manual", "weak-contracts"],
+            **_among(attributes, ["testonly", "visibility"])
+        )
+    elif accepted:
+        fail("%s isn't proved, so nothing would read its `weak_contracts`" % name)
+
 def _among(attributes, keys):
     return {key: it for key, it in attributes.items() if key in keys}
 
@@ -447,20 +496,24 @@ def _sizes(stack_size, table_space, foreign_stack):
         "table_space": str(table_space) if table_space else None,
     }
 
-def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], weak_contracts = {}, **kwargs):
     """A crate that others can depend on, made of its package's src/, specs/, lemmas/ and proofs/.
 
     A crate with `extern` blocks gives the libraries that define their items, in `cc_deps` or `rust_deps`.
     An empty list is enough for libc, and for a `rust_path` in `std`.
 
     `test_deps` has the crates that only its tests name, and `unproved_tests` is like `unproved`, for modules that only tests have.
+
+    NAME.weak_contracts_test fails if `rattle questions` warns of a contract of a proved crate. `weak_contracts`
+    has the warnings that are meant, as `{"FUNCTION: QUESTION": "why"}`, with the keys that the test names.
     """
     _export_files(name)
     attributes = _defaults(_root("src/lib", kwargs), deps, uses_core) | kwargs
     _add_dev(name, attributes)
+    _add_weak_contracts(name, weak_contracts, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
-def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], weak_contracts = {}, **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
     The sizes are in bytes, and 0 means the compiler's default.
@@ -468,11 +521,15 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     With `cc_deps` or `rust_deps`, libc starts it, and its verdict is conditional. `axioms` has the crates, functions or
     modules, as `app::ffi::*`, whose foreign contracts that may assume, and NAME.verdict.axioms lists each one.
     Any program's `axioms` may also have the logic's, like `Prim.Axiom.lem`, which that file lists too.
+
+    NAME.weak_contracts_test and `weak_contracts` are as in `rattle_library`.
     """
     _export_files(name)
     of_logic, foreign = [it for it in axioms if "." in it], [it for it in axioms if "." not in it]
     attributes = _defaults(_root("src/main", kwargs), deps, True) | kwargs | {"axioms": of_logic}
     _add_dev(name, attributes)
+
+    _add_weak_contracts(name, weak_contracts, attributes)
     config = _sizes(stack_size, table_space, foreign_stack)
     if cc_deps == None and rust_deps == None:
         if foreign_stack or foreign:
