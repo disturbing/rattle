@@ -196,7 +196,21 @@ pub fn explain_untyped(
             if let Some(item) = misdescribed(*theorem, *location) {
                 explained.push(Error::Misdescribed(item));
             } else if told.insert(location.file()) {
-                let reason = format!("{}antt says: {message}", largest_function(*theorem));
+                // A PartPasses rejection that reduced cleanly to `false` is
+                // not a step-limit failure: it usually means a dependency's
+                // `--contracts` file was omitted, so its headers are missing.
+                // Only suggest splitting a function when antt actually
+                // reports running out of steps.
+                let hint = if message.contains("PartPasses") {
+                    "check that every dependency crate's `--contracts` file was passed; \
+                     a missing one leaves its headers out of this check\n    "
+                        .to_string()
+                } else if message.contains("step limit") {
+                    largest_function(*theorem)
+                } else {
+                    String::new()
+                };
+                let reason = format!("{hint}antt says: {message}");
                 explained.push(Error::NotTyped(theorem.krate.clone(), limits, reason));
             }
         } else {

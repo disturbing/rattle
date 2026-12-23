@@ -305,6 +305,14 @@ fn attributes() {
     assert_refused("#[never_panics] struct S;", Error::MisplacedAttribute);
     assert_refused("#[inline] #![total] fn f() {}", Error::MisplacedAttribute);
     assert_refused("#[total(false)] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[inline(sometimes)] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[inline(always::junk)] fn f() {}", Error::MalformedAttribute);
+    assert_refused("#[inline(always, never)] fn f() {}", Error::MalformedAttribute);
+    assert_refused(
+        "#[inline(always)] #[inline(never)] fn f() {}",
+        Error::RepeatedAttribute,
+    );
+    assert_accepted("#[inline] fn f() {} #[inline(always)] fn g() {} #[inline(never)] fn h() {}");
     assert_refused("#[total] mod m {}", Error::MisplacedAttribute);
     assert_refused("#![unconfined]", Error::MisplacedAttribute);
     assert_refused("struct S; impl S { #![total] }", Error::MisplacedItem);
