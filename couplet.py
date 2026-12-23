@@ -2993,8 +2993,10 @@ def accept(fn, reason, keep=None):
     # CRATE:NAME uses one colon; NAME itself may hold `::`, as in `inner::half`.
     single = re.search(r"(?<!:):(?!:)", fn)
     crate_hint, name = (fn[:single.start()], fn[single.end():]) if single else ("", fn)
+    # CRATE is a path or the end of one, from a `/` on: `mycrate` isn't `x/notmycrate`. A whole path wins.
     matches = [(r["crate"], e) for r in last for e in r["functions"]
-               if e["function"] == name and (not crate_hint or r["crate"].endswith(crate_hint))]
+               if e["function"] == name and (not crate_hint or f"/{r['crate']}".endswith(f"/{crate_hint}"))]
+    matches = [m for m in matches if m[0] == crate_hint] or matches
     if not matches:
         raise CoupletError(f"{fn} wasn't in the last check")
     if len(matches) > 1:
