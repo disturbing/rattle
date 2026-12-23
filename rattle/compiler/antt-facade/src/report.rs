@@ -9,6 +9,9 @@ use std::ops::Range;
 
 use antt_elab::elab::error::ElabError;
 use antt_elab::elab::error::ElabErrorKind;
+use antt_elab::matter::ByATactic;
+use antt_elab::matter::Class;
+use antt_elab::matter::Matter;
 use antt_elab::report::INTERNAL_NOTE;
 use antt_elab::report::is_a_warning;
 use antt_elab::session::ModuleReport;
@@ -86,7 +89,33 @@ pub struct Error {
     /// The bytes at fault, if the error is in a file or a snippet.
     range: Option<Range<u32>>,
     is_undefined: bool,
+    refusal: Refusal,
     message: String,
+}
+
+/// What a refusal says about whether a proof exists, as far as antt says.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Refusal {
+    /// A tactic searched and found none. That doesn't make the claim false.
+    NothingFound,
+    /// antt gave up at a limit, so it doesn't say.
+    BoundMet,
+    /// The text can't be read, or antt says nothing of the kind.
+    Other,
+}
+
+impl Refusal {
+    fn of(error: &ElabError) -> Refusal {
+        if error.at_a_limit() {
+            return Refusal::BoundMet;
+        }
+        let by_a_tactic = error.message.matter().and_then(Matter::by_a_tactic);
+        match by_a_tactic.map(ByATactic::class) {
+            Some(Class::NothingFound) => Refusal::NothingFound,
+            Some(Class::BoundMet) => Refusal::BoundMet,
+            _ => Refusal::Other,
+        }
+    }
 }
 
 impl Error {
@@ -110,6 +139,16 @@ impl Error {
         self.is_undefined
     }
 
+    /// Whether a tactic searched for a proof and found none.
+    pub fn found_nothing(&self) -> bool {
+        self.refusal == Refusal::NothingFound
+    }
+
+    /// Whether antt gave up at a limit, so it may or may not have a proof.
+    pub fn met_a_bound(&self) -> bool {
+        self.refusal == Refusal::BoundMet
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -123,6 +162,7 @@ impl Error {
             location_id,
             range: Some(range),
             is_undefined: false,
+            refusal: Refusal::Other,
             message: message.to_string(),
         }
     }
@@ -132,6 +172,7 @@ impl Error {
             location_id: NO_LOCATION,
             range: None,
             is_undefined: false,
+            refusal: Refusal::Other,
             message,
         }
     }
@@ -203,6 +244,7 @@ pub(crate) fn errors_in(
     for error in found.chain(&module.stopped).filter(|error| is_cause(error)) {
         errors.push(Error {
             is_undefined: error.hosts() == Some(UNDEFINED),
+            refusal: Refusal::of(error),
             ..error_at(error.span, explain(error))
         });
     }

@@ -9,7 +9,7 @@ use crate::facade::Packer;
 use crate::import::Import;
 use crate::module::Definition;
 use crate::parsed::parse;
-use crate::{Error, Fields, Level, Location, Module, Signature, Snippet, Subterms, Term, facade};
+use crate::{Class, Error, Fields, Level, Location, Module, Signature, Snippet, Subterms, Term, facade};
 use base::{ItemPath, Name, checked};
 use limits::DEFINITIONS_PER_TASK;
 use parallel::{concat, cuts};
@@ -491,9 +491,27 @@ pub fn read_error(raw: &facade::Error, found: Option<Location>) -> Error
         Error::Rejected {
             location: location.slice(facade::start(raw), facade::end(raw)),
             message: advised(message),
+            class: class_of(raw),
         }
     } else {
-        Error::Rejected { location, message }
+        Error::Rejected {
+            location,
+            message,
+            class: class_of(raw),
+        }
+    }
+}
+
+fn class_of(raw: &facade::Error) -> Class
+    total_if { ⊤ }
+    panics_only_if { AnttMayPanic }
+{
+    if facade::found_nothing(raw) {
+        Class::NothingFound
+    } else if facade::met_a_bound(raw) {
+        Class::BoundMet
+    } else {
+        Class::Other
     }
 }
 
