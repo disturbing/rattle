@@ -1086,11 +1086,12 @@ class Ty:
             # A byte is just a small number. Prove it for every list of numbers, and every real slice comes along.
             self.antt = "RefValue (List ℕ)"
 
-    def ranges(self, name):
+    def ranges(self, name, usize=64):
         """The facts that bound a value of this type, one per number in it."""
         if self.fields:
-            return [r for f, t in self.fields for r in Ty(t).ranges(f"{name}.{f}")]
-        return [f"{name} < {self.bound}"] if self.bound else []
+            return [r for f, t in self.fields for r in Ty(t).ranges(f"{name}.{f}", usize)]
+        bound = 2 ** usize if self.rust == "usize" else self.bound
+        return [f"{name} < {bound}"] if bound else []
 
     def real_ranges(self, value):
         """For a counterexample's literal: a usize value must fit 32 bits too."""
@@ -1166,11 +1167,11 @@ def req_name(f):
     return f"{f.cname}-requires" + level_args(f)
 
 
-def inputs(f):
+def inputs(f, usize=64):
     """Binders, argument names, and named range facts for the inputs."""
     names = [f"in_{p}" for p, _ in f.params]
     binds = "".join(f"(in_{p} : {Ty(t).antt}) " for p, t in f.params)
-    facts = [(f"rg_{p}_{i}", r) for p, t in f.params for i, r in enumerate(Ty(t).ranges(f"in_{p}"))]
+    facts = [(f"rg_{p}_{i}", r) for p, t in f.params for i, r in enumerate(Ty(t).ranges(f"in_{p}", usize))]
     return names, " ".join(names), binds, facts
 
 
@@ -1482,6 +1483,83 @@ def unique_leibniz(f, ens, req):
     return head + f"{tactic} ({', '.join(rest + [eq('hr'), eq('hs')])})"
 
 
+# Sample inputs can show that a contract has no result there. That stops working with a `(x : T) →` in ensures, since no
+# tactic picks the x. So such a function is ONE-LINER only if a result is shown to exist.
+def quantified(text):
+    """Whether a type has a `(x : T) →`, a `∀` or a `Π` in it. The brackets of a cut print may not pair up."""
+    typed = []   # for each bracket still open: is a ` : ` directly inside it?
+    for i, c in enumerate(text):
+        if c in "([{⦃":
+            typed.append(False)
+        elif c in ")]}⦄":
+            if typed and typed.pop() and text[i + 1:].lstrip().startswith("→"):
+                return True
+        elif typed and c == ":" and text[i - 1].isspace() and text[i + 1:i + 2].isspace():
+            typed[-1] = True
+    return "∀" in text or "Π" in text
+
+
+def needs_existence(f, ens):
+    """Whether ONE-LINER needs a proof that there is a result. A print that AnTT cut, or one Couplet couldn't read,
+    may hide a `(x : T) →`. Rattle proves that a #[total] function has a result."""
+    return not f.total and (ens == "?" or "…" in ens or quantified(ens))
+
+
+def one_value(text):
+    """Whether this is one term that can be put in brackets: not the middle of a longer type."""
+    depth = 0
+    for i, c in enumerate(text):
+        depth += bracket_delta(c)
+        if depth < 0 or not depth and text.startswith((" → ", " × ", " ⊎ "), i):
+            return False
+    return not depth and "…" not in text and not re.search(r"(?<![\w-])res_r(?![\w-])", text)
+
+
+def exists_lemmas(f, ens, req):
+    """`(P : …) → P E → P res_r` says that the result is E. So there is one if E meets ensures and fits its type, and
+    AnTT is asked to check both for every allowed input. A usize has to fit 32 bits too, as in a crate without
+    `targets`. Keyed by kind. None if ensures has another form, or for a slice, whose bytes these can't bound."""
+    m = LEIBNIZ.match(ens.strip())
+    if not m or f.ret == SLICE or not one_value(m.group(1)):
+        return {}
+    value, rt, found = f"({m.group(1)})", Ty(f.ret), {}
+    for kind, usize in [("exists", 64), ("exists32", 32)]:
+        fits = rt.ranges(value, usize)
+        if usize == 32 and fits == rt.ranges(value):   # no usize in the result
+            continue
+        _, args, binds, facts = inputs(f, usize)
+        hyps = facts + [("hq", f"{req_name(f)} ct cc {args}")]
+        used = ", ".join(n for n, _ in hyps if not (n == "hq" and is_unit(req)))   # omega refuses a Unit
+        call = f"first_of (omega ({used}), grind ({used}))" if used else "grind"
+        goals = [f"{ens_name(f)} ct cc {args} {value}"] + fits
+        proofs = ["record { lower = λ P h. h }"] + [call] * len(fits)
+        goal = " × ".join(f"({g})" for g in goals) if fits else goals[0]
+        proof = "(" + ", ".join(proofs) + ")" if fits else proofs[0]
+        found[kind] = (f"pub couplet-{kind}-{f.cname} {{𝓁}} : {ctx(f)} {binds}→ "
+                       f"{' → '.join([h for _, h in hyps] + [goal])}\n"
+                       f"couplet-{kind}-{f.cname} ct cc {args} {' '.join(n for n, _ in hyps)} = {proof}")
+    return found
+
+
+def ends_import(crate, f):
+    module = "crate.contracts" if f.private else "contracts"
+    return f"from Rattle.{crate}.{module} use {f.cname}-total_if, {f.cname}-panics_only_if"
+
+
+def ends_lemma(f, req):
+    """Rattle's own word that f ends and never panics, so an allowed input has a result: its `total_if` holds and its
+    `panics_only_if` can't. A `#![total]` crate says so of its functions that have no mark."""
+    _, args, binds, facts = inputs(f)
+    hyps = facts + [("hq", f"{req_name(f)} ct cc {args}")]
+    names = " ".join(n for n, _ in hyps)
+    used = [n for n, _ in hyps if not (n == "hq" and is_unit(req))]
+    ends = f"grind ({', '.join(used)})" if used else "grind"
+    level = "{" + (f.logic_level if f.level_generic else "𝓁") + "}"
+    return (f"pub couplet-ends-{f.cname} {{𝓁}} : {ctx(f)} {binds}→ {' → '.join(h for _, h in hyps)} → "
+            f"({f.cname}-total_if {level} cc {args}) × ({f.cname}-panics_only_if {level} cc {args} → ⊥)\n"
+            f"couplet-ends-{f.cname} ct cc {args} {names} = ({ends}, λ k. grind ({', '.join(used + ['k'])}))")
+
+
 def unique_split(f, shape, req, limit=64):
     """Case-split each ⊎ of hr and hs, then omega in each case. None if there is no ⊎."""
     head, names, parts = unique_head(f, "unique-split", req)
@@ -1670,8 +1748,10 @@ def impossible_lemma(f, at, req_text, tag):
     facts = rt.ranges("res_r")
     names = [f"rgr{i}" for i in range(len(facts))]
     no_result = f"(res_r : {rt.antt}) → " + "".join(f"{h} → " for h in facts) + f"{ens_name(f)} ct cc {args} res_r → ⊥"
-    tactic = "grind" if has_bool(f.ret) else "omega"
-    proof = f"λ res_r {' '.join(names + ['hr'])}. {tactic} ({', '.join(names + ['hr'])})"
+    used = ", ".join(names + ["hr"])
+    # Uniqueness may use grind, so this may too, or a contract that nothing meets comes out tight. One lemma tries both,
+    # since AnTT prints at most 100 errors a build.
+    proof = f"λ res_r {' '.join(names + ['hr'])}. first_of (omega ({used}), grind ({used}))"
     return (f"pub couplet-impossible{tag}-{f.cname} {{𝓁}} : {ctx(f)} → "
             f"({req_name(f)} ct cc {args}) × ({no_result})\n"
             f"couplet-impossible{tag}-{f.cname} ct cc = ({proof_of(req_text)}, {proof})")
@@ -2377,9 +2457,33 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 elif key not in bad:
                     proved.add(key)
 
+    # 3d. A contract with a `(x : T) →` can't be refuted at sample inputs. So each function that would be tight needs
+    # the value that ensures names shown to meet it, or Rattle's word that the function always returns.
+    shown, shown_broken = {}, None   # shown: the lemmas that show a result exists, by function
+    unshown = [f for f in checked
+               if not bad_fields(f) and needs_existence(f, shapes[f.name][1])
+               and (any((kind, f.name) in proved for kind in ("unique", "unique-split", "unique-grind", "unique-leibniz"))
+                    or any(k[1] == f.name and (f.name, k[2]) not in attempt_cex for k in accepted))]
+    if unshown:
+        trial = Lemmas(crate_name, checked, [ends_import(crate_name, f) for f in unshown])
+        values = {}
+        for f in unshown:
+            req, ens, _ = shapes[f.name]
+            values[f.name] = exists_lemmas(f, ens, req)
+            for kind, text in values[f.name].items():
+                trial.add((kind, f.name), text)
+            trial.add(("ends", f.name), ends_lemma(f, req))
+        bad, shown_broken = run_all(trial, "exists")
+        if not shown_broken:
+            for f in unshown:
+                value = [(kind, f.name) for kind in values[f.name]]
+                if value and not any(key in bad for key in value):
+                    shown[f.name] = value
+                elif ("ends", f.name) not in bad:
+                    shown[f.name] = [("ends", f.name)]
+
     # 4. Decide. A contract nobody can meet is caught before ONE-LINER, because "at most one result" is true of it too.
     # Then build once more with only the winning proofs. If that fails, every verdict here becomes DRAFT.
-    final = Lemmas(crate_name, checked, imports, type_imports=type_imports)
     keep = {}
     for f in checked:
         req, ens, shape = shapes[f.name]
@@ -2406,7 +2510,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             keep[f.name] = [(kind, f.name)]
         elif impossible:
             k = sorted(impossible)[0]
-            entry.update(verdict="impossible", strategy="omega",
+            entry.update(verdict="impossible", strategy="omega or grind",
                          why="no result meets ensures at this input", example=tried_inputs[f.name][k[2]])
             keep[f.name] = [k]
         elif ("unique", f.name) in proved:
@@ -2462,8 +2566,21 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             else:
                 entry.update(verdict="unknown", reason="no_input", allowed_input=None,
                              why="at most one result passes, but Couplet found no input that requires allows")
+        if entry["verdict"] == "tight" and needs_existence(f, ens):
+            if f.name in shown:
+                keep[f.name] += shown[f.name]
+            else:
+                del entry["strategy"]
+                entry.update(verdict="unknown", reason=shown_broken or "undecided",
+                             why={"timeout": "over the 10 minute limit for one crate",
+                                  "build": "a proof build failed without a complete answer"}.get(
+                                      shown_broken, "at most one result passes, but Couplet couldn't show that one exists"))
+                keep[f.name] = []
         if entry["verdict"] in ("tight", "loose"):
-            entry["existence"] = "holds: total and verified" if f.total else "not refuted at sample inputs"
+            kinds = {key[0] for key in keep[f.name]}
+            entry["existence"] = ("holds: total and verified" if f.total or "ends" in kinds else
+                                  "holds: AnTT checked that the result it names meets the contract" if "exists" in kinds
+                                  else "not refuted at sample inputs")
         entry["strategies"] = {
             "omega": "proved" if ("unique", f.name) in proved else "not proved",
             "split ⊎ + omega": ("proved" if ("unique-split", f.name) in proved else "not proved")
@@ -2475,6 +2592,8 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             entry["strategies"][grind_name] = "proved" if ("unique-grind", f.name) in proved else "not proved"
         results[f.name] = entry
 
+    ends = [ends_import(crate_name, f) for f in checked if ("ends", f.name) in keep[f.name]]
+    final = Lemmas(crate_name, checked, imports + ends, type_imports=type_imports)
     for name in check_structs:
         if name not in bad_structs:
             final.add(("fields", name), fields_lemma(name))
@@ -2488,6 +2607,10 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 final.add(key, vacuous_lemma(f, grind=True))
             elif kind == "allowed":
                 final.add(key, allowed_lemma(f, tried_inputs[f.name][key[2]], req, key[2]))
+            elif kind in ("exists", "exists32"):
+                final.add(key, exists_lemmas(f, ens, req)[kind])
+            elif kind == "ends":
+                final.add(key, ends_lemma(f, req))
             elif kind == "impossible":
                 final.add(key, impossible_lemma(f, tried_inputs[f.name][key[2]], req, key[2]))
             elif kind == "unique":
