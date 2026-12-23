@@ -11,6 +11,7 @@ contract for the same input? It never edits the crate: it works on a copy under 
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import itertools
 import json
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent            # playground/couplet
@@ -3160,6 +3162,18 @@ def strengthen(args):
     return code
 
 
+# Exit 1 means a loose or changed contract. Python also exits 1 for an error nobody caught, so none may get that far.
+EXPECTED = (CoupletError, OSError, UnicodeError, json.JSONDecodeError)   # the message says enough
+
+
+def said(error):
+    """A failure on one line, after printing where it happened if Couplet didn't expect it."""
+    if isinstance(error, EXPECTED):
+        return str(error)
+    traceback.print_exc()
+    return f"Couplet failed: {type(error).__name__}: {' '.join(str(error).split())}"
+
+
 def main():
     parser = argparse.ArgumentParser(prog="couplet", description=__doc__.split("\n\n")[0])
     parser.add_argument("--version", action="version", version=f"couplet {__version__}")
@@ -3184,15 +3198,20 @@ def main():
     acc.add_argument("--keep", help="one line of AnTT naming the part of the answer that must stay fixed")
     args = parser.parse_args()
 
-    if args.command == "accept":
-        accept(args.fn, args.reason, args.keep)
-        return
     try:
+        if sys.version_info < (3, 11):
+            raise CoupletError("couplet: needs Python 3.11 or newer, and this is %d.%d." % sys.version_info[:2])
+        if args.command == "accept":
+            accept(args.fn, args.reason, args.keep)
+            return 0
         return run_check(args)
-    except (CoupletError, OSError, UnicodeError, json.JSONDecodeError) as error:
-        if args.json:
-            print_json([], 2, error=str(error))
-        raise
+    except Exception as error:
+        with contextlib.suppress(Exception):   # if whoever was reading has gone, the code is still 2
+            message = said(error)
+            if getattr(args, "json", False):
+                print_json([], 2, error=message)
+            print(message, file=sys.stderr)
+        return 2
 
 
 def require_bazel():
@@ -3222,9 +3241,12 @@ def run_check(args):
             continue
         log(f"{crate}:")
         start = time.time()
-        report = check_crate(crate_dir, witness=not args.no_witness, log=log, private=args.private, ledger=ledger)
-        report["seconds"] = round(time.time() - start)
-        apply_ledger(report, ledger)
+        try:
+            report = check_crate(crate_dir, witness=not args.no_witness, log=log, private=args.private, ledger=ledger)
+            report["seconds"] = round(time.time() - start)
+            apply_ledger(report, ledger)
+        except Exception as error:   # one crate's failure must not take the others' verdicts with it
+            report = {"crate": str(module_path(crate_dir)), "functions": [], "error": said(error)}
         for entry in report["functions"]:
             entry["name"] = VERDICTS[entry["verdict"]][0]
         reports.append(report)
@@ -3242,9 +3264,6 @@ def run_check(args):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (CoupletError, OSError, UnicodeError, json.JSONDecodeError) as error:
-        print(error, file=sys.stderr)
-        sys.exit(2)
     except KeyboardInterrupt:
         print("couplet: stopped.", file=sys.stderr)
         sys.exit(130)

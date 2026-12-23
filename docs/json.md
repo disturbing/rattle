@@ -12,6 +12,8 @@ The report goes to stdout, even when a verdict makes the command fail.
 The highest code wins. REVISED means the old acceptance no longer covers the loose contract.
 `--no-fail` gives every verdict exit 0. A skipped crate or command error still exits 2.
 After argument parsing, a command error produces an `error` string and an empty `crates` array.
+A failure of Couplet's own exits 2 as well, never 1, with `Couplet failed: ..` as the error. If it happens in one
+crate, that crate has the `error` and the others are still checked. The traceback goes to stderr.
 Invalid command syntax and interrupted runs can stop before writing JSON.
 
 ## In CI
