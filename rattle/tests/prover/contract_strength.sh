@@ -2,8 +2,8 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# `--weak-contracts` warns of an `ensures` that holds of any result, and of a `requires` that no arguments
-# meet, only where antt proves it. The theorem is the same either way.
+# `--weak-contracts` warns of an `ensures` that holds of any result, of one that no result can meet, and of a
+# `requires` that no arguments meet, only where antt proves it. The theorem is the same either way.
 source "$(dirname "$0")/steps.sh"
 library=lib
 
@@ -21,6 +21,13 @@ pub fn squared(x: u8) -> u8 ensures { result < result * result + 1 + x } { x }
 pub fn calls() -> u8 { let _ = below_256(1); shifted(1, 2) }
 pub fn both_ranges(x: u8, y: u8) -> u8 ensures { x + y < 511 } { x }
 pub fn range_and_requires(x: u8, y: u8) -> u8 requires { y ≤ 9 } ensures { x + y < 265 } { x }
+pub fn over(x: u8) -> u8 ensures { result ≡ 300 } { loop {} }
+pub fn clash(x: u8) -> u8 ensures low { result ≤ 2 } ensures high { 5 ≤ result } { loop {} }
+fn hidden_over(x: u8) -> u8 ensures { result ≡ 300 } { loop {} }
+pub fn past_argument(x: u8) -> u8 ensures { result + 256 ≤ x } { loop {} }
+pub fn under_requires(x: u8) -> u8 requires { x < 3 } ensures { result + 3 ≤ x } { loop {} }
+pub fn no_argument(x: u8) -> u8 requires { 256 ≤ x } ensures { result ≡ 0 } { 0 }
+pub fn ordered(x: u8) -> u8 ensures low { 2 ≤ result } ensures high { result ≤ 5 } { 3 }
 END
 
 cat > "$work/Proofs.antt" << 'END'
@@ -65,10 +72,18 @@ told 8 'this `ensures` holds of any result'
 told 11 'this `ensures` holds of any result'
 told 12 'this `ensures` holds of any result'
 
+# These need the range of the result, of an argument, or what `requires` says. A private function too.
+told 13 'no result can meet this `ensures`'
+told 14 "no result can meet this \`ensures\` together with the function's other \`ensures\` clauses"
+told 15 'no result can meet this `ensures`'
+told 16 'no result can meet this `ensures`'
+told 17 'no result can meet this `ensures`'
+told 18 'no arguments meet this `requires`'
+
 # A good clause, one under a `requires` that is never met, and one that grind_qf can't settle get none.
 count=$(grep -c '^warning' "$work/warnings" || true)
-if [ "$count" != 6 ]; then
-  echo "expected 6 warnings, not $count:"
+if [ "$count" != 12 ]; then
+  echo "expected 12 warnings, not $count:"
   cat "$work/warnings"
   exit 1
 fi

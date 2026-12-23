@@ -411,8 +411,9 @@ impl<'w, 'a> Function<'w, 'a> {
         Ok(())
     }
 
-    /// For `--weak-contracts`: that no arguments meet `f-requires`, and that each `ensures` clause holds of any
-    /// result. Nothing cites these, so they can't change what the crate proves.
+    /// For `--weak-contracts`: that no arguments meet `f-requires`, that each `ensures` clause holds of any
+    /// result, and that no result meets all of them together. Nothing cites these, so they can't change what the
+    /// crate proves.
     fn ask_about_strength(&mut self, stated: &mut Stated) -> Result<(), Error> {
         let written = self.written;
         let required = plain_clauses(written.syntax, "requires");
@@ -456,20 +457,13 @@ impl<'w, 'a> Function<'w, 'a> {
             .split_signature(self.header, &self.terms.scope.own())?;
         let names = field_names(written.syntax, "ensures");
         for (index, clause) in ensured.iter().enumerate() {
-            // A lone clause with no name has no definition of its own.
-            let part = match names.get(index) {
-                Some(name) => format!("ensures-{}", name.as_str()),
-                None => String::from("ensures-as-written"),
-            };
+            let part = part_of_clause("ensures", &names, index);
             let name = match clause.name() {
                 Some(it) => Some(Name::new(it.as_str())),
                 None => None,
             };
             let (binders, count) = self.question_binders(has_requires, Some(&result_type))?;
-            let mut claim = self.library.cite(written.item, &self.name_for(&part));
-            for variable in 0..=count {
-                claim = claim.apply(Term::Local(variable));
-            }
+            let claim = self.applied(&part, count.saturating_add(1));
             let module = self.question_module(stated)?;
             written.ask(
                 stated,
@@ -481,7 +475,36 @@ impl<'w, 'a> Function<'w, 'a> {
                 Weakness::AnyResult(name),
             );
         }
+
+        if let Some(first) = ensured.first() {
+            // Each clause is a fact of its own, so grind_qf can use one even if it can't read another.
+            let (mut binders, count) = self.question_binders(has_requires, Some(&result_type))?;
+            for index in 0..ensured.len() {
+                let part = part_of_clause("ensures", &names, index);
+                push_fact(&mut binders, self.applied(&part, count.saturating_add(1)));
+            }
+            let module = self.question_module(stated)?;
+            written.ask(
+                stated,
+                module,
+                // No clause's name has a `-`, so this is no clause's definition.
+                "ensures-for-no_result",
+                binders,
+                logic("⊥"),
+                written.location_of(first.text()),
+                Weakness::NoResult(ensured.len() > 1),
+            );
+        }
         Ok(())
+    }
+
+    /// The function's definition `part` at the first `count` of a question's binders.
+    fn applied(&self, part: &str, count: usize) -> Term {
+        let mut claim = self.library.cite(self.written.item, &self.name_for(part));
+        for variable in 0..count {
+            claim = claim.apply(Term::Local(variable));
+        }
+        claim
     }
 
     /// A question's binders: those of `f-requires`, then `result` if it has one, then the facts of each value's
@@ -517,13 +540,8 @@ impl<'w, 'a> Function<'w, 'a> {
             push_fact(&mut all, fact);
         }
         if meeting {
-            let mut claim = self
-                .library
-                .cite(self.written.item, &self.name_for("requires-as-written"));
-            for variable in 0..count {
-                claim = claim.apply(Term::Local(variable));
-            }
-            push_fact(&mut all, claim);
+            let fact = self.applied("requires-as-written", count);
+            push_fact(&mut all, fact);
         }
         Ok((all, count))
     }
@@ -894,6 +912,14 @@ impl<'w, 'a> Function<'w, 'a> {
             &method_arguments(method.item(), at),
             Selection::Plain,
         )
+    }
+}
+
+/// Where one of a keyword's clauses is defined. A lone clause with no name has no definition of its own.
+fn part_of_clause(keyword: &str, names: &[Name], index: usize) -> String {
+    match names.get(index) {
+        Some(name) => format!("{keyword}-{}", name.as_str()),
+        None => format!("{keyword}-as-written"),
     }
 }
 
