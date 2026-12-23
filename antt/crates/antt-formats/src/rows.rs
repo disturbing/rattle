@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors, 2026.
 
 //! The interface object: what a module tells its importers of its names. A row names another row of the object by its place in `globals`, and
 //! anything else by its stable name.
@@ -32,7 +33,8 @@ fn string(v: &Value) -> Result<String, String> {
 }
 
 fn place(v: &Value) -> Result<usize, String> {
-    Ok(v.as_u64().ok_or("not an index")? as usize)
+    let n = v.as_u64().ok_or("not an index")?;
+    usize::try_from(n).map_err(|_| format!("index out of range: {n}"))
 }
 
 /// A number that a row states for a `u32` field: one past `u32::MAX` is refused, not kept to
@@ -627,7 +629,12 @@ impl Derived {
             Ok::<_, String>((con, string(&it[1])?))
         };
         let tail = |it: &Value| match it.as_array().map(Vec::as_slice) {
-            Some([at, name]) => Ok((at.as_u64().ok_or("tail position")? as usize, string(name)?)),
+            Some([at, name]) => {
+                let n = at.as_u64().ok_or("tail position")?;
+                let pos =
+                    usize::try_from(n).map_err(|_| format!("tail position out of range: {n}"))?;
+                Ok((pos, string(name)?))
+            }
             _ => Err("tail".to_string()),
         };
         let tails = |it: &Value| {
@@ -752,7 +759,7 @@ pub struct Rows {
     /// each with [`Object::taken_at`]
     pub modules: Read<Vec<Read<(Module, Read<Option<String>>)>>>,
     pub beside_a_child: Read<Vec<String>>,
-    pub takes: u32,
+    pub takes: Read<u32>,
     pub blocks: Read<Vec<Block>>,
     pub lines_named: Vec<String>,
     /// whether a row names another by its stable name
@@ -786,7 +793,7 @@ impl From<&Value> for Rows {
             }),
             modules: all(v, "modules", module),
             beside_a_child: object.beside_a_child(),
-            takes: object.takes().unwrap_or(0),
+            takes: object.takes(),
             blocks: object.blocks(),
             names_rows: any(&v["globals"]).any(|row| any(&row["set"]).next().is_some())
                 || any(&v["uses"]).next().is_some()
@@ -815,9 +822,9 @@ impl<'v> Object<'v> {
     }
 
     pub fn takes(self) -> Result<u32, String> {
-        match self.0[TAKES].as_u64() {
-            None => Ok(0),
-            Some(n) => u32::try_from(n).map_err(|_| format!("takes {n} is past u32::MAX")),
+        match self.0.get(TAKES) {
+            None | Some(Value::Null) => Ok(0),
+            Some(n) => numbered(n, TAKES),
         }
     }
 
