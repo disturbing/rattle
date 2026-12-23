@@ -413,22 +413,8 @@ impl<'f> Server<'f> {
         out
     }
 
-    fn doc(&self, params: &Value) -> Result<(&Document, &dyn Analysis), RpcError> {
-        let uri = params["textDocument"]["uri"]
-            .as_str()
-            .ok_or((INVALID_PARAMS, "missing textDocument.uri".to_owned()))?;
-        let doc = self
-            .docs
-            .get(uri)
-            .ok_or((INVALID_REQUEST, format!("{uri} is not open")))?;
-        match &doc.analysis {
-            Some(a) => Ok((doc, a.as_ref())),
-            None => Err((INVALID_REQUEST, format!("no antt front end reads {uri}"))),
-        }
-    }
-
-    /// As [`Server::doc`], but a document that is open and merely not analyzed (no front end reads
-    /// it) is `None` — "no answer" — rather than a failed request the editor would report.
+    /// A document that is open and merely not analyzed (no front end reads it) is `None` —
+    /// "no answer" — rather than a failed request the editor would report.
     fn doc_or_none(&self, params: &Value) -> Result<Option<(&Document, &dyn Analysis)>, RpcError> {
         let uri = params["textDocument"]["uri"]
             .as_str()
@@ -484,11 +470,10 @@ impl<'f> Server<'f> {
     /// bits), lengths in UTF-16 units. A token spanning lines (a block comment) is split per
     /// line, since clients need not support multi-line tokens.
     fn semantic_tokens(&self, params: &Value) -> Result<Value, RpcError> {
-        let (doc, analysis) = match self.doc(params) {
-            Ok(x) => x,
+        let (doc, analysis) = match self.doc_or_none(params)? {
+            Some(x) => x,
             // a document nobody analyzes has no tokens rather than an error
-            Err((INVALID_REQUEST, _)) => return Ok(json!({"data": []})),
-            Err(e) => return Err(e),
+            None => return Ok(json!({"data": []})),
         };
         let idx = &doc.index;
         let text = idx.text();
@@ -581,7 +566,7 @@ impl<'f> Server<'f> {
         };
         let uri = params["textDocument"]["uri"]
             .as_str()
-            .expect("checked by doc()");
+            .expect("checked by doc_at()");
         // Location[]: one per candidate site (an overloaded constructor has several until the
         // elaborator picks one); null when there is none
         let idx = &doc.index;
