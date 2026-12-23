@@ -734,6 +734,36 @@ fn hover_request() -> Value {
         "params": {"textDocument": {"uri": URI}, "position": {"line": 0, "character": 1}}})
 }
 
+#[test]
+fn a_position_that_the_text_does_not_have_has_no_answer() {
+    let mut server = Server::new(&[&Stub]);
+    server.handle(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
+    );
+    // (the text ends in the word, so an offset clamped to its end would still find it)
+    server.handle(
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+        "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "def\nuse"}}}),
+    );
+    let mut ask = |method: &str, line: u64, character: u64| {
+        let out = server.handle(json!({"jsonrpc": "2.0", "id": 2, "method": method,
+            "params": {"textDocument": {"uri": URI}, "position": {"line": line, "character": character}}}));
+        let answer = out.into_iter().find(|m| m["id"] == 2).expect("an answer");
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer["result"].clone()
+    };
+    let past = 1 << 32;
+    for method in ["textDocument/hover", "textDocument/definition"] {
+        assert_ne!(ask(method, 1, 1), Value::Null, "{method} on the word");
+        // the protocol takes a character past the line's end as that end
+        assert_eq!(ask(method, 1, 99), ask(method, 1, 3), "{method}");
+        for (line, character) in [(past + 1, 1), (1, past + 1), (2, 0), (2, 1)] {
+            let answer = ask(method, line, character);
+            assert_eq!(answer, Value::Null, "{method} at {line}:{character}");
+        }
+    }
+}
+
 fn save_notification() -> Value {
     json!({"jsonrpc": "2.0", "method": "textDocument/didSave",
         "params": {"textDocument": {"uri": URI}}})

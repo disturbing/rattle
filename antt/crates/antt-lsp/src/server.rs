@@ -426,6 +426,7 @@ impl<'f> Server<'f> {
     }
 
     /// As [`Server::doc_or_none`], with the request's place and an analysis that has the answers there.
+    /// A place that the text does not have is `None` too.
     fn doc_at(
         &mut self,
         params: &Value,
@@ -433,7 +434,9 @@ impl<'f> Server<'f> {
         let Some((doc, analysis)) = self.doc_or_none(params)? else {
             return Ok(None);
         };
-        let at = Self::offset(doc, params)?;
+        let Some(at) = Self::offset(doc, params)? else {
+            return Ok(None);
+        };
         let far = !analysis.answers_at(at);
         let uri = params["textDocument"]["uri"].as_str().expect("it is open");
         let doc = self.docs.get_mut(uri).expect("it is open");
@@ -447,12 +450,19 @@ impl<'f> Server<'f> {
         Ok(analysis.as_deref().map(|it| (&*doc, it, at)))
     }
 
-    fn offset(doc: &Document, params: &Value) -> Result<u32, RpcError> {
+    /// The byte offset of the request's position. `None` if the text has no such line, or a number does not fit in 32 bits,
+    /// which the protocol never sends. A character past the line's end is that end, as the protocol has it.
+    fn offset(doc: &Document, params: &Value) -> Result<Option<u32>, RpcError> {
         let p = &params["position"];
-        match (p["line"].as_u64(), p["character"].as_u64()) {
-            (Some(l), Some(c)) => Ok(doc.index.offset(l as u32, c as u32) as u32),
-            _ => Err((INVALID_PARAMS, "missing position".to_owned())),
-        }
+        let (Some(line), Some(character)) = (p["line"].as_u64(), p["character"].as_u64()) else {
+            return Err((INVALID_PARAMS, "missing position".to_owned()));
+        };
+        let (Ok(line), Ok(character)) = (u32::try_from(line), u32::try_from(character)) else {
+            return Ok(None);
+        };
+        let idx = &doc.index;
+        let last = idx.line_of(idx.text().len());
+        Ok((line as usize <= last).then(|| idx.offset(line, character) as u32))
     }
 
     /// The tokens, in the protocol's relative encoding: five integers per token (line delta,
