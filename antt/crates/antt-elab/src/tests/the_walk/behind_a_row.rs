@@ -110,9 +110,9 @@ fn a_path_goes_down_behind_each_of_several_rows() {
                 ("src/p.antt", "pub mod B\n"),
                 ("src/p/B.antt", "pub use lib.q as RR\n"),
                 ("src/q.antt", "pub mod D\n"),
-                ("src/q/D.antt", "pub use lib.r as SS\n"),
-                ("src/r.antt", "pub mod E\n"),
-                ("src/r/E.antt", X),
+                ("src/q/D.antt", "pub use lib.s as SS\n"),
+                ("src/s.antt", "pub mod E\n"),
+                ("src/s/E.antt", X),
                 ("src/R.antt", &reader),
             ],
         );
@@ -122,7 +122,7 @@ fn a_path_goes_down_behind_each_of_several_rows() {
         assert_eq!(
             header_lines(&tree, "lib.R", &["imports-written"]),
             [
-                "imports-written lib.m lib.m.PP.B..lib.p.B lib.m.PP.B.RR.D..lib.q.D lib.m.PP.B.RR.D.SS.E..lib.r.E"
+                "imports-written lib.m lib.m.PP.B..lib.p.B lib.m.PP.B.RR.D..lib.q.D lib.m.PP.B.RR.D.SS.E..lib.s.E"
             ],
             "{pp}"
         );

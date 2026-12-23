@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
-//! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), and two
-//! questions about processes. Each unsafe block carries its safety argument; nothing here touches antt's own data.
+//! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
+//! questions about processes, and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
+//! and the header of the running executable ([`loaded_mach_header`]). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -101,4 +102,72 @@ pub fn pid_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 performs only the existence and permission check.
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// This process's resident bytes, excluding address space it only reserved.
+#[cfg(target_os = "macos")]
+pub fn resident_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: getpid takes no arguments. PROC_PIDTASKINFO writes at most `size` bytes
+    // to the aligned buffer for one proc_taskinfo and returns the number written.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: the call filled the whole proc_taskinfo.
+    Some(unsafe { info.assume_init() }.pti_resident_size)
+}
+
+/// The machine's physical memory in bytes. macOS page sizes vary by architecture.
+#[cfg(target_os = "macos")]
+pub fn physical_memory() -> Option<u64> {
+    // SAFETY: sysconf takes only the name of the value to read.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    if pages <= 0 || size <= 0 {
+        return None;
+    }
+    (pages as u64).checked_mul(size as u64)
+}
+
+/// The Mach-O header and load commands of the executable that this process runs, as the system loaded them. They are
+/// those of the running code even after a rebuild has put another file at its path, which a read through
+/// `current_exe` can't promise. `None` if the first loaded image is not a 64-bit executable.
+#[cfg(target_os = "macos")]
+pub fn loaded_mach_header() -> Option<&'static [u8]> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_EXECUTE: u32 = 2;
+    const HEADER: usize = 32;
+    unsafe extern "C" {
+        // <mach-o/dyld.h>. The type of what it points to is told by its first four bytes.
+        safe fn _dyld_get_image_header(image_index: u32) -> *const u8;
+    }
+    let image = _dyld_get_image_header(0);
+    if image.is_null() {
+        return None;
+    }
+    // SAFETY: a loaded image begins with its header, whose 32-bit form has 28 bytes and then load commands, so 32 bytes
+    // are there to read. The main executable is never unloaded, and its header is mapped for reading alone.
+    let header = unsafe { std::slice::from_raw_parts(image, HEADER) };
+    let word = |at: usize| u32::from_ne_bytes([0, 1, 2, 3].map(|i| header[at + i]));
+    if word(0) != MH_MAGIC_64 || word(12) != MH_EXECUTE {
+        return None;
+    }
+    let commands = usize::try_from(word(20)).ok()?;
+    // SAFETY: as above. The load commands follow the header in the same segment, and the header gives their size, by
+    // which the system has read them to start this process.
+    Some(unsafe { std::slice::from_raw_parts(image, HEADER + commands) })
 }
