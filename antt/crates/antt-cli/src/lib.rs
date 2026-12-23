@@ -4958,10 +4958,17 @@ fn nothing_said(stopped: &antt_elab::fillings::Stopped) -> ExitCode {
     })
 }
 
-/// antt's lines and columns, for `antt_lsp::info`.
-fn line_cols(text: &str) -> Box<dyn Fn(usize) -> antt_lsp::info::Pos + '_> {
-    let lines = antt_text::lexer::LineMap::new(text);
-    Box::new(move |offset| lines.line_col(offset))
+/// Count from the marks within long lines, as for `antt report`. Counting from the
+/// start of a printed core term for every token on its line takes quadratic time.
+fn line_cols(text: &str) -> antt_lsp::info::InText<'_> {
+    // The marked map stores byte offsets in u32. Keep the lexer's wider map for larger texts.
+    if text.len() > u32::MAX as usize {
+        let lines = antt_text::lexer::LineMap::new(text);
+        return Box::new(move |offset| lines.line_col(offset));
+    }
+    let lines = antt_elab::span::LineMap::new(text);
+    // An imported file may have changed since its spans were recorded.
+    Box::new(move |offset| lines.line_col(text, text.floor_char_boundary(offset) as u32))
 }
 
 /// The surface front end of `antt info`. (A file's imports are loaded by need from the checked-module
@@ -5155,9 +5162,9 @@ fn fillings(
 /// For a program: the blanks, and the edits that write all their texts together.
 fn fillings_json(a: &antt_elab::fillings::Answer, src: &str) -> serde_json::Value {
     use serde_json::json;
-    let lines = antt_text::lexer::LineMap::new(src);
+    let lines = line_cols(src);
     let pos = |o: u32| {
-        let (line, column) = lines.line_col(o as usize);
+        let (line, column) = lines(o as usize);
         json!({"line": line, "column": column})
     };
     json!({
@@ -5215,9 +5222,9 @@ fn blank_name(b: antt_elab::elab::Blank) -> &'static str {
 
 /// For a terminal: one line for each blank, at the place to ask for it; then the edits.
 fn fillings_text(a: &antt_elab::fillings::Answer, file: &str, src: &str) -> String {
-    let lines = antt_text::lexer::LineMap::new(src);
+    let lines = line_cols(src);
     let at = |o: u32| {
-        let (l, c) = lines.line_col(o as usize);
+        let (l, c) = lines(o as usize);
         format!("{file}:{l}:{c}")
     };
     let mut out = String::new();
@@ -7176,6 +7183,34 @@ mod cache_dir_tests {
         });
         assert_eq!(got, None);
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+}
+
+#[cfg(test)]
+mod line_cols_tests {
+    use super::line_cols;
+
+    /// A printed core term can occupy one long line. Walk it once for the expected
+    /// columns, including offsets in the middle of a character from a stale span.
+    #[test]
+    fn columns_on_long_lines_count_characters_and_clamp_stale_offsets() {
+        let long = "aé→𝕀".repeat(32_768);
+        let text = format!("{long}\r\n\nx\n{long}");
+        let at = line_cols(&text);
+        let (mut line, mut col) = (1, 1);
+        for (i, c) in text.char_indices() {
+            for byte in i..i + c.len_utf8() {
+                assert_eq!(at(byte), (line, col), "byte {byte}");
+            }
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        assert_eq!(at(text.len()), (line, col));
+        assert_eq!(at(usize::MAX), (line, col));
     }
 }
 
