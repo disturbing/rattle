@@ -12,6 +12,7 @@ contract for the same input? It never edits the crate: it works on a copy under 
 import argparse
 import ast
 import contextlib
+import fcntl
 import hashlib
 import itertools
 import json
@@ -46,6 +47,8 @@ SLICE_LIMIT = 96    # bytes: room for a 64-byte zlib match and 32 more
 SUPPORTED = set(WIDTHS) | {"bool"}
 CRATE_LIMIT = 600   # seconds for all of one crate's builds; then the rest is DRAFT
 BATCH_LIMIT = 1500  # seconds: no new crate starts after this, so a run stays under 30 minutes
+# On a slow host, COUPLET_CRATE_LIMIT and COUPLET_BATCH_LIMIT (whole seconds) replace these two.
+LATE = []   # what Bazel printed in the builds of the crate being checked that ran out of time
 
 
 # ---------------------------------------------------------------- reading the .rt source
@@ -967,10 +970,51 @@ def read_crate(crate_dir, root, private=False):
     return functions
 
 
+def flat_name(path):
+    """A crate's path as one file name. The digest keeps `a-b` and `a_b` apart."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", str(path)) + "_" + hashlib.sha256(os.fsencode(str(path))).hexdigest()[:8]
+
+
+@contextlib.contextmanager
+def work_to_itself():
+    """A run deletes and rewrites its copies in work/, so only one goes at a time. Bazel builds one at a time
+    per checkout anyway."""
+    WORK.mkdir(exist_ok=True)
+    with (WORK / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"couplet: another run is using {WORK}; waiting for it to finish.", file=sys.stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def limit(name, default):
+    """A time limit in seconds, from the environment if it is set there."""
+    text = os.environ.get(name)
+    if text is None:
+        return default
+    if not re.fullmatch(r"0*[1-9][0-9]*", text):
+        raise CoupletError(f"couplet: {name} needs a whole number of seconds above 0, not {text!r}.")
+    return int(text)
+
+
+def span(seconds):
+    return f"{seconds // 60} minute" if seconds % 60 == 0 else f"{seconds} second"
+
+
+def over_limit():
+    """Why a crate ran out of time."""
+    why = f"over the {span(limit('COUPLET_CRATE_LIMIT', CRATE_LIMIT))} limit for one crate"
+    # Said by Bazel's server, or by its client.
+    if any(re.search(r"Another command (\(pid=|holds the )", output) for output in LATE):
+        why += ", and Bazel had to wait for another command"
+    return why
+
+
 def make_copy(crate_dir, tag=""):
     """Work on a copy under work/. The real crate is never touched."""
-    name = re.sub(r"[^A-Za-z0-9_]", "_", str(module_path(crate_dir))) + tag
-    copy = WORK / name
+    copy = WORK / (flat_name(module_path(crate_dir)) + tag)
     if copy.exists():
         shutil.rmtree(copy)
     shutil.copytree(crate_dir, copy)
@@ -985,17 +1029,21 @@ def make_copy(crate_dir, tag=""):
 
 
 def bazel_build(copy, target, timeout=CRATE_LIMIT):
+    if timeout <= 0:
+        return False, "TIMEOUT: no time left for this crate\n", 0.0
     label = f"//{module_path(copy)}:{target}"
-    start = time.time()
+    start = time.monotonic()
     try:
         # A copy lives in playground/, so targets that are visible only to the crate's own folder would
         # refuse it. Turning the visibility check off changes no file and no code that gets built.
         run = subprocess.run(["bazel", "build", "--check_visibility=false", label], cwd=ROOT, capture_output=True,
-                             text=True, timeout=max(timeout, 1))
+                             text=True, timeout=timeout)
         output, ok = run.stdout + run.stderr, run.returncode == 0
     except subprocess.TimeoutExpired as e:
-        output, ok = f"TIMEOUT after {timeout:.0f} s\n", False
-    return ok, output, time.time() - start
+        # What Bazel printed so far says what it was doing. It comes as bytes, even with text=True.
+        partial = "".join(part.decode(errors="replace") for part in (e.stdout, e.stderr) if part)
+        output, ok = f"TIMEOUT after {timeout:.0f} s\n{partial}", False
+    return ok, output, time.monotonic() - start
 
 
 def errors_by_line(output, file_name):
@@ -2117,7 +2165,7 @@ def check_keep(target, f, text, req, ens, run_all, run, copy):
                        f"abbrev couplet-kept-{i} : {binds}(result : {Ty(f.ret).antt}) → {ty}\n{lhs} = {text}")
     failed, broken = run_all(type_trial, type_label)
     if broken == "timeout":
-        return {"ok": False, "why": "over the 10 minute limit for one crate"}
+        return {"ok": False, "why": over_limit()}
     kept_type = None if broken else next((ty for i, ty in enumerate(KEEP_TYPES)
                                           if ("keep-type", f.name, i) not in failed), None)
     if kept_type is None:
@@ -2145,7 +2193,7 @@ def check_keep(target, f, text, req, ens, run_all, run, copy):
         trial.add(("varies", f.name, k), varies_lemma(f, at, r, s, req, kept_type, k))
     failed, broken = run_all(trial, trial_label)
     if broken == "timeout":
-        return {"ok": False, "why": "over the 10 minute limit for one crate"}
+        return {"ok": False, "why": over_limit()}
     if broken:
         return {"ok": False, "why": "couldn't check the kept part: " + first_antt_error(failed, copy / f"couplet-{trial_label}.log")}
 
@@ -2166,8 +2214,7 @@ def check_keep(target, f, text, req, ens, run_all, run, copy):
     final_keep.add(("varies", f.name, won_varies), varies_lemma(f, at, r, s, req, kept_type, won_varies))
     ok, output, _, _ = run(final_keep, f"keep-final-{f.cname}")
     if not ok:
-        why = ("over the 10 minute limit for one crate" if output.startswith("TIMEOUT")
-               else "the final build for the kept part failed")
+        why = over_limit() if output.startswith("TIMEOUT") else "the final build for the kept part failed"
         return {"ok": False, "why": why}
     return {"ok": True, "keep": text, "type": kept_type, "strategy": won_kept[1]}
 
@@ -2210,11 +2257,19 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
     copy = make_copy(crate_dir)
     files = contract_files(copy)   # before Couplet adds its own lines to src/
     couplet_file = copy / "proofs" / "Couplet.antt"
-    deadline = time.time() + CRATE_LIMIT
+    deadline = time.monotonic() + limit("COUPLET_CRATE_LIMIT", CRATE_LIMIT)
+    LATE.clear()
+
+    def build(copy):
+        """One build, in what is left of the crate's time."""
+        ok, output, secs = bazel_build(copy, target, deadline - time.monotonic())
+        if output.startswith("TIMEOUT"):
+            LATE.append(output)
+        return ok, output, secs
 
     def run(lemmas, label):
         couplet_file.write_text(lemmas.text)
-        ok, output, secs = bazel_build(copy, target, deadline - time.time())
+        ok, output, secs = build(copy)
         log(f"  {label}: {'ok' if ok else 'refused'} in {secs:.0f} s")
         (copy / f"couplet-{label}.log").write_text(output)
         (copy / f"couplet-{label}.antt").write_text(lemmas.text)
@@ -2311,8 +2366,8 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
     # The probes are wrong on purpose, so AnTT must refuse them. A passing build means that this crate's
     # proofs aren't checked (as with `proved = False`), and then no lemma would mean anything.
     if outside or output.startswith("TIMEOUT") or ok:
-        why = (f"the crate doesn't build; see why with: bazel build //{module_path(crate_dir)}:{target}" if outside else
-               "over the 10 minute limit for one crate" if not ok else
+        why = (over_limit() if output.startswith("TIMEOUT") else
+               f"the crate doesn't build; see why with: bazel build //{module_path(crate_dir)}:{target}" if outside else
                "its proofs aren't checked (the deliberately wrong probes passed)")
         for f in checked:
             results[f.name] = {"function": f.name, "verdict": "unknown", "why": why,
@@ -2499,7 +2554,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             s = bad_struct[0]
             reason = interrupted.get(f.name, "build")
             if reason == "timeout":
-                why = "over the 10 minute limit for one crate"
+                why = over_limit()
             else:
                 blocks = failed.get(("fields", s), [])
                 detail = blocks[0].split("\n")[0][:120] if blocks else "AnTT didn't confirm its field list"
@@ -2549,7 +2604,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 reason = interrupted.get(f.name, "undecided")
                 why = unknown_reason(failed, f)
                 if reason == "timeout":
-                    why = "over the 10 minute limit for one crate"
+                    why = over_limit()
                 elif reason == "build":
                     why = "a proof build failed without a complete answer"
                 tried = [n for (g, n) in attempts if g is f]
@@ -2563,7 +2618,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 keep[f.name].append(allowed[f.name])
             elif allowed_broken:
                 entry.update(verdict="unknown", reason=allowed_broken,
-                             why="over the 10 minute limit for one crate" if allowed_broken == "timeout"
+                             why=over_limit() if allowed_broken == "timeout"
                              else "the build that looks for an allowed input failed")
             else:
                 entry.update(verdict="unknown", reason="no_input", allowed_input=None,
@@ -2574,7 +2629,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             else:
                 del entry["strategy"]
                 entry.update(verdict="unknown", reason=shown_broken or "undecided",
-                             why={"timeout": "over the 10 minute limit for one crate",
+                             why={"timeout": over_limit(),
                                   "build": "a proof build failed without a complete answer"}.get(
                                       shown_broken, "at most one result passes, but Couplet couldn't show that one exists"))
                 keep[f.name] = []
@@ -2635,8 +2690,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 log_attempt(crate_dir, f, key[2], attempts[(f, key[2])],
                             "final build passed: verdict stands" if ok else "final build FAILED: verdict dropped")
     if not ok:
-        why = ("over the 10 minute limit for one crate" if output.startswith("TIMEOUT")
-               else "the final build of the winning proofs failed")
+        why = over_limit() if output.startswith("TIMEOUT") else "the final build of the winning proofs failed"
         for f in checked:
             results[f.name] = {"function": f.name, "verdict": "unknown", "why": why,
                                "reason": "timeout" if output.startswith("TIMEOUT") else "build"}
@@ -2657,7 +2711,7 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
                 entry = results[f.name]
                 key = ("full", f.name)
                 if full_broken == "timeout":
-                    text, err = None, "over the 10 minute limit for one crate"
+                    text, err = None, over_limit()
                 elif full_broken:
                     text, err = None, "the full-contract build failed"
                 elif not full_failed.get(key):
@@ -2675,7 +2729,12 @@ def check_crate(crate_dir, witness=True, log=lambda text: print(text, file=sys.s
             entry = results[f.name]
             if entry["verdict"] != "loose":
                 continue
-            bodies = build_witness(crate_dir, target, root, f, entry["counterexample"], log)
+            bodies = None
+            if time.monotonic() < deadline:
+                bodies = build_witness(crate_dir, target, root, f, entry["counterexample"], log, build)
+            if bodies is None:
+                entry.update(verdict="unknown", reason="timeout", why=over_limit())
+                continue
             if sorted(bodies.values()) != ["accepted", "accepted"]:
                 entry.update(verdict="unknown", reason="build", why="Rattle couldn't verify both witness bodies")
             if witness:
@@ -2818,9 +2877,9 @@ def witness_proof(output, target, f):
     return proof
 
 
-def build_witness(crate_dir, target, root, f, cex, log):
+def build_witness(crate_dir, target, root, f, cex, log, build):
     """Two bodies that differ only at the counterexample input: one returns r, one s.
-    If Rattle verifies both, the contract really allows two results there."""
+    If Rattle verifies both, the contract really allows two results there. None if time ran out."""
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     def equal(name, rust, value):
         ty = Ty(rust)
@@ -2851,15 +2910,18 @@ def build_witness(crate_dir, target, root, f, cex, log):
         proof_file = copy / "proofs" / "Couplet.antt"
         header = "from RattleGenerated.Prelude use ThisTarget\nmod Couplet ⦃this_target : ThisTarget⦄ where\n"
         proof_file.write_text(header)
-        ok, output, secs = bazel_build(copy, target)
+        ok, output, secs = build(copy)
         proof = "" if ok else witness_proof(output, target, f)
         if proof:
             proof_file.write_text(header + proof)
-            ok, output, retry = bazel_build(copy, target)
+            ok, output, retry = build(copy)
             secs += retry
+        if output.startswith("TIMEOUT"):
+            shutil.rmtree(copy)
+            return None
         shown = show_value(cex[which])
         log(f"  witness {f.name} returning {shown}: {'accepted' if ok else 'refused'} in {secs:.0f} s")
-        name = f"{re.sub(r'[^A-Za-z0-9_]', '_', str(module_path(crate_dir)))}__{f.cname}__returns_{which}"
+        name = f"{flat_name(module_path(crate_dir))}__{f.cname}__returns_{which}"
         (EVIDENCE / f"{name}.rt").write_text(patched)
         if proof:
             (EVIDENCE / f"{name}.antt").write_text(header + proof)
@@ -2954,8 +3016,10 @@ def accept(fn, reason, keep=None):
         require_bazel()
         keep_text = keep.strip()
         # Check it again now. The last check may be old, and the kept part has to be proved before it's saved.
-        report = check_crate(find_crate(crate), witness=False, log=lambda _: None, private=True, only=name,
-                             ledger={f"{crate}:{name}": {"hash": entry["hash"], "keep": keep_text}})
+        crate_dir = find_crate(crate)
+        with work_to_itself():
+            report = check_crate(crate_dir, witness=False, log=lambda _: None, private=True, only=name,
+                                 ledger={f"{crate}:{name}": {"hash": entry["hash"], "keep": keep_text}})
         if report.get("error") or not report["functions"]:
             why = report.get("error") or f"couldn't check {crate}:{name}"
             raise CoupletError(f"couplet: {why}")
@@ -3135,7 +3199,9 @@ def strengthen(args):
     clause = args.ensures.strip()
     if not clause or not re.fullmatch(f"[{EXPR_CHARS}{PROP_CHARS}]+", clause) or "--" in clause or BANNED.search(clause):
         raise CoupletError("couplet: give --ensures one plain AnTT expression on one line")
-    report = check_crate(find_crate(args.crate), private=args.private, only=args.fn, clause=clause)
+    crate = find_crate(args.crate)
+    with work_to_itself():
+        report = check_crate(crate, private=args.private, only=args.fn, clause=clause)
     for entry in report["functions"]:
         entry["name"] = VERDICTS[entry["verdict"]][0]
     proposal = report.setdefault("proposal", {"ensures": clause, "case": "unknown", "uniqueness": "unknown",
@@ -3224,35 +3290,38 @@ def require_bazel():
 
 def run_check(args):
     require_bazel()
+    limit("COUPLET_CRATE_LIMIT", CRATE_LIMIT)   # a bad limit stops the run here, not at every crate
+    batch_limit = limit("COUPLET_BATCH_LIMIT", BATCH_LIMIT)
     if args.command == "strengthen":
         return strengthen(args)
     crates = [(arg, find_crate(arg)) for arg in args.crates]
     settings = load_settings(args.plain)
-    ledger = load_ledger()
-    WORK.mkdir(exist_ok=True)
-    REPORTS.mkdir(parents=True, exist_ok=True)
     log = lambda text: print(text, file=sys.stderr)   # progress goes to stderr, results to stdout
     reports = []
-    batch_start = time.time()
-    for crate, crate_dir in crates:
-        if time.time() - batch_start > BATCH_LIMIT:
-            log(f"{crate}: not started, the run is near 30 minutes")
-            reports.append({"crate": crate, "functions": [], "skipped": "not started: the run was near 30 minutes"})
-            continue
-        log(f"{crate}:")
-        start = time.time()
-        try:
-            report = check_crate(crate_dir, witness=not args.no_witness, log=log, private=args.private, ledger=ledger)
-            report["seconds"] = round(time.time() - start)
-            apply_ledger(report, ledger)
-        except Exception as error:   # one crate's failure must not take the others' verdicts with it
-            report = {"crate": str(module_path(crate_dir)), "functions": [], "error": said(error)}
-        for entry in report["functions"]:
-            entry["name"] = VERDICTS[entry["verdict"]][0]
-        reports.append(report)
-        name = re.sub(r"[^A-Za-z0-9_]", "_", report["crate"])
-        (REPORTS / f"{name}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    LAST_RUN.write_text(json.dumps(reports, indent=2, ensure_ascii=False) + "\n")
+    with work_to_itself():
+        ledger = load_ledger()   # read once the folder is ours: somebody may have accepted while we waited
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        batch_start = time.monotonic()
+        for crate, crate_dir in crates:
+            if time.monotonic() - batch_start > batch_limit:
+                why = f"the run was past its {span(batch_limit)} limit"
+                log(f"{crate}: not started, {why}")
+                reports.append({"crate": crate, "functions": [], "skipped": f"not started: {why}"})
+                continue
+            log(f"{crate}:")
+            start = time.monotonic()
+            try:
+                report = check_crate(crate_dir, witness=not args.no_witness, log=log, private=args.private, ledger=ledger)
+                report["seconds"] = round(time.monotonic() - start)
+                apply_ledger(report, ledger)
+            except Exception as error:   # one crate's failure must not take the others' verdicts with it
+                report = {"crate": str(module_path(crate_dir)), "functions": [], "error": said(error)}
+            for entry in report["functions"]:
+                entry["name"] = VERDICTS[entry["verdict"]][0]
+            reports.append(report)
+            name = flat_name(report["crate"])
+            (REPORTS / f"{name}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        LAST_RUN.write_text(json.dumps(reports, indent=2, ensure_ascii=False) + "\n")
     code = exit_code(reports, args.no_fail)
     if args.json:
         print_json(reports, code)

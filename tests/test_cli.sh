@@ -269,7 +269,7 @@ echo '{}' > "$middle_ledger"
 rm -rf "$middle_copy"
 cp -r cases/long_contract "$middle_copy"
 short_text() {  # what AnTT printed for long_fn's ensures in the last check
-  grep -oE 'Lift \{0, 𝓁\} record \{pad1 [^`]*' work/*_middle_copy/couplet-probe.log
+  grep -oE 'Lift \{0, 𝓁\} record \{pad1 [^`]*' work/*_middle_copy_*/couplet-probe.log
 }
 COUPLET_LEDGER="$middle_ledger" ./couplet check --no-witness "$middle_copy" > /dev/null 2>&1
 short_text > "$tmp/middle_before.txt"

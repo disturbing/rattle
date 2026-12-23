@@ -81,6 +81,10 @@ crate or an error, and 0 otherwise. The highest code wins. See [JSON and exit co
 for a [working CI example](examples/ci.sh), and read
 [As a gate](docs/json.md#as-a-gate-for-other-peoples-crates) before you check crates you didn't write.
 
+Only one run uses `work/` at a time: a second `check`, `strengthen` or `accept --keep` says so and waits. One crate
+gets 10 minutes for all its builds, and no new crate starts 25 minutes into a run. On a slow host, set
+`COUPLET_CRATE_LIMIT` or `COUPLET_BATCH_LIMIT` to a whole number of seconds.
+
 `accept` records the contract in `couplet.ledger.json` (or the path in `COUPLET_LEDGER`). The function
 shows as FREE VERSE until its contract changes, then as REVISED if it still comes out COUPLET. If it is now
 ONE-LINER, DRAFT or WRITER'S BLOCK, it shows that. Write `crate/path:inner::name` when a name is in more
@@ -301,7 +305,7 @@ The scan counts signatures. Run `couplet check` for verdicts.
   non-library dependency it means DRAFT. The same goes for a `src/` folder with another kind of file in it, even a
   license, when the source has the word `path`: a macro could load that file.
 - Every verdict except DRAFT rests on a lemma AnTT checked. You also trust that Couplet states each lemma
-  correctly. The lemma files stay in `work/<crate>/couplet-*.antt` for review.
+  correctly. The lemma files stay in `work/<crate path>_<8 hex digits>/couplet-*.antt` for review.
 
 ## How it decides
 
