@@ -1,0 +1,35 @@
+# Couplet's offline tests. They need no Rattle build. The verdict tests,
+# rattle/third_party/couplet/tests/run.sh, need one and are run by hand.
+name: couplet
+
+on:
+  push:
+    branches: [main]
+    paths: ["rattle/third_party/couplet/**", ".github/workflows/couplet.yml"]
+  pull_request:
+    paths: ["rattle/third_party/couplet/**", ".github/workflows/couplet.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: couplet-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: couplet-unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Unit tests and shell syntax
+        working-directory: rattle/third_party/couplet
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests
+          for f in couplet examples/ci.sh tests/*.sh; do bash -n "$f"; done

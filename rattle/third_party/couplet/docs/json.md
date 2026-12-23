@@ -19,11 +19,11 @@ Invalid command syntax and interrupted runs can stop before writing JSON.
 ## In CI
 
 Run [examples/ci.sh](../examples/ci.sh) from a writable job folder in a built Rattle checkout.
-With Couplet in `rattle/playground/couplet`, try these from the checkout root in separate jobs.
+With Couplet in `rattle/third_party/couplet`, try these from the checkout root in separate jobs.
 
 ```bash
-rattle/playground/couplet/examples/ci.sh examples/bigger_fixed  # exits 0
-rattle/playground/couplet/examples/ci.sh examples/bigger_weak   # exits 1
+rattle/third_party/couplet/examples/ci.sh examples/bigger_fixed  # exits 0
+rattle/third_party/couplet/examples/ci.sh examples/bigger_weak   # exits 1
 ```
 
 Replace the example path with your crate folders. Keep `couplet.json` as an artifact

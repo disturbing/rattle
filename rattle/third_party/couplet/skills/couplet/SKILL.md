@@ -10,7 +10,7 @@ A proved contract can still say too little. If two different results both satisf
 for the same input, the proof tells you less than it seems. Couplet asks that question of every function,
 and answers it with AnTT: a proof that the result is unique, or an input with two results that both pass.
 
-Couplet lives in `rattle/playground/couplet` and runs on a built Rattle checkout. A mistake, like a wrong
+Couplet lives in `rattle/third_party/couplet` and runs on a built Rattle checkout. A mistake, like a wrong
 path, stops it with one line that says what to type instead.
 
 ## The loop

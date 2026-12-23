@@ -52,12 +52,17 @@ Couplet runs on top of a built Rattle checkout. Building Rattle takes hours the 
 [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source).
 Couplet also needs Python 3.11 or newer and `bazel` on the PATH (bazelisk works if it runs as `bazel`).
 
-From the top of your Rattle checkout (the folder that holds `rattle/` and `antt/`), one command installs
-Couplet and runs the demo:
+In [d-rattle](https://github.com/disturbing/rattle), Couplet is already in `rattle/third_party/couplet`. From
+the top of the checkout, this runs the demo:
 
 ```
-git clone https://github.com/notrabbits/rattle-couplet rattle/playground/couplet && rattle/playground/couplet/couplet check examples/bigger_weak examples/bigger_fixed
+rattle/third_party/couplet/couplet check examples/bigger_weak examples/bigger_fixed
 ```
+
+This copy is [notrabbits/rattle-couplet](https://github.com/notrabbits/rattle-couplet) at `6fb12d3`, plus seven
+fixes. Its `evidence/`, `notes/`, `reports/` and `experiments/` folders aren't here, so links to them go to
+that repository. `rattle/REPO.bazel` keeps `cases/` and `examples/` out of `bazel test //...`, since some
+fail on purpose. `work/` isn't kept out, because Couplet builds there: delete it before you run `//...`.
 
 On a built checkout it takes about 10 seconds and ends with a COUPLET and a ONE-LINER. Couplet doesn't
 change Rattle or your crates. It checks a copy of each crate in `work/`.
@@ -116,7 +121,7 @@ the answer that must stay fixed:
 ./couplet accept match_about --reason "past most, any valid match works" --keep 'min result most'
 ```
 
-This `match_about` is zlib's with the promise [PR 1060](experiments/pr1060/README.md) adds. Without that promise
+This `match_about` is zlib's with the promise [PR 1060](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/pr1060/README.md) adds. Without that promise
 Couplet refuses, because the part isn't fixed: at `most = 64`, both 0 and 64 pass.
 
 Couplet checks the crate again and accepts only if AnTT proves that any two allowed answers give the
@@ -168,7 +173,7 @@ The report is sorted worst first, in that order.
 
 ## What it found
 
-In the [milestone 6 run](reports/MILESTONE6.md), Couplet could read 26 of 339 public
+In the [milestone 6 run](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/reports/MILESTONE6.md), Couplet could read 26 of 339 public
 functions in Rattle's tests and examples. Checked again on 2026-12-22, 22 of those are ONE-LINER,
 including 10 in zlib. Two are loose and two are DRAFT.
 `tests/programs/by_hand/clauses::small` promises only `result < 5` to demo ghost parameters.
@@ -199,12 +204,12 @@ says it may stop at 64 or a little later. The contract also accepts 0 and 1.
 `./couplet check --private examples/zlib/blocks` reaches `header::same_run` too.
 Ask for one zero at the start of `[0]`. Both 0 and 1 pass.
 
-[Open Rattle PR 1060](experiments/pr1060/README.md) adds one promise to each match helper. With it, `equal_bytes`,
+[Open Rattle PR 1060](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/pr1060/README.md) adds one promise to each match helper. With it, `equal_bytes`,
 `match8`, `match16`, `match32`, `extend_match` and `header::same_run` are ONE-LINER. `match_about` stays a COUPLET.
 Five of those ONE-LINERs need the saved proof attempts (`COUPLET_ATTEMPTS`). Without them only `match8`
 and `match_about` get a verdict.
 
-See [the adder run](reports/DOGFOOD.md) for a full adder and a 4-bit adder.
+See [the adder run](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/reports/DOGFOOD.md) for a full adder and a 4-bit adder.
 
 ## Try a stronger contract
 
@@ -235,7 +240,7 @@ meets the new contract and checking existence on other inputs are separate work.
 ## Contracts an AI wrote
 
 Six runs, 20 small functions each, contracts written by an AI in a fresh session that used no tools
-and had no word of Couplet ([experiments/ai_contracts](experiments/ai_contracts/README.md)).
+and had no word of Couplet ([experiments/ai_contracts](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/README.md)).
 Runs 5 and 6 took three answers per function, 60 in all:
 
 | Run | Writer | The writer saw | ONE-LINER | COUPLET | Didn't build | Other DRAFT | Unusable | Repairs |
@@ -244,8 +249,8 @@ Runs 5 and 6 took three answers per function, 60 in all:
 | 2 | Claude Sonnet 5.5 | each signature and a one-line description | 20 | 0 | 0 | 0 | 0 | 0 |
 | 3 | Claude Sonnet 5.5 | each signature and a description of properties: 10 pinned to one answer, 10 open | 10 | 10 | 0 | 0 | 0 | 0 |
 | 4 | Claude Sonnet 5.5 | the same, with two or more conditions in each description: 10 pinned, 10 open | 10 | 10 | 0 | 0 | 0 | 0 |
-| [5](experiments/ai_contracts/run5/README.md) | Codex (gpt-6.3-astra) | the same kind of description, on slices and structs: 10 pinned, 10 open | 30 | 27 | 3 | 0 | 0 | 0 |
-| [6](experiments/ai_contracts/run6/README.md) | Claude Sonnet 5.5 | the same 20 prompts as run 5 | 24 | 27 | 0 | 4 | 5 | 0 |
+| [5](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/run5/README.md) | Codex (gpt-6.3-astra) | the same kind of description, on slices and structs: 10 pinned, 10 open | 30 | 27 | 3 | 0 | 0 | 0 |
+| [6](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/run6/README.md) | Claude Sonnet 5.5 | the same 20 prompts as run 5 | 24 | 27 | 0 | 4 | 5 | 0 |
 
 In runs 1 and 2 the writer pinned the result with `≡` to a formula taken from the body or the description.
 A contract like that is tight by design, and the example in Rattle's guide is in the same style:
@@ -269,7 +274,7 @@ or changes any `ensures`, to show the two answers and tighten the contract on a 
 DRAFT tight. To add it for all your projects:
 
 ```
-mkdir -p ~/.claude/skills && cp -r rattle/playground/couplet/skills/couplet ~/.claude/skills/
+mkdir -p ~/.claude/skills && cp -r rattle/third_party/couplet/skills/couplet ~/.claude/skills/
 ```
 
 Or copy it into `.claude/skills/` of your Rattle checkout for that checkout only. Tested on
