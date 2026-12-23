@@ -273,12 +273,13 @@ impl Analysis for StubAnalysis {
             let (span, site) = (Span::new(0, w.len()), self.definition(offset).remove(0));
             declared_names.insert(0, antt_ide::NameInText { span, site });
         }
+        let details = w == "detail";
         Some(Hover {
             span,
             declared: format!("{w} : Word"),
-            instantiated: None,
-            context: None,
-            doc: None,
+            instantiated: details.then(|| "A → B".into()),
+            context: details.then(|| "x : A\ny : B".into()),
+            doc: details.then(|| "A short note.".into()),
             declared_names,
             instantiated_names: Vec::new(),
             // (a word of the stub's that begins with `long` counts as cut, by the bound that its next letter names)
@@ -349,6 +350,35 @@ fn framing_round_trips_and_skips_other_headers() {
     assert_eq!(got, vec![m]);
     assert!(read_message(&mut &b""[..]).unwrap().is_none());
     assert!(read_message(&mut &b"Content-Length: nope\r\n\r\n"[..]).is_err());
+}
+
+#[test]
+fn framing_rejects_an_overlong_header_line_and_a_duplicate_content_length() {
+    // A header line far past the 8 KiB bound is an error, not an allocation: before this
+    // bound, such a line was read whole before `Content-Length` was ever checked.
+    let long = format!("X-Pad: {}\r\n\r\n", "a".repeat(9000));
+    assert!(read_message(&mut long.as_bytes()).is_err());
+    // The same with no newline at all (the input ends inside the line).
+    let unterminated = "a".repeat(9000);
+    assert!(read_message(&mut unterminated.as_bytes()).is_err());
+    // A line exactly at the bound (8192 bytes including the CRLF) is still accepted.
+    let at_limit = format!(
+        "X-Pad: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(8192 - "X-Pad: ".len() - 2)
+    );
+    assert_eq!(
+        read_message(&mut at_limit.as_bytes()).unwrap(),
+        Some(b"{}".to_vec())
+    );
+    // One byte past it is not.
+    let past_limit = format!(
+        "X-Pad: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(8193 - "X-Pad: ".len() - 2)
+    );
+    assert!(read_message(&mut past_limit.as_bytes()).is_err());
+    // Two Content-Length headers, even agreeing ones, leave the body length ambiguous.
+    assert!(read_message(&mut &b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..]).is_err());
+    assert!(read_message(&mut &b"Content-Length: 2\r\ncontent-length: 99\r\n\r\n{}"[..]).is_err());
 }
 
 #[test]
@@ -734,6 +764,65 @@ fn hover_request() -> Value {
         "params": {"textDocument": {"uri": URI}, "position": {"line": 0, "character": 1}}})
 }
 
+#[test]
+fn hover_uses_the_first_format_the_client_and_server_share() {
+    let plain = json!({"kind": "plaintext",
+        "value": "detail : Word\n\nat this use:\nA → B\n\ncontext:\nx : A\ny : B\n\nA short note."});
+    let md = json!({"kind": "markdown", "value": concat!(
+        "```antt\ndetail : Word\n```\n\nat this use:\n```antt\nA → B\n```",
+        "\n\ncontext:\n```antt\nx : A\ny : B\n```\n\nA short note."
+    )});
+    for (hover, expected) in [
+        (json!({"contentFormat": ["plaintext"]}), &plain),
+        (json!({"contentFormat": ["plaintext", "markdown"]}), &plain),
+        (json!({"contentFormat": ["markdown", "plaintext"]}), &md),
+        (json!({"contentFormat": ["other", "plaintext"]}), &plain),
+        (json!({"contentFormat": ["other"]}), &md),
+        (json!({"contentFormat": []}), &md),
+        (json!({}), &md),
+    ] {
+        let (out, _) = session(&[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "capabilities": {"textDocument": {"hover": hover}}}}),
+            json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "detail"}}}),
+            hover_request(),
+        ]);
+        let reply = out.iter().find(|m| m["id"] == 2).expect("a hover response");
+        assert_eq!(&reply["result"]["contents"], expected, "{hover}");
+    }
+}
+
+#[test]
+fn a_position_that_the_text_does_not_have_has_no_answer() {
+    let mut server = Server::new(&[&Stub]);
+    server.handle(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
+    );
+    // (the text ends in the word, so an offset clamped to its end would still find it)
+    server.handle(
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+        "textDocument": {"uri": URI, "languageId": "antt", "version": 1, "text": "def\nuse"}}}),
+    );
+    let mut ask = |method: &str, line: u64, character: u64| {
+        let out = server.handle(json!({"jsonrpc": "2.0", "id": 2, "method": method,
+            "params": {"textDocument": {"uri": URI}, "position": {"line": line, "character": character}}}));
+        let answer = out.into_iter().find(|m| m["id"] == 2).expect("an answer");
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer["result"].clone()
+    };
+    let past = 1 << 32;
+    for method in ["textDocument/hover", "textDocument/definition"] {
+        assert_ne!(ask(method, 1, 1), Value::Null, "{method} on the word");
+        // the protocol takes a character past the line's end as that end
+        assert_eq!(ask(method, 1, 99), ask(method, 1, 3), "{method}");
+        for (line, character) in [(past + 1, 1), (1, past + 1), (2, 0), (2, 1)] {
+            let answer = ask(method, line, character);
+            assert_eq!(answer, Value::Null, "{method} at {line}:{character}");
+        }
+    }
+}
+
 fn save_notification() -> Value {
     json!({"jsonrpc": "2.0", "method": "textDocument/didSave",
         "params": {"textDocument": {"uri": URI}}})
@@ -1049,6 +1138,20 @@ fn requests_before_initialize_and_on_unknown_documents() {
     );
     assert_eq!(out[3]["result"]["data"], json!([]));
     assert_eq!(out.len(), 4, "the unhandled didOpen published nothing");
+}
+
+#[test]
+fn semantic_tokens_rejects_unknown_document() {
+    let (out, _) = session(&[
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/semanticTokens/full",
+               "params": {"textDocument": {"uri": URI}}}),
+    ]);
+    assert_eq!(out[1]["error"]["code"], -32600);
+    assert_eq!(
+        out[1]["error"]["message"],
+        json!(format!("{URI} is not open"))
+    );
 }
 
 #[test]
@@ -1767,9 +1870,36 @@ fn what_a_glob_brings_has_a_key_of_its_own() {
 fn uris_and_paths() {
     use crate::server::{path_to_uri, uri_to_path};
     assert_eq!(uri_to_path("file:///a/b%20c.antt"), "/a/b c.antt");
+    // (RFC 8089 §2: the authority may be left out, empty or `localhost`, and all three name the same file)
+    assert_eq!(uri_to_path("file:/a/b%20c.antt"), "/a/b c.antt");
+    assert_eq!(uri_to_path("file://localhost/a/b%20c.antt"), "/a/b c.antt");
+    assert_eq!(uri_to_path("FILE:///a.antt"), "/a.antt");
+    assert_eq!(uri_to_path("file://LOCALHOST/a.antt"), "/a.antt");
+    assert_eq!(uri_to_path("FiLe://LocalHost/A%20B.antt"), "/A B.antt");
+    // a file on another host is no local path, least of all a relative one
+    for other in ["file://server/a/b.antt", "file://localhosts/a.antt"] {
+        assert_eq!(uri_to_path(other), other);
+    }
     assert_eq!(uri_to_path("untitled:Untitled-1"), "untitled:Untitled-1");
     assert_eq!(path_to_uri("/a/b c.antt"), "file:///a/b%20c.antt");
     assert_eq!(uri_to_path(&path_to_uri("/tmp/λ.antt")), "/tmp/λ.antt");
+}
+
+/// A library that is mounted by a relative path, as `std` in docs/primer, has the URIs that an editor gives its files.
+#[test]
+fn a_uri_has_no_dot_segments() {
+    use crate::server::path_to_uri;
+    for (path, uri) in [
+        (
+            "/r/antt/docs/primer/../../lib/src/HLevel.antt",
+            "file:///r/antt/lib/src/HLevel.antt",
+        ),
+        ("/a/./b//c.antt", "file:///a/b/c.antt"),
+        ("/../../a.antt", "file:///a.antt"),
+        ("/a/..b/c...antt", "file:///a/..b/c...antt"),
+    ] {
+        assert_eq!(path_to_uri(path), uri, "{path}");
+    }
 }
 
 /// A drive letter is part of the path: `file:///C:/dir/f.antt` and `C:\dir\f.antt` are the same file.
