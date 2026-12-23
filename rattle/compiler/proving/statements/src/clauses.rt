@@ -79,6 +79,18 @@ pub(crate) fn spec_beside<'a>(item: Option<syntax::Item<'a>>) -> Option<syntax::
     Some(all_clauses(item).iter().find(|it| is_beside(it))?.text())
 }
 
+/// Whether a `requires` or an `ensures` is left out of `plain_clauses`.
+pub(crate) fn has_special_clause(item: Option<syntax::Item<'_>>) -> bool {
+    let mut found = false;
+    for clause in all_clauses(item) {
+        let keyword = clause.keyword().as_str();
+        if keyword == "requires" || keyword == "ensures" || keyword == "always" {
+            found = found || clause.has_star() || is_special(&clause);
+        }
+    }
+    found
+}
+
 pub(crate) fn plain_clauses<'a>(item: Option<syntax::Item<'a>>, keyword: &str) -> Vec<Clause<'a>> {
     let mut clauses = all_clauses(item);
     clauses.retain(|clause| {

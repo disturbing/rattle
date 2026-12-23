@@ -1,0 +1,378 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A question as a file that antt reads, so that it can be changed and asked again. It prints only the kinds
+//! of term that questions use. Any other becomes `?unprinted`, so that antt can't accept the file for it.
+
+use antt::{Definition, Fields, Import, Level, Term};
+use base::{ItemPath, Name};
+use std::collections::BTreeSet;
+
+/// What `rattle` claims in a question needs these of the prelude.
+const PRELUDE: [&str; 5] = ["ThisTarget", "ℕ", "◌≤◌", "◌<◌", "◌≡◌"];
+
+const UNPRINTED: &str = "?unprinted";
+
+#[derive(Drop)]
+struct Printer<'a> {
+    /// The crate's private contracts.
+    own: ItemPath,
+    imports: &'a [Import],
+    /// The names of the binders around the term, the outermost first.
+    scope: Vec<String>,
+    /// The modules that the terms cite, and the items that they cite of the prelude.
+    cited: BTreeSet<String>,
+    prelude: BTreeSet<String>,
+    cites_own: bool,
+    /// What the author's snippets import.
+    brought: BTreeSet<String>,
+    /// Snippets of the author's are in a file whose number is below this.
+    first_made_up: u32,
+    text: String,
+}
+
+/// The file of one question. `unfolded` are the specs that its proofs see through.
+pub(super) fn file(
+    own: ItemPath,
+    definitions: &[Definition],
+    unfolded: &[(ItemPath, Name)],
+    imports: &[Import],
+    first_made_up: u32,
+) -> String {
+    let mut printer = Printer {
+        own,
+        imports,
+        scope: Vec::new(),
+        cited: BTreeSet::new(),
+        prelude: BTreeSet::new(),
+        cites_own: false,
+        brought: BTreeSet::new(),
+        first_made_up,
+        text: String::new(),
+    };
+    for definition in definitions {
+        printer.definition(definition, unfolded);
+    }
+    printer.with_header(unfolded)
+}
+
+impl<'a> Printer<'a> {
+    fn definition(&mut self, definition: &Definition, unfolded: &[(ItemPath, Name)]) {
+        let name = definition.name.as_str();
+        self.put_str("\n");
+        self.put_str(name);
+        self.put_str(" : ");
+        self.put(&definition.ty, false);
+        if !unfolded.is_empty() {
+            self.put_str("\nunfolding");
+            for (_, spec) in unfolded {
+                self.put_str(" ");
+                self.put_str(spec.as_str());
+            }
+        }
+        self.put_str("\n");
+        self.put_str(name);
+        self.put_str(" = ");
+        self.put(&definition.body, false);
+        self.put_str("\n");
+    }
+
+    #[never_panics]
+    fn with_header(self, unfolded: &[(ItemPath, Name)]) -> String {
+        let Printer {
+            own,
+            cited,
+            mut prelude,
+            cites_own,
+            brought,
+            text,
+            ..
+        } = self;
+        for name in PRELUDE {
+            prelude.insert(String::from(name));
+        }
+        let mut header = String::from("from RattleGenerated.Prelude use ");
+        let mut is_first = true;
+        for name in prelude {
+            if !is_first {
+                header.push_str(", ");
+            }
+            header.push_str(&name);
+            is_first = false;
+        }
+        header.push_str("\n");
+        for module in cited {
+            header.push_str("use ");
+            header.push_str(&module);
+            header.push_str("\n");
+        }
+        if cites_own {
+            header.push_str("use ");
+            header.push_str(&dotted(&own));
+            header.push_str(" as crate-contracts\n");
+        }
+        for (module, spec) in unfolded {
+            header.push_str("from ");
+            header.push_str(&dotted(module));
+            header.push_str(" use ");
+            header.push_str(spec.as_str());
+            header.push_str("\n");
+        }
+        for line in brought {
+            header.push_str(&line);
+            header.push_str("\n");
+        }
+        header.push_str("\nmod questions {𝓁} ⦃this_target : ThisTarget⦄ where\n");
+        header.push_str(&text);
+        header
+    }
+
+    #[never_panics]
+    fn put_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn global(&mut self, module: &ItemPath, name: &Name) {
+        let path = dotted(module);
+        if path == "RattleGenerated.Prelude" {
+            self.prelude.insert(String::from(name.as_str()));
+            return self.put_str(name.as_str());
+        }
+        if *module == self.own {
+            self.cites_own = true;
+            self.put_str("crate-contracts.");
+        } else {
+            self.put_str(&path);
+            self.put_str(".");
+            self.cited.insert(path);
+        }
+        self.put_str(name.as_str());
+    }
+
+    /// The name of the binder at `index`, unless a later one hides it.
+    #[never_panics]
+    fn bound(&mut self, index: usize) {
+        let mut found = String::from(UNPRINTED);
+        if let Some(name) = self.scope.get(index) {
+            let mut is_hidden = false;
+            for (at, other) in self.scope.iter().enumerate() {
+                is_hidden = is_hidden || at > index && other == name;
+            }
+            if !is_hidden {
+                found = name.clone();
+            }
+        }
+        self.put_str(&found);
+    }
+
+    /// Gives a new binder a name in the text, even if it has none.
+    #[never_panics]
+    fn bind(&mut self, name: &Name) -> String {
+        if name.as_str() == "_" || name.as_str().is_empty() {
+            format!("unnamed-{}", self.scope.len())
+        } else {
+            usable(name)
+        }
+    }
+
+    fn pi(&mut self, open: &str, name: &Name, domain: &Term, close: &str, codomain: &Term) {
+        let name = self.bind(name);
+        self.put_str(open);
+        self.put_str(&name);
+        self.put_str(" : ");
+        self.put(domain, false);
+        self.put_str(close);
+        self.put_str("\n    → ");
+        self.scope.push(name);
+        self.put(codomain, false);
+        let _ = self.scope.pop();
+    }
+
+    /// Writes `term`, in parentheses if it is an argument that needs them.
+    fn put(&mut self, term: &Term, is_argument: bool) {
+        // A global with its levels is wrapped, so that they aren't read as another's.
+        let takes_levels = match term {
+            Term::Global(_, name) => is_ghosts(name),
+            Term::GlobalAt(_, name, levels) => {
+                is_ghosts(name) || !levels.iter().all(|it| it.is_blank())
+            }
+            _ => false,
+        };
+        let is_atom = !takes_levels && matches!(
+            term,
+            Term::Global(..)
+                | Term::GlobalAt(..)
+                | Term::Local(_)
+                | Term::Innermost(_)
+                | Term::Variable(_)
+                | Term::Number(_)
+                | Term::WideNumber(_)
+                | Term::Snippet(_)
+                | Term::Pair(..)
+                | Term::Project(..)
+        );
+        let is_wrapped = is_argument && !is_atom;
+        if is_wrapped {
+            self.put_str("(");
+        }
+        match term {
+            Term::Global(module, name) => {
+                self.global(module, name);
+                if takes_levels {
+                    self.put_str(" {𝓁}");
+                }
+            }
+            Term::GlobalAt(module, name, levels) => {
+                self.global(module, name);
+                if levels.iter().all(|it| it.is_blank()) {
+                    if takes_levels {
+                        self.put_str(" {𝓁}");
+                    }
+                } else {
+                    self.put_str(" {");
+                    for (at, level) in levels.iter().enumerate() {
+                        if at > 0 {
+                            self.put_str(", ");
+                        }
+                        self.put_str(&level_text(level));
+                    }
+                    self.put_str("}");
+                }
+            }
+            Term::Local(index) => self.bound(*index),
+            Term::Innermost(index) => {
+                let outer = self.scope.len().saturating_sub(index.saturating_add(1));
+                self.bound(outer);
+            }
+            Term::Variable(name) => self.put_str(&usable(name)),
+            Term::Number(number) => self.put_str(&format!("{number}")),
+            Term::WideNumber(number) => self.put_str(&format!("{number}")),
+            Term::Apply(function, argument) => {
+                // A call's head needs no parentheses.
+                self.put(function, !matches!(&**function, Term::Apply(..)));
+                self.put_str(" ");
+                self.put(argument, true);
+            }
+            Term::Lambda(name, body) => {
+                let name = self.bind(name);
+                self.put_str("λ ");
+                self.put_str(&name);
+                self.put_str(". ");
+                self.scope.push(name);
+                self.put(body, false);
+                let _ = self.scope.pop();
+            }
+            Term::Pi(name, domain, codomain) => self.pi("(", name, domain, ")", codomain),
+            Term::InstancePi(name, domain, codomain) if !name.as_str().is_empty() => {
+                self.pi("⦃", name, domain, "⦄", codomain)
+            }
+            Term::Snippet(snippet) => {
+                let location = snippet.location();
+                if location.file() < self.first_made_up {
+                    for import in self.imports {
+                        if import.scope == location {
+                            let line = String::from(import.text.as_str());
+                            self.brought.insert(line);
+                        }
+                    }
+                }
+                self.put_str("(");
+                self.put_str(snippet.text().trim());
+                self.put_str(")");
+            }
+            Term::Tactic(name, fields) if matches!(&**fields, Fields::Empty) => {
+                self.put_str(name.as_str())
+            }
+            Term::Pair(first, second) => {
+                self.put_str("(");
+                self.put(first, false);
+                self.put_str(", ");
+                self.put(second, false);
+                self.put_str(")");
+            }
+            Term::Project(of, field) => {
+                self.put(of, true);
+                self.put_str(".");
+                self.put_str(&usable(field));
+            }
+            Term::Universe(number) => self.put_str(&format!("Type {number}")),
+            Term::UniverseAboveLevel(0) => self.put_str("Type 𝓁"),
+            Term::UniverseAboveLevel(number) => self.put_str(&format!("Type (𝓁 + {number})")),
+            Term::UniverseAt(level) => {
+                let text = level_text(level);
+                self.put_str("Type ");
+                self.put_str(&text);
+            }
+            Term::UniverseOfBody => self.put_str("Type _"),
+            _ => self.put_str(UNPRINTED),
+        }
+        if is_wrapped {
+            self.put_str(")");
+        }
+    }
+}
+
+/// The words that antt reserves and that could name a parameter. Each is a name where it is escaped.
+const RESERVED: [&str; 31] = [
+    "Type", "abbrev", "as", "axiom", "coe", "com", "data", "deriving", "do", "elim", "fcoe", "hcom", "in",
+    "infix", "infixl", "infixr", "let", "mod", "module", "mutual", "open", "package", "pub", "record",
+    "ruleset", "tcoe", "unfold", "unfoldable", "unfolding", "use", "where",
+];
+
+#[never_panics]
+fn is_reserved(name: &str) -> bool {
+    RESERVED.iter().any(|it| *it == name)
+}
+
+/// A binder's or a field's name as the text can write it. A generic type's has a dot, which there reads as a
+/// field.
+#[never_panics]
+fn usable(name: &Name) -> String {
+    let mut written = String::new();
+    for (at, part) in name.as_str().split(".").enumerate() {
+        if at > 0 {
+            written.push_str("-");
+        }
+        written.push_str(part);
+    }
+    if is_reserved(&written) {
+        return format!("«{written}»");
+    }
+    written
+}
+
+/// Whether `name` is a function's record of ghost values, whose level no argument gives.
+#[never_panics]
+fn is_ghosts(name: &Name) -> bool {
+    name.as_str().ends_with("-Ghosts")
+}
+
+/// How a level is written, where it is the logic's plus a number, or a number.
+#[never_panics]
+fn level_text(level: &Level) -> String {
+    if level.is_blank() {
+        return String::from("_");
+    }
+    let constant = level.constant();
+    if !level.above_further().is_empty() {
+        return String::from(UNPRINTED);
+    }
+    match level.above_logic() {
+        Some(steps) if constant > steps => String::from(UNPRINTED),
+        Some(0) => String::from("𝓁"),
+        Some(steps) => format!("(𝓁 + {steps})"),
+        None => format!("{constant}"),
+    }
+}
+
+#[never_panics]
+fn dotted(path: &ItemPath) -> String {
+    let mut text = String::new();
+    for name in path.names() {
+        if !text.is_empty() {
+            text.push_str(".");
+        }
+        text.push_str(name.as_str());
+    }
+    text
+}

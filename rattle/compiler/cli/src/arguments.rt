@@ -28,6 +28,8 @@ steps:
   expand ROOT             write what the crate's macros write outside its bodies, for a reader
   logic                   check the logic into a folder, for the steps below
   contracts ROOT          check the crate's specs/, and write what other crates' proofs rely on
+  questions ROOT          ask antt which contracts say less than they seem to, and write a report;
+                          it takes what `contracts` does, and needs no proof
   theorem ROOT            check the crate's proofs/ and any --spec, and write its theorem
   typing THEOREM          type check a theorem's MIR and check how its statics start; a library isn't
                           proved without this, though a verdict does it if it is missing
@@ -83,8 +85,16 @@ options:
   --trial                   report what is unproved, and write no theorem; the full step can still
                             fail after it, as on an asm fn's bytes
   --no-callees              with --trial and --only, leave the functions that those use unproved
-  --weak-contracts          warn of an `ensures` that antt proves holds of any result, and of a
-                            `requires` that it proves no arguments meet; the verdict is the same
+  --deny-weak-contracts     make `questions` fail if it warns or a question fails; with `questions`,
+                            --only asks only about the functions so named
+  --explain-weak-contracts FOLDER
+                            give a line for each question and each contract left out, and write each
+                            question as a file of that folder, which `--ask` takes
+  --ask FILE                check such a file beside the contracts, instead of asking
+  --questions-per-batch N   how many questions one check takes (default: 128); this and the next two
+                            are for the compiler's own tests
+  --questions-tactic NAME   prove the questions by this instead of `grind_qf`
+  --questions-one-by-one    confirm each proof in a check of its own
   --records FILE            the .contracts.records of each crate below, even indirectly, which make a
                             trial over its cache faster
   --unproved-module MODULE  prove only as much of it as the other modules use
@@ -189,6 +199,7 @@ pub enum Step {
     Expand,
     Logic,
     Contracts,
+    Questions,
     Theorem,
     Typing,
     Verdict,
@@ -251,7 +262,13 @@ pub struct Arguments<'a> {
     pub is_sliced: bool,
     pub is_trial: bool,
     pub skips_callees: bool,
-    pub warns_of_weak_contracts: bool,
+    /// These six are the `questions` step's.
+    pub denies_weak_contracts: bool,
+    pub explain_weak_contracts: Option<&'a str>,
+    pub asked_file: Option<&'a str>,
+    pub questions_per_batch: usize,
+    pub questions_tactic: Option<&'a str>,
+    pub confirms_alone: bool,
     pub writes_mir: bool,
     pub refuses_fallback: bool,
     asks_for_notes: bool,
@@ -318,7 +335,12 @@ impl<'a> Arguments<'a> {
             profile: None,
             is_trial: false,
             skips_callees: false,
-            warns_of_weak_contracts: false,
+            denies_weak_contracts: false,
+            explain_weak_contracts: None,
+            asked_file: None,
+            questions_per_batch: 0,
+            questions_tactic: None,
+            confirms_alone: false,
             writes_mir: false,
             refuses_fallback: false,
             asks_for_notes: false,
@@ -382,8 +404,10 @@ impl<'a> Arguments<'a> {
                 arguments.is_trial = true;
             } else if word.as_str() == "--no-callees" {
                 arguments.skips_callees = true;
-            } else if word.as_str() == "--weak-contracts" {
-                arguments.warns_of_weak_contracts = true;
+            } else if word.as_str() == "--deny-weak-contracts" {
+                arguments.denies_weak_contracts = true;
+            } else if word.as_str() == "--questions-one-by-one" {
+                arguments.confirms_alone = true;
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
             } else if let Some(value) = words.next() {
@@ -435,15 +459,7 @@ impl<'a> Arguments<'a> {
         if arguments.is_trial && !matches!(arguments.step, Step::Theorem) {
             return Err(String::from("error: only the `theorem` step takes `--trial`"));
         }
-        if arguments.warns_of_weak_contracts && !matches!(arguments.step, Step::Theorem) {
-            return Err(String::from(
-                "error: only the `theorem` step takes `--weak-contracts`",
-            ));
-        }
-        if arguments.warns_of_weak_contracts && arguments.is_trial {
-            // A trial's theorem exports none of the contracts that the questions read.
-            return Err(String::from("error: `--weak-contracts` needs a whole theorem, not `--trial`"));
-        }
+        arguments.check_questions()?;
         if arguments.skips_callees && (!arguments.is_trial || arguments.only.is_empty()) {
             return Err(String::from("error: `--no-callees` needs `--trial` and `--only`"));
         }
@@ -553,6 +569,7 @@ impl<'a> Arguments<'a> {
             | Step::Interpret
             | Step::Logic
             | Step::Contracts
+            | Step::Questions
             | Step::Theorem
             | Step::Typing
             | Step::Verdict => false,
@@ -572,7 +589,12 @@ impl<'a> Arguments<'a> {
         }
         if matches!(
             self.step,
-            Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
+            Step::Logic
+                | Step::Contracts
+                | Step::Questions
+                | Step::Theorem
+                | Step::Typing
+                | Step::Verdict
         ) {
             return Err(String::from(
                 "error: this step makes or checks a proof, and no model of Windows or proof of how it relates to Rattle exists yet, so it refuses `--target x86_64-windows`",
@@ -605,6 +627,26 @@ impl<'a> Arguments<'a> {
         for &(option, is_given) in &unused {
             if is_given {
                 return Err(format!("error: `--target wasm32` doesn't take `{option}`"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_questions(&self) -> Result<(), String> {
+        let given = [
+            ("--deny-weak-contracts", self.denies_weak_contracts),
+            ("--explain-weak-contracts", self.explain_weak_contracts.is_some()),
+            ("--ask", self.asked_file.is_some()),
+            ("--questions-per-batch", self.questions_per_batch != 0),
+            ("--questions-tactic", self.questions_tactic.is_some()),
+            ("--questions-one-by-one", self.confirms_alone),
+        ];
+        if matches!(self.step, Step::Questions) {
+            return Ok(());
+        }
+        for &(option, is_given) in &given {
+            if is_given {
+                return Err(format!("error: only the `questions` step takes `{option}`"));
             }
         }
         Ok(())
@@ -837,6 +879,10 @@ impl<'a> Arguments<'a> {
             "--records" => self.records.push(value),
             "--spec" => self.spec_files.push(value),
             "--only" => self.only.push(value),
+            "--explain-weak-contracts" => self.explain_weak_contracts = Some(value),
+            "--ask" => self.asked_file = Some(value),
+            "--questions-per-batch" => self.questions_per_batch = parse_count(value)?,
+            "--questions-tactic" => self.questions_tactic = Some(value),
             "--unproved-module" => self.unproved_modules.push(value),
             "--bodies" => self.bodies.push(value),
             "--profile" => self.profile = Some(value),
@@ -911,6 +957,7 @@ fn writes_unproved(step: Step) -> bool {
         | Step::Expand
         | Step::Logic
         | Step::Contracts
+        | Step::Questions
         | Step::Theorem
         | Step::Typing
         | Step::Verdict
@@ -946,6 +993,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "expand" => Ok(Step::Expand),
         "logic" => Ok(Step::Logic),
         "contracts" => Ok(Step::Contracts),
+        "questions" => Ok(Step::Questions),
         "theorem" => Ok(Step::Theorem),
         "typing" => Ok(Step::Typing),
         "verdict" => Ok(Step::Verdict),
