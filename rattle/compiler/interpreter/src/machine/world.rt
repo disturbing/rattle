@@ -197,6 +197,18 @@ impl World {
         self.record_plain(pointer, bytes.len() as u64, true)
     }
 
+    /// Like store, keeping an eligible fresh static's complete buffer rather than copying it.
+    pub(crate) fn store_owned_static(
+        &mut self,
+        pointer: Pointer,
+        align: u64,
+        bytes: Vec<Byte>,
+    ) -> Result<(), Fault> {
+        let size = bytes.len() as u64;
+        self.memory.store_owned_static(pointer, align, bytes)?;
+        self.record_plain(pointer, size, true)
+    }
+
     /// Making a block on the stack or by mapping counts as writing all of it.
     fn allocate(&mut self, kind: BlockKind, size: u64, align: u64) -> Option<Pointer> {
         let block = self.memory.allocate(kind, size, align, &mut self.choices)?;

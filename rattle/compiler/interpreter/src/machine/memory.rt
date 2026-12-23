@@ -378,6 +378,40 @@ impl Memory {
         }
     }
 
+    /// Uses the supplied bytes as the backing for a fresh, complete ordinary static.
+    /// The alignment, offset, writability and block-identity checks are the ones used by store.
+    pub(crate) fn store_owned_static(
+        &mut self,
+        pointer: Pointer,
+        align: u64,
+        bytes: Vec<Byte>,
+    ) -> Result<(), Fault> {
+        check_alignment(pointer, align)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let id = pointer.block()?;
+        match self.blocks.get_mut(&id) {
+            Some(block) => {
+                let addresses = Range { start: pointer.address, size: bytes.len() as u64 };
+                if block.kind == BlockKind::Static
+                    && block.addresses == addresses
+                    && block.written.is_empty()
+                {
+                    block.offsets(addresses)?;
+                    require(block.is_writable, Fault::ReadOnly)?;
+                    block.written = bytes;
+                    Ok(())
+                } else {
+                    block.write(pointer.address, &bytes)
+                }
+            }
+            None if id >= FIRST_STATIC => Err(Fault::ReadOnly),
+            None => Err(Fault::UseAfterFree),
+        }
+    }
+
     pub(crate) fn make_read_only(&mut self, id: BlockId) {
         if let Some(block) = self.blocks.get_mut(&id) {
             block.is_writable = false;

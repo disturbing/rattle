@@ -43,7 +43,9 @@ use crate::error::Error;
 use crate::layout::{Layout, NO_NICHE, Niche, int_size};
 use crate::repr::{is_order, is_supported, next_discriminant, next_order, restrict};
 use crate::shape::{Parts, Shape};
-use crate::third_party::enum_layout::arrange::{arrange, put_tag_in_front};
+use crate::third_party::enum_layout::arrange::{
+    arrange, put_tag_in_front, try_large_explicit_tag_in_front,
+};
 use crate::third_party::enum_layout::plan::Plan;
 use crate::variant::Variant;
 use base::{Id, IdVec};
@@ -151,9 +153,32 @@ fn choose_plan(
     }
 {
     match repr.tag {
-        Some(int) => put_tag_in_front(variants, int_size(int), used),
+        Some(int) => {
+            let size = int_size(int);
+            if wants_ordered_tag_probe(variants.as_slice())
+                && let Some(plan) = try_large_explicit_tag_in_front(variants, size, used)
+            {
+                return Some(plan);
+            }
+            put_tag_in_front(variants, size, used)
+        }
         None => arrange(variants, used),
     }
+}
+
+/// Keep small declarations and ordinary zero-based tag envelopes on the
+/// stock caller, without consulting inhabitance or normalizing any tags.
+#[inline(always)]
+fn wants_ordered_tag_probe(variants: &[Variant]) -> bool {
+    let count = variants.len();
+    if count < 64 {
+        return false;
+    }
+    if variants[0].discriminant != 0 {
+        return true;
+    }
+    let last = variants[count - 1].discriminant;
+    last < 0 || last as u64 >= count as u64
 }
 
 /// Lays out each variant as a struct.

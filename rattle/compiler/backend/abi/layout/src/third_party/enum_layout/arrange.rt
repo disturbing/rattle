@@ -23,7 +23,7 @@ ghost {
 };
 ghost { from RattleLanguage.Options use all };
 ghost { from RattleLanguage.Target use x86_64 };
-ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Options use IfSome, OnNone };
 ghost { from RattleUsable.Conditions use Each, IsProperNiche, IsTagSize, are_distinct };
 ghost { from std.Option use map as option_map, none, some };
 
@@ -427,4 +427,69 @@ fn fits_beside(host: u32, tag: Tag, size: u64, variant: &Variant) -> bool
 {
     let start = start_beside(host, tag, variant);
     start <= size && variant.layout.size <= size - start
+}
+
+/// Only probe witnesses. Unknown inhabitance or possible ordinary numbering
+/// selects stock; the cold branch must still read the exact tags itself.
+#[inline(never)]
+fn may_have_large_ordered_tags(variants: &[Variant], size: u64) -> bool
+    requires prepared { Each IsPrepared variants.now }
+    requires size { IsTagSize size }
+    requires large { 64 ≤ length variants.now }
+{
+    let length = variants.len();
+    let first = &variants[0];
+    let last = &variants[length - 1];
+    if !first.layout.inhabited || !last.layout.inhabited {
+        return false;
+    }
+    let first = tag_number(first.discriminant, size);
+    let last = tag_number(last.discriminant, size);
+    // Ordinary 0..k-1 uses at most length inhabited variants.
+    if first == 0 && last < length as u64 {
+        return false;
+    }
+    let second = &variants[1];
+    if !second.layout.inhabited {
+        return false;
+    }
+    let second = tag_number(second.discriminant, size);
+    first < second && second < last
+}
+
+/// Try the large ordered path. On decline the caller retains the single
+/// ordinary call. That call clears and recollects its own scratch tags.
+#[inline(never)]
+pub(crate) fn try_large_explicit_tag_in_front(
+    variants: &mut IdVec<Variant, Variant>,
+    size: u64,
+    used: &mut Vec<u64>,
+) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.old }
+    requires fields { AreFromFields (cases_in variants.old) }
+    requires size { IsTagSize size }
+    ensures declined { OnNone result (variants.new ≡ variants.old) }
+    ensures {
+        let cases = cases_in variants.old in
+        IfSome result λ plan.
+          CarriesOut (with_tag_in_front x86_64 cases size) variants.old variants.new plan
+          × (are_distinct (tags_in_front size cases) ≡ true)
+    }
+{
+    if variants.len() < 64 || !may_have_large_ordered_tags(variants.as_slice(), size) {
+        return None;
+    }
+    used_tags(variants.as_slice(), size, used);
+    let gap = crate::gaps::ordered_gap_for_large_layout(size, used.as_slice())?;
+    let align = size.min(16).max(variants_align(variants.as_slice()));
+
+    let tagging = Tagging::InFront(Tag::new(0, size));
+    follow(variants, &tagging);
+    let end = size.max(variants_end(variants.as_slice()));
+    Some(Plan {
+        size: padded(end, align),
+        align,
+        niche: gap,
+        tagging,
+    })
 }
