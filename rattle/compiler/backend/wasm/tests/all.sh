@@ -36,11 +36,12 @@ bash "$here/calls.sh"
 used=() bodies=() mir=() listed=()
 below=
 # step STEP CRATE ENDING ROOT: with the casts of `rattle build`, but in `plain_casts` with those that a proof is about.
+# The target is the one whose files `build --target wasm32` reads.
 step() {
     local casts=(--lossy-casts "$2")
     [[ $2 != plain_casts ]] || casts=()
-    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "$2.$3" ${casts[@]+"${casts[@]}"} \
-        ${used[@]+"${used[@]}"} "$4"
+    "$rattle" "$1" --target x86_64-linux --library-crates "$names" --crate-name "$2" --output "$2.$3" \
+        ${casts[@]+"${casts[@]}"} ${used[@]+"${used[@]}"} "$4"
 }
 for crate in "${crates[@]}"; do
     root=$library/$crate/src/lib.rt

@@ -344,6 +344,12 @@ impl Session {
     /// first [`Self::load`].
     pub fn set_windows(&mut self, is_windows: bool) {
         self.is_windows = is_windows;
+        self.twins = if is_windows { Some("windows") } else { None };
+    }
+
+    /// Has [`file_for`] prefer `NAME.TWINS.rt`. Call this too before the first [`Self::load`].
+    pub fn set_twins(&mut self, twins: Option<&'static str>) {
+        self.twins = twins;
     }
 
     /// Reads the root and every file that it leads to. An error comes with its file's path, and leaves
@@ -367,7 +373,7 @@ impl Session {
             is_certain: true,
         }];
         let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
-        let is_windows = self.is_windows;
+        let twins = self.twins;
         let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
         let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
 
@@ -410,7 +416,7 @@ impl Session {
             next.clear();
             for child in pool.map(
                 &children,
-                |child| excused(child.is_certain, locate(files, child, is_windows)),
+                |child| excused(child.is_certain, locate(files, child, twins)),
             ) {
                 next.extend(child?);
             }
@@ -498,11 +504,11 @@ fn excused<T>(
 fn locate<F: Files>(
     files: &F,
     child: &Child,
-    is_windows: bool,
+    twins: Option<&str>,
 ) -> Result<Place, (String, LoadError)> {
     let path = match &child.file {
         Some(path) => path.clone(),
-        None => file_for(files, child.folder.as_str(), is_windows)?,
+        None => file_for(files, child.folder.as_str(), twins)?,
     };
     // A macro could lose a module's contracts, just as it could those in its arguments.
     if (child.route != Route::ByName || !child.is_certain) && path.as_str().ends_with(".rt") {
@@ -541,20 +547,21 @@ fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadErr
 }
 
 /// The file of a submodule. For Windows it is `NAME.windows.rt` if that is there, in place of `NAME.rt`, and
-/// otherwise [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder `NAME/`, and a
-/// `NAME.rs` or `NAME/mod.rs` beside `NAME.windows.rt` is a second file, as it is beside `NAME.rt`. A `#[path]`
+/// otherwise [`file_in`]'s. ARM64 has `NAME.aarch64-linux.rt` and `NAME.arm64-macos.rt` likewise. Nothing else
+/// changes: the submodules of either file are in the folder `NAME/`, and a `NAME.rs` or `NAME/mod.rs` beside
+/// `NAME.windows.rt` is a second file, as it is beside `NAME.rt`. A `#[path]`
 /// and the crate's root file never come here. No module's `.rt` file can be spelled like a `.windows.rt` one:
 /// a module's name is an identifier, which has no `.`.
 fn file_for<F: Files>(
     files: &F,
     folder: &str,
-    is_windows: bool,
+    twins: Option<&str>,
 ) -> Result<String, (String, LoadError)> {
     let chosen = file_in(files, folder)?;
-    if !is_windows {
+    let Some(twins) = twins else {
         return Ok(chosen);
-    }
-    let twin = format!("{folder}.windows.rt");
+    };
+    let twin = format!("{folder}.{twins}.rt");
     if !exists(files, &twin)? {
         return Ok(chosen);
     }

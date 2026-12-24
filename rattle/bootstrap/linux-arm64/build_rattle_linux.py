@@ -214,6 +214,7 @@ def compile_stage(
         stage_dir,
         jobs=jobs,
         skip_existing=skip_existing,
+        target="aarch64-linux",
     )
 
     shims_file = stage_dir / "antt.shims"
@@ -226,6 +227,7 @@ def compile_stage(
             "shims",
             [str(gs.crate_root("compiler/antt"))],
             antt_deps,
+            "aarch64-linux",
         )
         print(f"[shims] generated {shims_file} ({shims_file.stat().st_size:,} bytes)", flush=True)
 
