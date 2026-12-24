@@ -34,9 +34,9 @@ bash "$here/calls.sh"
 
 used=() bodies=() mir=() listed=()
 below=
-# step STEP CRATE ENDING ROOT
+# step STEP CRATE ENDING ROOT. The target is the one whose files `build --target wasm32` reads.
 step() {
-    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "$2.$3" ${used[@]+"${used[@]}"} "$4"
+    "$rattle" "$1" --target x86_64-linux --library-crates "$names" --crate-name "$2" --output "$2.$3" ${used[@]+"${used[@]}"} "$4"
 }
 for crate in "${crates[@]}"; do
     root=$library/$crate/src/lib.rt
