@@ -14,6 +14,11 @@
 #      github.event.pull_request.head.repo.full_name == github.repository)
 # Untrusted public fork PRs MUST NOT be scheduled on battleship-8core.
 #
+# A checkout has no rattle/build/rattle, which the Bazel rules need. bazel-test
+# and compiler-proofs each build it first with .github/scripts/build-rattle.sh,
+# from a seed compiler pinned by SHA-256. The full bootstrap from source
+# (job bootstrap) runs only when workflow_dispatch asks for it.
+#
 # Public-fork security:
 # - permissions: contents: read (no writes, no pull_request_target)
 # - actions pinned to full commit SHAs
@@ -52,7 +57,7 @@ on:
       run_bootstrap:
         description: Run full compiler bootstrap (rattle/bootstrap.sh; hours)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -370,7 +375,8 @@ jobs:
         (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
       )
     runs-on: battleship-8core
-    timeout-minutes: 180
+    # The build from the seed takes about an hour of this.
+    timeout-minutes: 360
     steps:
       - name: Isolate AnTT and Bazel caches
         run: |
@@ -399,6 +405,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build rattle/build/rattle from the pinned seed
+        run: .github/scripts/build-rattle.sh
+
       - name: bazel test --define checked=off //...
         working-directory: rattle
         run: |
@@ -409,7 +418,10 @@ jobs:
 
       - name: Discard job caches
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+        # Bazel leaves its outputs read-only.
+        run: |
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
   compiler-proofs:
     name: compiler-proofs
@@ -421,7 +433,8 @@ jobs:
         (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
       )
     runs-on: battleship-8core
-    timeout-minutes: 120
+    # The build from the seed takes about an hour of this.
+    timeout-minutes: 240
     steps:
       - name: Isolate AnTT and Bazel caches
         run: |
@@ -448,6 +461,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build rattle/build/rattle from the pinned seed
+        run: .github/scripts/build-rattle.sh
+
       - name: bazel test //compiler:proved and build //compiler:verdicts
         working-directory: rattle
         run: |
@@ -462,14 +478,17 @@ jobs:
 
       - name: Discard job caches
         if: always()
-        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+        # Bazel leaves its outputs read-only.
+        run: |
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
   bootstrap:
     name: bootstrap
     needs: hygiene
     if: |
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap != 'false'
+      github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap == 'true'
     runs-on: battleship-8core
     timeout-minutes: 480
     steps:
@@ -517,5 +536,6 @@ jobs:
       - name: Discard job caches
         if: always()
         run: |
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}" || true
           rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
           rm -rf rattle/build/stage1/antt-cache
