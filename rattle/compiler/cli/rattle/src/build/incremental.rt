@@ -11,9 +11,11 @@ use super::executable::Executable;
 use super::kept::Kept;
 use super::round::{self, Bases};
 use super::specialized::Export;
+use super::wasm;
+use backend::Program;
 use base::{ItemId, Name};
 use cli::arguments::{Arguments, Target};
-use cli::{disk, messages};
+use cli::{disk, messages, steps};
 use codegen::Unit;
 use driver::Scratches;
 use limits::{
@@ -43,6 +45,7 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
         executable: Executable::new(arguments.output),
         edited: Vec::new(),
         arm64,
+        wasm32: WasmState { taken: Vec::new(), crates: Vec::new() },
     };
     let scratches = Scratches::new();
     for it in listed {
@@ -224,6 +227,38 @@ impl Arm64State {
     }
 }
 
+/// The crates' MIR as the backend for WebAssembly takes it, copied again only for a crate that has changed.
+#[derive(Drop)]
+struct WasmState {
+    taken: Vec<Arc<Unit>>,
+    crates: Vec<Unit>,
+}
+
+impl WasmState {
+    #[never_panics]
+    fn take(&mut self, units: Vec<Arc<Unit>>) {
+        let mut crates = Vec::new();
+        let old = std::mem::replace(&mut self.crates, Vec::new());
+        for (position, own) in old.into_iter().enumerate() {
+            match (self.taken.get(position), units.get(position)) {
+                (Some(before), Some(now)) if Arc::ptr_eq(before, now) => crates.push(own),
+                (_, Some(now)) => crates.push(copy_of(now)),
+                _ => {}
+            }
+        }
+        for now in units.iter().skip(crates.len()) {
+            crates.push(copy_of(now));
+        }
+        self.taken = units;
+        self.crates = crates;
+    }
+}
+
+#[never_panics]
+fn copy_of(unit: &Unit) -> Unit {
+    Unit::new(unit.functions().to_vec(), unit.declarations().to_vec())
+}
+
 #[derive(Drop)]
 struct Build {
     /// One for each listed crate. It is missing only while some thread has it.
@@ -236,6 +271,8 @@ struct Build {
     edited: Vec<(usize, usize)>,
     /// Present only for `--target arm64-macos | aarch64-linux`.
     arm64: Option<Arm64State>,
+    /// Empty but for `--target wasm32`.
+    wasm32: WasmState,
 }
 
 impl Build {
@@ -346,6 +383,9 @@ impl Build {
         if self.arm64.is_some() {
             return self.rebuild_arm64(arguments, listed, pool);
         }
+        if matches!(arguments.target, Target::Wasm32) {
+            return self.rebuild_wasm32(arguments, listed, pool);
+        }
 
         self.executable.set_aside()?;
 
@@ -404,6 +444,47 @@ impl Build {
                 arguments.dynamic_linker,
             )?;
         disk::write_executable_bytes(arguments.output, &image)?;
+        super::note_unproved()
+    }
+
+    /// Only the MIR of the crates that the edits reach is made again. The module is made from all of it each time, by
+    /// the same function as a fresh build's, so it has the same bytes.
+    #[never_panics]
+    #[unconfined]
+    fn rebuild_wasm32(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        disk::remove_old(arguments.output)?;
+
+        let (units, foreign_by_crate) = round::run_arm64(
+            listed,
+            &mut self.crates,
+            &mut self.bases,
+            pool,
+        )?;
+        self.wasm32.take(units);
+        let mut foreign = Vec::new();
+        for names in foreign_by_crate {
+            foreign.extend(names.iter().cloned());
+        }
+        for unit in &self.wasm32.crates {
+            crate::foreign::check_ids(unit, &foreign)?;
+        }
+        steps::check_ids(&self.wasm32.crates, arguments.crate_name)?;
+
+        let program = Program {
+            crates: &self.wasm32.crates,
+            hints: &[],
+            assembly: &[],
+            main: ItemId::root(arguments.crate_name).child("main"),
+            limits: arguments.limits,
+            runtime: arguments.runtime(),
+        };
+        let bytes = wasm::module(arguments, program, pool)?;
+        disk::write(arguments.output, &bytes)?;
         super::note_unproved()
     }
 

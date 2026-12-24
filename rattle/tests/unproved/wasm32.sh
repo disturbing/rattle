@@ -46,7 +46,7 @@ for level in "" --baseline -O3; do
 done
 
 # It has no use for these.
-for option in "--image x.dylib" --incremental "--stack-size 1048576" "--fuel 3"; do
+for option in "--image x.dylib" "--stack-size 1048576" "--fuel 3"; do
     # shellcheck disable=SC2086
     refuses "doesn't take \`${option%% *}\`" --unproved $option
 done
@@ -98,7 +98,48 @@ fn main() {
 END
 refuses "can't compile yet" --unproved
 
+# ---- A build that runs again gives the module that a fresh one does, after each edit
+
+cat > app.rt << 'END'
+#[unconfined]
+fn main() {
+    println!("one");
+}
+END
+cp app.rt original.rt
+mkfifo asks answers
+"$rattle" build --unproved --incremental --target wasm32 --library-crates $names --crate-name app \
+    --output again.wasm "${listed[@]}" "app=app.rt$below" < asks > answers 2> again.errors &
+session=$!
+exec 7> asks 8< answers
+# answers WORD: what the session says of the build that it has just done.
+answers() {
+    read -r answer <&8
+    if [[ $answer != "$1" ]]; then
+        echo "the session should say $1, not $answer"
+        cat again.errors
+        exit 1
+    fi
+}
+answers ok
+for edit in 's/one/two/' 's/one/a longer line/' 's/println/let it = vec![1u8, 2]; println/; s/"one"/"{}", it.len()/' 's/println.*/missing();/' ''; do
+    sed "$edit" original.rt > app.rt
+    echo >&7
+    if build --unproved; then
+        answers ok
+        cmp again.wasm app.wasm
+    else
+        answers failed
+        [[ ! -e again.wasm ]]
+    fi
+done
+exec 7>&-
+wait $session
+grep -q 'nothing named `missing` is in scope' again.errors
+
 # ---- The library's kept units
+
+rm -r kept
 
 echo 'fn main() { }' > app.rt
 RATTLE_CACHE='' build --unproved
