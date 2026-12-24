@@ -224,6 +224,34 @@ const tests = {
     has('tables: a hook', attempt(() => load(made.bytes).hook()), 'has no panic hook');
   },
 
+  async nans(level) {
+    const source = join(here, 'library/nans/lib.rt');
+    const it = load(build('nans', source, 'nans.wasm', [...level, '--wasm-canonical-nans']).bytes);
+    const plain = load(build('nans', source, 'plain_nans.wasm', level).bytes);
+    const kinds = [
+      { f: (x, ...a) => x.single(...a) >>> 0, canonical: 0x7fc00000, isNan: (x) => (x & 0x7fffffff) > 0x7f800000,
+        some: [0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f7fffff, 1, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7f800001, 0xffabcdef, 0x40490fdb] },
+      { f: (x, ...a) => BigInt.asUintN(64, x.double(...a)), canonical: 0x7ff8000000000000n, isNan: (x) => (x & 0x7fffffffffffffffn) > 0x7ff0000000000000n,
+        some: [0n, 1n << 63n, 0x3ff0000000000000n, 0xbff0000000000000n, 0x7fefffffffffffffn, 1n, 0x7ff0000000000000n, 0xfff0000000000000n, 0x7ff8000000000000n, 0xfff8000000000000n, 0x7ff0000000000001n, 0xfff7abcdef012345n, 0x400921fb54442d18n] },
+    ];
+    for (const { f, canonical, isNan, some } of kinds) {
+      for (let which = 0; which < 16; which++) {
+        const wrong = [];
+        for (const a of some) {
+          for (const b of some) {
+            const [got, usual] = [f(it, which, a, b), f(plain, which, a, b)];
+            const isGood = which >= 12 || !isNan(got) ? got === usual : got === canonical || ([8, 9].includes(which) && (got === a || got === b));
+            if (!isGood) wrong.push([a, b, got, usual]);
+          }
+        }
+        same(`nans: operation ${which} of ${typeof canonical}`, wrong, []);
+      }
+      same('nans: a copy keeps its bits', some.map((a) => f(it, 15, a, a)), some);
+    }
+    same('nans: known', BigInt.asUintN(64, it.known()), 0x7ff8000000000000n);
+    same('nans: unseen', [it.unseen(0), it.unseen(2)], [0, 3]);
+  },
+
   /** An incremental build after each edit: the same bytes as a fresh one, and an error doesn't end it. */
   async session(level) {
     // An incremental build takes no -O3, for any target.
@@ -264,15 +292,59 @@ ${more}`;
       same('session: the edit', other.step(BigInt(other.frame.value), 1n, 5n), 7n);
       const more = await next('a new export', 'frame[0] += control * 3; 7', '#[unsafe(no_mangle)] pub extern "C" fn draw(n: u32) -> u32 { n * 2 }');
       same('session: the new export', more.draw(21), 42);
+      const refused = await next('a print', 'if control == 9 { println!("{control}"); } 7');
+      has('session: a refused print', refused.errors, 'it makes the system call `write`');
+      has('session: the way there', refused.errors, 'by edited::step > ');
+      has('session: a fresh build says so too', refused.fresh, 'by edited::step > ');
       has('session: a mistake', (await next('a mistake', 'frame[0] += contrl; 7')).errors, 'contrl');
       const last = await next('the heap', 'frame[0] += shown(control) as u64; 7');
       last.step(BigInt(last.frame.value), 1n, 12345n);
-      same('session: after it', new BigUint64Array(last.memory.buffer, last.frame.value, 1)[0], 5n);
+      same('session: after both', new BigUint64Array(last.memory.buffer, last.frame.value, 1)[0], 5n);
     } finally {
       session.stdin.end();
     }
   },
 
+  /** What a module can't have is a build error that shows the way there, unless no export reaches it. */
+  async refused(level) {
+    const text = (body) => `#![dialect(Rust)]
+mod picture { pub fn show(n: u64) { if n > 7 { println!("{n}"); } } pub fn unused() { println!("never"); } }
+mod clock { pub fn now() -> u64 { std::time::Instant::now().elapsed().as_secs() } }
+mod save { pub fn all() -> usize { std::fs::read("save").map(|it| it.len()).unwrap_or(0) } }
+fn each(n: u64, f: impl Fn(u64)) { for i in 0..n { f(i); } }
+#[unsafe(no_mangle)]
+pub extern "C" fn step(control: u64) -> u64 { ${body} }
+`;
+    const errors = (body, more = []) => {
+      writeFileSync('refused.rt', text(body));
+      return build('refused', 'refused.rt', 'refused.wasm', [...level, ...more]);
+    };
+    same('refused: nothing', errors('control + 1').notes, CLEAN);
+    const print = errors('picture::show(control); 0');
+    same('refused: a print', print.ok, false);
+    has('refused: a print', print.notes, '`refused::picture::show` uses `');
+    has('refused: its call', print.notes, 'it makes the system call `write`');
+    has('refused: its way', print.notes, 'by refused::step > refused::picture::show > std::');
+    has('refused: through a closure', errors('each(control, |n| picture::show(n)); 0').notes, 'by refused::step > ');
+    has('refused: the clock', errors('clock::now()').notes, 'it makes the system call `clock_gettime`');
+    has('refused: a file', errors('save::all() as u64').notes, '`refused::save::all` uses `std::fs::read`: ');
+    has('refused: a thread', errors('std::thread::spawn(|| 5u64).join().unwrap()').notes, 'it starts a thread');
+    const two = errors('picture::show(clock::now()); 0').notes;
+    has('refused: two places', two, '`refused::clock::now` uses `');
+    has('refused: two places', two, '`refused::picture::show` uses `');
+    const json = errors('picture::show(control); 0', ['--diagnostic-format', 'json']);
+    has('refused: as JSON', JSON.stringify(JSON.parse(json.json)), 'by refused::step > refused::picture::show > std::');
+    has('refused: no export', (writeFileSync('none.rt', '#![dialect(Rust)]\npub fn step() {}\n'), build('none', 'none.rt', 'none.wasm', level)).notes, 'needs a function that the crate exports');
+    const taken = (name) => { writeFileSync('taken.rt', `#![dialect(Rust)]\n#[unsafe(no_mangle)]\npub extern "C" fn ${name}() {}\n`); return build('taken', 'taken.rt', 'taken.wasm', level).notes; };
+    has('refused: a name', taken('memory'), 'exports its own `memory`');
+    has('refused: a name', taken('frame'), 'exports its own `frame`');
+    writeFileSync('twice.rt', '#![dialect(Rust)]\n#[unsafe(no_mangle)]\npub extern "C" fn a() {}\n#[unsafe(export_name = "a")]\npub extern "C" fn b() {}\n');
+    has('refused: one name twice', build('twice', 'twice.rt', 'twice.wasm', level).notes, '`a`');
+    writeFileSync('text.rt', '#![dialect(Rust)]\n#[unsafe(no_mangle)]\npub extern "C" fn say(a: &mut u64) {}\n');
+    has('refused: a parameter', build('text', 'text.rt', 'text.wasm', level).notes, 'can call `say`');
+    writeFileSync('small.rt', '#![dialect(Rust)]\n#[unsafe(no_mangle)]\npub extern "C" fn a() {}\n');
+    has('refused: too little memory', build('small', 'small.rt', 'small.wasm', [...level, '--wasm-memory', '65536', '--wasm-frame', '100000']).notes, '`--wasm-memory 196608` is enough');
+  },
 };
 
 const wanted = process.argv.slice(4);

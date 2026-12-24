@@ -22,6 +22,7 @@ use crate::table::Thing;
 use crate::{Mode, Rewrites};
 use base::ItemId;
 use mir::{Format, Generics, IntTy, PackedFunction, Term, Ty as MirTy};
+use std::collections::{HashMap, HashSet};
 
 /// The module and the name of the import: `(address: i32, bytes: i32)`, of a text in UTF-8.
 const IMPORT: (&str, &str) = ("rattle", "panic");
@@ -62,6 +63,8 @@ pub struct Library<'a> {
     pub frame: u64,
     /// The whole memory. `None` for the least that everything fits in.
     pub memory: Option<u64>,
+    /// Whether the bits of each NaN that arithmetic makes are the same in every engine.
+    pub has_canonical_nans: bool,
 }
 
 impl<'a> Library<'a> {
@@ -74,8 +77,8 @@ impl<'a> Library<'a> {
     }
 }
 
-pub fn mode_of(rewrites: Rewrites) -> Mode {
-    Mode { rewrites, stack_bottom: FIRST_BYTE }
+pub fn mode_of(library: &Library<'_>, rewrites: Rewrites) -> Mode {
+    Mode { rewrites, stack_bottom: FIRST_BYTE, has_canonical_nans: library.has_canonical_nans }
 }
 
 /// How a parameter comes from the host.
@@ -636,6 +639,94 @@ fn pages_for(library: &Library<'_>, end: u64) -> Result<u64, Error> {
         )));
     }
     Ok(pages)
+}
+
+/// The one system call that a library module can make: it gives the host a panic's text.
+const REPORT: &str = "report";
+
+/// Something that leads to what a module can't have, or that is it.
+#[derive(Drop)]
+pub struct Step {
+    /// `None` for a table or a static.
+    pub function: Option<ItemId>,
+    /// Why the module can't have it, if it is one: as in "it makes the system call `write`".
+    pub reason: Option<String>,
+    /// Those of the steps that it names, by their places.
+    pub next: Vec<usize>,
+}
+
+fn reason_of(made: &Made) -> Option<String> {
+    let Contents::Function { is_stub, starts_thread, builds_tables, system_calls, .. } = &made.contents else {
+        return None;
+    };
+    let others: Vec<&str> = system_calls.iter().map(|it| it.as_str()).filter(|it| *it != REPORT).collect();
+    if *is_stub || *builds_tables {
+        Some(String::from("`--target wasm32` can't compile it yet"))
+    } else if *starts_thread {
+        Some(String::from("it starts a thread"))
+    } else if let Some(first) = others.first() {
+        Some(format!("it makes the system call `{first}`"))
+    } else {
+        None
+    }
+}
+
+/// All that lies between the first of these, which are the exports, and what the module can't have. It is empty if there
+/// is no such thing.
+pub fn refused(things: &Things, callees: &[u32], exports: usize) -> Vec<Step> {
+    let firsts: Vec<u32> = callees.iter().copied().take(exports).collect();
+    let reached = things.reached_from(&firsts);
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    let (mut leads, mut waiting) = (HashSet::new(), Vec::new());
+    for it in &reached {
+        let Some(made) = things.made(*it) else { continue };
+        for name in &made.names {
+            callers.entry(*name).or_insert(Vec::new()).push(*it);
+        }
+        if reason_of(made).is_some() {
+            waiting.push(*it);
+        }
+    }
+    if waiting.is_empty() {
+        return Vec::new();
+    }
+    while let Some(it) = waiting.pop() {
+        if leads.insert(it) {
+            if let Some(all) = callers.get(&it) {
+                waiting.extend_from_slice(all);
+            }
+        }
+    }
+
+    // The exports that lead nowhere stay, so that they are the first ones.
+    let mut listed = firsts.clone();
+    for it in &reached {
+        if leads.contains(it) && !firsts.contains(it) {
+            listed.push(*it);
+        }
+    }
+    let mut places = HashMap::new();
+    for (place, it) in listed.iter().enumerate() {
+        places.insert(*it, place);
+    }
+    let mut steps = Vec::new();
+    for it in &listed {
+        let function = match things.table.thing(*it) {
+            Some(Thing::Function(id, _)) => Some(*id),
+            _ => None,
+        };
+        let (mut reason, mut next) = (None, Vec::new());
+        if let Some(made) = things.made(*it) {
+            reason = reason_of(made);
+            for name in &made.names {
+                if let (true, Some(place)) = (leads.contains(name), places.get(name)) {
+                    next.push(*place);
+                }
+            }
+        }
+        steps.push(Step { function, reason, next });
+    }
+    steps
 }
 
 /// The functions that this file makes.

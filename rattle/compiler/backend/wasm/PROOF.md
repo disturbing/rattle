@@ -115,9 +115,9 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
   - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**
-  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `compile_again` (`bytes_of`, whatever `kept` holds); `new` (a constructor); `laid_out` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses); `compile_library` (none: the way in to `library.rt`)
+  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `compile_again` (`bytes_of`, whatever `kept` holds); `new` (a constructor); `laid_out` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses); `compile_library` (none: the way in to `library.rt`); `system_calls` (none: only a library module is refused for them)
 - [ ] **`library.rt`**
-  - otherwise: `check_slices` (none: only a library module uses it, and no proof of a program needs it); `compare` (the same); `element_size` (the same); `end` (the same); `float_type` (the same); `function_made` (the same); `functions` (the same); `give` (the same); `host_function` (the same); `int` (the same); `int_size` (the same); `is_not_empty` (the same); `map_code` (the same); `mode_of` (the same); `module_of` (the same); `number_passing` (the same); `op` (the same); `order_callees` (the same); `outside_of` (the same); `pages_for` (the same); `panics` (the same); `parameter` (the same); `passing` (the same); `signature_of` (the same); `store` (the same); `term_of` (the same); `types` (the same); `word` (the same); `wrapper` (the same)
+  - otherwise: `check_slices` (none: only a library module uses it, and no proof of a program needs it); `compare` (the same); `element_size` (the same); `end` (the same); `float_type` (the same); `function_made` (the same); `functions` (the same); `give` (the same); `host_function` (the same); `int` (the same); `int_size` (the same); `is_not_empty` (the same); `map_code` (the same); `mode_of` (the same); `module_of` (the same); `number_passing` (the same); `op` (the same); `order_callees` (the same); `outside_of` (the same); `pages_for` (the same); `panics` (the same); `parameter` (the same); `passing` (the same); `reason_of` (the same); `refused` (the same); `signature_of` (the same); `store` (the same); `term_of` (the same); `types` (the same); `word` (the same); `wrapper` (the same)
 - [ ] **`listing.rt`**
   - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `arguments_text`, `callee_text`
   - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `layout_text` (none: only the comparison uses it)
@@ -173,6 +173,8 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - otherwise: `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
 - [ ] **`names.rt`**
   - otherwise: `vector` (as in `encoder.rt`); `name_section` (none: only `--wasm-names` uses it, after the module)
+- [ ] **`nans.rt`**
+  - otherwise: `canonical` (none: only a library module with `--wasm-canonical-nans` uses it); `changed` (the same); `makes` (the same); `takes_any` (the same); `with_canonical_nans` (the same)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `pieces_of` (whose steps are those of before), `module_of`, `entry`
   - otherwise: `text` (a message); `fmt` (a message); `describe` (a message); `size_of` (`total`); `set_place` (how `numbered` and `laid` add places); `place_of` (`find`); `mode_of` (the stack's end is a constant there)

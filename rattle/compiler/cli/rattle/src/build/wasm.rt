@@ -70,7 +70,27 @@ fn named(names: Names<'_>, ids: &[ItemId]) -> String {
 #[never_panics]
 #[unconfined]
 pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Vec<u8>, String> {
-    let units = worded(arguments, wasm32_input::units(program, is_o3(arguments), pool))?;
+    let outcome = module_from(arguments, program, is_o3(arguments), pool);
+    // The optimizer has put some functions into others, so the way to a refused call is clearer without it.
+    if is_o3(arguments)
+        && let Err(text) = &outcome
+        && text.starts_with(wasm_library::REFUSED)
+        && let Err(clearer) = module_from(arguments, program, false, pool)
+    {
+        return Err(clearer);
+    }
+    outcome
+}
+
+#[never_panics]
+#[unconfined]
+fn module_from(
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    is_optimized: bool,
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let units = worded(arguments, wasm32_input::units(program, is_optimized, pool))?;
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for unit in &units {
         for it in unit.functions() {
@@ -204,6 +224,7 @@ fn finished(
             stack: arguments.stack_size,
             frame: arguments.wasm_frame,
             memory: arguments.wasm_memory,
+            has_canonical_nans: arguments.has_canonical_nans,
         };
         wasm32::compile_library(source, &library, rewrites, kept, pool)
     } else {
@@ -221,6 +242,15 @@ fn finished(
         }
         Err(error) => return Err(format!("error: no module of WebAssembly: {}", error.text())),
     };
+    if !built.refused.is_empty() {
+        let mut ids = Vec::new();
+        for it in &built.refused {
+            ids.extend(it.function);
+        }
+        if let Some(text) = wasm_library::refusal(arguments, &built.refused, exports.len(), &texts.all_of(&ids)) {
+            return Err(text);
+        }
+    }
     if !built.reachable_stubs.is_empty() {
         let names = named(texts, &built.reachable_stubs);
         return Err(format!(

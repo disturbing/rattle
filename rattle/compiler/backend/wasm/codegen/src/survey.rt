@@ -15,10 +15,11 @@ use crate::encoder::Encoded;
 use crate::mini::data::{Chunk, Datum};
 use crate::mini::program::{Places, Program};
 use crate::mini::words::Item;
+use crate::nans::with_canonical_nans;
 use crate::program::{Error, Layout};
 use crate::sources::Sources;
 use crate::table::{Handles, Numbered, Table, Thing, renumbered};
-use crate::{Mode, Source, builds_tables, rewritten, starts_thread};
+use crate::{Mode, Source, builds_tables, rewritten, starts_thread, system_calls};
 use base::ItemId;
 use layout::{ItemMap, Types};
 use mir::{Declaration, PackedDeclaration};
@@ -52,6 +53,8 @@ pub enum Contents {
         is_stub: bool,
         starts_thread: bool,
         builds_tables: bool,
+        /// Each once, in the order of the code.
+        system_calls: Vec<String>,
     },
     Datum { parts: Vec<Part>, align: u64 },
     /// It has no bytes, which would be a mistake in what the front end gave.
@@ -99,16 +102,21 @@ fn function_of(
         _ => None,
     };
     let is_stub = found.is_none();
+    let mut code = or_stub(found);
+    if mode.has_canonical_nans {
+        code = with_canonical_nans(code);
+    }
     let mut names = Vec::new();
     for item in &program.places.take_noted() {
         names.push(numbered.thing(&program.types, item));
     }
     Made {
         contents: Contents::Function {
-            code: Encoded::of(&or_stub(found)),
+            code: Encoded::of(&code),
             is_stub,
             starts_thread: function.is_some_and(|it| starts_thread(it)),
             builds_tables: function.is_some_and(|it| builds_tables(it)),
+            system_calls: function.map_or(Vec::new(), |it| system_calls(it)),
         },
         names,
         at: sources.now(),

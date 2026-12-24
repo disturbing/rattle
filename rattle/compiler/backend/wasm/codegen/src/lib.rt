@@ -20,6 +20,7 @@ mod listing;
 mod loading;
 mod mini;
 mod names;
+mod nans;
 mod program;
 mod resume;
 mod selecting;
@@ -30,7 +31,7 @@ mod syntax;
 mod table;
 mod words;
 
-pub use library::{About, Export, Exported, Library, Parameter};
+pub use library::{About, Export, Exported, Library, Parameter, Step};
 pub use names::name_section;
 pub use program::Error;
 pub use syntax::{FloatTy, Ty, ValueTy};
@@ -66,6 +67,8 @@ pub struct Compiled {
     pub numbers: Vec<(u64, ItemId)>,
     /// For a library module.
     pub about: Option<About>,
+    /// What a library module reaches and can't have, with all that leads there. The exports come first.
+    pub refused: Vec<Step>,
 }
 
 /// Which of the backend's own rewrites run before it. The AnTT backend has a theorem for the first and the last.
@@ -81,6 +84,8 @@ pub enum Rewrites {
 struct Mode {
     rewrites: Rewrites,
     stack_bottom: u64,
+    /// Whether each new NaN gets the same bits (`nans.rt`).
+    has_canonical_nans: bool,
 }
 
 /// `None` if the function stays as it is.
@@ -135,6 +140,22 @@ fn builds_tables(function: &PackedFunction) -> bool {
     false
 }
 
+/// The names of the system calls that it makes, each once.
+fn system_calls(function: &PackedFunction) -> Vec<String> {
+    let f = function.get();
+    let (mut found, mut walk) = (Vec::new(), Preorder::new(f.body, ()));
+    while let Some(statement) = &walk.next_untagged() {
+        if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(call), _)) = statement {
+            let name = String::from_utf8_lossy(call.name()).into_owned();
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+        walk.enter(statement, ());
+    }
+    found
+}
+
 /// What earlier builds of a program have made, for the next one.
 #[derive(Drop)]
 pub struct Kept {
@@ -176,7 +197,7 @@ pub fn compile_library(
     kept: &mut Kept,
     pool: &Pool,
 ) -> Result<Compiled, Error> {
-    kept.compile(source, library::mode_of(rewrites), Some(library), pool)
+    kept.compile(source, library::mode_of(library, rewrites), Some(library), pool)
 }
 
 impl Kept {
@@ -239,9 +260,11 @@ fn laid_out(
         let firsts = library.functions();
         let mut layout = things.survey(&shared, &firsts, &[], pool)?;
         let callees = layout.callees.iter().copied().take(firsts.len()).collect();
+        let refused = library::refused(things, &layout.callees, firsts.len());
         let made = library::module_of(things, library, &mut layout)?;
         let mut compiled = answer(things, &layout, callees, made.first_own, made.bytes)?;
         compiled.about = Some(made.about);
+        compiled.refused = refused;
         return Ok((layout, compiled));
     }
     let layout = things.survey(&shared, &[source.main], &listed, pool)?;
@@ -267,6 +290,7 @@ fn answer(
         functions: layout.callees.len(),
         numbers: Vec::new(),
         about: None,
+        refused: Vec::new(),
     };
     let (reached, mut marks) = (things.reached_from(&firsts), Marks::new());
     for it in &reached {

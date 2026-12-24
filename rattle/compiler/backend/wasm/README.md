@@ -99,18 +99,27 @@ address.
 No global changes, so a call leaves nothing behind but the memory. A host that puts all memory outside of the frame back
 to what it was after loading makes each call start afresh, with first statics and an empty heap.
 
+**NaNs.** WebAssembly lets each engine choose the bits of a NaN that arithmetic makes. `--wasm-canonical-nans` gives each the
+canonical bits, by six more instructions after each operation whose NaN could be seen. In a test that does little but
+arithmetic on floats, that was a fifth more instructions and about a tenth more time. A copy or a change of sign keeps the bits that it gets.
+There is never a fused multiply-add: `mul_add` is computed in software.
+
 **Panics.** The only import is `"rattle" "panic" (address: i32, bytes: i32)`. It gets the text that a program prints, in UTF-8,
 at most 1,024 bytes: `panicked at src/step.rt:12:9:`, a new line and the message. It must not return normally: if it does, the
 module stops with `unreachable`. A full stack, a full memory and a wrong slice give a text without a place. After any of these the host should make a new instance.
 
-**What the module can't do.** No system call has an answer: printing, the clock, files, random numbers and threads. Each ends the
-call as a panic does, with a text that means nothing. Panic hooks don't exist: `set_hook` panics.
+**What the module can't do.** A program that can reach a system call from an export is refused: printing, the clock, files,
+random numbers and threads. The error names the function, the system call and the calls that lead there. Panic hooks
+don't exist: `set_hook` panics.
 
 **The table.** A module has a table only if some function in it calls through a pointer: a `dyn` or a `fn` value.
 Ordinary closures need none. It isn't exported, never changes, and has at most 4,096 entries.
 
 **The heap** is a small one, `library/heap/src/lib.wasm32-library.rt`, which takes the place of the usual one and isn't proved.
 A crate can't choose another with `#[global_allocator]`.
+
+`tests/library.mjs COMPILER WORK` tests all this in Node: the crates of `tests/library` as library modules and as programs that
+call the same functions, whose answers and panics' texts have to be the same, and an edit in a running `--incremental` build.
 
 ### Write programs for it in the Rust dialect
 

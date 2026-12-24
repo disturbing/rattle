@@ -1,0 +1,100 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The same bits for each NaN that arithmetic makes, in every engine. WebAssembly lets an engine choose them, and
+//! processors differ. This isn't a counterpart of anything in the AnTT backend: it changes a finished function, and only
+//! for a library module that asks for it.
+//!
+//! After each instruction that can make a NaN, the canonical one takes a NaN's place. Copies, casts to and from bits, and
+//! what only changes the sign (`neg`, `abs`, `copysign`) keep the bits that they get.
+
+use crate::syntax::{
+    Code, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function, Instr, Value, ValueTy,
+};
+
+/// The local that holds a result while it is tested, for each type.
+#[derive(Clone, Copy)]
+struct Saved {
+    f32: u64,
+    f64: u64,
+}
+
+/// The type of what it leaves, if that can be a new NaN.
+fn makes(it: &Instr) -> Option<FloatTy> {
+    match it {
+        Instr::FloatBinary(_, FloatBinaryOp::CopySign) => None,
+        Instr::FloatBinary(ty, _) => Some(*ty),
+        Instr::FloatUnary(_, FloatUnaryOp::Neg | FloatUnaryOp::Abs) => None,
+        Instr::FloatUnary(ty, _) => Some(*ty),
+        Instr::Change(Conversion::Demote) => Some(FloatTy::F32),
+        Instr::Change(Conversion::Promote) => Some(FloatTy::F64),
+        _ => None,
+    }
+}
+
+/// Whether an instruction gives the same for each NaN on top of the stack, once its own result is seen to.
+fn takes_any(next: Option<&Instr>) -> bool {
+    match next {
+        Some(Instr::FloatCompare(..) | Instr::Change(Conversion::TruncateSaturating(..)) | Instr::Drop) => true,
+        Some(it) => makes(it).is_some(),
+        None => false,
+    }
+}
+
+fn canonical(ty: FloatTy) -> Instr {
+    Instr::Const(Value::FloatOf(ty, match ty {
+        FloatTy::F32 => 0x7fc0_0000,
+        FloatTy::F64 => 0x7ff8_0000_0000_0000,
+    }))
+}
+
+#[partial]
+fn changed(code: Code, saved: Saved, used: &mut (bool, bool)) -> Code {
+    let mut found = Vec::with_capacity(code.len());
+    let mut rest = code.into_iter().peekable();
+    while let Some(it) = rest.next() {
+        let own = makes(&it);
+        found.push(match it {
+            Instr::Block(ty, body) => Instr::Block(ty, changed(body, saved, used)),
+            Instr::Loop(ty, body) => Instr::Loop(ty, changed(body, saved, used)),
+            Instr::If(ty, on_true, on_false) => {
+                Instr::If(ty, changed(on_true, saved, used), changed(on_false, saved, used))
+            }
+            other => other,
+        });
+        let Some(ty) = own else { continue };
+        if takes_any(rest.peek()) {
+            continue;
+        }
+        let local = match ty {
+            FloatTy::F32 => {
+                used.0 = true;
+                saved.f32
+            }
+            FloatTy::F64 => {
+                used.1 = true;
+                saved.f64
+            }
+        };
+        // The result if it equals itself.
+        found.push(Instr::LocalTee(local));
+        found.push(canonical(ty));
+        found.push(Instr::LocalGet(local));
+        found.push(Instr::LocalGet(local));
+        found.push(Instr::FloatCompare(ty, FloatComparison::Equal));
+        found.push(Instr::Select);
+    }
+    found
+}
+
+pub fn with_canonical_nans(function: Function) -> Function {
+    let Function { ty, mut locals, body } = function;
+    let first = (ty.parameters.len() as u64).saturating_add(locals.len() as u64);
+    let mut used = (false, false);
+    let body = changed(body, Saved { f32: first, f64: first.saturating_add(1) }, &mut used);
+    if used.0 || used.1 {
+        locals.push(ValueTy::Float(FloatTy::F32));
+        locals.push(ValueTy::Float(FloatTy::F64));
+    }
+    Function { ty, locals, body }
+}
