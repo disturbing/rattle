@@ -166,7 +166,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - otherwise: `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `module_of`, `entry`
-  - otherwise: `fmt` (a message); `describe` (a message)
+  - otherwise: `text` (a message); `fmt` (a message); `describe` (a message)
 - [ ] **`resume.rt`**
   - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `inside` (as there, with `inside_arms`); `resumed` (as there, with `entries` and `or_abort`)
 - [ ] **`selecting.rt`**

@@ -49,15 +49,22 @@ pub enum Error {
     Alignment,
 }
 
+impl Error {
+    /// What `Display` writes. A caller that must not panic can't use that one, as writing may fail.
+    pub fn text(&self) -> String {
+        match self {
+            Error::Main => String::from("`main` takes something, or gives no exit status"),
+            Error::Datum(item) => format!("there are no bytes for {item}"),
+            Error::Static(id) => format!("the static {} isn't there once", id.to_bits()),
+            Error::TooLarge => String::from("it is too large for a 32-bit memory"),
+            Error::Alignment => String::from("a static has to be aligned to more than 64 KiB"),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Main => f.write_str("`main` takes something, or gives no exit status"),
-            Error::Datum(item) => write!(f, "there are no bytes for {item}"),
-            Error::Static(id) => write!(f, "the static {} isn't there once", id.to_bits()),
-            Error::TooLarge => f.write_str("it is too large for a 32-bit memory"),
-            Error::Alignment => f.write_str("a static has to be aligned to more than 64 KiB"),
-        }
+        f.write_str(&self.text())
     }
 }
 
