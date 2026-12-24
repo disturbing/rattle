@@ -7,6 +7,7 @@ use crate::dll::Image;
 use crate::image::{Dll, link_pe};
 use crate::imports::{self, Lists};
 use crate::routines::{self, MAX_RESERVE};
+use crate::{stack, table_runtime};
 use base::{ItemId, Name};
 use codegen::program::{byte_routines, declare_main};
 use codegen::{BuildError, fills, system_calls};
@@ -37,6 +38,8 @@ pub enum Error {
     TooManyImports,
     /// Windows is to call this function of the program: a callback, or a pointer that is made for foreign code.
     Callback(Name),
+    /// The code of this function may keep something below `rsp`, where Windows may change it (`stack::above_rsp`).
+    BelowStackPointer(Name),
 }
 
 impl Error {
@@ -66,6 +69,10 @@ impl Error {
             )),
             Error::Callback(name) => Some(format!(
                 "a pointer to `{}` for Windows to call is made, which a Windows program cannot have yet",
+                name.as_str()
+            )),
+            Error::BelowStackPointer(name) => Some(format!(
+                "the code of `{}` may keep something below `rsp`, which Windows may change, or has an instruction that this link doesn't know: compile it with `--baseline`",
                 name.as_str()
             )),
             Error::Build(_) | Error::Adapter(_) => None,
@@ -151,7 +158,7 @@ pub fn link_imports(
         stripped.push(imports::without_declared(object, &unused));
     }
     stripped.push(imports::routines(&lists, &used));
-    link_with(stripped, main_crate, limits, config, &lists, pool).map_err(|error| Error::Build(error))
+    link_with(stripped, main_crate, limits, config, &lists, pool)
 }
 
 /// Like `codegen::link_program`, for Windows: the runtime is written over `kernel32.dll`, and the file is a PE
@@ -165,7 +172,7 @@ pub fn link_windows(
     limits: CompilationConfig,
     config: RuntimeConfig,
     pool: &Pool,
-) -> Result<Rope, BuildError> {
+) -> Result<Rope, Error> {
     let lists: Lists = routines::lists();
     link_with(objects, main_crate, limits, config, &lists, pool)
 }
@@ -177,18 +184,21 @@ fn link_with(
     config: RuntimeConfig,
     lists: &Lists,
     pool: &Pool,
-) -> Result<Rope, BuildError> {
+) -> Result<Rope, Error> {
     let main = declare_main(main_crate);
-    let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    let fills = fills::unproved(&[fills::holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
     let reserve = tables::stack_reserve();
     if reserve > MAX_RESERVE || !config.is_for(reserve) {
-        return Err(BuildError::OtherReserve);
+        return Err(Error::Build(BuildError::OtherReserve));
     }
-    fills::check_short(&fills)?;
+    fills::check_short(&fills).map_err(|error| Error::Build(error))?;
     let calls = system_calls::in_objects(&objects, pool);
+    // The tables' routines go a frame lower than in a Linux program.
+    let reserve = reserve + table_runtime::FRAME_BYTES as u32;
     objects.push(routines::object(main, &calls, &fills, config, reserve));
-    objects.push(tables::object(limits));
+    objects.push(table_runtime::object(limits));
     objects.push(byte_routines());
+    let objects = stack::above_rsp(objects).map_err(|name| Error::BelowStackPointer(name))?;
 
     let mut names: Vec<Vec<&str>> = Vec::new();
     for (_, functions) in lists {
@@ -207,5 +217,5 @@ fn link_with(
         batches.append(&mut object.into_batches());
     }
     parallel::leave(pool, batches);
-    linked.map_err(|error| BuildError::Link(error))
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
 }
