@@ -115,6 +115,10 @@ options:
                             those steps too
   --wasm-names              keep the functions' names in the module, for a profiler or a stack trace; only for
                             `--target wasm32`
+  --wasm-library            for `--target wasm32`, a module without `main`, whose host calls the functions that
+                            the crate exports with `#[unsafe(no_mangle)]`. Its memory is its own and never grows
+  --wasm-frame BYTES        with --wasm-library, room for the slices that the host passes (default: 0)
+  --wasm-memory BYTES       with --wasm-library, the whole memory (default: the least that fits)
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -189,6 +193,15 @@ exceeds memory and swap, the main thread may use all of those, and the others ge
 Linux refuses a size, all get --stack-size or less. An executable that runs out of stack, even as it
 starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
 `ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.";
+
+/// A host puts all of it back after each call, so it is small.
+const DEFAULT_WASM_LIBRARY_STACK_BYTES: u64 = 64 << 10;
+
+const LEAST_WASM_LIBRARY_STACK_BYTES: u64 = 1 << 10;
+
+const WASM_PAGE_BYTES: u64 = 64 << 10;
+
+const MOST_WASM_BYTES: u64 = 4 << 30;
 
 #[derive(Clone, Copy)]
 pub enum Step {
@@ -266,6 +279,10 @@ pub struct Arguments<'a> {
     pub is_incremental: bool,
     pub json_diagnostics: bool,
     pub keeps_wasm_names: bool,
+    /// Whether the module of WebAssembly is for a host that calls the crate's exports. The next two are for one.
+    pub is_wasm_library: bool,
+    pub wasm_frame: u64,
+    pub wasm_memory: Option<u64>,
     pub watches: bool,
     pub is_untracked: bool,
     pub is_sliced: bool,
@@ -294,7 +311,7 @@ pub struct Arguments<'a> {
     pub fuel: Option<u32>,
     pub is_whole_program: bool,
     pub limits: CompilationConfig,
-    stack_size: u64,
+    pub stack_size: u64,
     table_space: u64,
     pub uses_avx512: bool,
     pub foreign_stack: u64,
@@ -340,6 +357,9 @@ impl<'a> Arguments<'a> {
             logic_hashes: None,
             is_incremental: false,
             keeps_wasm_names: false,
+            is_wasm_library: false,
+            wasm_frame: 0,
+            wasm_memory: None,
             json_diagnostics: false,
             watches: false,
             is_untracked: false,
@@ -386,7 +406,7 @@ impl<'a> Arguments<'a> {
             dynamic_linker: None,
         };
 
-        let mut allows_unproved = false;
+        let (mut allows_unproved, mut has_stack_size) = (false, false);
         while let Some(word) = words.next() {
             if word.starts_with("-O") || word.as_str() == "--baseline" {
                 arguments.set_level(word.as_str())?;
@@ -403,6 +423,8 @@ impl<'a> Arguments<'a> {
                 arguments.watches = true;
             } else if word.as_str() == "--wasm-names" {
                 arguments.keeps_wasm_names = true;
+            } else if word.as_str() == "--wasm-library" {
+                arguments.is_wasm_library = true;
             } else if word.as_str() == "--untracked" {
                 arguments.is_untracked = true;
             } else if word.as_str() == "--tests" {
@@ -426,6 +448,7 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
             } else if let Some(value) = words.next() {
+                has_stack_size |= word.as_str() == "--stack-size";
                 arguments.set(word.as_str(), value.as_str())?;
             } else {
                 return Err(format!("error: `{word}` needs a value"));
@@ -470,6 +493,9 @@ impl<'a> Arguments<'a> {
         }
         arguments.check_image()?;
         arguments.check_target()?;
+        if arguments.is_wasm_library && !has_stack_size {
+            arguments.stack_size = DEFAULT_WASM_LIBRARY_STACK_BYTES;
+        }
         arguments.check_wasm32()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
@@ -612,13 +638,15 @@ impl<'a> Arguments<'a> {
         }
     }
 
-    /// Which files stand in for others: `NAME.windows.rt` for `NAME.rt`, and so on.
+    /// Which files stand in for others: `NAME.windows.rt` for `NAME.rt`, and so on. With `--wasm-library` it is
+    /// `NAME.wasm32-library.rt`, or else `NAME.wasm32.rt`.
     pub fn twin(&self) -> Option<&'static str> {
         match self.target {
             Target::X86_64Linux => None,
             Target::X86_64Windows => Some("windows"),
             Target::Arm64Macos => Some("arm64-macos"),
             Target::Arm64Linux => Some("aarch64-linux"),
+            Target::Wasm32 if self.is_wasm_library => Some("wasm32-library"),
             Target::Wasm32 => Some("wasm32"),
         }
     }
@@ -663,8 +691,15 @@ impl<'a> Arguments<'a> {
     /// gives it its memory. No theorem covers its code yet, so no step that makes or checks a proof writes one.
     fn check_wasm32(&self) -> Result<(), String> {
         if !matches!(self.target, Target::Wasm32) {
-            if self.keeps_wasm_names {
-                return Err(String::from("error: only `--target wasm32` takes `--wasm-names`"));
+            for &(option, is_given) in &[
+                ("--wasm-names", self.keeps_wasm_names),
+                ("--wasm-library", self.is_wasm_library),
+                ("--wasm-frame", self.wasm_frame != 0),
+                ("--wasm-memory", self.wasm_memory.is_some()),
+            ] {
+                if is_given {
+                    return Err(format!("error: only `--target wasm32` takes `{option}`"));
+                }
             }
             return Ok(());
         }
@@ -681,7 +716,7 @@ impl<'a> Arguments<'a> {
             ("--image", self.image.is_some()),
             ("--profile", self.profile.is_some()),
             ("--fuel", self.fuel.is_some()),
-            ("--stack-size", self.stack_size != limits::DEFAULT_STACK_BYTES),
+            ("--stack-size", !self.is_wasm_library && self.stack_size != limits::DEFAULT_STACK_BYTES),
             ("--table-space", self.table_space != limits::DEFAULT_TABLE_SPACE_BYTES),
             ("--foreign-stack", self.foreign_stack != limits::DEFAULT_FOREIGN_STACK_BYTES),
         ];
@@ -689,6 +724,31 @@ impl<'a> Arguments<'a> {
             if is_given {
                 return Err(format!("error: `--target wasm32` doesn't take `{option}`"));
             }
+        }
+        self.check_wasm_library()
+    }
+
+    fn check_wasm_library(&self) -> Result<(), String> {
+        if !self.is_wasm_library {
+            if self.wasm_frame != 0 || self.wasm_memory.is_some() {
+                return Err(String::from("error: `--wasm-frame` and `--wasm-memory` need `--wasm-library`"));
+            }
+            return Ok(());
+        }
+        if self.stack_size < LEAST_WASM_LIBRARY_STACK_BYTES || self.stack_size % 16 != 0 {
+            return Err(format!(
+                "error: with `--wasm-library`, `--stack-size` is a multiple of 16, and at least {LEAST_WASM_LIBRARY_STACK_BYTES}"
+            ));
+        }
+        if self.stack_size > MOST_WASM_BYTES || self.wasm_frame > MOST_WASM_BYTES {
+            return Err(String::from("error: a memory of WebAssembly has at most 4 GiB"));
+        }
+        if let Some(bytes) = self.wasm_memory
+            && (bytes % WASM_PAGE_BYTES != 0 || bytes == 0 || bytes > MOST_WASM_BYTES)
+        {
+            return Err(format!(
+                "error: `--wasm-memory` is a multiple of {WASM_PAGE_BYTES}, and at most {MOST_WASM_BYTES}"
+            ));
         }
         Ok(())
     }
@@ -954,6 +1014,8 @@ impl<'a> Arguments<'a> {
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+            "--wasm-frame" => self.wasm_frame = parse_size(value)?,
+            "--wasm-memory" => self.wasm_memory = Some(parse_size(value)?),
             "--target" => {
                 self.target = parse_target(value)?;
                 self.is_windows = matches!(self.target, Target::X86_64Windows);

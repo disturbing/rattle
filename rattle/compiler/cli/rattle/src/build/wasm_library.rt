@@ -1,0 +1,181 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `--wasm-library` takes from the source: the functions that the crate exports, and a first function to keep them.
+
+use base::{ItemId, Name};
+use cli::arguments::Arguments;
+use codegen::{Named, Unit};
+use foreign::{Abi, Crossing, Role};
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, FunctionRef, Generics, IntTy, Intrinsic, List, Operand,
+    PackedDeclaration, PackedFunction, Rvalue, Statement, SystemCall, Ty,
+};
+use mir_library::{Bodies, Defined, Hint, Source};
+use std::collections::HashSet;
+
+/// Names that the module has for itself.
+const TAKEN: [&str; 2] = ["memory", "frame"];
+
+const NO_EXPORTS: &str = "error: `--wasm-library` needs a function that the crate exports, like `#[unsafe(no_mangle)] pub extern \"C\" fn step(frame: &mut [u64], control: u64) -> u64`";
+
+/// A function that a host calls by `symbol`.
+#[derive(Clone, Drop)]
+pub struct Exported {
+    pub symbol: Name,
+    pub function: ItemId,
+}
+
+/// Those of one crate, found among its items.
+#[derive(Drop)]
+pub struct Search {
+    prefix: String,
+    found: Vec<Exported>,
+    refused: Option<String>,
+}
+
+impl Search {
+    #[never_panics]
+    pub fn new(arguments: &Arguments<'_>) -> Self {
+        Search { prefix: format!("{}::", arguments.crate_name), found: Vec::new(), refused: None }
+    }
+
+    /// The constant that says how a function crosses the border, if it may be one of the crate's.
+    #[never_panics]
+    pub fn constant_of(&self, function: ItemId, name: &Name) -> Option<ItemId> {
+        if name.as_str().starts_with(self.prefix.as_str()) { Some(Crossing::constant_of(function)) } else { None }
+    }
+
+    #[never_panics]
+    pub fn take(&mut self, constant: &PackedDeclaration) {
+        let Declaration::Static(own) = constant.get() else {
+            return;
+        };
+        let Constant::Aggregate(_, _, fields) = &own.initial else {
+            return;
+        };
+        let Some(crossing) = fields.as_bytes().and_then(|bytes| Crossing::from_bytes(bytes)) else {
+            return;
+        };
+        let (Role::Entry, Some(symbol)) = (crossing.role(), crossing.symbol()) else {
+            return;
+        };
+        if let Abi::Win64 = crossing.abi() {
+            self.refused = Some(format!("error: `{}` has to be `extern \"C\"` for `--target wasm32`", symbol.as_str()));
+        }
+        self.found.push(Exported { symbol: symbol.clone(), function: crossing.function() });
+    }
+
+    /// In the order of their names, so that nothing else about the source decides it.
+    #[never_panics]
+    pub fn finish(self) -> Result<Vec<Exported>, String> {
+        let Search { mut found, refused, .. } = self;
+        if let Some(text) = refused {
+            return Err(text);
+        }
+        if found.is_empty() {
+            return Err(String::from(NO_EXPORTS));
+        }
+        found.sort_by(|a, b| a.symbol.as_str().cmp(b.symbol.as_str()));
+        let mut seen = HashSet::new();
+        for it in &found {
+            let symbol = it.symbol.as_str();
+            if TAKEN.contains(&symbol) {
+                return Err(format!("error: the module exports its own `{symbol}`, so no function can have that name"));
+            }
+            if !seen.insert(symbol) {
+                return Err(format!("error: the crate exports two functions with the name `{symbol}`"));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The id of the first function. It isn't in the module.
+#[never_panics]
+pub fn first_id(arguments: &Arguments<'_>) -> ItemId {
+    ItemId::root(arguments.crate_name).child("main").child("wasm-library")
+}
+
+/// A function that gives a pointer to each export to a system call. So whatever drops or changes functions, knowing
+/// `main`, leaves these as they are.
+#[never_panics]
+fn first_function(exports: &[Exported]) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    for it in exports {
+        let named = FunctionRef::Function(it.function, List::empty());
+        body.push(&Statement::Assign(0, Rvalue::FunctionPointer(named)));
+        let operands = [Operand::Copy(0), Operand::Constant(Ty::Usize, 1)];
+        let call = Intrinsic::SystemCall(SystemCall::new("report".as_bytes()));
+        body.push(&Statement::Assign(1, Rvalue::Intrinsic(call, List::new(&operands))));
+    }
+    let byte = Ty::Int(IntTy::U8);
+    body.push(&Statement::Return(Operand::Constant(byte, 0)));
+    PackedFunction::new(&Function {
+        generics: Generics { parameter_count: 0, terms: List::empty() },
+        parameters: List::empty(),
+        result: byte,
+        variables: List::new(&[Ty::NonNull, Ty::Isize]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// A crate with only the first function.
+#[never_panics]
+pub fn first_unit(arguments: &Arguments<'_>, exports: &[Exported]) -> Unit {
+    let name = Name::new("wasm-library");
+    Unit::new(vec![Named::new(first_id(arguments), name, first_function(exports))], Vec::new())
+}
+
+#[never_panics]
+pub fn first_bodies(arguments: &Arguments<'_>, exports: &[Exported]) -> Bodies {
+    let first = Defined {
+        id: first_id(arguments),
+        name: Name::new("wasm-library"),
+        header: None,
+        source: Some(Source::new(first_function(exports), Hint::NEVER)),
+    };
+    Bodies::new(vec![first], Vec::new(), Vec::new())
+}
+
+#[never_panics]
+pub fn exports_in_bodies(arguments: &Arguments<'_>, all: &[Bodies]) -> Result<Vec<Exported>, String> {
+    let mut search = Search::new(arguments);
+    for bodies in all {
+        let mut wanted = HashSet::new();
+        for it in bodies.functions() {
+            wanted.extend(search.constant_of(it.id, &it.name));
+        }
+        if !wanted.is_empty() {
+            for it in bodies.declarations() {
+                if wanted.contains(&it.id) {
+                    search.take(&it.declaration);
+                }
+            }
+        }
+    }
+    search.finish()
+}
+
+#[never_panics]
+pub fn exports_in_units<'u>(
+    arguments: &Arguments<'_>,
+    all: impl Iterator<Item = &'u Unit> + Drop,
+) -> Result<Vec<Exported>, String> {
+    let mut search = Search::new(arguments);
+    for unit in all {
+        let mut wanted = HashSet::new();
+        for it in unit.functions() {
+            wanted.extend(search.constant_of(it.id(), it.name()));
+        }
+        if !wanted.is_empty() {
+            for it in unit.declarations() {
+                if wanted.contains(&it.id()) {
+                    search.take(it.item());
+                }
+            }
+        }
+    }
+    search.finish()
+}

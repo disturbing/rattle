@@ -367,7 +367,7 @@ impl Session {
         let folder = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
         let mut next = vec![Place {
             id: ItemId::root(self.name.as_str()),
-            path: String::from(root),
+            path: root_for(files, root, self.twin)?,
             folder: String::from(folder),
             route: Route::ByName,
             named: None,
@@ -552,7 +552,7 @@ fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadErr
 /// wasm32, `NAME.wasm32.rt`, and for ARM64, `NAME.aarch64-linux.rt` or `NAME.arm64-macos.rt`), and otherwise
 /// [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder `NAME/`, and a
 /// `NAME.rs` or `NAME/mod.rs` beside `NAME.windows.rt` is a second file, as it is beside `NAME.rt`. A `#[path]`
-/// and the crate's root file never come here. No module's `.rt` file can be spelled like a `.windows.rt` one:
+/// and the crate's root file never come here: see [`root_for`]. No module's `.rt` file can be spelled like a `.windows.rt` one:
 /// a module's name is an identifier, which has no `.`.
 fn file_for<F: Files>(
     files: &F,
@@ -563,15 +563,43 @@ fn file_for<F: Files>(
     let Some(target) = twin else {
         return Ok(chosen);
     };
-    let twin = format!("{folder}.{target}.rt");
-    if !exists(files, &twin)? {
+    let Some(twin) = twin_of(files, folder, target)? else {
         return Ok(chosen);
-    }
+    };
     if chosen == names_in(folder).0 {
         Ok(twin)
     } else {
         Err((twin, LoadError::TwoFiles))
     }
+}
+
+/// The target of `--wasm-library`. It takes the files of `wasm32` where it has none of its own, and it alone may have
+/// another root file: `lib.wasm32-library.rt`.
+const LIBRARY: &str = "wasm32-library";
+
+/// The target's own file, if it has one.
+fn twin_of<F: Files>(files: &F, folder: &str, target: &str) -> Result<Option<String>, (String, LoadError)> {
+    let own = format!("{folder}.{target}.rt");
+    if exists(files, &own)? {
+        return Ok(Some(own));
+    }
+    if target == LIBRARY { twin_of(files, folder, "wasm32") } else { Ok(None) }
+}
+
+fn root_for<F: Files>(
+    files: &F,
+    root: &str,
+    twin: Option<&'static str>,
+) -> Result<String, (String, LoadError)> {
+    if let Some(stem) = root.strip_suffix(".rt")
+        && twin == Some(LIBRARY)
+    {
+        let own = format!("{stem}.{LIBRARY}.rt");
+        if exists(files, &own)? {
+            return Ok(own);
+        }
+    }
+    Ok(String::from(root))
 }
 
 fn exists<F: Files>(files: &F, path: &str) -> Result<bool, (String, LoadError)> {

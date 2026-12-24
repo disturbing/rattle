@@ -19,6 +19,7 @@ mod sources;
 mod specialized;
 mod stamp;
 mod wasm;
+mod wasm_library;
 mod whole;
 
 use crate::{bodies, config, linker};
@@ -121,6 +122,10 @@ fn build_listed<'a>(
         if matches!(arguments.level(), Level::O3) {
             pool.grow(most_threads, started);
             pool.set_brief(false);
+        }
+        if arguments.is_wasm_library {
+            let exports = wasm_library::exports_in_bodies(arguments, &build.bodies)?;
+            build.bodies.push(wasm_library::first_bodies(arguments, &exports));
         }
         whole::write_executable(arguments, &build.bodies, pool)?;
         return note_unproved().map_err(Failure::from);

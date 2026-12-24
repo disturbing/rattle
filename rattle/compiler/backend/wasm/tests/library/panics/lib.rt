@@ -1,0 +1,46 @@
+//! Each way to panic, by its number. `main.mjs` compares the texts with those of a program that calls the same function.
+#![dialect(Rust)]
+
+fn deep(n: u64) -> u64 {
+    let all = [n; 64];
+    if n == 0 { 0 } else { deep(n - 1) + all[(n % 64) as usize] }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fail(which: u32, zero: u32) -> u32 {
+    let few = [1u32, 2, 3];
+    match which {
+        0 => u32::MAX + 1 + zero,
+        1 => zero - 1,
+        2 => few[(zero + 7) as usize],
+        3 => 5 / zero,
+        4 => {
+            let wide = 300 + zero;
+            u8::try_from(wide).unwrap() as u32
+        }
+        5 => {
+            let none: Option<u32> = if zero == 0 { None } else { Some(zero) };
+            none.unwrap()
+        }
+        6 => panic!("the wave {} of {} is lost", zero + 3, few.len()),
+        7 => {
+            assert_eq!(few[0], zero + 2, "a marker moved");
+            0
+        }
+        8 => {
+            let wrong: Result<u32, String> = Err(format!("no tile at {zero}"));
+            wrong.expect("a tile")
+        }
+        9 => i32::MIN.checked_abs().expect("a number") as u32,
+        10 => few.iter().map(|it| *it - 2).sum(),
+        11 => unreachable!("state {}", zero),
+        12 => (1u32 << (zero + 31)) * 2,
+        13 => std::process::abort(),
+        14 => (deep(1000000) % 7) as u32,
+        15 => {
+            let mut all = Vec::new();
+            loop { all.push(zero); }
+        }
+        _ => 0,
+    }
+}

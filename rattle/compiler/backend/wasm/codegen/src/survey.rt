@@ -18,7 +18,7 @@ use crate::mini::words::Item;
 use crate::program::{Error, Layout};
 use crate::sources::Sources;
 use crate::table::{Handles, Numbered, Table, Thing, renumbered};
-use crate::{Rewrites, Source, builds_tables, rewritten, starts_thread};
+use crate::{Mode, Source, builds_tables, rewritten, starts_thread};
 use base::ItemId;
 use layout::{ItemMap, Types};
 use mir::{Declaration, PackedDeclaration};
@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Drop)]
 pub struct Shared<'a> {
     pub source: &'a Source<'a>,
-    pub rewrites: Rewrites,
+    pub mode: Mode,
     pub statics: HashMap<ItemId, &'a PackedDeclaration>,
     /// The ids of the statics.
     pub listed: HashSet<ItemId>,
@@ -81,7 +81,7 @@ const LEAST_AT_ONCE: usize = 4;
 const MOST_AT_ONCE: usize = 64;
 
 fn function_of(
-    rewrites: Rewrites,
+    mode: Mode,
     sources: &Sources,
     program: &mut Program<'_>,
     numbered: &mut Numbered,
@@ -89,7 +89,7 @@ fn function_of(
     generic_args: Option<Vec<layout::Concrete>>,
 ) -> Made {
     let own = sources.function_at(id);
-    let changed = own.and_then(|it| rewritten(it, rewrites));
+    let changed = own.and_then(|it| rewritten(it, mode.rewrites));
     let function = match &changed {
         Some(it) => Some(it),
         None => own,
@@ -140,13 +140,14 @@ fn batch_of(shared: &Shared<'_>, sources: &Sources, items: &ItemMap, table: &Tab
         types: Types::new(items),
         statics: &shared.statics,
         places: Places::new(),
+        stack_bottom: shared.mode.stack_bottom,
     };
     let (mut handles, mut numbered, mut made) = (Handles::new(), Numbered::new(), Vec::new());
     for number in things {
         let it = match table.thing(*number) {
             Some(Thing::Function(id, all)) => {
                 let all = handles.handles(table, &mut program.types, all);
-                function_of(shared.rewrites, sources, &mut program, &mut numbered, *id, all)
+                function_of(shared.mode, sources, &mut program, &mut numbered, *id, all)
             }
             Some(Thing::Table(of)) => {
                 let found = match handles.handle(table, &mut program.types, *of) {
@@ -281,16 +282,19 @@ impl Things {
         self.sources.note_shapes(&self.table);
     }
 
-    /// Everything that `main` and the statics need, in the order that the module has it.
+    /// Everything that the first functions and the statics need, in the order that the module has it.
     pub fn survey(
         &mut self,
         shared: &Shared<'_>,
-        main: ItemId,
+        firsts: &[ItemId],
         statics: &[ItemId],
         pool: &Pool,
     ) -> Result<Layout, Error> {
-        let main = self.table.add_thing(Thing::Function(main, Vec::new()));
-        let mut wave = vec![main];
+        let mut callees = Vec::new();
+        for id in firsts {
+            callees.push(self.table.add_thing(Thing::Function(*id, Vec::new())));
+        }
+        let mut wave = callees.clone();
         for id in statics {
             wave.push(self.table.add_thing(Thing::Static(*id)));
         }
@@ -313,11 +317,11 @@ impl Things {
             order.push((self.table.hash(*it), *it));
         }
         order.sort_by(|a, b| a.0.cmp(&b.0));
-        let (mut callees, mut datums) = (vec![main], Vec::new());
+        let mut datums = Vec::new();
         for (_, it) in order {
             match self.table.thing(it) {
                 Some(Thing::Function(..)) => {
-                    if it != main {
+                    if callees.iter().take(firsts.len()).all(|first| *first != it) {
                         callees.push(it);
                     }
                 }
@@ -327,9 +331,9 @@ impl Things {
         Ok(Layout { callees, datums, statics: statics.to_vec() })
     }
 
-    /// What `first` can reach by calls, pointers to functions, tables and statics, in the order that it is found.
-    pub fn reached_from(&self, first: u32) -> Vec<u32> {
-        let (mut seen, mut found, mut waiting) = (Marks::new(), Vec::new(), vec![first]);
+    /// What these can reach by calls, pointers to functions, tables and statics, in the order that it is found.
+    pub fn reached_from(&self, firsts: &[u32]) -> Vec<u32> {
+        let (mut seen, mut found, mut waiting) = (Marks::new(), Vec::new(), firsts.to_vec());
         while let Some(it) = waiting.pop() {
             if seen.mark(it) {
                 found.push(it);

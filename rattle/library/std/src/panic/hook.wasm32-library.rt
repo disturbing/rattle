@@ -1,0 +1,102 @@
+// Modified by d-rattle from hook.rt: Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What runs before a panic ends the program.
+//!
+//! For a module that `build --wasm-library` makes. The host takes the text as `core` gives it, and that ends the call.
+//! There are no hooks.
+
+use core::any::Any;
+use core::marker::Unconditional;
+use core::panicking;
+use crate::boxed::Box;
+use crate::fmt::{self, Display, Formatter};
+use crate::panic::Location;
+
+type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Unconditional + Drop + Send + Sync>;
+
+/// Its statics last for one call of the host, and it can't print. So a hook would be of no use, and it would need a table of
+/// functions in each module that can panic.
+#[partial]
+#[unconfined]
+pub fn set_hook(hook: Hook) {
+    drop(hook);
+    crate::panic!("a module of `--wasm-library` has no panic hook: its host gets the text of each panic")
+}
+
+#[partial]
+#[unconfined]
+pub fn take_hook() -> Hook {
+    Box::new(print)
+}
+
+#[partial]
+#[unconfined]
+#[inline(never)]
+pub(crate) fn report(
+    payload: &(dyn Any + Drop + Send),
+    text: Option<&str>,
+    location: Location<'_>,
+) {
+    print(&PanicHookInfo { payload, text, location });
+}
+
+/// The most bytes of a text that `abort_at` gives the host, with the place and what is around both.
+const MOST_BYTES: usize = 1024;
+
+const AROUND: usize = "panicked at :\n\n".len();
+
+/// The host's copy of a longer text ends early, between two characters.
+#[partial]
+#[unconfined]
+fn print(info: &PanicHookInfo<'_>) {
+    let place = info.location.as_str();
+    let text = info.payload_as_str().unwrap_or("Box<dyn Any>");
+    let mut end = text.len().min(MOST_BYTES.saturating_sub(AROUND).saturating_sub(place.len()));
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    panicking::abort_at(text.get(..end).unwrap_or(""), place.as_bytes())
+}
+
+#[derive(Drop)]
+pub struct PanicHookInfo<'a> {
+    payload: &'a (dyn Any + Drop + Send),
+    /// The caller finds this, so that a program that only uses the macros links no downcast.
+    text: Option<&'a str>,
+    location: Location<'a>,
+}
+
+impl<'a> PanicHookInfo<'a> {
+    /// It is a `String` for each macro that panics.
+    pub fn payload(&self) -> &'a (dyn Any + Drop + Send) {
+        self.payload
+    }
+
+    pub fn payload_as_str(&self) -> Option<&'a str> {
+        self.text
+    }
+
+    /// A call in a crate that isn't unconfined has none.
+    pub fn location(&self) -> Option<&Location<'a>> {
+        if self.location.is_known() {
+            Some(&self.location)
+        } else {
+            None
+        }
+    }
+}
+
+impl Display for PanicHookInfo<'_> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.location.is_known() {
+            f.write_str("panicked at ")?;
+            f.write_str(self.location.as_str())?;
+            f.write_str(":\n")?;
+        } else {
+            f.write_str("panicked: ")?;
+        }
+        f.write_str(self.payload_as_str().unwrap_or("Box<dyn Any>"))
+    }
+}
