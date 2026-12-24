@@ -1,0 +1,314 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How a function's code uses its frame, and the parts that may each have a local. The counterpart of the
+//! part of `WasmBackend.Bodies` called "Every home in a local".
+
+use crate::bodies::choices::is_f64;
+use crate::bodies::{first_half, fits_two_words, part_width, second_half};
+use crate::mini::frames::Home;
+use crate::mini::program::Inside;
+use crate::mini::words::{Command, Width, Word, byte_count};
+use crate::words::{Promoted, SMALL_COPY, pieces};
+use mir::{Body, Operand, Rvalue, Statement};
+
+/// The parts read or written whole, each with one width, and the bytes reached by address, or by code
+/// that needs them in memory. Each function here adds to them.
+#[derive(Drop)]
+pub struct Uses {
+    pub parts: Vec<(u64, Width)>,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl Uses {
+    #[partial]
+    fn word(&mut self, word: &Word) {
+        match word {
+            Word::Load(w, a) => match &**a {
+                Word::Below(depth) => self.parts.push((*depth, *w)),
+                _ => self.word(a),
+            },
+            Word::Below(depth) => self.ranges.push((*depth, 1)),
+            Word::Unary(_, a) => self.word(a),
+            Word::Binary(_, a, b) => {
+                self.word(a);
+                self.word(b);
+            }
+            Word::Choose(a, b, c) | Word::CompareBytes(a, b, c) => {
+                self.word(a);
+                self.word(b);
+                self.word(c);
+            }
+            Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
+                self.word(a);
+                self.word(b);
+                self.word(c);
+                self.word(d);
+            }
+            _ => {}
+        }
+    }
+
+    /// Bytes that are copied: in pieces, if they are few; else in memory.
+    fn range(&mut self, depth: u64, size: u64) {
+        if size > SMALL_COPY {
+            self.ranges.push((depth, size));
+            return;
+        }
+        let mut depth = depth;
+        for w in pieces(size) {
+            self.parts.push((depth, w));
+            depth = depth.saturating_sub(byte_count(w));
+        }
+    }
+
+    fn side(&mut self, size: u64, side: &Word) {
+        match side {
+            Word::Below(depth) => self.range(*depth, size),
+            _ => self.word(side),
+        }
+    }
+
+    #[partial]
+    fn command(&mut self, command: &Command) {
+        match command {
+            Command::Skip => {}
+            Command::Then(first, rest) => {
+                self.command(first);
+                self.command(rest);
+            }
+            Command::Branch(test, a, b) => {
+                self.word(test);
+                self.command(a);
+                self.command(b);
+            }
+            Command::Store(w, to, a) => {
+                match to {
+                    Word::Below(depth) => self.parts.push((*depth, *w)),
+                    _ => self.word(to),
+                }
+                self.word(a);
+            }
+            Command::StoreLong(to, a, b) => {
+                match to {
+                    Word::Below(depth) => self.ranges.push((*depth, 16)),
+                    _ => self.word(to),
+                }
+                self.word(a);
+                self.word(b);
+            }
+            Command::Copy(size, to, from) => {
+                self.side(*size, to);
+                self.side(*size, from);
+            }
+            Command::MoveBytes(a, b, count) | Command::FillBytes(a, b, count) => {
+                self.word(a);
+                self.word(b);
+                self.word(count);
+            }
+            Command::Spread(to, size, count) => match to {
+                Word::Below(depth) => self.ranges.push((*depth, size.saturating_mul(*count))),
+                _ => self.word(to),
+            },
+        }
+    }
+
+    fn half(&mut self, home: Home) {
+        if home.size != 0 {
+            self.parts.push((home.depth, part_width(home.size)));
+        }
+    }
+
+    /// A home as a value of its type: in halves of at most 8 bytes, or in memory.
+    fn home(&mut self, home: Home) {
+        if fits_two_words(home.size) {
+            self.half(first_half(home));
+            self.half(second_half(home));
+        } else {
+            self.ranges.push((home.depth, home.size));
+        }
+    }
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    fn local_uses(&self, uses: &mut Uses, local: u32) {
+        if let Some(home) = self.plan.home(local) {
+            uses.home(home);
+        }
+    }
+
+    fn operand_uses(&self, uses: &mut Uses, a: &Operand) {
+        if let Operand::Copy(local) = a {
+            self.local_uses(uses, *local);
+        }
+    }
+
+    fn rvalue_uses(&mut self, uses: &mut Uses, to: u32, rvalue: &Rvalue<'_>) {
+        match rvalue {
+            Rvalue::Binary(_, _, a, b) => {
+                self.operand_uses(uses, a);
+                self.operand_uses(uses, b);
+            }
+            Rvalue::RoundingCast(_, _, _, a) => self.operand_uses(uses, a),
+            Rvalue::Intrinsic(name, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                if let Some(command) = self.atomic(name, &operands, to) {
+                    uses.command(&command);
+                    return;
+                }
+                for a in &operands {
+                    self.operand_uses(uses, a);
+                }
+            }
+            _ => {}
+        }
+        self.local_uses(uses, to);
+    }
+
+    #[partial]
+    fn statement_uses(&mut self, uses: &mut Uses, bytes: u64, statement: &Statement<'_>) {
+        match statement {
+            Statement::Assign(to, rvalue) => match self.simple(statement) {
+                Some(command) => uses.command(&command),
+                None => self.rvalue_uses(uses, *to, rvalue),
+            },
+            Statement::Call(to, name, arguments) => {
+                if let Some(word) = self.callee_code(name) {
+                    uses.word(&word);
+                }
+                for a in arguments.clone() {
+                    let Operand::Copy(local) = a else {
+                        continue;
+                    };
+                    if let Some(home) = self.plan.home(local) {
+                        if self.program.is_word(home.ty) {
+                            uses.home(home);
+                        }
+                    }
+                }
+                self.local_uses(uses, *to);
+            }
+            Statement::WithStorage(pointer, _, body) => {
+                self.local_uses(uses, *pointer);
+                self.body_uses(uses, bytes, body);
+            }
+            Statement::Cond(condition, on_true, on_false) => {
+                if let Some(word) = self.read_word(condition) {
+                    uses.word(&word);
+                }
+                self.body_uses(uses, bytes, on_true);
+                self.body_uses(uses, bytes, on_false);
+            }
+            Statement::Switch(a, arms, otherwise) => {
+                self.operand_uses(uses, a);
+                for arm in arms.clone() {
+                    self.body_uses(uses, bytes, &arm.body);
+                }
+                self.body_uses(uses, bytes, otherwise);
+            }
+            Statement::Block(body) | Statement::Loop(body) => self.body_uses(uses, bytes, body),
+            Statement::Return(a) => {
+                if fits_two_words(bytes) {
+                    self.operand_uses(uses, a);
+                } else if let Operand::Copy(local) = a {
+                    if let Some(home) = self.plan.home(*local) {
+                        uses.range(home.depth, home.size);
+                    }
+                }
+            }
+            _ => {
+                if let Some(command) = self.simple(statement) {
+                    uses.command(&command);
+                }
+            }
+        }
+    }
+
+    /// The function's result has `bytes` bytes.
+    #[partial]
+    pub fn body_uses(&mut self, uses: &mut Uses, bytes: u64, body: &Body<'_>) {
+        for statement in body.clone() {
+            self.statement_uses(uses, bytes, &statement);
+        }
+    }
+
+    /// The arguments, as the prologue receives them.
+    pub fn parameter_uses(&self, uses: &mut Uses, count: u64) {
+        for index in 0..count {
+            if let Some(home) = self.plan.home(index as u32) {
+                uses.range(home.depth, home.size);
+            }
+        }
+    }
+
+    /// The depths of the `f64` homes.
+    fn float_depths(&self) -> Vec<u64> {
+        let mut found = Vec::new();
+        for home in &self.plan.homes {
+            if is_f64(self.program, home.ty) {
+                found.push(home.depth);
+            }
+        }
+        found
+    }
+
+    /// The parts to keep in locals, from the shallowest: each that is among the homes and that no range has a
+    /// byte of. `parts_of`, `in_order`, `overlaps` and `kept_parts` there.
+    pub fn kept_parts(&self, uses: Uses, index: u64) -> Vec<Promoted> {
+        let mut uses = uses;
+        uses.parts.sort_by(|a, b| (a.0, byte_count(b.1)).cmp(&(b.0, byte_count(a.1))));
+        uses.parts.dedup_by(|b, a| a.0 == b.0);
+        // Of two parts that overlap, neither is kept.
+        let mut last = 0;
+        for (depth, w) in &uses.parts {
+            if last + byte_count(*w) > *depth {
+                uses.ranges.push((*depth, byte_count(*w)));
+            }
+            last = *depth;
+        }
+        let ranges = merged(std::mem::take(&mut uses.ranges));
+
+        let floats = self.float_depths();
+        let mut found = Vec::new();
+        for (depth, w) in &uses.parts {
+            let size = byte_count(*w);
+            if 64 + size <= *depth && *depth <= self.plan.homes_end && is_apart(&ranges, *depth, size) {
+                found.push(Promoted {
+                    depth: *depth,
+                    index: index + found.len() as u64,
+                    width: *w,
+                    float: size == 8 && floats.contains(depth),
+                });
+            }
+        }
+        found
+    }
+}
+
+/// The ranges, each a depth and a size, as what they cover: from one depth, exclusive, to another. They are in
+/// order, and apart.
+fn merged(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = ranges.iter().map(|it| (it.0.saturating_sub(it.1), it.0)).collect();
+    all.sort();
+    let mut found: Vec<(u64, u64)> = Vec::new();
+    for (low, high) in all {
+        if let Some(last) = found.last_mut() {
+            if low <= last.1 {
+                last.1 = last.1.max(high);
+                continue;
+            }
+        }
+        found.push((low, high));
+    }
+    found
+}
+
+/// Whether the `size` bytes at `depth` are apart from every range.
+fn is_apart(ranges: &[(u64, u64)], depth: u64, size: u64) -> bool {
+    let low = depth - size;
+    let next = ranges.partition_point(|it| it.1 <= low);
+    match ranges.get(next) {
+        Some(it) => depth <= it.0,
+        None => true,
+    }
+}

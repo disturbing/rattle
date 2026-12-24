@@ -1,0 +1,210 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The whole program, as one module. The counterpart of `WasmBackend.Program`, which says what is where in
+//! memory.
+
+use crate::bodies::functions::or_stub;
+use crate::bodies::{CALLS_SYSTEM, FIRST_OWN, host_types};
+use crate::calls::EXIT_NUMBER;
+use crate::helpers::helpers;
+use crate::mini::data::{Chunk, Datum, digits, total};
+use crate::mini::frames::round_up;
+use crate::mini::program::{Places, Program};
+use crate::mini::words::{Callee, Item};
+use crate::syntax::{Function, Instr, Module, Segment, plain};
+use crate::words::{IMAGE, number_code};
+use base::ItemId;
+use mir::{IntTy, Ty};
+use std::collections::HashSet;
+
+pub const STACK_BOTTOM: u64 = 65536;
+
+/// The frame pointer that `main` starts with.
+const FIRST_FRAME: u64 = IMAGE - 16;
+
+const PAGE: u64 = 65536;
+
+/// The functions, `main` first, and the data, in the order to lay them out.
+#[derive(Drop)]
+pub struct Layout {
+    pub callees: Vec<Callee>,
+    pub datums: Vec<Item>,
+    pub statics: Vec<ItemId>,
+}
+
+/// Why there is no module.
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// The program's `main` has generic arguments or parameters, or gives no exit status.
+    Main,
+    /// This datum has no bytes, which would be a mistake in what the front end gave.
+    Datum(String),
+    /// The static is listed twice, or not at all.
+    Static(ItemId),
+    /// Its data, or its functions, take more than half of a 32-bit memory.
+    TooLarge,
+    /// The datum has to be aligned to more than the image is.
+    Alignment,
+}
+
+impl<'a> Program<'a> {
+    pub fn datum_of(&mut self, listed: &HashSet<ItemId>, item: &Item) -> Result<Datum, Error> {
+        let found = match item {
+            // It holds its function's number, which is the function's entry in the table.
+            Item::Descriptor(callee) => match self.places.find(&Item::Function(callee.clone())) {
+                Some(index) => {
+                    let chunks = vec![Chunk::Literal(digits(8, index as u128))];
+                    Some(Datum { chunks, align: 8 })
+                }
+                None => None,
+            },
+            Item::Table(it) => self.table_datum(*it),
+            Item::Static(id) => self.static_datum(listed, *id),
+            Item::Local(id) => self.local_datum(*id),
+            Item::Function(_) => None,
+        };
+        found.ok_or_else(|| Error::Datum(describe(item)))
+    }
+
+    /// Every datum after the last. It gives where the last ends.
+    fn laid(
+        &mut self,
+        listed: &HashSet<ItemId>,
+        items: &[Item],
+        places: &mut Places,
+    ) -> Result<u64, Error> {
+        let mut offset = 0;
+        for item in items {
+            let it = self.datum_of(listed, item)?;
+            let at = round_up(offset, it.align.max(1));
+            places.insert(item.clone(), at);
+            offset = at.saturating_add(total(&it.chunks));
+        }
+        Ok(offset)
+    }
+
+    fn data_bytes(&mut self, listed: &HashSet<ItemId>, items: &[Item]) -> Result<Vec<u8>, Error> {
+        let mut found = Vec::new();
+        for item in items {
+            let it = self.datum_of(listed, item)?;
+            let at = self.places.find(item).ok_or(Error::TooLarge)?;
+            if (IMAGE + at) % it.align.max(1) != 0 {
+                return Err(Error::Alignment);
+            }
+            found.resize(at as usize, 0);
+            for chunk in &it.chunks {
+                match chunk {
+                    Chunk::Literal(bytes) => found.extend_from_slice(bytes),
+                    Chunk::Zeros(size) => found.resize(found.len() + *size as usize, 0),
+                    Chunk::Pointer(target, addend) => {
+                        let place = self.places.find(target);
+                        let offset = place.ok_or_else(|| Error::Datum(describe(target)))?;
+                        found.extend_from_slice(&(IMAGE + offset + *addend).to_le_bytes());
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// No generic arguments, no parameters, and a `u8` for the exit status.
+    fn main_is_first(&self, callees: &[Callee]) -> bool {
+        let Some(first) = callees.first() else {
+            return false;
+        };
+        let Some(found) = self.functions.get(&self.main) else {
+            return false;
+        };
+        let f = (*found).get();
+        first.id == self.main
+            && first.generic_args.is_empty()
+            && f.generics.parameter_count == 0
+            && f.parameters.len() == 0
+            && f.result == Ty::Int(IntTy::U8)
+    }
+
+    /// The module, and the numbers of the functions that can't be compiled, which overflow as they start.
+    pub fn module_of(&mut self, layout: &Layout) -> Result<(Module, Vec<u32>), Error> {
+        let mut listed = HashSet::new();
+        for id in &layout.statics {
+            if !listed.insert(*id) || !self.statics.contains_key(id) {
+                return Err(Error::Static(*id));
+            }
+        }
+        let mut places = Places::new();
+        let mut index = 0;
+        for callee in &layout.callees {
+            places.insert(Item::Function(callee.clone()), index);
+            index += 1;
+        }
+        self.places = Places::survey();
+        let end = self.laid(&listed, &layout.datums, &mut places)?;
+        self.places = places;
+        if IMAGE.saturating_add(end).saturating_add(index + 8) >= 1 << 31 {
+            return Err(Error::TooLarge);
+        }
+        if !self.main_is_first(&layout.callees) {
+            return Err(Error::Main);
+        }
+        for id in &layout.statics {
+            if self.places.find(&Item::Static(*id)).is_none() {
+                return Err(Error::Static(*id));
+            }
+        }
+        let bytes = self.data_bytes(&listed, &layout.datums)?;
+
+        let mut functions = helpers();
+        let mut stubs = Vec::new();
+        let mut table = Vec::new();
+        for callee in &layout.callees {
+            let number = table.len() as u64;
+            let found = self.function_code(callee);
+            if found.is_none() {
+                stubs.push(number as u32);
+            }
+            functions.push(or_stub(found));
+            table.push(FIRST_OWN + number);
+        }
+        functions.push(entry());
+
+        let module = Module {
+            imports: host_types(),
+            functions,
+            table,
+            pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
+            max_pages: PAGE,
+            data_segments: vec![Segment { start: IMAGE, contents: bytes }],
+        };
+        Ok((module, stubs))
+    }
+}
+
+/// Calls `main`, and exits with what it returns.
+fn entry() -> Function {
+    let mut body = Vec::new();
+    number_code(&mut body, EXIT_NUMBER);
+    number_code(&mut body, FIRST_FRAME);
+    number_code(&mut body, IMAGE);
+    for _ in 0..4 {
+        number_code(&mut body, 0);
+    }
+    body.push(Instr::Call(FIRST_OWN));
+    body.push(Instr::Drop);
+    for _ in 0..5 {
+        number_code(&mut body, 0);
+    }
+    body.push(Instr::Call(CALLS_SYSTEM));
+    body.push(Instr::Drop);
+    Function { ty: plain(), locals: Vec::new(), body }
+}
+
+pub fn describe(item: &Item) -> String {
+    match item {
+        Item::Function(callee) => format!("function {:?}", callee.id),
+        Item::Descriptor(callee) => format!("descriptor of {:?}", callee.id),
+        Item::Table(_) => String::from("table"),
+        Item::Static(id) => format!("static {:?}", id),
+        Item::Local(id) => format!("thread local {:?}", id),
+    }
+}

@@ -1,0 +1,127 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A whole function. The counterpart of the part of `WasmBackend.Bodies` called "The function".
+
+use crate::bodies::choices::with_address;
+use crate::bodies::{FIRST_TEMPORARY, Homes, OVERFLOWS, fits_two_words, function_type, stops};
+use crate::mini::frames::spare_depth;
+use crate::mini::program::{Inside, Program, concrete};
+use crate::mini::words::{Callee, Width};
+use crate::syntax::{FloatTy, Function, Instr, ValueTy, WORD};
+use crate::words::{Promoted, TEMPORARIES, inside_homes, valid};
+use layout::{Concrete, Environment};
+use mir::Body;
+
+/// How many of a call's words go as WebAssembly's arguments.
+const IN_ARGUMENTS: u64 = 4;
+
+/// The places of the first words, whose locals are parameters.
+fn entry_words(count: u64) -> Vec<Promoted> {
+    let mut found = Vec::new();
+    for index in 0..count.min(IN_ARGUMENTS) {
+        let depth = spare_depth(index);
+        found.push(Promoted { depth, index: 2 + index, width: Width::Bits64, float: false });
+    }
+    found
+}
+
+fn numbered_from(index: u64, homes: &[Promoted]) -> bool {
+    let mut index = index;
+    for p in homes {
+        if p.index != index {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// A function that can't be compiled overflows as it starts.
+fn stub() -> Function {
+    let mut body = Vec::new();
+    stops(&mut body, OVERFLOWS);
+    Function { ty: function_type(), locals: Vec::new(), body }
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    /// The function, with `own` the body's homes in locals of the function's own, if it has code so.
+    fn compiled_with(
+        &mut self,
+        count: u64,
+        result: Concrete,
+        bytes: u64,
+        body: &Body<'_>,
+        own: &[Promoted],
+        kept: bool,
+    ) -> Option<Function> {
+        let mut entering = with_address(kept, &entry_words(count));
+        entering.extend_from_slice(own);
+        if !valid(&entering)
+            || !inside_homes(self.plan.homes_end, own)
+            || !numbered_from(FIRST_TEMPORARY, own)
+        {
+            return None;
+        }
+        let temporary = FIRST_TEMPORARY + own.len() as u64;
+        let mut code = Vec::new();
+        let stored = !fits_two_words(bytes) && !kept;
+        self.prologue(&mut code, Homes { promoted: &entering, temporary }, stored, count)?;
+        let homes = with_address(kept, own);
+        let top = self.plan.homes_end;
+        let mut exits = Vec::new();
+        let h = Homes { promoted: &homes, temporary };
+        self.run_body(&mut code, h, result, body, top, 0, &mut exits)?;
+        code.push(Instr::Unreachable);
+
+        let mut locals = Vec::new();
+        for p in own {
+            locals.push(if p.float { ValueTy::Float(FloatTy::F64) } else { WORD });
+        }
+        for _ in 0..TEMPORARIES {
+            locals.push(WORD);
+        }
+        Some(Function { ty: function_type(), locals, body: code })
+    }
+}
+
+impl<'a> Program<'a> {
+    fn compiled_in(&mut self, environment: &Environment, f: &mir::Function<'_>) -> Option<Function> {
+        if !environment.all_have_values() {
+            return None;
+        }
+        let result = concrete(environment, f.result)?;
+        let bytes = self.size(result)?;
+        let plan = self.plan_for(environment, f)?;
+        let count = f.parameters.len() as u64;
+        let mut inside = Inside { program: self, environment, plan: &plan };
+        let best = inside.best_homes(count, result, bytes, &f.body);
+        let own = inside.promoted_for(best);
+        let kept = inside.keeps_address(bytes, &f.body, &own);
+        // What the choices above looked at says nothing of what the code names.
+        inside.program.places.take_noted();
+        if let Some(it) = inside.compiled_with(count, result, bytes, &f.body, &own, kept) {
+            return Some(it);
+        }
+        inside.compiled_with(count, result, bytes, &f.body, &[], false)
+    }
+
+    fn compiled(&mut self, callee: &Callee) -> Option<Function> {
+        let f = (*self.functions.get(&callee.id)?).get();
+        let environment = self.types.instantiate(&f.generics, &callee.generic_args).ok()?;
+        self.compiled_in(&environment, &f)
+    }
+
+    /// `None` stands for `stub`, so that the caller knows which functions can't be compiled.
+    pub fn function_code(&mut self, callee: &Callee) -> Option<Function> {
+        let found = self.compiled(callee);
+        if found.is_none() {
+            self.places.take_noted();
+        }
+        found
+    }
+}
+
+pub fn or_stub(found: Option<Function>) -> Function {
+    found.unwrap_or_else(|| stub())
+}
