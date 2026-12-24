@@ -340,7 +340,8 @@ eighteen in the square root, the whole numbers, the sign, `copy_sign` and consta
 `tools/plant-pieces.sh` does the same with ten errors in how the data is cut into pieces.
 `tools/plant-fill.sh` does so with ten in the copies that fill an array, and `tools/plant-tests.sh` with twelve in
 the tests that take a comparison.
-`tools/plant-narrow.sh` does so with seven in how an operand of fewer than 8 bytes is read.
+`tools/plant-narrow.sh` does so with seven in how an operand of fewer than 8 bytes is read, and `tools/plant-masks.sh` with nine
+in when a store leaves out its mask.
 
 ## Speed
 
