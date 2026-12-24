@@ -4,7 +4,9 @@
 
 # Builds the compiler for Windows, as build/windows/rattle.exe, from the tree's compiler (on Linux, after bootstrap.sh).
 #
-#   windows.sh DLL
+#   windows.sh DLL             does all of it
+#   windows.sh --objects       does steps 1 to 3, which need no DLL
+#   windows.sh --link DLL      does steps 4 and 5 with what --objects left in OUT, and needs no compiler
 #
 # DLL is rattle_host.dll, the compiler's Rust half, which bootstrap/image/windows/build.ps1 builds on a Windows machine
 # (build/windows-host/rattle_host.dll there). The Windows machine runs rattle.exe and the DLL side by side.
@@ -24,9 +26,16 @@
 # Environment: RATTLE (the compiler), OUT (default build/windows). REUSE=1 keeps the objects of an earlier run in OUT (steps 2 and 3).
 set -euo pipefail
 
-usage() { echo "usage: windows.sh PATH-TO-rattle_host.dll" >&2; exit 2; }
-[ $# = 1 ] || usage
-dll=$1
+usage() { echo "usage: windows.sh [--objects | [--link] PATH-TO-rattle_host.dll]" >&2; exit 2; }
+part=all dll=
+case "$#:${1:-}" in
+  1:--objects) part=objects ;;
+  2:--link) part=link dll=$2 ;;
+  1:-*) usage ;;
+  1:*) dll=$1 ;;
+  *) usage ;;
+esac
+[ $part = objects ] || dll=$(realpath --canonicalize-missing "$dll")
 
 cd "$(dirname "$0")/.."
 source bootstrap/steps.sh
@@ -36,18 +45,22 @@ out=${OUT:-$PWD/build/windows}
 
 # 1. Inputs.
 missing=()
-[ -x "$compiler" ] || missing+=("the compiler $compiler (run ./bootstrap.sh first, or set RATTLE)")
-[ -f "$dll" ] || missing+=("the DLL $dll (build it on Windows with bootstrap/image/windows/build.ps1)")
-[ -f build/compiler/cli/source-hash/src/lib.rt ] || missing+=("build/compiler/cli/source-hash/src/lib.rt (written by bootstrap.sh: generate_sources)")
-[ -f build/cargo/release/antt ] || missing+=("build/cargo/release/antt (bootstrap.sh builds it)")
+if [ $part = link ]; then
+  [ -x "$out/linux/link_windows" ] || missing+=("$out/linux/link_windows (windows.sh --objects writes it)")
+  [ -f "$out/objects/rattle.object" ] || missing+=("$out/objects/rattle.object (windows.sh --objects writes it)")
+else
+  [ -x "$compiler" ] || missing+=("the compiler $compiler (run ./bootstrap.sh first, or set RATTLE)")
+  [ -f build/compiler/cli/source-hash/src/lib.rt ] || missing+=("build/compiler/cli/source-hash/src/lib.rt (written by bootstrap.sh: generate_sources)")
+  [ -f build/cargo/release/antt ] || missing+=("build/cargo/release/antt (bootstrap.sh builds it)")
+fi
+[ $part = objects ] || [ -f "$dll" ] || missing+=("the DLL $dll (build it on Windows with bootstrap/image/windows/build.ps1)")
 command -v python3 > /dev/null || missing+=("python3")
 if [ ${#missing[@]} -gt 0 ]; then
   echo "windows.sh: missing:" >&2
   printf '  %s\n' "${missing[@]}" >&2
   exit 1
 fi
-compiler=$(realpath "$compiler")
-dll=$(realpath "$dll")
+[ $part = link ] || compiler=$(realpath "$compiler")
 mkdir -p "$out"
 out=$(realpath "$out")
 export ANTT_CACHE_DIR=$out/antt-cache
@@ -55,6 +68,7 @@ target=x86_64-windows
 libraries=core,os,access,heap,global,alloc,std
 
 # 2. link_windows, for Linux. Its folder holds only its own objects, since `link` takes all that it finds.
+[ $part != link ] || REUSE=1
 echo "link_windows"
 if [ -z "${REUSE:-}" ] || [ ! -x "$out/linux/link_windows" ]; then
   rm -rf "$out/linux"
@@ -89,6 +103,8 @@ if [ -z "${REUSE:-}" ] || [ ! -f "$out/objects/rattle.object" ]; then
     done
   )
 fi
+
+[ $part != objects ] || exit 0
 
 # 4. rattle.exe. The DLL tells the linker which functions the program may import from it (`--image`).
 echo "rattle.exe"
