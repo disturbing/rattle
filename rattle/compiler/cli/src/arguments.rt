@@ -3,6 +3,7 @@
 
 //! The command line.
 
+use crate::host;
 use driver::Tests;
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
@@ -88,8 +89,11 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
-  --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
-                            or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
+  --target TARGET           executable target: x86_64-linux, arm64-macos, aarch64-linux (or arm64-linux),
+                            or x86_64-windows. The default of build, of arm64-link and of the steps that read
+                            source and write no proof is the system that rattle runs on, and x86_64-linux
+                            for the others: object, link and each step that makes or checks a proof, verdict
+                            included. No machine-code theorem covers ARM64 yet: a verdict for these targets
                             is about MIR only. For ARM64, NAME.aarch64-linux.rt or NAME.arm64-macos.rt takes the
                             place of NAME.rt, and for Windows NAME.windows.rt does. A step that
                             makes or checks a proof refuses `--target x86_64-windows`
@@ -149,7 +153,8 @@ options of link and verdict:
 
 option of the steps that read source and write no proof (interface, codegen-interface, shims,
 mir, bodies, expand, test-list, and object with --baseline), and of link:
-  --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
+  --target NAME     x86_64-linux, x86_64-windows, or for all but object and link one of ARM64's.
+                    Without it, see --target above. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet, and so does build, which
                     writes only ELF files. `link` takes it only through the program `link_windows`
@@ -271,6 +276,8 @@ pub struct Arguments<'a> {
     pub threads: Option<usize>,
     pub seed: Option<u64>,
     pub target: Target,
+    /// Whether `--target` was given.
+    names_target: bool,
     pub cpu: Option<Arm64Cpu>,
     pub dynamic_linker: Option<&'a str>,
 }
@@ -332,6 +339,7 @@ impl<'a> Arguments<'a> {
             threads: None,
             seed: None,
             target: Target::X86_64Linux,
+            names_target: false,
             cpu: None,
             dynamic_linker: None,
         };
@@ -376,6 +384,9 @@ impl<'a> Arguments<'a> {
             }
         }
 
+        if !arguments.names_target {
+            arguments.target = arguments.default_target(host::target());
+        }
         if arguments.crate_name.is_empty() || arguments.output.is_empty() {
             return Err(String::from("error: `--crate-name` and `--output` are required"));
         }
@@ -491,22 +502,9 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
-    /// What stands before `.rt` in the names of the files that only this target reads.
-    pub fn twins(&self) -> Option<&'static str> {
-        match self.target {
-            Target::Arm64Macos => Some("arm64-macos"),
-            Target::Arm64Linux => Some("aarch64-linux"),
-            Target::X86_64Linux => None,
-            Target::X86_64Windows => Some("windows"),
-        }
-    }
-
-    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
-    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
-    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), and not with an
-    /// `--image`, since Windows has no foreign code yet.
-    fn check_target(&self) -> Result<(), String> {
-        let reads_source = match self.step {
+    /// Whether the step reads a crate's source, and makes no proof of it.
+    fn reads_source(&self) -> bool {
+        match self.step {
             Step::Build
             | Step::Interface
             | Step::CodegenInterface
@@ -526,7 +524,45 @@ impl<'a> Arguments<'a> {
             | Step::Theorem
             | Step::Typing
             | Step::Verdict => false,
+        }
+    }
+
+    /// The target of a step that is given none, in a program that runs on `runs_on`. A step that reads source and makes
+    /// no proof is for that system, and so is `arm64-link`. Everything else is for x86-64 Linux on every system: a proof
+    /// and a verdict mean the same everywhere, and only there does a theorem cover the machine code. What those read on
+    /// another system then has to be made with `--target x86_64-linux`, or they need its `--target` too.
+    pub fn default_target(&self, runs_on: Target) -> Target {
+        let is_for_this_system = match runs_on {
+            // `rattle` doesn't run on Windows yet.
+            Target::X86_64Linux | Target::X86_64Windows => false,
+            Target::Arm64Macos | Target::Arm64Linux => {
+                // `object` makes x86-64 code whatever its target.
+                matches!(self.step, Step::Arm64Link)
+                    || self.reads_source() && !matches!(self.step, Step::Object)
+            }
         };
+        if is_for_this_system {
+            runs_on
+        } else {
+            Target::X86_64Linux
+        }
+    }
+
+    /// What stands before `.rt` in the names of the files that only this target reads.
+    pub fn twins(&self) -> Option<&'static str> {
+        match self.target {
+            Target::Arm64Macos => Some("arm64-macos"),
+            Target::Arm64Linux => Some("aarch64-linux"),
+            Target::X86_64Linux => None,
+            Target::X86_64Windows => Some("windows"),
+        }
+    }
+
+    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
+    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
+    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), and not with an
+    /// `--image`, since Windows has no foreign code yet.
+    fn check_target(&self) -> Result<(), String> {
         if self.is_windows && matches!(self.step, Step::Build) {
             return Err(String::from(
                 "error: `build` writes only ELF files, so it can't make a program for `--target x86_64-windows` yet: `object --baseline --target x86_64-windows` compiles a crate for it",
@@ -537,7 +573,7 @@ impl<'a> Arguments<'a> {
                 "error: `link` with an `--image` takes no `--target x86_64-windows`",
             ));
         }
-        if !self.is_windows || reads_source || matches!(self.step, Step::Link) {
+        if !self.is_windows || self.reads_source() || matches!(self.step, Step::Link) {
             return Ok(());
         }
         if matches!(
@@ -785,6 +821,7 @@ impl<'a> Arguments<'a> {
             "--target" => {
                 self.target = parse_target(value)?;
                 self.is_windows = matches!(self.target, Target::X86_64Windows);
+                self.names_target = true;
             }
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
