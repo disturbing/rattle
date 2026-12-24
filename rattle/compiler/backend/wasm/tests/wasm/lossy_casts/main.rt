@@ -1,0 +1,38 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! In plain Rattle too, `as` in an unproved build keeps the low bits, and a negative number's sign fills the high bits
+//! of a wider unsigned type. Its output is what `rustc` gives too.
+
+use std::hint::black_box as b;
+
+macro_rules! to { ($x:ident: $($t:ident)*) => { $( print!(" {}", b($x as $t)); )* } }
+macro_rules! from { ($($t:ident $low:literal $high:literal)*) => { $(
+    for x in [$low, -3, -1, 0, 1, 90, $high] {
+        let x: $t = b(x);
+        print!("{} {}:", stringify!($t), x);
+        to!(x: u8 i8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
+        println!();
+    }
+)* } }
+
+fn twice(x: i32) -> [u64; 6] {
+    [x as u16 as u64, x as i16 as u64, x as u8 as i64 as u64, x as i8 as u32 as u64, x as u32 as u64, x as u64]
+}
+
+fn used(x: i32, n: u64) -> (bool, bool, u64) {
+    (x as u64 > n, x as u64 == u64::MAX - 2, x as u64 >> 32)
+}
+
+#[unconfined]
+fn main() {
+    from!(i8 -128 127 i16 -32768 32767 i32 -2147483648 2147483647 i64 -9223372036854775808 9223372036854775807
+        isize -9223372036854775808 9223372036854775807);
+    for x in [-3, -1, -128, -32769, 0x1_8000, 0xff80, 389] {
+        println!("{:?} {:?}", twice(b(x)), used(b(x), b(7)));
+    }
+    for x in [300.5f64, -1.5, 1e300] {
+        println!("{} {}", b(x) as u8, b(x) as i64);
+    }
+    println!("{} {}", b('\u{141}') as u8, b(-3i32) as usize);
+}

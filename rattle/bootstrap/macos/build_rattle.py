@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
 import hashlib
 import os
 import re
@@ -37,6 +38,19 @@ LIBRARY_CRATES = "core,os,access,heap,global,alloc,std"
 
 def crate_name(crate: str) -> str:
     return re.split(r"[/:]", crate)[-1]
+
+
+@functools.cache
+def lossy_casts(compiler: Path) -> bool:
+    """Whether the compiler has `--lossy-casts`. A release from before that option can still build stage 1."""
+    res = subprocess.run([str(compiler), "--help"], capture_output=True, text=True)
+    if "--library-crates" not in res.stdout + res.stderr:
+        raise RuntimeError(f"{compiler} --help failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}")
+    known = "--lossy-casts" in res.stdout + res.stderr
+    if not known:
+        print(f"[build] {compiler} has no --lossy-casts, so an `as` that doesn't fit is undefined in what it builds",
+              flush=True)
+    return known
 
 
 def run_step(
@@ -68,6 +82,9 @@ def run_step(
                 "--codegen-interface",
                 str(out_dir / f"{dn}.rtc"),
             ]
+    # No step here proves anything, so an `as` has to keep the low bits of a number that doesn't fit.
+    if lossy_casts(compiler):
+        cmd += ["--lossy-casts", cname]
     cmd += extra_args
     res = subprocess.run(cmd, cwd=RATTLE_DIR, capture_output=True, text=True)
     if res.returncode != 0:
