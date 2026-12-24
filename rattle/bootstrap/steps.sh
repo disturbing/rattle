@@ -172,11 +172,13 @@ source_step() {
   step "$@" "${options[@]}" "$(root "$3")"
 }
 
-# compile COMPILER FOLDER CRATE [STEP]. Each crate waits only for the interfaces of those before it.
+# compile COMPILER FOLDER CRATE [STEP]. Each crate waits only for the interfaces of those before it. A small machine
+# would get far behind with the other step, and run out of memory, so at most COMPILE_JOBS of that run at once.
 compile() {
   local crate job jobs=()
   for crate in $(crates "$3"); do
     echo "  $(name "$crate")"
+    [ ${#jobs[@]} -lt "${COMPILE_JOBS:-$((2 * $(nproc)))}" ] || { wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); }
     source_step "$1" "$2" "$crate" "${4:-object}" &
     jobs+=($!)
     source_step "$1" "$2" "$crate" interface &

@@ -45,10 +45,17 @@ fi
 echo "Stage 2"
 compile_with_prover build/stage1/bootstrap build/stage2
 # Stages 2 to 4 only compile here, which runs nothing of antt, so they don't wait for the optimized image.
-build_image &
-building_image=$!
+[ "${LAST_STAGE:-5}" = 2 ] || { build_image & building_image=$!; }
 build_quick_image
 link build/stage1/bootstrap build/stage2 rattle --image $quick_image
+
+# A cross-build needs a compiler of this tree, but not the fastest, nor the check that two stages are equal. This one's
+# image is hardly optimized, so it proves slowly.
+if [ "${LAST_STAGE:-5}" = 2 ]; then
+  install build/stage2/rattle build/rattle
+  echo "The compiler is build/rattle, from stage 2. No later stage has checked it, and no theorem covers it."
+  exit
+fi
 
 echo "Stage 3"
 optimize build/stage2/rattle build/stage3
