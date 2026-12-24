@@ -1,0 +1,167 @@
+# What a GitHub-hosted Windows machine can check with no Rattle compiler: the
+# compiler's Rust half (AnTT) and the PowerShell of the Windows build. It does not
+# build or run rattle.exe, which needs a compiler from a Linux build first
+# (rattle/bootstrap/windows.sh, rattle/tests/windows/compiler/README.md).
+#
+# It follows the rules at the top of ci.yml: contents: read, actions pinned to full
+# SHAs, no persisted credentials, no cache kept or shared, no self-hosted runner.
+
+name: windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - antt/**
+      - rattle/compiler/antt-facade/**
+      - rattle/bootstrap/image/**
+      - rattle/tests/windows/**
+      - .github/workflows/windows.yml
+  pull_request:
+    paths:
+      - antt/**
+      - rattle/compiler/antt-facade/**
+      - rattle/bootstrap/image/**
+      - rattle/tests/windows/**
+      - .github/workflows/windows.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  antt-on-windows:
+    name: antt-on-windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "${JOB_CACHE_ROOT}/antt" "${JOB_CACHE_ROOT}/xdg" "${JOB_CACHE_ROOT}/target"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "CARGO_TARGET_DIR=${JOB_CACHE_ROOT}/target"
+          } >> "$GITHUB_ENV"
+
+      # antt/ is a tree of symlinks, and its sources are hashed, so no line ending may change.
+      - name: Check out symlinks and line endings as they are
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Symlinks are symlinks
+        run: test -L antt/crates/antt-bytes/src/hash.rs
+
+      - name: Every PowerShell script parses
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem rattle -Recurse -Filter *.ps1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "$($_.FullName): $e"; $bad++ }
+          }
+          exit [Math]::Min($bad, 1)
+
+      # rustup reads antt/rust-toolchain.toml.
+      - name: Build antt
+        working-directory: antt
+        run: cargo build --release --locked --package antt
+
+      - name: Test the crates that call Windows
+        working-directory: antt
+        run: |
+          cargo test --release --locked \
+            --package antt-process-sys --package antt-meter --package antt-appendvec \
+            --package antt-judge --package antt-proved --package antt-proved-store
+
+      # Exit status 1 is a refusal; 2 would be a wrong call, which must not pass for one.
+      - name: antt accepts a true module and refuses a false one
+        run: |
+          set -euo pipefail
+          antt="$(cygpath "$CARGO_TARGET_DIR")/release/antt.exe"
+          "$antt" --version
+          check() { # check NAME BODY EXIT-STATUS
+            local folder="$RUNNER_TEMP/d-rattle/smoke/$1" status=0
+            mkdir -p "$folder"
+            printf '{"name": "smoke", "src": "."}' > "$folder/antt-project.json"
+            printf 'same : (A : Type 0) → A → A\nsame A x = %s\n' "$2" > "$folder/Lib.antt"
+            (cd "$folder" && "$antt" check Lib.antt) || status=$?
+            [ "$status" = "$3" ] || { echo "$1: exit $status, expected $3"; exit 1; }
+          }
+          check true x 0
+          check false A 1
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  # The terms, the values, the checker's front and the elaborator, whose memory or files Windows handles in another way.
+  # Each has its own job, so that antt-elab's thousands of tests hold up no other.
+  crates-on-windows:
+    name: crates-on-windows (${{ matrix.crate }})
+    runs-on: windows-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: antt-values, minutes: 60 }
+          - { crate: antt-terms, minutes: 60 }
+          - { crate: antt-core, minutes: 90 }
+          - { crate: antt-elab, minutes: 180 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "${JOB_CACHE_ROOT}/antt" "${JOB_CACHE_ROOT}/xdg" "${JOB_CACHE_ROOT}/target"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "CARGO_TARGET_DIR=${JOB_CACHE_ROOT}/target"
+          } >> "$GITHUB_ENV"
+
+      # antt/ is a tree of symlinks, and its sources are hashed, so no line ending may change.
+      - name: Check out symlinks and line endings as they are
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Symlinks are symlinks
+        run: test -L antt/crates/antt-bytes/src/hash.rs
+
+      - name: Test ${{ matrix.crate }}
+        working-directory: antt
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: cargo test --release --locked --package "$CRATE"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"

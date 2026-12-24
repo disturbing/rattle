@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! With a variable named `Path` in scope, `Copier` followed by `show::layout` writes a
+//! With a variable named `Path` in scope, `Copier::for_core_text` followed by `show::layout` writes a
 //! path type as `Path N z z`, as `Printer` does: `Path` is the core text's keyword, so
 //! writing `Prim.Path` bare would be refused when read back.
 
@@ -34,7 +34,9 @@ fn a_path_type_under_a_variable_named_path_is_written_alike() {
     let printer = Printer::of(s.globals(), UNLIMITED)
         .writing_names(text_name)
         .writing_labels(text_label);
-    let copier = Copier::of(s.globals(), UNLIMITED).writing_names(text_name);
+    let copier = Copier::of(s.globals(), UNLIMITED)
+        .for_core_text()
+        .writing_names(text_name);
     let mut taken = Names::default();
     printer.collect_fixed_names(body, &mut taken);
     let floor = taken.len();
