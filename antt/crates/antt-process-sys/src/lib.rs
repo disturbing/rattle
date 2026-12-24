@@ -157,7 +157,6 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
-
 /// This process's resident bytes, excluding address space it only reserved.
 #[cfg(target_os = "macos")]
 pub fn resident_bytes() -> Option<u64> {
