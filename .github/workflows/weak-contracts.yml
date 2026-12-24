@@ -1,0 +1,177 @@
+# Asks each proved crate's contracts on main whether they say nothing, each night.
+#
+# It needs no proof, but it takes far longer than checking the contracts, so no pull request waits for it:
+# `bazel test //PACKAGE:NAME.weak_contracts_test` asks one crate's. The tests of the step itself are in
+# //tests/prover:weak_contracts, and run here too.
+#
+# It has no secret and no right to write. As in ci.yml, it takes the compiler that full.yml published, and only reads the
+# shared Bazel cache. If main's compiler isn't published yet, it builds it with the newest one that is.
+
+name: weak-contracts
+
+on:
+  schedule:
+    # 02:17 in Hong Kong.
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weak-contracts-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Here, and not on battleship-16core, since GitHub's own runner has the tool that checks an attestation.
+  published-compiler:
+    name: find-compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      same: ${{ steps.find.outputs.same }}
+      tag: ${{ steps.find.outputs.tag }}
+      manifest_sha256: ${{ steps.find.outputs.manifest_sha256 }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, as in ci.yml.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Find the compiler that main published for these sources, or else its newest
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py find "$GITHUB_REPOSITORY" "$RUNNER_TEMP/published" > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found" >> "$GITHUB_OUTPUT"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  ask:
+    name: weak-contracts-of-main
+    needs: published-compiler
+    # No pull request starts this workflow. The gate is that of every job on this runner.
+    if: |
+      github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: battleship-16core
+    # The reports took 37 minutes.
+    timeout-minutes: 300
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, as in ci.yml.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Use the shared Bazel cache, without writing to it
+        env:
+          BATTLESHIP_BAZEL_CACHE: ${{ vars.BATTLESHIP_BAZEL_CACHE }}
+        run: .github/scripts/bazel-cache.sh read
+
+      - name: Fetch the published compiler
+        env:
+          TAG: ${{ needs.published-compiler.outputs.tag }}
+          SHA256: ${{ needs.published-compiler.outputs.manifest_sha256 }}
+        run: python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
+
+      - name: Take it, or build this tree's compiler with it
+        env:
+          SAME: ${{ needs.published-compiler.outputs.same }}
+        run: |
+          set -euo pipefail
+          if [ "$SAME" = true ]; then
+            install rattle/build/seed/rattle rattle/build/rattle
+          else
+            .github/scripts/build-from-published.sh
+          fi
+
+      - name: Ask what the contracts say
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          # With TEST_TMPDIR set, Bazel takes itself for a test of Bazel.
+          bazel() { env -u TEST_TMPDIR bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" "$@"; }
+          df -h . "${RUNNER_TEMP}" # A full disk kills the runner without a log.
+          bazel query 'attr(tags, "weak-contracts", //library/... + //compiler/... + //examples/...)' > "${RUNNER_TEMP}/targets"
+          test -s "${RUNNER_TEMP}/targets"
+          echo //tests/prover:weak_contracts >> "${RUNNER_TEMP}/targets"
+          bazel test --define checked=off --keep_going --test_output=errors --target_pattern_file="${RUNNER_TEMP}/targets"
+
+      - name: Summarize what the contracts were asked
+        if: always()
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          # The backticks are Markdown's.
+          # shellcheck disable=SC2016
+          {
+            echo '### Contracts that say nothing'
+            echo '```'
+            if test -d bazel-testlogs; then
+              find -L bazel-testlogs -name test.log -path '*.weak_contracts_test/*' | LC_ALL=C sort | while read -r log; do
+                crate=${log#bazel-testlogs/}
+                grep -E '^(warned|failed|at-a-limit|summary)' "$log" | sed "s|^|${crate%.weak_contracts_test/test.log}: |" || true
+              done
+            fi
+            echo '```'
+            echo 'Not asked, since they are `proved = False`:'
+            echo '```'
+            env -u TEST_TMPDIR bazel "--output_user_root=${BAZEL_OUTPUT_USER_ROOT}" query \
+              'attr(proved, 0, //library/... + //compiler/... + //examples/...) except attr(name, "[.](tests|dev|shims|imports)$", //...)' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard job caches
+        if: always()
+        # Bazel leaves its outputs read-only.
+        run: |
+          rm -f rattle/user.bazelrc
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle"
