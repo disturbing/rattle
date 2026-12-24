@@ -97,7 +97,7 @@ fn build_listed<'a>(
             pool.set_brief(false);
         }
         whole::write_executable(arguments, &build.bodies, pool)?;
-        return note_unproved().map_err(Failure::from);
+        return note_unproved(arguments).map_err(Failure::from);
     }
 
     match config::of(arguments).generator() {
@@ -113,7 +113,7 @@ fn build_listed<'a>(
             whole::write_executable(arguments, &build.bodies, pool)?;
         }
     }
-    note_unproved().map_err(Failure::from)
+    note_unproved(arguments).map_err(Failure::from)
 }
 
 /// The sources share their copies.
@@ -179,7 +179,10 @@ fn joined(objects: &[Object]) -> Object {
 
 #[never_panics]
 #[unconfined]
-fn note_unproved() -> Result<(), String> {
+fn note_unproved(arguments: &Arguments<'_>) -> Result<(), String> {
+    if arguments.is_windows {
+        return disk::note("this build checks no proof, and nothing models Windows, so nothing about this program is proved");
+    }
     disk::note("this build checks no proof, so no theorem covers it")
 }
 

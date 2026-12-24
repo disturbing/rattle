@@ -2,13 +2,13 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Writes, or checks, the two Windows twins of `std`'s system calls.
+"""Writes, or checks, the three Windows twins of `std`'s system calls.
 
     gen.py [--check] STD_SRC
 
 STD_SRC is `library/std/src`. For the Windows target, the loader reads `os/linux.windows.rt` and `intrinsics.windows.rt`
-in place of `os/linux.rt` and `intrinsics.rt`. Each twin is its original with every `#[system_call = "NAME"]` declaration
-(`unsafe fn raw_NAME(...) -> isize;`, 293 in `os/linux.rt`, and 24 in `intrinsics.rt`) given a body, so that nothing
+in place of `os/linux.rt` and `intrinsics.rt`, and `os/linux/unproved.windows.rt` in place of `os/linux/unproved.rt`. Each twin is its original with every `#[system_call = "NAME"]` declaration
+(`unsafe fn raw_NAME(...) -> isize;`, 293 in `os/linux.rt`, 8 in `os/linux/unproved.rt`, and 24 in `intrinsics.rt`) given a body, so that nothing
 else changes: the wrappers and their contracts are the original's own lines. The body is a call of the part of
 `std::os::windows` that `areas.txt` names for NAME, if that part defines it, or else `-38` (ENOSYS), or the refusal
 that `areas.txt` gives.
@@ -126,7 +126,7 @@ def main():
     std = [a for a in sys.argv[1:] if a != "--check"][0]
     table = rules(os.path.dirname(os.path.abspath(__file__)))
     bad = []
-    for original, prefix in (("os/linux.rt", ""), ("intrinsics.rt", "i_")):
+    for original, prefix in (("os/linux.rt", ""), ("os/linux/unproved.rt", ""), ("intrinsics.rt", "i_")):
         twin_path = os.path.join(std, original.replace(".rt", ".windows.rt"))
         count, twin = generate(std, table, original, prefix)
         print(f"{original}: {count} system calls have a body in {os.path.basename(twin_path)}")

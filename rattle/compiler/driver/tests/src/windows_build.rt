@@ -1,7 +1,9 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `build` writes only ELF files, so it refuses `--target x86_64-windows` and says what to do instead.
+//! `build --target x86_64-windows` is done only by a `rattle` that runs on Windows, with `--unproved` and
+//! without `-O3`.
+//! Every other program refuses it, and names `link_windows` (which links) and `object` (which compiles a crate).
 
 use cli::arguments::Arguments;
 
@@ -9,9 +11,10 @@ fn words(all: &[&str]) -> Vec<String> {
     all.iter().map(|it| String::from(*it)).collect()
 }
 
-/// Whether the command line is for Windows, or the message that refuses it.
-fn is_windows(all: &[String]) -> Result<bool, String> {
-    match Arguments::parse(all) {
+/// Whether the command line is for Windows, or the message that refuses it. `links_windows` is whether the program
+/// that parses is one that runs on Windows.
+fn is_windows(all: &[String], links_windows: bool) -> Result<bool, String> {
+    match Arguments::parse_on(all, links_windows) {
         Ok(arguments) => Ok(arguments.is_windows),
         Err(message) => Err(message),
     }
@@ -24,34 +27,135 @@ fn build_with(more: &[&str]) -> Vec<String> {
     all
 }
 
+const WINDOWS: [&str; 2] = ["--target", "x86_64-windows"];
+
 #[test]
-fn build_refuses_the_windows_target() {
+fn a_program_that_runs_on_linux_refuses_the_windows_target_and_says_who_does_it() {
     for level in ["", "--baseline", "-O3", "--incremental", "--watch"] {
-        let mut options = vec!["--target", "x86_64-windows"];
+        let mut options = WINDOWS.to_vec();
         if !level.is_empty() {
             options.push(level);
         }
-        match is_windows(&build_with(&options)) {
+        match is_windows(&build_with(&options), false) {
             Err(message) => {
-                assert!(message.contains("`build` writes only ELF files"), "{level}: {message}");
+                assert!(message.contains("only by a `rattle` that runs on Windows"), "{level}: {message}");
+                assert!(message.contains("link_windows"), "{level}: {message}");
                 assert!(message.contains("object --baseline --target x86_64-windows"), "{level}: {message}");
             }
-            Ok(_) => panic!("build took the Windows target with {level}"),
+            Ok(_) => panic!("a program on Linux took the Windows target with {level}"),
         }
     }
 }
 
 #[test]
+fn a_rattle_that_runs_on_windows_takes_it_with_both_quick_generators() {
+    assert_eq!(is_windows(&build_with(&WINDOWS), true), Ok(true));
+    let mut options = WINDOWS.to_vec();
+    options.push("--baseline");
+    assert_eq!(is_windows(&build_with(&options), true), Ok(true));
+}
+
+#[test]
+fn it_takes_no_o3_and_no_incremental_build() {
+    // Windows is the default there too.
+    for options in [vec!["-O3"], vec!["--target", "x86_64-windows", "-O3"]] {
+        match is_windows(&build_with(&options), true) {
+            Err(message) => assert!(message.contains("takes no `-O3`"), "{message}"),
+            Ok(_) => panic!("took the Windows target with -O3"),
+        }
+    }
+    for flag in ["--incremental", "--watch"] {
+        let mut options = WINDOWS.to_vec();
+        options.push("--baseline");
+        options.push(flag);
+        match is_windows(&build_with(&options), true) {
+            Err(message) => assert!(message.contains("neither `--incremental` nor `--watch`"), "{flag}: {message}"),
+            Ok(_) => panic!("took the Windows target with {flag}"),
+        }
+    }
+}
+
+#[test]
+fn it_still_needs_unproved() {
+    let all = words(&["build", "--crate-name", "app", "--output", "app", "--target", "x86_64-windows", "--baseline", "app=main.rt"]);
+    match is_windows(&all, true) {
+        Err(message) => assert!(message.contains("needs `--unproved`"), "{message}"),
+        Ok(_) => panic!("build took the Windows target with no `--unproved`"),
+    }
+}
+
+#[test]
 fn build_for_linux_is_what_it_was() {
-    assert_eq!(is_windows(&build_with(&[])), Ok(false));
-    assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux"])), Ok(false));
-    assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux", "-O3"])), Ok(false));
+    assert_eq!(is_windows(&build_with(&[]), false), Ok(false));
+    for links_windows in [false, true] {
+        assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux"]), links_windows), Ok(false));
+        assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux", "-O3"]), links_windows), Ok(false));
+        assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux", "--watch"]), links_windows), Ok(false));
+    }
+}
+
+/// Whether this step is for Windows if no `--target` is given.
+fn default_of(step: &str, more: &[&str], links_windows: bool) -> Result<bool, String> {
+    let mut all = words(&[step, "--crate-name", "app", "--output", "o"]);
+    all.append(&mut words(more));
+    all.push(String::from("input"));
+    is_windows(&all, links_windows)
+}
+
+#[test]
+fn a_rattle_that_runs_on_windows_compiles_for_windows_by_default() {
+    assert_eq!(is_windows(&build_with(&["--baseline"]), true), Ok(true));
+    assert_eq!(is_windows(&build_with(&[]), true), Ok(true));
+    for step in ["interface", "codegen-interface", "shims", "mir", "bodies", "expand", "test-list"] {
+        assert_eq!(default_of(step, &[], true), Ok(true), "{step}");
+        assert_eq!(default_of(step, &["--target", "x86_64-linux"], true), Ok(false), "{step}");
+        assert_eq!(default_of(step, &[], false), Ok(false), "{step}");
+    }
+    for (step, option) in [("object", "--baseline"), ("link", "--unproved")] {
+        assert_eq!(default_of(step, &[option], true), Ok(true), "{step}");
+        assert_eq!(default_of(step, &[option], false), Ok(false), "{step}");
+    }
+}
+
+#[test]
+fn a_step_that_refuses_windows_is_never_for_windows_by_default() {
+    for step in ["contracts", "theorem", "typing", "verdict", "logic", "object", "export", "interpret"] {
+        assert_eq!(default_of(step, &[], true), default_of(step, &[], false), "{step}");
+        if let Ok(windows) = default_of(step, &[], true) {
+            assert!(!windows, "{step}");
+        }
+    }
 }
 
 #[test]
 fn the_steps_that_read_source_still_take_the_windows_target() {
     for step in ["interface", "mir", "bodies"] {
         let all = words(&[step, "--crate-name", "app", "--output", "o", "--target", "x86_64-windows", "main.rt"]);
-        assert_eq!(is_windows(&all), Ok(true), "{step}");
+        assert_eq!(is_windows(&all, false), Ok(true), "{step}");
+    }
+}
+
+fn object_with(more: &[&str]) -> Vec<String> {
+    let mut all = words(&["object", "--crate-name", "app", "--output", "app.object"]);
+    all.append(&mut words(more));
+    all.append(&mut words(&["app.bodies", "core.bodies"]));
+    all
+}
+
+#[test]
+fn object_takes_the_windows_target_with_the_optimizing_generator() {
+    for links_windows in [false, true] {
+        assert_eq!(is_windows(&object_with(&["-O3", "--target", "x86_64-windows"]), links_windows), Ok(true));
+        assert_eq!(is_windows(&object_with(&["-O3", "--target", "x86_64-linux"]), links_windows), Ok(false));
+        // (with no target it is the system's own, as for the other steps that read source)
+        assert_eq!(is_windows(&object_with(&["-O3"]), links_windows), Ok(links_windows));
+    }
+}
+
+#[test]
+fn object_refuses_the_windows_target_with_the_other_generator() {
+    match is_windows(&object_with(&["--target", "x86_64-windows"]), false) {
+        Err(message) => assert!(message.contains("only with `--baseline` or `-O3`"), "{message}"),
+        Ok(_) => panic!("object took the Windows target with no level"),
     }
 }

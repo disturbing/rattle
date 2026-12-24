@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::fixture::{accepted, core, resolve};
+use crate::fixture::{accepted, core, core_listing, listing, resolve};
 use limits::Limit;
 use resolve::{BuildTarget, Error, ImplError, Interface};
 
@@ -513,13 +513,95 @@ fn editions_and_targets() {
     let (nowhere, _errors) = resolve("nowhere", "#![targets()]", &[core()]);
     let below = [core(), Interface::new(&nowhere, &pool::Pool::new(1))];
     assert!(resolve("app", "#![targets()]", &below).1.is_empty());
-    for text in [linux, ""] {
-        let (_definitions, errors) = resolve("app", text, &below);
-        assert_eq!(
-            errors.first().map(|it| it.error),
-            Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
-        );
-    }
+    let (_definitions, errors) = resolve("app", linux, &below);
+    assert_eq!(
+        errors.first().map(|it| it.error),
+        Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
+    );
+}
+
+fn names_of(targets: &[BuildTarget]) -> Vec<&'static str> {
+    targets.iter().map(|it| it.name()).collect()
+}
+
+#[test]
+fn windows_is_a_target_to_list() {
+    let both = "#![targets(\"x86_64-windows\", \"x86_64-linux\", \"x86_64-windows\")]";
+    let windows = "#![targets(\"x86_64-windows\")]";
+    let linux = "#![targets(\"x86_64-linux\")]";
+    let first_error = |text: &str, below: &Interface| {
+        resolve("app", text, &[below.clone()]).1.first().map(|it| it.error)
+    };
+
+    // The core of the fixture lists nothing, so it supports both. A core that lists only Linux is no place for Windows.
+    assert!(first_error(both, &core()).is_none());
+    let lacks_windows = Some(Error::DependencyLacksTarget(BuildTarget::X64Windows));
+    let linux_core = core_listing("\"x86_64-linux\"");
+    assert_eq!(first_error(both, &linux_core), lacks_windows);
+    assert_eq!(first_error(windows, &linux_core), lacks_windows);
+
+    // Each is listed once, in a fixed order, whichever way it was written.
+    let below = core_listing("\"x86_64-linux\", \"x86_64-windows\"");
+    let (definitions, errors) = resolve("app", both, &[below.clone()]);
+    assert!(errors.is_empty());
+    assert_eq!(
+        names_of(definitions.targets()),
+        vec!["x86_64-linux", "x86_64-windows"]
+    );
+
+    // A crate may list fewer than its dependencies do, and not more.
+    assert!(first_error(linux, &below).is_none());
+    assert!(first_error(windows, &below).is_none());
+    let only_windows = core_listing("\"x86_64-windows\"");
+    assert!(first_error(windows, &only_windows).is_none());
+    assert_eq!(
+        first_error(both, &only_windows),
+        Some(Error::DependencyLacksTarget(BuildTarget::X64Linux))
+    );
+
+    // The interface file keeps the list, and a different list is a different file.
+    let again = Interface::from_bytes(below.to_bytes());
+    assert!(again.is_ok_and(|it| {
+        it.is_same(&below)
+            && names_of(it.targets()) == vec!["x86_64-linux", "x86_64-windows"]
+    }));
+    assert_ne!(core_listing("\"x86_64-linux\"").to_bytes(), below.to_bytes());
+}
+
+#[test]
+fn a_crate_that_lists_nothing_supports_what_its_dependencies_do() {
+    let supports = |below: &[Interface]| {
+        let (definitions, errors) = resolve("app", "", below);
+        assert_eq!(errors.first(), None);
+        names_of(definitions.targets())
+    };
+    let both = vec!["x86_64-linux", "x86_64-windows"];
+    let linux = listing("linux_only", "\"x86_64-linux\"");
+    let windows = listing("windows_only", "\"x86_64-windows\"");
+
+    // With no dependencies it supports every target of the edition, and with only such crates below it, the same.
+    assert_eq!(supports(&[]), both);
+    assert_eq!(supports(&[core()]), both);
+    let beside = listing("beside", "\"x86_64-windows\", \"x86_64-linux\"");
+    assert_eq!(supports(&[core(), beside]), both);
+
+    // A dependency that lists fewer narrows it, wherever it is among them, with no error.
+    assert_eq!(supports(&[core(), linux.clone()]), vec!["x86_64-linux"]);
+    assert_eq!(supports(&[linux.clone(), core()]), vec!["x86_64-linux"]);
+    assert_eq!(supports(&[core(), windows.clone()]), vec!["x86_64-windows"]);
+
+    // Dependencies that differ leave what they share, and that may be nothing, as it is above a crate with an empty list.
+    assert!(supports(&[linux.clone(), windows.clone()]).is_empty());
+    assert!(supports(&[listing("nowhere", ""), core()]).is_empty());
+
+    // What it supports is in its interface file, and a crate above it is narrowed in turn.
+    let (definitions, _errors) = resolve("app", "", &[core(), linux.clone()]);
+    let app = Interface::new(&definitions, &pool::Pool::new(1));
+    let again = Interface::from_bytes(app.to_bytes());
+    assert!(again.is_ok_and(|it| it.is_same(&app) && names_of(it.targets()) == vec!["x86_64-linux"]));
+    let (above, errors) = resolve("above", "", &[core(), app]);
+    assert_eq!(errors.first(), None);
+    assert_eq!(names_of(above.targets()), vec!["x86_64-linux"]);
 }
 
 fn assert_invalid_intrinsic(text: &str) {

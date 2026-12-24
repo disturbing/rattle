@@ -5,6 +5,8 @@
 //! Linux only: transparent huge pages are Linux's, and `no_huge_pages` does nothing elsewhere.
 #![cfg(target_os = "linux")]
 
+#![cfg(target_os = "linux")] // (`/proc`)
+
 mod common;
 
 use std::io::{Read, Write};

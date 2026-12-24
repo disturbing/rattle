@@ -1,0 +1,183 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use assembler::Instruction::{Alu, Lea, LoadWide, Mov, MovAbs, Ret, Store, StoreWide};
+use assembler::Register::{R12, Rax, Rbp, Rcx, Rdi, Rsp};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, AluOp, Assembler, Instruction, Width};
+use limits::CompilationConfig;
+use object::Contents;
+use windows::{stack, table_runtime};
+
+const fn at(base: assembler::Register, offset: i32) -> Address {
+    Address { base, offset }
+}
+
+fn bytes(all: &[Instruction]) -> Vec<u8> {
+    let mut asm = Assembler::new();
+    for instruction in all {
+        asm.emit(*instruction);
+    }
+    asm.finish_short().bytes().to_vec()
+}
+
+const OPEN: [Instruction; 2] = [Store(Width::Bits64, at(Rsp, -8), Rbp), Lea(Rbp, at(Rsp, -8))];
+const CLOSE: [Instruction; 3] = [Lea(Rsp, at(Rbp, 8)), Mov(Rbp, Mem(at(Rbp, 0))), Ret];
+
+fn function(body: &[Instruction]) -> Vec<u8> {
+    let mut all = OPEN.to_vec();
+    all.extend_from_slice(body);
+    all.extend_from_slice(&CLOSE);
+    bytes(&all)
+}
+
+#[test]
+fn the_frame_opens_and_closes_above_rsp_in_the_same_size() {
+    for frame in [Lea(Rax, at(Rbp, -80)), Lea(Rsp, at(Rbp, -80)), Lea(Rax, at(Rbp, -4096))] {
+        let before = function(&[frame]);
+        let after = stack::raise(&before).expect("it is known");
+        let end = before.len() - 9;
+        assert_eq!(after.len(), before.len());
+        // `push rbp; mov rbp, rsp` and a `nop` of six bytes.
+        assert_eq!(&after[..10], [0x55, 0x48, 0x89, 0xE5, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        assert_eq!(&after[10..end], &before[10..end]);
+        // `mov rsp, rbp; pop rbp; ret`, and `int3` to the end.
+        assert_eq!(&after[end..], [0x48, 0x89, 0xEC, 0x5D, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC]);
+    }
+}
+
+#[test]
+fn a_constant_with_the_same_bytes_is_not_code() {
+    // `lea rsp, [rbp + 8]; mov rbp, [rbp]`, as a number.
+    let constant = u64::from_le_bytes([0x48, 0x8D, 0x65, 0x08, 0x48, 0x8B, 0x6D, 0x00]);
+    let code = bytes(&[MovAbs(Rax, constant), Ret]);
+    assert_eq!(stack::raise(&code), Some(code.clone()));
+}
+
+#[test]
+fn an_access_below_rsp_is_refused() {
+    for refused in [
+        Store(Width::Bits64, at(Rsp, -8), Rax),
+        Store(Width::Bits8, at(Rsp, -4096), Rax),
+        Mov(Rax, Mem(at(Rsp, -16))),
+        Alu(AluOp::Add, Rax, Mem(at(Rsp, -1))),
+        LoadWide(at(Rsp, -32)),
+        StoreWide(at(Rsp, -4096)),
+    ] {
+        assert_eq!(stack::raise(&bytes(&[refused, Ret])), None);
+    }
+    for allowed in [
+        Store(Width::Bits64, at(Rsp, 0), Rax),
+        Store(Width::Bits64, at(Rsp, 8), Rax),
+        Store(Width::Bits64, at(R12, -8), Rax),
+        Lea(Rsp, at(Rsp, -16)),
+        LoadWide(at(Rdi, -32)),
+        Alu(AluOp::Sub, Rsp, Imm(4096)),
+        Mov(Rsp, Reg(Rcx)),
+    ] {
+        let code = bytes(&[allowed, Ret]);
+        assert_eq!(stack::raise(&code), Some(code.clone()));
+    }
+}
+
+#[test]
+fn half_of_a_frame_is_refused() {
+    // Something else than the frame's size comes after the start.
+    assert_eq!(stack::raise(&function(&[Mov(Rax, Mem(at(Rsp, 8)))])), None);
+    assert_eq!(stack::raise(&bytes(&OPEN)), None);
+    assert_eq!(stack::raise(&bytes(&[Lea(Rsp, at(Rbp, 8)), Ret])), None);
+}
+
+#[test]
+fn unknown_or_cut_code_is_refused() {
+    // `hlt`, `rep movsb`, `bt [rdi], rax`, a gather, and a `mov eax, 1` that lacks a byte.
+    for code in [
+        vec![0xF4],
+        vec![0xF3, 0xA4],
+        vec![0x48, 0x0F, 0xA3, 0x07],
+        vec![0xC4, 0xE2, 0xF1, 0x90, 0x04, 0x07],
+        vec![0xB8, 1, 0, 0],
+        vec![0x48],
+    ] {
+        assert_eq!(stack::raise(&code), None);
+    }
+    assert_eq!(stack::raise(&[]), Some(Vec::new()));
+}
+
+/// `ret` after these bytes.
+fn then_ret(code: &[u8]) -> Vec<u8> {
+    let mut all = code.to_vec();
+    all.push(0xC3);
+    all
+}
+
+#[test]
+fn the_dev_generators_code_stays_as_it_is() {
+    for code in [
+        // push rbx ; push r12 ; lea rax, [rsp - 0x1258] ; cmp rax, r15 ; jl +0
+        vec![
+            0x53, 0x41, 0x54, 0x48, 0x8D, 0x84, 0x24, 0xA8, 0xED, 0xFF, 0xFF, 0x4C, 0x39, 0xF8, 0x0F, 0x8C, 0, 0, 0, 0,
+        ],
+        // movzx r9d, byte ptr [rdi + rsi * 8 + 0xF3] ; mov byte ptr [r10 + r8 * 8], cl
+        vec![0x44, 0x0F, 0xB6, 0x8C, 0xF7, 0xF3, 0, 0, 0, 0x43, 0x88, 0x0C, 0xC2],
+        // cmp cl, 1 ; test rcx, rcx ; mov byte ptr [rsi + 0x74], 0 ; mov word ptr [rdi], 0x1234
+        vec![0x80, 0xF9, 1, 0x48, 0x85, 0xC9, 0xC6, 0x46, 0x74, 0, 0x66, 0xC7, 0x07, 0x34, 0x12],
+        // shlx rdx, rax, rdx ; bswap rcx ; pshufd xmm15, xmm2, 0xEE ; vpsllq xmm12, xmm5, 0x3B
+        vec![
+            0xC4, 0xE2, 0xE9, 0xF7, 0xD0, 0x48, 0x0F, 0xC9, 0x66, 0x44, 0x0F, 0x70, 0xFA, 0xEE, 0xC5, 0x99, 0x73, 0xF5,
+            0x3B,
+        ],
+        // vpbroadcastq xmm0, [rip - 17] ; vcmplepd xmm1, xmm1, xmm2 ; vfmadd231sd xmm0, xmm1, xmm2
+        vec![
+            0xC4, 0xE2, 0x79, 0x59, 0x05, 0xEF, 0xFF, 0xFF, 0xFF, 0xC5, 0xF1, 0xC2, 0xCA, 2, 0xC4, 0xE2, 0xF1, 0xB9,
+            0xC2,
+        ],
+    ] {
+        let code = then_ret(&code);
+        assert_eq!(stack::raise(&code), Some(code.clone()));
+    }
+}
+
+#[test]
+fn the_optimizing_generators_red_zone_is_refused() {
+    for code in [
+        // mov [rsp - 8], rbx ; movups [rsp - 24], xmm0 ; vmovups ymm0, [rsp - 32] ; movzx eax, byte ptr [rsp - 1]
+        vec![0x48, 0x89, 0x5C, 0x24, 0xF8],
+        vec![0x0F, 0x11, 0x44, 0x24, 0xE8],
+        vec![0xC5, 0xFC, 0x10, 0x44, 0x24, 0xE0],
+        vec![0x0F, 0xB6, 0x44, 0x24, 0xFF],
+        // mov rax, [rsp + rcx * 8 - 64] ; mov rax, [rsp - 0x100]
+        vec![0x48, 0x8B, 0x44, 0xCC, 0xC0],
+        vec![0x48, 0x8B, 0x84, 0x24, 0, 0xFF, 0xFF, 0xFF],
+    ] {
+        assert_eq!(stack::raise(&then_ret(&code)), None);
+    }
+}
+
+#[test]
+fn a_pointer_to_below_rsp_may_only_measure_the_stack() {
+    let measured = [Lea(Rax, at(Rsp, -1)), Alu(AluOp::Sub, Rax, Mem(at(Rcx, -16))), Ret];
+    assert!(stack::raise(&bytes(&measured)).is_some());
+    for refused in [
+        vec![Lea(Rax, at(Rsp, -16)), Ret],
+        vec![Lea(Rax, at(Rsp, -16)), Store(Width::Bits64, at(Rax, 0), Rcx), Ret],
+        vec![Lea(Rcx, at(Rsp, -16)), Alu(AluOp::Sub, Rax, Mem(at(Rcx, -16))), Ret],
+    ] {
+        assert_eq!(stack::raise(&bytes(&refused)), None);
+    }
+}
+
+#[test]
+fn only_the_new_table_runtime_stays_above_rsp() {
+    let config = CompilationConfig::default();
+    let mut refused = 0;
+    for batch in tables::object(config).batches() {
+        for definition in batch.definitions() {
+            if let Contents::Code(code) = definition.contents() && stack::raise(code.bytes()).is_none() {
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 100, "{refused}");
+    assert!(stack::above_rsp(vec![table_runtime::object(config)]).is_ok());
+}

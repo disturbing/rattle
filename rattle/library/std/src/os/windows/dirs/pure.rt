@@ -1,0 +1,263 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The decisions of the directory layer that need no Windows function, kept apart so that they run on Linux
+//! (`tests/unproved/std_windows_dirs.sh`): how a listing of Windows becomes `linux_dirent64` records, and which errno
+//! a refusal is. The calls in the other files only ask Windows and hand the answers to these.
+//!
+//! Layout of `linux_dirent64` (`man 2 getdents`): `u64 d_ino`, `i64 d_off`, `u16 d_reclen`, `u8 d_type`, the name and
+//! a zero, and the record is padded to 8 bytes. `d_off` is 0: `std` never reads it and Windows has no such number.
+//!
+//! Every narrowing `as` in this file is of a value that was masked or compared first. The compiler does not check a
+//! narrowing at run time, so a value that did not fit would stay wide.
+
+use crate::vec::Vec;
+use crate::os::windows::consts::{
+    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK,
+};
+use crate::os::windows::error::{EINVAL, EIO, EISDIR, ENOTDIR, errno_of};
+use crate::os::windows::paths::pure::strip_verbatim;
+use crate::os::windows::wide::from_wide_lossy;
+
+// ---- Listing a directory
+
+// `d_type` values (`man 2 getdents`).
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+// Where the fields of a `FILE_ID_BOTH_DIR_INFO` are (`win32/api/winbase/ns-winbase-file_id_both_dir_info`): the
+// offsets of `types::FileIdBothDirInfo`, which `check.py` compares with the SDK's header.
+const NEXT_OFFSET: usize = 0;
+const ATTRIBUTES_OFFSET: usize = 56;
+const NAME_LENGTH_OFFSET: usize = 60;
+const EA_SIZE_OFFSET: usize = 64;
+const FILE_ID_OFFSET: usize = 96;
+const NAME_OFFSET: usize = 104;
+
+/// The fixed part of a `linux_dirent64`: `d_ino`, `d_off`, `d_reclen`, `d_type`.
+const HEAD: usize = 19;
+
+/// The least request that is always enough for one entry. One record of Windows is at most 104 + 2 * 255 bytes (a
+/// name has at most 255 units) and its converted record at most 19 + 3 * 255 + 1 bytes rounded up to 8, and the
+/// two thirds of 1024 that Windows is asked for hold the first. Linux says `EINVAL` for a buffer that is too small
+/// for one entry as well.
+pub const SMALLEST_REQUEST: u32 = 1024;
+
+#[inline]
+pub fn le16(bytes: &[u8], at: usize) -> u16 {
+    (bytes[at] as u16) + ((bytes[at + 1] as u16) << 8)
+}
+
+#[inline]
+pub fn le32(bytes: &[u8], at: usize) -> u32 {
+    (le16(bytes, at) as u32) + ((le16(bytes, at + 2) as u32) << 16)
+}
+
+#[inline]
+pub fn le64(bytes: &[u8], at: usize) -> u64 {
+    (le32(bytes, at) as u64) + ((le32(bytes, at + 4) as u64) << 32)
+}
+
+/// Whether a reparse tag is one of a link: a symbolic link or a junction. Other tags (cloud files, deduplication,
+/// WSL) are what the file's attributes say, and `readlink` refuses them.
+pub fn is_link_tag(tag: u32) -> bool {
+    tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT
+}
+
+/// The `d_type` of an entry from its attributes and, for a reparse point, its tag (which a listing keeps in
+/// `EaSize`, MS-FSCC 2.4.18). A symbolic link and a junction are links (as Rust's `FileType::is_symlink` has it).
+pub fn kind_of(attributes: u32, tag: u32) -> u8 {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && is_link_tag(tag) {
+        DT_LNK
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        DT_DIR
+    } else {
+        DT_REG
+    }
+}
+
+/// How many bytes Windows is asked for when the caller's buffer has `size`: two thirds, a multiple of 8. A record
+/// grows by less than half when it is converted (it loses 104 bytes of header and gains 19, and a name grows by at
+/// most half from UTF-16 to UTF-8), so what Windows gives always fits, and no entry has to be held back between two
+/// calls (Windows moves the handle's position when it gives an entry, and there is no way to put one back).
+pub fn window_for(size: u32) -> usize {
+    (size as usize) * 2 / 3 / 8 * 8
+}
+
+/// Converts the chain of `FILE_ID_BOTH_DIR_INFO` records in `source` (it ends at the record whose
+/// `NextEntryOffset` is 0) to `linux_dirent64` records in `target`, and gives the number of bytes written. `Err` is
+/// an errno: `EIO` for a chain that leaves `source`, `EINVAL` for a `target` that cannot hold them (the caller sizes
+/// `source` so that this does not happen).
+#[partial]
+#[unconfined]
+pub fn convert_records(source: &[u8], target: &mut [u8]) -> Result<usize, u16> {
+    let mut at = 0;
+    let mut written = 0;
+    loop {
+        if at + NAME_OFFSET > source.len() {
+            return Err(EIO);
+        }
+        let next = le32(source, at + NEXT_OFFSET) as usize;
+        let attributes = le32(source, at + ATTRIBUTES_OFFSET);
+        let name_bytes = le32(source, at + NAME_LENGTH_OFFSET) as usize;
+        let tag = le32(source, at + EA_SIZE_OFFSET);
+        let id = le64(source, at + FILE_ID_OFFSET);
+        if at + NAME_OFFSET + name_bytes > source.len() || name_bytes % 2 != 0 {
+            return Err(EIO);
+        }
+
+        let mut units: Vec<u16> = Vec::with_capacity(name_bytes / 2);
+        let mut index = 0;
+        while index < name_bytes / 2 {
+            units.push(le16(source, at + NAME_OFFSET + index * 2));
+            index += 1;
+        }
+        let name = from_wide_lossy(units.as_slice());
+
+        let length = (HEAD + name.len() + 1 + 7) / 8 * 8;
+        if written + length > target.len() || length > 0xFFFF {
+            return Err(EINVAL);
+        }
+        let record = target.split_at_mut(written).1;
+        let id_bytes = id.to_le_bytes();
+        let mut place = 0;
+        while place < 8 {
+            record[place] = id_bytes[place];
+            record[8 + place] = 0;
+            place += 1;
+        }
+        record[16] = (length & 0xFF) as u8;
+        record[17] = ((length >> 8) & 0xFF) as u8;
+        record[18] = kind_of(attributes, tag);
+        place = 0;
+        while place < name.len() {
+            record[HEAD + place] = name[place];
+            place += 1;
+        }
+        while place + HEAD < length {
+            record[HEAD + place] = 0;
+            place += 1;
+        }
+        written += length;
+
+        if next == 0 {
+            return Ok(written);
+        }
+        at += next;
+    }
+}
+
+// ---- Paths
+//
+// What the shared module `os/windows/paths/pure.rt` does not have: the two separators.
+
+const SEPARATOR: u16 = 0x5C; // \
+const ALTERNATE: u16 = 0x2F; // /
+/// Whether the unit is `\` or `/`.
+#[inline]
+pub fn is_separator(unit: u16) -> bool {
+    unit == SEPARATOR || unit == ALTERNATE
+}
+
+// ---- Reparse points
+
+/// The tag of a reparse buffer (its first four bytes), or `None` if less was returned.
+pub fn tag_of(buffer: &[u8], filled: usize) -> Option<u32> {
+    if filled < 4 || filled > buffer.len() {
+        None
+    } else {
+        Some(le32(buffer, 0))
+    }
+}
+
+/// Copies as much of `text` as `buffer` holds and says how many bytes that is: what `readlink` does with a target
+/// that is too long (it cuts, and does not say so), and what the end of `getcwd` is made of.
+#[partial]
+#[unconfined]
+pub fn put_text(text: &[u8], buffer: &mut [u8]) -> usize {
+    let count = if text.len() < buffer.len() { text.len() } else { buffer.len() };
+    let mut index = 0;
+    while index < count {
+        buffer[index] = text[index];
+        index += 1;
+    }
+    count
+}
+
+// ---- Names
+
+/// `unlinkat`'s flag for a directory (`AT_REMOVEDIR`).
+pub const AT_REMOVEDIR: u32 = 0x200;
+
+/// `renameat2`'s flags: only `RENAME_NOREPLACE` has a meaning here. `RENAME_EXCHANGE` (2) and `RENAME_WHITEOUT` (4)
+/// have no counterpart in Windows, and Linux answers `EINVAL` for a flag that it does not know.
+pub const RENAME_NOREPLACE: u32 = 1;
+
+/// Whether `renameat2` refuses these flags.
+pub fn rename_flags_refused(flags: u32) -> bool {
+    flags & !RENAME_NOREPLACE != 0
+}
+
+/// What `unlink` and `rmdir` say about a name before they try anything, from its attributes and whether it is a link
+/// (a symbolic link or junction): 0 to go on, or the errno. A link is a name like a file, even one that points to a
+/// directory: `unlink` takes it and `rmdir` says `ENOTDIR`, as on Linux. A directory that has some other reparse
+/// point is a directory.
+pub fn removal_refusal(attributes: u32, is_link: bool, want_directory: bool) -> u16 {
+    let is_directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if want_directory {
+        if !is_directory || is_link {
+            return ENOTDIR;
+        }
+    } else if is_directory && !is_link {
+        return EISDIR;
+    }
+    0
+}
+
+/// Whether `inner` is `outer` or below it, as Windows reads names: the ASCII letters of the two are compared without
+/// case, the verbatim prefix is not counted, and a separator ends a name. Neither has a zero at its end.
+#[partial]
+#[unconfined]
+pub fn is_inside(outer: &[u16], inner: &[u16]) -> bool {
+    let outer = strip_verbatim(outer);
+    let inner = strip_verbatim(inner);
+    let mut outer_length = outer.len();
+    while outer_length > 0 && is_separator(outer[outer_length - 1]) {
+        outer_length -= 1;
+    }
+    if outer_length == 0 || inner.len() < outer_length {
+        return false;
+    }
+    let mut at = 0;
+    while at < outer_length {
+        let (a, b) = (fold(outer[at]), fold(inner[at]));
+        if a != b && !(is_separator(a) && is_separator(b)) {
+            return false;
+        }
+        at += 1;
+    }
+    inner.len() == outer_length || is_separator(inner[outer_length])
+}
+
+/// An ASCII letter in lower case, any other unit as it is.
+#[inline]
+fn fold(unit: u16) -> u16 {
+    if unit >= 0x41 && unit <= 0x5A { unit + 0x20 } else { unit }
+}
+
+/// The errno of a rename that Windows refused. Where the answer is `ERROR_ACCESS_DENIED` Linux has two other words: a
+/// directory moved below itself is `EINVAL`, and a file that was to replace a directory is `EISDIR`. Any other code is
+/// the table's.
+pub fn rename_errno(code: u32, replace: bool, source_is_directory: bool, target_is_directory: bool, target_inside_source: bool) -> u16 {
+    if code == ERROR_ACCESS_DENIED {
+        if source_is_directory && target_inside_source {
+            return EINVAL;
+        }
+        if replace && target_is_directory && !source_is_directory {
+            return EISDIR;
+        }
+    }
+    errno_of(code)
+}

@@ -1,0 +1,119 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The runtime that builds witness tables, with its frames above `rsp`.
+//!
+//! The listings (`abi/tables`) come of a compiler with a theorem, whose frames lie just below `rsp`
+//! (`assembly/src/Compile.antt`). Each frame has `FRAME_BYTES`: the variables, and then the word where a call leaves
+//! its return address. This writes the same listings with `rsp` a frame lower throughout. So where a listing means an
+//! address `s`, `rsp` is `s - FRAME_BYTES`:
+//!
+//! - An address `[rsp + n]` becomes `[rsp + n + FRAME_BYTES]`, which is at or above `rsp` for every variable.
+//! - The entrances, which compiled code calls, take `FRAME_BYTES` more than they did, and give them back. They also
+//!   leave `rsp` in `r11`, for the scratch space, which has to be the meant address.
+//! - A procedure's call, return and room for its callee need no change, since they move `rsp` by as much as before.
+//!   A return address is now in the word that the callee's frame leaves free, just above its first variable. The
+//!   `rsp` that an attempt keeps in `rdx`, and that a failure puts back, is likewise lower on both sides.
+//!
+//! No theorem covers this module: this crate is not proved (see `lib.rt`).
+
+use assembler::Instruction::{Alu, Imul, Lea, Load, Locked, Mov, MovAbs, Store};
+use assembler::Register::{R11, Rsp};
+use assembler::RelativeOp::{Jump, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, AluOp, Assembler, Instruction, Label};
+use limits::CompilationConfig;
+use object::{Batch, Code, Contents, Definition, Object, Runtime, Symbol};
+use table_listings::{COUNT, GROUP_0, GROUP_1, GROUP_2, GROUP_3, Limit, Line};
+
+/// `frame_bytes` of `assembly/src/Compile.antt`.
+pub const FRAME_BYTES: i32 = 112;
+
+/// The first listings are the entrances (`entered` of `assembly/src/Listings.antt`).
+const ENTRANCES: u8 = 5;
+
+/// One for each number that a line can name.
+const MAX_LABELS: usize = 256;
+
+/// `tables::object`, with each listing written again.
+pub fn object(config: CompilationConfig) -> Object {
+    let proved = tables::object(config);
+    let mut batches = Vec::new();
+    for batch in proved.batches() {
+        let mut definitions = Vec::new();
+        for definition in batch.definitions() {
+            let contents = match definition.symbol() {
+                Symbol::Runtime(Runtime::Table(index)) if index < COUNT =>
+                    Contents::Code(assemble(index, config)),
+                _ => definition.contents().clone(),
+            };
+            definitions.push(Definition::new(definition.declaration().clone(), contents));
+        }
+        batches.push(Batch::new(definitions));
+    }
+    Object::from_batches(batches, proved.imports().to_vec())
+}
+
+fn listing(index: u8) -> &'static [Line] {
+    let group = match index / 32 {
+        0 => GROUP_0,
+        1 => GROUP_1,
+        2 => GROUP_2,
+        _ => GROUP_3,
+    };
+    group[index as usize % 32]
+}
+
+/// What `assemble` of `tables`' `line.rt` does, for the changed lines.
+fn assemble(index: u8, config: CompilationConfig) -> Code {
+    let mut asm = Assembler::new();
+    let lines = listing(index);
+    let mut named: Vec<Option<Label>> = vec![None; MAX_LABELS];
+    let mut unbound = Vec::new();
+    for at in (0..lines.len()).rev() {
+        if let Line::Bind(number) = lines[at] {
+            let label = asm.new_label();
+            named[number as usize] = Some(label.label());
+            unbound.push(label);
+        }
+    }
+
+    for line in lines {
+        match *line {
+            Line::Emit(instruction) => asm.emit(lowered(instruction, index < ENTRANCES)),
+            Line::Refer(op, other) => asm.refer(op, Symbol::Runtime(Runtime::Table(other))),
+            Line::FindSettings(to) => asm.refer(LoadAddress(to), Symbol::Runtime(Runtime::Settings)),
+            Line::LoadLimit(to, Limit::TypeDepth) =>
+                asm.emit(MovAbs(to, config.max_type_depth() as u64)),
+            Line::FindOverflow(to) => asm.refer(LoadAddress(to), Symbol::Runtime(Runtime::Overflow)),
+            Line::Fail => asm.refer(Jump, Symbol::Runtime(Runtime::Overflow)),
+            Line::Goto(op, number) => asm.jump(op, named[number as usize].unwrap()),
+            Line::Bind(_) => asm.bind(unbound.pop().unwrap()),
+        }
+    }
+    asm.finish_short()
+}
+
+/// The instruction for an `rsp` that is `FRAME_BYTES` lower.
+fn lowered(instruction: Instruction, is_entrance: bool) -> Instruction {
+    match instruction {
+        Alu(AluOp::Sub, Rsp, Imm(size)) if is_entrance => Alu(AluOp::Sub, Rsp, Imm(size + FRAME_BYTES)),
+        Alu(AluOp::Add, Rsp, Imm(size)) if is_entrance => Alu(AluOp::Add, Rsp, Imm(size + FRAME_BYTES)),
+        Mov(R11, Reg(Rsp)) => Lea(R11, Address { base: Rsp, offset: FRAME_BYTES }),
+        Mov(to, Mem(from)) => Mov(to, Mem(meant(from))),
+        Alu(op, to, Mem(from)) => Alu(op, to, Mem(meant(from))),
+        Imul(to, Mem(from)) => Imul(to, Mem(meant(from))),
+        Lea(to, address) => Lea(to, meant(address)),
+        Load(to, width, from) => Load(to, width, meant(from)),
+        Store(width, to, from) => Store(width, meant(to), from),
+        Locked(op, width, address, register) => Locked(op, width, meant(address), register),
+        other => other,
+    }
+}
+
+fn meant(address: Address) -> Address {
+    match address.base {
+        Rsp => Address { base: Rsp, offset: address.offset + FRAME_BYTES },
+        _ => address,
+    }
+}

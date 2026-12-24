@@ -25,9 +25,12 @@ root() {
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
+# TARGET=x86_64-windows (windows.sh) adds what a crate lists in `windows.deps` beside its BUILD.bazel: one crate a line.
+# Bazel does not read the file, and a Linux build never sets TARGET.
 dependencies() {
   [ "$1" = library/core ] || echo library/core
   sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"
+  if [ "${TARGET:-}" = x86_64-windows ] && [ -f "${1%:*}/windows.deps" ]; then cat "${1%:*}/windows.deps"; fi
 }
 
 # Lists a crate and all those below it, each after its dependencies.
@@ -180,10 +183,28 @@ compile() {
   for job in "${jobs[@]}"; do wait "$job"; done
 }
 
+# write_shims COMPILER FOLDER. Writes FOLDER/antt.shims, the Rust source that the image's functions come from.
+# The interfaces of compiler/antt and of the crates below it have to be in FOLDER already.
+write_shims() {
+  source_step "$@" compiler/antt shims
+}
+
+# write_shims_alone COMPILER FOLDER. The same, for a host that has no stage 2 and only wants the shims, as a Windows
+# build of the image does. It makes just those interfaces, which is a small part of what stage 2 makes.
+write_shims_alone() {
+  local crate
+  for crate in $(crates compiler/antt); do
+    source_step "$1" "$2" "$crate" interface &
+    source_step "$1" "$2" "$crate" codegen-interface
+    wait $!
+  done
+  write_shims "$@"
+}
+
 # compile_with_prover COMPILER FOLDER. It also writes the two files that the image needs.
 compile_with_prover() {
   compile "$@" compiler/cli/rattle
-  source_step "$@" compiler/antt shims
+  write_shims "$@"
   step "$@" rattle imports "$2"/*.object
 }
 
