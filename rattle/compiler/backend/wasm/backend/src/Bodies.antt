@@ -1,3 +1,5 @@
+-- Modified by d-rattle: casts between integers and floats.
+
 -- WebAssembly for a function's body, with its generic arguments known.
 --
 -- It follows the bootstrap backend's `RattleMini.Control` (Apache-2.0, Anthropic PBC), and uses its
@@ -26,7 +28,7 @@ from RattleLanguage.Syntax use
     remap_pages, wrapping, return, size_from, skip, switch, system_call, table_pointer, unmap_pages, unreachable,
     user_abort, variant_at, with_storage, with_witness, ◌⨾◌ as then_body
 from RattleLanguage.Syntax use
-    BinaryOp, binary, div, eq, ge, gt, le, lt, mul, ne, rounding_cast
+    BinaryOp, binary, cast, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, saturating_cast, truncating_cast
 from RattleIeee.Float use binary32, binary64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Syntax use Local, local_types
@@ -36,6 +38,7 @@ from RattleLanguage.Syntax use load as Rvalue_load
 from RattleLanguage.Syntax use store as Statement_store
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Callee
+use RattleLanguage.Value as V
 from RattleMini.Control use bits_of, is_one_of, plan_for, storage_at
 from RattleMini.Frames use Home, Plan, result_depth, spare_depth
 from RattleMini.Item use Item, function_item, routine_item
@@ -298,6 +301,100 @@ abbrev pub float_change : (from to : FloatTy) → Code
 float_change W.f32 W.f64 = one (W.change W.promote)
 float_change W.f64 W.f32 = one (W.change W.demote)
 float_change _ _ = done
+
+-- ---- Casts between numbers, of at most 64 bits
+
+abbrev pub sign_of : IntTy → W.Sign
+sign_of ty = cond (V.is_signed ty) W.signed W.unsigned
+
+-- With an integer's word on the stack, whose bits past the type's own may be anything: they become the
+-- sign's, or zeros. `none` for a type that no word holds.
+abbrev pub whole_code : IntTy → Option Code
+whole_code IntTy.u8 = some (low_part Bits8)
+whole_code IntTy.u16 = some (low_part Bits16)
+whole_code IntTy.u32 = some (low_part Bits32)
+whole_code IntTy.u64 = some done
+whole_code IntTy.i8 = some (one (W.change (W.extend_low W.i64 W.bits8)))
+whole_code IntTy.i16 = some (one (W.change (W.extend_low W.i64 W.bits16)))
+whole_code IntTy.i32 = some (one (W.change (W.extend_low W.i64 W.bits32)))
+whole_code IntTy.i64 = some done
+whole_code _ = none
+
+-- The nearest float, with ties to even.
+abbrev pub int_to_float : IntTy → FloatTy → Option Code
+int_to_float ty f = bind (whole_code ty) λ code. some (code then one (W.change (W.convert f W.i64 (sign_of ty))))
+
+-- The bits of 2 ^ 8 - 1, 2 ^ 16 - 1, 2 ^ 7 - 1, 2 ^ 15 - 1, -2 ^ 7 and -2 ^ 15.
+abbrev pub most_u8 : FloatTy → ℕ
+most_u8 W.f32 = 0x437f0000
+most_u8 W.f64 = 0x406fe00000000000
+
+abbrev pub most_u16 : FloatTy → ℕ
+most_u16 W.f32 = 0x477fff00
+most_u16 W.f64 = 0x40efffe000000000
+
+abbrev pub most_i8 : FloatTy → ℕ
+most_i8 W.f32 = 0x42fe0000
+most_i8 W.f64 = 0x405fc00000000000
+
+abbrev pub most_i16 : FloatTy → ℕ
+most_i16 W.f32 = 0x46fffe00
+most_i16 W.f64 = 0x40dfffc000000000
+
+abbrev pub least_i8 : FloatTy → ℕ
+least_i8 W.f32 = 0xc3000000
+least_i8 W.f64 = 0xc060000000000000
+
+abbrev pub least_i16 : FloatTy → ℕ
+least_i16 W.f32 = 0xc7000000
+least_i16 W.f64 = 0xc0e0000000000000
+
+abbrev pub at_most : FloatTy → (bits : ℕ) → Code
+at_most f bits = W.const (W.float_of f bits) ⨾ W.float_binary f W.minimum ⨾ done
+
+abbrev pub at_least : FloatTy → (bits : ℕ) → Code
+at_least f bits = W.const (W.float_of f bits) ⨾ W.float_binary f W.maximum ⨾ done
+
+-- Rounds toward zero, stops at the ends of the 32-bit range, gives 0 for a NaN, and makes the word.
+abbrev pub to_int32 : FloatTy → W.Sign → Code
+to_int32 f sign = W.change (W.truncate_saturating W.i32 f sign) ⨾ W.change (W.extend_i32 sign) ⨾ done
+
+-- The same for each type. A narrower type's ends are set on the float, where a NaN stays one.
+abbrev pub float_to_int : FloatTy → IntTy → Option Code
+float_to_int f IntTy.u8 = some (at_most f (most_u8 f) then to_int32 f W.unsigned)
+float_to_int f IntTy.u16 = some (at_most f (most_u16 f) then to_int32 f W.unsigned)
+float_to_int f IntTy.u32 = some (to_int32 f W.unsigned)
+float_to_int f IntTy.u64 = some (one (W.change (W.truncate_saturating W.i64 f W.unsigned)))
+float_to_int f IntTy.i8 = some (at_most f (most_i8 f) then (at_least f (least_i8 f) then to_int32 f W.signed))
+float_to_int f IntTy.i16 = some (at_most f (most_i16 f) then (at_least f (least_i16 f) then to_int32 f W.signed))
+float_to_int f IntTy.i32 = some (to_int32 f W.signed)
+float_to_int f IntTy.i64 = some (one (W.change (W.truncate_saturating W.i64 f W.signed)))
+float_to_int _ _ = none
+
+-- How a cast's code finds its operand on the stack, and leaves its result there.
+pub data Form : Type 0 where
+  as_a_word : Form
+  as_a_float : FloatTy → Form
+
+abbrev pub number_form : Concrete → Option Form
+number_form (scalar (Ty.int _)) = some as_a_word
+number_form own = bind (float_type own) λ f. some (as_a_float f)
+
+-- The code of a cast between these types, one of them a float's. Every kind of cast has the same: where
+-- MIR's strict ones need a number that fits, this gives that number.
+abbrev pub cast_code : Concrete → Concrete → Option Code
+cast_code (scalar (Ty.int _)) (scalar (Ty.int _)) = none
+cast_code (scalar (Ty.int ty)) into = bind (float_type into) λ g. int_to_float ty g
+cast_code from (scalar (Ty.int ty)) = bind (float_type from) λ f. float_to_int f ty
+cast_code from into = bind (float_type from) λ f. bind (float_type into) λ g. some (float_change f g)
+
+abbrev pub to_form : Form → Code
+to_form as_a_word = done
+to_form (as_a_float f) = to_float f
+
+abbrev pub from_form : Form → Code
+from_form as_a_word = done
+from_form (as_a_float f) = from_float f
 
 -- The modulus that widens a system call's operand of this type with zeros, if it needs one; `none`
 -- for a type that a system call is not passed.
@@ -659,6 +756,17 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
     atomic_code to (intrinsic name operands) = atomic name operands to >>= command_code frame temporary
     atomic_code _ _ = none
 
+    abbrev pub number_cast : (to : ℕ) (old new : Ty) → Operand → Option Code
+    number_cast to old new a = do
+      home ← plan.home to
+      from ← concrete context old
+      into ← concrete context new
+      enter ← number_form from
+      leave ← number_form into
+      code ← cast_code from into
+      it ← as_word context plan a
+      some (passed_code it then to_form enter then code then from_form leave then keep temporary home)
+
     abbrev pub special : (to : ℕ) → Rvalue → Option Code
     special to (intrinsic map_pages [ a ]) =
         bind (plan.home to) λ home. host_call maps [ a ] home
@@ -690,13 +798,10 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       second ← as_word context plan b
       some (passed_code first then to_float f then passed_code second then to_float f then code
           then keep temporary home)
-    special to (rounding_cast _ old new a) = do
-      home ← plan.home to
-      from ← concrete context old >>= float_type
-      into ← concrete context new >>= float_type
-      it ← as_word context plan a
-      some (passed_code it then to_float from then float_change from into then from_float into
-          then keep temporary home)
+    special to (cast old new a) = number_cast to old new a
+    special to (truncating_cast old new a) = number_cast to old new a
+    special to (saturating_cast old new a) = number_cast to old new a
+    special to (rounding_cast _ old new a) = number_cast to old new a
     special _ _ = none
 
     -- Where the word on the stack goes, for `to`'s home: in the home's local if it is promoted, its
@@ -760,12 +865,31 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
     binary_keep (some wop) f _ home = bind (keep_float home) λ kept. some (W.float_binary f wop ⨾ kept)
     binary_keep none _ code home = bind (keep_in home) λ kept. some (code then kept)
 
-    -- After a rounding cast: an `f64` keeps its float.
-    abbrev pub cast_keep : FloatTy → Home → Option Code
-    cast_keep W.f64 home = keep_float home
-    cast_keep W.f32 home = bind (keep_in home) λ kept. some (from_float W.f32 then kept)
+    -- A cast's operand, in its form.
+    abbrev pub cast_pushed : Form → Passed → Option Code
+    cast_pushed as_a_word it = passed_word it
+    cast_pushed (as_a_float f) it = float_pushed f it
 
-    -- A float operation or rounding cast with the promoted homes in their locals: as `special`
+    -- After a cast: an `f64` keeps its float.
+    abbrev pub cast_keep : Form → Home → Option Code
+    cast_keep as_a_word home = keep_in home
+    cast_keep (as_a_float W.f64) home = keep_float home
+    cast_keep (as_a_float W.f32) home = bind (keep_in home) λ kept. some (from_float W.f32 then kept)
+
+    abbrev pub number_cast_in : (to : ℕ) (old new : Ty) → Operand → Option Code
+    number_cast_in to old new a = do
+      home ← plan.home to
+      from ← concrete context old
+      into ← concrete context new
+      enter ← number_form from
+      leave ← number_form into
+      code ← cast_code from into
+      it ← as_word context plan a
+      it' ← cast_pushed enter it
+      kept ← cast_keep leave home
+      some (it' then code then kept)
+
+    -- A float operation or a cast with the promoted homes in their locals: as `special`
     -- does it, with each operand from its `f64` local or its word, and the result where
     -- `keep_float` or `keep_in` has it. An `f64` result stays a float until it is kept.
     abbrev pub float_code : (to : ℕ) → Rvalue → Option Code
@@ -779,14 +903,10 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       second' ← float_pushed f second
       kept ← binary_keep (float_arith op f) f code home
       some (first' then second' then kept)
-    float_code to (rounding_cast _ old new a) = do
-      home ← plan.home to
-      from ← concrete context old >>= float_type
-      into ← concrete context new >>= float_type
-      it ← as_word context plan a
-      it' ← float_pushed from it
-      kept ← cast_keep into home
-      some (it' then float_change from into then kept)
+    float_code to (cast old new a) = number_cast_in to old new a
+    float_code to (truncating_cast old new a) = number_cast_in to old new a
+    float_code to (saturating_cast old new a) = number_cast_in to old new a
+    float_code to (rounding_cast _ old new a) = number_cast_in to old new a
     float_code _ _ = none
 
     -- After a call, with its two words on the stack: each goes to its half of the result's home, as `keep_in`
@@ -1460,6 +1580,9 @@ mod _ (frame : Frame) (stack_limit : ℕ) (context : Context) (plan : Plan) (byt
 
   unfoldable pub rvalue_uses : (to : ℕ) → Rvalue → List Use → List Use
   rvalue_uses to (binary _ _ a b) acc = operand_uses a (operand_uses b (local_uses to acc))
+  rvalue_uses to (cast _ _ a) acc = operand_uses a (local_uses to acc)
+  rvalue_uses to (truncating_cast _ _ a) acc = operand_uses a (local_uses to acc)
+  rvalue_uses to (saturating_cast _ _ a) acc = operand_uses a (local_uses to acc)
   rvalue_uses to (rounding_cast _ _ _ a) acc = operand_uses a (local_uses to acc)
   rvalue_uses to (intrinsic name operands) acc = elim (atomic frame stack_limit context plan 0 name operands to) [
     | some command ↦ command_uses command acc

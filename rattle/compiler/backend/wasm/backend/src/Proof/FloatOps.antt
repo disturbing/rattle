@@ -1,4 +1,6 @@
--- The float statements that `Bodies.special` compiles: a binary operation and a rounding cast.
+-- Modified by d-rattle: the statements of casts are in `Casts`, which uses more of this.
+
+-- The float operations that `Bodies.special` compiles. `Casts` has the casts.
 --
 -- MIR's arithmetic and the WebAssembly model's are both Rattle's IEEE 754 library, so what is left
 -- is the bits. An operand's word holds its value's bits, and a NaN without bits is held as some
@@ -53,7 +55,7 @@ from RattleIeee.Convert use rounded
 from RattleIeee.Float use
     Float, Format, binary32, binary64, canonical_nan, canonicalize, fin, inf, is_nan, nan
 use RattleLanguage.Floats as LF
-from RattleLanguage.Operators use binary_mode, binary_value, rounded_value
+from RattleLanguage.Operators use binary_mode, binary_value
 from RattleLanguage.Options use bind, is_some, only_if
 from RattleLanguage.Proofs.Floats use nans_are_choices
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -76,8 +78,8 @@ from RattleMiniProof.Machine.Meaning use AllIn
 from RattleMiniProof.Objects.Claims use IsOf
 from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
 from RattleSep.Proofs.Floats use
-    Denotes, a_number, a_pattern, binary_on, bits_are_pattern, cannot_round, on_floats, read_as_float,
-    rounded_on, rounded_same, the_nan
+    Denotes, a_number, a_pattern, binary_on, bits_are_pattern, on_floats, read_as_float,
+    rounded_same, the_nan
 from RattleSep.Proofs.Ieee.Bits use nan_bits_is, of_bits-fits, of_bits-to_bits, to_bits-of_bits
 from RattleSep.Proofs.Ieee.Fits use add-fits, div-fits, mul-fits, rounded-fits, sub-fits
 from RattleTrees.Node use ω
@@ -955,7 +957,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
                   is
           ]
 
-  finish_at : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+  pub finish_at : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
       (st : Stands this scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
       (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
       (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home) (code : Code) (tree : Computation)
@@ -1019,61 +1021,6 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
                           (pushes_passed h wasm this helps st stack_limit second inside_b (float_of f (low f wa) ∷ vs))
                           (leads_then h wasm (to_float_leads h wasm s f wb (float_of f (low f wa) ∷ vs))
                             (leads_then h wasm (spec.leads s (low f wa) (low f wb) vs) keeps)))))) in
-      finish_at st heard rest fuel within to home is_home code _ at
-
-  pub cast_follows : (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
-      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to
-          (Syn.rounding_cast mode old new a) ≡ some code
-      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
-          (λ locals.
-            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
-          code
-  cast_follows labels to mode old new a code found rest fuel here locals s vs st heard within =
-      let before = here.memory in
-      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
-      let (from, is_from, found2) = bind_found (bind (concrete this.context old) B.float_type) _ found1 in
-      let (own, is_own, own_f) = bind_found (concrete this.context old) B.float_type is_from in
-      let (into, is_into, found3) = bind_found (bind (concrete this.context new) B.float_type) _ found2 in
-      let (cto, is_cto, cto_f) = bind_found (concrete this.context new) B.float_type is_into in
-      let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
-      let next = finish_with this.context (local_types this.f) locals to in
-      let decl = this.context.declarations in
-      let x86 = context_is_for_x86 this in
-      let wa = word_for this st.bytes it in
-      let (k, cto_k, tyk, k_ty, tyk_f) = target_type cto into cto_f in
-      let at : At target (Ends before locals s vs to home code) before
-            (run_action (Mir.evaluate this.context locals (Syn.rounding_cast mode old new a)) >>= next) =
-        if_found target next (Mir.cast_by this.context locals (rounded_value mode) old new a) (gives_in mode)
-          λ r found_r.
-            let (va, found_a, converted) = bind_found (Mir.read_as this.context locals old a) _ found_r in
-            let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
-            let (typed_a, same_a) = only_if_found _ _ ok_a in
-            let (cto', is_cto', conv) = bind_found (concrete this.context new) _ converted in
-            let same_cto : cto' ≡ scalar k = some-injective _ _ (sym is_cto' ∙ is_cto) ∙ cto_k in
-            let rounds : rounded_value mode k va ≡ some r =
-              subst (λ c. elim c [ scalar ty ↦ rounded_value mode ty va | _ ↦ none ] ≡ some r) same_cto conv in
-            let (inside_a, holds_a, _) =
-              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
-            let (pa, as_a, fmt_a) =
-              typed_format decl x86 (Described this) before own from va own_f
-                (is_of_type this.context va old own is_own (subst (λ u. has_type this.context u old ≡ true) same_a typed_a)) in
-            let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes it) holds_a as_a in
-            let oa_f : oa.ty.format ≡ format from = operand_format oa as_a fmt_a in
-            let word = changed_bits from into (low from wa) in
-            let settles : Settles tyk.format (rounded tyk.format oa.x) word =
-              subst (λ g. Settles g (rounded g oa.x) word) (sym tyk_f)
-                (cast_settles from into (low from wa) oa.x (agrees_in from wa oa_f oa.agrees)
-                  (pattern_in from wa oa_f oa.pattern)) in
-            let rep : Represents (IsPublic (Described this) before) word r =
-              round_represents mode k tyk k_ty (cannot_round mode k) (sym (rounded_on mode k oa.denotes) ∙ rounds)
-                settles in
-            delivers target next mode r word rep λ v rep_v.
-              arrives (refl, v, word, rep_v, refl, λ s' keeps.
-                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found4)
-                  (leads_then h wasm (pushes_passed h wasm this helps st stack_limit it inside_a vs)
-                    (leads_then h wasm (to_float_leads h wasm s from wa vs)
-                      (leads_then h wasm (change_leads h wasm s from into (low from wa) vs)
-                        (leads_then h wasm (from_float_leads h wasm s into word vs) keeps))))) in
       finish_at st heard rest fuel within to home is_home code _ at
 
 -- ---- With promoted homes
@@ -1669,7 +1616,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       (s' : State) → Leads h wasm s (top ∷ vs) kept s' vs → Leads h wasm s vs code s' vs
 
   -- Where a value goes from the stack: as a word (`keep_in`), or as an `f64` (`keep_float`).
-  abbrev keep_any : Bool → Home → Option Code
+  abbrev pub keep_any : Bool → Home → Option Code
   keep_any false home = B.keep_in cfq stack_limit this.context this.plan t home
   keep_any true home = B.keep_float cfq stack_limit this.context this.plan t home
 
@@ -1730,7 +1677,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
                   is
           ]
 
-  finish_at_in : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+  pub finish_at_in : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
       (st : StandsP this promoted scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
       (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
       (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home)
@@ -1749,7 +1696,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
               rest fuel within to home is_home g kept is_kept code v word small_word rep joins))
 
   -- The code for an operand pushes it as a float: from its `f64` local, or from its word.
-  pushes_float_in : {before : Memory} {locals : Locals} {s : State}
+  pub pushes_float_in : {before : Memory} {locals : Locals} {s : State}
       (st : StandsP this promoted scope touched t before locals s) (f : W.FloatTy) (it : Passed) (c : Code)
       → B.float_pushed cfq stack_limit this.context this.plan t f it ≡ some c
       → IsInside this it → (vs : Stack)
@@ -1831,19 +1778,6 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
         subst (λ c. Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) c s' vs) (some-injective _ _ same)
           (leads_then h wasm (spec.leads s a b vs) keeps))
 
-  -- After a rounding cast: the result's word or float, and where it goes.
-  cast_kept : (into : W.FloatTy) (home : Home) (kept : Code)
-      → B.cast_keep cfq stack_limit this.context this.plan t into home ≡ some kept
-      → (g : Bool) × (k0 : Code) × (keep_any g home ≡ some k0)
-        × ((s s' : State) (n : ℕ) (vs : Stack) → Leads h wasm s (held_value g n ∷ vs) k0 s' vs
-            → Leads h wasm s (float_of into n ∷ vs) kept s' vs)
-  cast_kept W.f64 home kept found = (true, kept, found, λ s s' n vs keeps. keeps)
-  cast_kept W.f32 home kept found =
-      let (k0, is_k0, same) = bind_found (B.keep_in cfq stack_limit this.context this.plan t home) _ found in
-      (false, k0, is_k0, λ s s' n vs keeps.
-        subst (λ c. Leads h wasm s (float_of W.f32 n ∷ vs) c s' vs) (some-injective _ _ same)
-          (leads_then h wasm (from_float_leads h wasm s W.f32 n vs) keeps))
-
   pub binary_follows_in : (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty) (a b : Operand) (code : Code)
       → B.float_code cfq stack_limit this.context this.plan t to (Syn.binary op ty a b) ≡ some code
       → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
@@ -1900,65 +1834,6 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
                         (joins_k s s' (low f wa) (low f wb) vs keeps)))) in
       finish_at_in st heard rest fuel within to home is_home g k0 is_k0 code _ at
 
-  pub cast_follows_in : (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
-      → B.float_code cfq stack_limit this.context this.plan t to (Syn.rounding_cast mode old new a) ≡ some code
-      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
-          (λ locals.
-            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
-          code
-  cast_follows_in labels to mode old new a code found rest fuel here locals s vs st heard within =
-      let before = here.memory in
-      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
-      let (from, is_from, found2) = bind_found (bind (concrete this.context old) B.float_type) _ found1 in
-      let (own, is_own, own_f) = bind_found (concrete this.context old) B.float_type is_from in
-      let (into, is_into, found3) = bind_found (bind (concrete this.context new) B.float_type) _ found2 in
-      let (cto, is_cto, cto_f) = bind_found (concrete this.context new) B.float_type is_into in
-      let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
-      let (it', is_it', found5) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t from it) _ found4 in
-      let (kept, is_kept, found6) = bind_found (B.cast_keep cfq stack_limit this.context this.plan t into home) _ found5 in
-      let (g, k0, is_k0, joins_k) = cast_kept into home kept is_kept in
-      let next = finish_with this.context (local_types this.f) locals to in
-      let decl = this.context.declarations in
-      let x86 = context_is_for_x86 this in
-      let wa = word_for this st.bytes it in
-      let view = view_in promoted st.shows in
-      let held = held_in promoted st.shows in
-      let (k, cto_k, tyk, k_ty, tyk_f) = target_type cto into cto_f in
-      let at : At target_in (EndsIn before locals s vs to g k0 code) before
-            (run_action (Mir.evaluate this.context locals (Syn.rounding_cast mode old new a)) >>= next) =
-        if_found target_in next (Mir.cast_by this.context locals (rounded_value mode) old new a) (gives_in mode)
-          λ r found_r.
-            let (va, found_a, converted) = bind_found (Mir.read_as this.context locals old a) _ found_r in
-            let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
-            let (typed_a, same_a) = only_if_found _ _ ok_a in
-            let (cto', is_cto', conv) = bind_found (concrete this.context new) _ converted in
-            let same_cto : cto' ≡ scalar k = some-injective _ _ (sym is_cto' ∙ is_cto) ∙ cto_k in
-            let rounds : rounded_value mode k va ≡ some r =
-              subst (λ c. elim c [ scalar ty ↦ rounded_value mode ty va | _ ↦ none ] ≡ some r) same_cto conv in
-            let (inside_a, holds_a, _) =
-              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
-            let (pa, as_a, fmt_a) =
-              typed_format decl x86 (Described this) before own from va own_f
-                (is_of_type this.context va old own is_own (subst (λ u. has_type this.context u old ≡ true) same_a typed_a)) in
-            let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes it) holds_a as_a in
-            let oa_f : oa.ty.format ≡ format from = operand_format oa as_a fmt_a in
-            let word = changed_bits from into (low from wa) in
-            let settles_into : Settles (format into) (rounded (format into) oa.x) word =
-              cast_settles from into (low from wa) oa.x (agrees_in from wa oa_f oa.agrees)
-                (pattern_in from wa oa_f oa.pattern) in
-            let settles : Settles tyk.format (rounded tyk.format oa.x) word =
-              subst (λ g. Settles g (rounded g oa.x) word) (sym tyk_f) settles_into in
-            let rep : Represents (IsPublic (Described this) before) word r =
-              round_represents mode k tyk k_ty (cannot_round mode k) (sym (rounded_on mode k oa.denotes) ∙ rounds)
-                settles in
-            delivers target_in next mode r word rep λ v rep_v.
-              arrives (refl, v, word, small_of_pattern into word settles_into.0, rep_v, refl, λ s' keeps.
-                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found6)
-                  (leads_then h wasm (pushes_float_in st from it it' is_it' inside_a vs)
-                    (leads_then h wasm (change_leads h wasm s from into (low from wa) vs)
-                      (joins_k s s' word vs keeps)))) in
-      finish_at_in st heard rest fuel within to home is_home g k0 is_k0 code _ at
-
 -- ---- In `Functions.Rest.specials`' terms
 
 mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (target : Target)
@@ -1995,19 +1870,6 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
       binary_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
         (suc depth) stack_limit
 
-  pub follows_rounding_cast : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty)
-      (a : Operand) (code : Code)
-      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to
-          (Syn.rounding_cast mode old new a) ≡ some code
-      → Follows h wasm platform (answers (suc depth)) (Stands this scope touched t)
-          (Returning.Gives this result scope) (suc depth) labels
-          (λ locals.
-            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
-          code
-  follows_rounding_cast scope =
-      cast_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
-        (suc depth) stack_limit
-
   pub follows_binary_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
       (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty) (a b : Operand) (code : Code)
       → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
@@ -2018,17 +1880,4 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
           code
   follows_binary_in promoted ok scope =
       binary_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
-        (Returning.Gives this result scope) (suc depth) stack_limit promoted ok
-
-  pub follows_rounding_cast_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
-      (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
-      → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
-          (Syn.rounding_cast mode old new a) ≡ some code
-      → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
-          (Returning.Gives this result scope) (suc depth) labels
-          (λ locals.
-            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
-          code
-  follows_rounding_cast_in promoted ok scope =
-      cast_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
         (Returning.Gives this result scope) (suc depth) stack_limit promoted ok

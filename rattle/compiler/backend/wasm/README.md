@@ -160,6 +160,8 @@ which every claim allows, so you still need to run a program to know that it mak
   theorem is then about the pruned crates, which nothing verifies. It is off by default.
 - **Threads.** The module runs one thread: a spawn is refused, a wait may end at once and a wake finds
   no one, as MIR allows. Programs that need a second thread won't work.
+- **Casts between 128-bit integers and floats.** The backend refuses a program that has one. The integers
+  of 8 to 64 bits are covered. *(Added by d-rattle, with the proof in `Proof/Casts.antt`.)*
 - Time, memory use and side channels, as in Rattle.
 
 ## Testing
@@ -179,6 +181,9 @@ call, storage and link code of v0.1.0, the statement-level proofs refused 45, an
 (Much of the code for frames and calls is new since; its errors haven't all been planted again.) So are
 errors planted in each clause of the host's contract. Of 24 errors planted in the model, random programs
 catch 20 and the official test suite the other four.
+
+*(Added by d-rattle:)* `tools/plant-casts.sh` plants twelve errors in the casts between integers and
+floats, in signedness, rounding, saturation and widths. The proof refuses each.
 
 ## Speed
 
