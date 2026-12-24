@@ -4,6 +4,7 @@
 """Packs a compiler as a release archive, and writes the installer and checksums of the archives.
 
     package.py notices build/notices            # for macOS; Linux has bootstrap/notices.sh
+    package.py notices --system x86_64-windows build/notices
     package.py pack --system arm64-macos --compiler build/rattle --notices build/notices dist
     package.py pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
     package.py finish dist                      # when the archives of all systems are there
@@ -111,14 +112,14 @@ def copy_notices(source, target):
     return found
 
 
-def crates_of(manifest):
+def crates_of(manifest, platform):
     """The packages that a manifest's lock file has, by name and version. Cargo only unpacks them."""
     found = json.loads(run("cargo", "metadata", "--quiet", "--format-version", 1, "--filter-platform",
-                           "aarch64-apple-darwin", "--manifest-path", manifest, cwd=REPO / "antt"))
+                           platform, "--manifest-path", manifest, cwd=REPO / "antt"))
     return {(it["name"], it["version"]): it for it in found["packages"]}
 
 
-def crate_row(name, version, linked, target):
+def crate_row(name, version, linked, target, platform):
     """Copies a crate's notices, and gives its line of the table."""
     crate = linked.get((name, version))
     if not crate:
@@ -126,7 +127,7 @@ def crate_row(name, version, linked, target):
             manifest = Path(temp, "Cargo.toml")
             manifest.write_text('[package]\nname = "fetch"\nedition = "2024"\n[lib]\npath = "none.rs"\n[workspace]\n'
                                 f'[dependencies]\n{name} = {{ version = "={version}", default-features = false }}\n')
-            crate = crates_of(manifest)[name, version]
+            crate = crates_of(manifest, platform)[name, version]
     if not LICENSES.match(crate["license"] or ""):
         sys.exit(f"Someone has to read the license of {name} {version}: {crate['license']}")
     if not copy_notices(Path(crate["manifest_path"]).parent, target / f"crates/{name}-{version}"):
@@ -134,16 +135,33 @@ def crate_row(name, version, linked, target):
     return f"| {name} | {version} | {crate['license']} |\n"
 
 
-def notices(output):
-    """What the macOS compiler and the prover's library hold, whose crates build_rattle.py has built."""
+def windows_facade(folder):
+    """The workspace that image/windows/build.ps1 lays out for rattle_host.dll, which any system can read."""
+    image = RATTLE / "bootstrap/image/windows"
+    folder.mkdir()
+    for name in ("Cargo.toml", "Cargo.lock", "host.rs"):
+        shutil.copyfile(image / name, folder / name)
+    (folder / "facade-crate").mkdir()
+    shutil.copyfile(image / "facade/Cargo.toml", folder / "facade-crate/Cargo.toml")
+    (folder / "facade").symlink_to(RATTLE / "compiler/antt-facade")
+    (folder / "antt").symlink_to(REPO / "antt")
+    return folder / "Cargo.toml"
+
+
+def notices(system, output):
+    """What the compiler and the prover's library hold. For macOS, build_rattle.py has laid out its crates before."""
     if output.exists():
         sys.exit(f"{output} is already there")
     with tempfile.TemporaryDirectory() as temp:
-        collect_notices(Path(temp, "notices"))
-        shutil.copytree(Path(temp, "notices"), output)
+        target = Path(temp, "notices")
+        if system == "x86_64-windows":
+            collect_notices(target, windows_facade(Path(temp, "facade")), "x86_64-pc-windows-msvc", "notices-windows.md")
+        else:
+            collect_notices(target, FACADE / "Cargo.toml", "aarch64-apple-darwin", "notices-macos.md")
+        shutil.copytree(target, output)
 
 
-def collect_notices(target):
+def collect_notices(target, manifest, platform, template):
     antt = REPO / "antt"
     copy_notices(RATTLE, target / "rattle")
     copy_notices(antt, target / "antt")
@@ -156,19 +174,21 @@ def collect_notices(target):
     for name in ("Apache-2.0", "BSD-2-Clause", "LLVM-exception", "MIT", "NCSA", "Unicode-3.0"):
         shutil.copyfile(documents / f"licenses/{name}.txt", target / f"toolchain/licenses/{name}.txt")
 
-    tree = run("cargo", "tree", "--quiet", "--manifest-path", FACADE / "Cargo.toml", "--target", "aarch64-apple-darwin",
+    tree = run("cargo", "tree", "--quiet", "--manifest-path", manifest, "--target", platform,
                "--edges", "normal,no-proc-macro", "--no-dedupe", "--prefix", "none", cwd=antt)
     crates = set(re.findall(r"^(\S+) v(\S+)$", tree, re.MULTILINE))
     # The standard library's own notice leaves some of its crates out. Its files hold their paths.
-    for file in (toolchain / "lib/rustlib/aarch64-apple-darwin/lib").glob("*.r*"):
-        for name, version in re.findall(rb"/rust/deps/([a-z0-9_-]+)-([0-9.]+)/", file.read_bytes()):
-            crates.add((name.decode(), version.decode()))
+    own = {(name.decode(), version.decode()) for file in (toolchain / "lib/rustlib" / platform / "lib").glob("*.r*")
+           for name, version in re.findall(rb"/rust/deps[/\\\\]([a-z0-9_-]+)-([0-9.]+)[/\\\\]", file.read_bytes())}
+    if not own:
+        sys.exit(f"the toolchain has no library for {platform}: rustup target add {platform}")
+    crates |= own
     crates = {it for it in crates if it[0] not in ("getopts", "rustc-literal-escaper")}  # only tests and macros link them
     crates.add(("compiler_builtins", "0.1.160"))  # the toolchain's own copy has no license file
 
-    linked = crates_of(FACADE / "Cargo.toml")
-    rows = "".join(crate_row(name, version, linked, target) for name, version in sorted(crates))
-    (target / "README.md").write_text((HERE / "notices-macos.md").read_text().replace(
+    linked = crates_of(manifest, platform)
+    rows = "".join(crate_row(name, version, linked, target, platform) for name, version in sorted(crates))
+    (target / "README.md").write_text((HERE / template).read_text().replace(
         "TOOLCHAIN", run("rustc", "--version", cwd=antt).strip()) + rows)
     print(f"the notices have {len(crates)} crates")
 
@@ -212,18 +232,37 @@ def compile_library(compiler, target, folder):
         for dep in deps:
             flags += ["--interface", folder / f"{dep}.rti", "--codegen-interface", folder / f"{dep}.rtc"]
         root = f"library/{name}/src/lib.rt"
+        # In an unproved build, `as` keeps the low bits of a number that doesn't fit, so here too. The codegen interface
+        # says which casts a crate has, and the others have to agree with it.
+        flags += ["--lossy-casts", name]
         run(compiler, "interface", *flags, "--codegen-output", folder / f"{name}.rtc",
             "--output", folder / f"{name}.rti", root, cwd=RATTLE)
-        # In an unproved build, `as` keeps the low bits of a number that doesn't fit, so here too.
-        run(compiler, "bodies", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rtb",
+        run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb",
             "--export-output", folder / f"{name}.rtg", root, cwd=RATTLE)
         if target.startswith(("arm64-", "aarch64-")):
             (folder / f"{name}.rtg").unlink()
             continue
-        run(compiler, "object", "--target", target, "--crate-name", name, "--output", folder / f"{name}.rts",
+        # The dev generator writes the same code for both systems, so it takes no target for Windows.
+        named = () if target == "x86_64-windows" else ("--target", target)
+        run(compiler, "object", *named, "--crate-name", name, "--output", folder / f"{name}.rts",
             folder / f"{name}.rtb", *(folder / f"{dep}.rtg" for dep in deps), cwd=RATTLE)
-        run(compiler, "object", "--baseline", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rto", root,
+        run(compiler, "object", "--baseline", *flags, "--output", folder / f"{name}.rto", root,
             cwd=RATTLE)
+
+
+def check_library(compiler, lib):
+    """Builds a program from the library as it was packed, for each target and level that `build` has. A mistake in how
+    the files were made would otherwise show only when somebody uses them."""
+    with tempfile.TemporaryDirectory() as temp:
+        for target in (*TARGETS, "wasm32"):
+            folder = lib / ("x86_64-linux" if target == "wasm32" else target)
+            crates = [f"{name}={folder / name}.rti" for name in CRATES]
+            for options in ((), ("-O3",), *((("--baseline",), ("-O3", "--whole-program")) if target != "wasm32" else ())):
+                program = Path(temp, "hello")
+                run(compiler, "build", "--unproved", "--target", target, *options, "--crate-name", "hello", "--output", program,
+                    "--library-crates", ",".join(CRATES), *crates, "hello=tests/programs/hello/src/main.rt,core,std",
+                    cwd=RATTLE, stderr=subprocess.DEVNULL)
+                program.unlink()
 
 
 def copy_sources(target):
@@ -314,6 +353,7 @@ def pack(system, compiler, library_compiler, given_notices, output, allow_dirty)
         for target in targets_of(system):
             compile_library(library_compiler or binaries[0], target, root / "lib" / target)
         check_same_sources(binaries[0], root / "lib/x86_64-linux")
+        check_library(library_compiler or binaries[0], root / "lib")
         copy_sources(root / "library")
         copy_logic(root)
         (root / "wasm").mkdir()
@@ -382,6 +422,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = parser.add_subparsers(dest="step", required=True)
     step = steps.add_parser("notices")
+    step.add_argument("--system", choices=("arm64-macos", "x86_64-windows"), default="arm64-macos")
     step.add_argument("target", type=Path)
     step = steps.add_parser("pack")
     step.add_argument("--system", required=True, choices=SYSTEMS)
@@ -400,7 +441,7 @@ def main():
     step.add_argument("output", type=Path)
     given = parser.parse_args()
     if given.step == "notices":
-        notices(given.target.resolve())
+        notices(given.system, given.target.resolve())
     elif given.step == "pack":
         pack(given.system, given.compiler.resolve(), given.library_compiler and given.library_compiler.resolve(), given.notices.resolve(), given.output.resolve(), given.allow_dirty)
     elif given.step == "pack-proofs":
