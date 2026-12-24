@@ -33,7 +33,7 @@ The full boundary, hard gates, and reviewer verdicts are in **[CURATION.md](CURA
 
 We selectively pull, review, and attribute high-value fixes and ideas from both [`anthropics/rattle`](https://github.com/anthropics/rattle) and [`openrattleorg/rattle`](https://github.com/openrattleorg/rattle). Cherry-picks keep their provenance in the commit and pull request. Patches that grow the language into a general ecosystem, rather than the compiler and proofs, stay upstream of this tree.
 
-Hygiene CI runs on GitHub-hosted `ubuntu-latest` so fork PRs get feedback without a self-hosted runner. Heavy tests, proofs, and bootstrap run on **self-hosted Battleship runners** (`battleship-8core`; 32 GiB RAM, about 100 GB disk) only for pushes to `main`, `workflow_dispatch`, or same-repository PRs. Public fork PRs are not scheduled on Battleship. AnTT/Bazel caches are per-job directories under `runner.temp` (`ANTT_CACHE_DIR` and `XDG_CACHE_HOME`); they are never the empty string and never shared. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Hygiene CI runs on GitHub-hosted `ubuntu-latest` so fork PRs get feedback without a self-hosted runner. Heavy tests, proofs, and bootstrap run on **self-hosted Battleship runners** (`battleship-16core`; 32 GiB RAM, about 100 GB disk) only for pushes to `main`, `workflow_dispatch`, or same-repository PRs. Public fork PRs are not scheduled on Battleship. AnTT/Bazel caches are per-job directories under `runner.temp` (`ANTT_CACHE_DIR` and `XDG_CACHE_HOME`); they are never the empty string and never shared. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## Community
 

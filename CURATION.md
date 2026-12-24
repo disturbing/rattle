@@ -94,7 +94,7 @@ Do not rewrite authorship off the tree. Apache-2.0 already grants use; we still 
 
 1. Author classifies the PR (Core vs Extension) in the template.
 2. AI reviewer applies [`.github/AI_REVIEWER_RULES.md`](.github/AI_REVIEWER_RULES.md) and posts one of `ACCEPT_CANDIDATE`, `NEEDS_TRUSTED_BASE_REVIEW`, `REJECT_EXTENSION`, `REJECT_POLICY`.
-3. Hygiene CI always runs on GitHub-hosted `ubuntu-latest` (docs/rules, workflow YAML, Windows-incompatible filenames). Bazel tests and compiler proofs run on `battleship-8core` when the PR is not docs/CI-only **and** the event is a push to `main`, `workflow_dispatch`, or a same-repository PR. Public fork PRs never run on Battleship. Full `rattle/bootstrap.sh` runs via `workflow_dispatch` on Battleship.
+3. Hygiene CI always runs on GitHub-hosted `ubuntu-latest` (docs/rules, workflow YAML, Windows-incompatible filenames). Bazel tests and compiler proofs run on `battleship-16core` when the PR is not docs/CI-only **and** the event is a push to `main`, `workflow_dispatch`, or a same-repository PR. Public fork PRs never run on Battleship. Full `rattle/bootstrap.sh` runs via `workflow_dispatch` on Battleship.
 4. A human maintainer merges Core candidates. Trusted-base PRs need a written soundness justification and a named human reviewer.
 5. Extensions are closed with a pointer to this file. We do not keep a long backlog of out-of-scope work in this repository.
 
@@ -108,4 +108,4 @@ bazel test --define checked=off //...          # tests and proofs of logic, libr
 bazel test //compiler:proved //compiler:verdicts
 ```
 
-Do not share AnTT or Bazel caches with untrusted jobs. Every CI job sets `ANTT_CACHE_DIR` and `XDG_CACHE_HOME` to explicit absolute directories under `${{ runner.temp }}` and deletes them on exit. Never set `ANTT_CACHE_DIR` to the empty string: `antt-cli` treats empty as unset and falls back to `$XDG_CACHE_HOME/antt` or `~/.cache/antt`. Bazel uses `--output_user_root` under the same per-job temp tree. Public fork PRs are not scheduled on `battleship-8core`.
+Do not share AnTT or Bazel caches with untrusted jobs. Every CI job sets `ANTT_CACHE_DIR` and `XDG_CACHE_HOME` to explicit absolute directories under `${{ runner.temp }}` and deletes them on exit. Never set `ANTT_CACHE_DIR` to the empty string: `antt-cli` treats empty as unset and falls back to `$XDG_CACHE_HOME/antt` or `~/.cache/antt`. Bazel uses `--output_user_root` under the same per-job temp tree. Public fork PRs are not scheduled on `battleship-16core`.

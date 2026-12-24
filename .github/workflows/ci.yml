@@ -6,13 +6,13 @@
 #
 # Heavy jobs need x86-64 Linux with ~32 GiB RAM and ~100 GB disk
 # (see rattle/README.md Testing and Building from source). They run only
-# on self-hosted battleship-8core, and only for:
+# on self-hosted battleship-16core, and only for:
 #   - push to main
 #   - workflow_dispatch
 #   - same-repository PRs
 #     (github.event_name != 'pull_request' ||
 #      github.event.pull_request.head.repo.full_name == github.repository)
-# Untrusted public fork PRs MUST NOT be scheduled on battleship-8core.
+# Untrusted public fork PRs MUST NOT be scheduled on battleship-16core.
 #
 # A checkout has no rattle/build/rattle, which the Bazel rules need. bazel-test
 # and compiler-proofs each build it first with .github/scripts/build-rattle.sh,
@@ -298,11 +298,11 @@ jobs:
                   if runs_on != "ubuntu-latest":
                       print(f"hygiene must run on ubuntu-latest, got {runs_on!r}")
                       fail = 1
-              if runs_on == "battleship-8core":
+              if runs_on == "battleship-16core":
                   if_expr = " ".join(str(job.get("if") or "").split())
                   if trusted not in if_expr or event_gate not in if_expr:
                       print(
-                          f"job {job_id} on battleship-8core must gate on "
+                          f"job {job_id} on battleship-16core must gate on "
                           f"{event_gate!r} || {trusted!r}"
                       )
                       fail = 1
@@ -374,7 +374,7 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.event.inputs.run_tests != 'false') ||
         (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
       )
-    runs-on: battleship-8core
+    runs-on: battleship-16core
     # The build from the seed takes about an hour of this.
     timeout-minutes: 360
     steps:
@@ -412,7 +412,7 @@ jobs:
         working-directory: rattle
         run: |
           set -euo pipefail
-          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-8core"; exit 1; }
+          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-16core"; exit 1; }
           bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" \
             test --define checked=off //...
 
@@ -432,7 +432,7 @@ jobs:
         (github.event_name == 'workflow_dispatch' && github.event.inputs.run_proofs != 'false') ||
         (github.event_name != 'workflow_dispatch' && needs.hygiene.outputs.skip_heavy != 'true')
       )
-    runs-on: battleship-8core
+    runs-on: battleship-16core
     # The build from the seed takes about an hour of this.
     timeout-minutes: 240
     steps:
@@ -468,7 +468,7 @@ jobs:
         working-directory: rattle
         run: |
           set -euo pipefail
-          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-8core"; exit 1; }
+          command -v bazel >/dev/null || { echo "bazel (bazelisk) is required on battleship-16core"; exit 1; }
           # rattle/README.md Testing writes:
           #   bazel test //compiler:proved //compiler:verdicts
           # `proved` is a test_suite; `verdicts` is a filegroup of .proved
@@ -489,7 +489,7 @@ jobs:
     if: |
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       github.event_name == 'workflow_dispatch' && github.event.inputs.run_bootstrap == 'true'
-    runs-on: battleship-8core
+    runs-on: battleship-16core
     timeout-minutes: 480
     steps:
       - name: Isolate AnTT and Bazel caches
@@ -524,7 +524,7 @@ jobs:
         working-directory: antt
         run: |
           set -euo pipefail
-          command -v rustup >/dev/null || { echo "rustup is required on battleship-8core"; exit 1; }
+          command -v rustup >/dev/null || { echo "rustup is required on battleship-16core"; exit 1; }
           rustup target add x86_64-unknown-linux-musl
 
       - name: rattle/bootstrap.sh
