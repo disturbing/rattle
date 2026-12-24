@@ -1,0 +1,18 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reaches all of the ARM64 code generator, for a test that only reads its code. It is never run.
+
+use arm64_macos::{Arm64Cpu, Arm64Incremental, Arm64Os};
+use limits::CompilationConfig;
+use std::process::ExitCode;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let (os, cpu, limits) = (Arm64Os::Linux, Arm64Cpu::Armv80A, CompilationConfig::default());
+    let whole = arm64_macos::compile_program_with_crossings_and_linker(
+        os, cpu, &[], &[], &[], "main", None, None, limits,
+    );
+    let again = Arm64Incremental::new(os, cpu, limits).compile(&[], "main", None, None);
+    if whole.is_ok() && again.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
