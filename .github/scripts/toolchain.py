@@ -10,8 +10,8 @@ toolchain.py find REPOSITORY FOLDER [--may-be-missing]
 toolchain.py fetch REPOSITORY TAG MANIFEST_SHA256 FOLDER
                                       downloads that release's files into FOLDER, and checks each sum
 
-Only full.yml on main publishes, once a compiler has built itself twice to the same bytes. It is a prerelease until
-every test and proof has passed with it, and `find` takes either. `find` has GitHub check who published: the manifest
+Only full.yml on main publishes, once a compiler has built itself twice to the same bytes. It is always a prerelease,
+and its notes say what has passed with it since. `find` has GitHub check who published: the manifest
 needs an attestation that full.yml signed at refs/heads/main. The manifest has the sum of every other file.
 """
 

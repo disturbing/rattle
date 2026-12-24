@@ -33,6 +33,14 @@ rm -rf build/stage{2,3}
 mkdir -p build/stage{2,3}
 export ANTT_CACHE_DIR=$PWD/build/stage2/antt-cache
 
+# steps.sh may ask for --lossy-casts, and the published compiler may be older than that option.
+help=$("$seed/rattle" --help 2>&1) || true
+grep --quiet -e --library-crates <<< "$help" || { echo "::error::The published compiler can't print its options" >&2; exit 1; }
+if ! grep --quiet -e --lossy-casts <<< "$help"; then
+  export WITHOUT_LOSSY_CASTS=yes
+  echo "The published compiler has no --lossy-casts, so an \`as\` that doesn't fit is undefined in what it builds"
+fi
+
 if [ "$(python3 -I "$toolchain" antt-key)" = "$(published antt_key)" ]; then
   echo "AnTT: as published"
   install -D "$seed/antt" build/cargo/release/antt

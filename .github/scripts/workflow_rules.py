@@ -19,10 +19,10 @@ WRITER = "BATTLESHIP_BAZEL_CACHE_WRITER"
 ENVIRONMENT = "main-cache"
 FULL = "full.yml"
 ON_MAIN = "github.ref == 'refs/heads/main'"
-# `publish` makes the prerelease and attests it. `release` only marks it once everything has passed.
+# `publish` makes the prerelease and attests it. `record` only writes into its notes what passed with it.
 MAY_WRITE = {
     "publish": {"contents": "write", "id-token": "write", "attestations": "write"},
-    "release": {"contents": "write"},
+    "record": {"contents": "write"},
 }
 
 
