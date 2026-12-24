@@ -1,7 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# build_check.ps1: tests `rattle.exe build --unproved --baseline`, whose target is x86_64-windows. Windows PowerShell 5.1.
+# build_check.ps1: tests `rattle.exe build --unproved`, whose target is x86_64-windows. Windows PowerShell 5.1.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build_check.ps1 [-Build DIR] [-Programs DIR] [-Work DIR] [-Plant NAME]
 #
@@ -28,20 +28,23 @@ $first = 0
 $names = 'core', 'os', 'access', 'heap', 'global', 'alloc', 'std'
 $libraries = $names -join ','
 
-# The standard library as built crates: a crate that `build` finds beside its .rti has a .rtc (layouts) and a .rto (code).
+# The standard library as built crates: a crate that `build` finds beside its .rti has a .rtc (layouts), and a .rtg (what it exports) and a .rts
+# (code) for the dev generator, or a .rto (code) for --baseline.
 $lib = Join-Path $work 'std'
 New-Item -ItemType Directory -Force $lib | Out-Null
 foreach ($n in $names) {
     Copy-Item "$std\$n.interface" "$lib\$n.rti"
     Copy-Item "$std\$n.codegen-interface" "$lib\$n.rtc"
     Copy-Item "$std\$n.object" "$lib\$n.rto"
+    Copy-Item "$std\$n.export" "$lib\$n.rtg"
+    Copy-Item "$std\$n.dev" "$lib\$n.rts"
 }
 $built = @($names | ForEach-Object { "$_=$lib\$_.rti" })
 
 # It gives no `--target`: Windows is the default of rattle.exe.
 function Build([string]$name, [string]$source, [string]$out, [string[]]$more) {
     # Runs `rattle.exe build`; returns the exit code and what it printed.
-    $arguments = @('build', '--unproved', '--baseline', '--library-crates', $libraries,
+    $arguments = @('build', '--unproved', '--library-crates', $libraries,
         '--crate-name', $name, '--output', $out) + $more + $built + @("$name=$source," + $libraries)
     $text = & $rattle @arguments 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Text = $text }
@@ -67,9 +70,10 @@ $all = @(Get-ChildItem $programs -Directory)
 Step 1 "the $($all.Count) programs build, run and print what expected.txt says" {
     if ($all.Count -ne 8) { return "there are $($all.Count) programs, not 8" }
     $bad = @()
-    foreach ($p in $all) {
+    # The baseline generator's are first, so the steps after this one find the dev generator's.
+    foreach ($level in @('--baseline'), @()) { foreach ($p in $all) {
         $n = $p.Name
-        $r = Build 'app' "$($p.FullName)\main.rt" "$out\$n.exe" @()
+        $r = Build 'app' "$($p.FullName)\main.rt" "$out\$n.exe" $level
         if ($r.Code -ne 0) { $bad += "$n build exit $($r.Code): $($r.Text.Trim())"; continue }
         if ($r.Text -notmatch 'nothing models Windows, so nothing about this program is proved') { $bad += "${n}: the build did not say that nothing is proved: $($r.Text.Trim())"; continue }
         $got = & "$out\$n.exe" 2>&1 | Out-String
@@ -78,7 +82,7 @@ Step 1 "the $($all.Count) programs build, run and print what expected.txt says" 
         if ($Plant -eq 'expected' -and $n -eq 'bank') { $want = $want + 'x' }
         if ($code -ne 0) { $bad += "$n ran with exit $code" }
         elseif ($got.Replace("`r`n", "`n") -ne $want.Replace("`r`n", "`n")) { $bad += "$n printed other text" }
-    }
+    } }
     if ($bad.Count -gt 0) { return ($bad -join '; ') }
     ''
 }
@@ -177,15 +181,15 @@ Step 5 'building over a program that still runs: an error, the old file and the 
 }
 
 # 6: what the other options do for Windows.
-Step 6 'a build with no --baseline, with -O3 or with --incremental is refused' {
+Step 6 'a build with -O3 or with --incremental is refused' {
     $p = $all[0]
-    foreach ($case in @(@('--unproved'), @('--target', 'x86_64-windows', '--unproved'), @('--target', 'x86_64-windows', '--unproved', '-O3'), @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'))) {
+    foreach ($case in @(@('--unproved', '-O3'), @('--target', 'x86_64-windows', '--unproved', '-O3'), @('--unproved', '--incremental'), @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'))) {
         $arguments = @('build', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$work\no.exe") + $case + $built + @("app=$($p.FullName)\main.rt," + $libraries)
         $text = & $rattle @arguments 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) { return "accepted: $($case -join ' ')" }
         if (Test-Path "$work\no.exe") { return "wrote a file for $($case -join ' ')" }
     }
-    $r = & $rattle build --target x86_64-windows --baseline --library-crates $libraries --crate-name app --output "$work\no.exe" $built "app=$($p.FullName)\main.rt,$libraries" 2>&1 | Out-String
+    $r = & $rattle build --target x86_64-windows --library-crates $libraries --crate-name app --output "$work\no.exe" $built "app=$($p.FullName)\main.rt,$libraries" 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) { return 'accepted with no --unproved' }
     ''
 }
