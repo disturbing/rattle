@@ -47,6 +47,13 @@ compile_with_prover build/stage1/bootstrap build/stage2
 build_image
 link build/stage1/bootstrap build/stage2 rattle --image $image
 
+# A cross-build needs a compiler of this tree, but not the fastest, nor the check that two stages are equal.
+if [ "${LAST_STAGE:-5}" = 2 ]; then
+  install build/stage2/rattle build/rattle
+  echo "The compiler is build/rattle, from stage 2. No later stage has checked it, and no theorem covers it."
+  exit
+fi
+
 echo "Stage 3"
 optimize build/stage2/rattle build/stage3
 link build/stage2/rattle build/stage3 rattle --image $image
