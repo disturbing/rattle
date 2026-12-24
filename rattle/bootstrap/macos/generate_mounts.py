@@ -125,8 +125,9 @@ def parse_constants(prefix: str, file_path: Path, env: dict[str, int]) -> str:
         line = line.replace("u32::MAX", "((1<<32)-1)")
         line = line.replace("i32::MAX", "((1<<31)-1)")
         line = line.replace("i64::MAX", "((1<<62)-1+(1<<62))")
+        # Lower-case digits alone, as in generate.sh: DF_1_PIE is a name, not a number.
         while True:
-            new_line = re.sub(r"\b((?:0x)?[0-9a-fA-F]+)_([0-9a-fA-F])", r"\1\2", line)
+            new_line = re.sub(r"\b((?:0x)?[0-9a-f]+)_([0-9a-f])", r"\1\2", line)
             if new_line == line:
                 break
             line = new_line
