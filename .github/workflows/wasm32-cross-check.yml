@@ -1,0 +1,53 @@
+# Not for main. It runs modules that were built on an arm64 Mac, and compares the hashes that they print with those of
+# native arm64 Rattle: the elementary functions have to give the same bits on every processor and in every engine.
+name: wasm32-cross-check
+on:
+  push:
+    branches: [work/wasm32-cross-check]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            file: wasmtime-v48.0.12-x86_64-linux.tar.xz
+            sha256: 192000198d9ea5b543d4a4d8623fe222ac6648ee75537cb040a0677334d128d3
+          - os: windows-latest
+            file: wasmtime-v48.0.12-x86_64-windows.zip
+            sha256: 65b62b3bddd56d13089a3f89e89beab526acf91e50edb6e3b5e54b21115161cb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm32-cross-check
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Processor
+        run: grep -m 1 'model name' /proc/cpuinfo || true; uname -a; node --version
+      - name: Fetch wasmtime
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 3 --output "${{ matrix.file }}" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.12/${{ matrix.file }}"
+          echo "${{ matrix.sha256 }}  ${{ matrix.file }}" | sha256sum --check --strict -
+          case "${{ matrix.file }}" in
+            *.zip) unzip -q "${{ matrix.file }}" ;;
+            *) tar -xJf "${{ matrix.file }}" ;;
+          esac
+      - name: Node
+        run: bash check.sh node node run.mjs elementary.wasm
+      - name: wasmtime
+        if: always()
+        run: |
+          bash check.sh wasmtime ./wasmtime-v48.0.12-x86_64-*/wasmtime run --preload host=host.wat --invoke f219 elementary.wasm
+      - name: Native Rattle for x86-64 Linux
+        if: always() && matrix.os == 'ubuntu-latest'
+        run: |
+          chmod +x elementary-x86_64-linux
+          bash check.sh native ./elementary-x86_64-linux
