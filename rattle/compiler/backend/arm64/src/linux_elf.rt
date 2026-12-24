@@ -13,7 +13,7 @@
 //!   eager `R_AARCH64_RELATIVE` + `R_AARCH64_GLOB_DAT` binding via `.rela.dyn` and `.got`
 //!   (zero PLT stubs needed), `DT_NEEDED`, and `DT_RUNPATH`.
 
-use crate::macho::LayoutOffsets;
+use crate::macho::{LayoutOffsets, narrow};
 use crate::sha256;
 
 /// 64 KiB segment alignment guarantees strict W^X non-overlapping mappings on
@@ -361,6 +361,9 @@ pub fn compute_layout(
     }
 }
 
+/// A symbol has 32 bits for where its name starts. There are fewer symbols than bytes in their names.
+const MAX_NAME_BYTES: u64 = 0xFFFF_FFFF;
+
 /// Compute 64 KiB-aligned dynamic-PIE ELF64 layout offsets and dynamic tables.
 ///
 /// - Segment 0 (`PF_R`):      `[0 .. rodata_end)` containing Ehdr, 7 Phdrs, `.interp`, `.dynsym`, `.hash`, `.dynstr`, `.rela.dyn`, `.rodata`
@@ -377,7 +380,7 @@ pub fn compute_dynamic_layout(
     imports: &[String],
     foreign_lib: Option<&str>,
     dynamic_linker: Option<&str>,
-) -> (LayoutOffsets, DynamicPlan) {
+) -> Result<(LayoutOffsets, DynamicPlan), String> {
     let libc = detect_libc(dynamic_linker);
     let interp_str = dynamic_linker.unwrap_or(DEFAULT_INTERP_PATH);
     let mut interp_bytes: Vec<u8> = Vec::with_capacity(interp_str.len().wrapping_add(1));
@@ -414,11 +417,18 @@ pub fn compute_dynamic_layout(
     i = 0;
     while i < imports.len() {
         if let Some(sym) = imports.get(i) {
-            sym_name_offs.push(dynstr_bytes.len() as u32);
+            sym_name_offs.push(narrow(dynstr_bytes.len() as u64));
             dynstr_bytes.extend_from_slice(sym.as_bytes());
             dynstr_bytes.push(0);
         }
         i = i.wrapping_add(1);
+    }
+
+    if dynstr_bytes.len() as u64 > MAX_NAME_BYTES {
+        return Err(format!(
+            "error: the names of the foreign functions are too long for Linux: they take {} bytes, and an ELF file has room for {MAX_NAME_BYTES}",
+            dynstr_bytes.len(),
+        ));
     }
 
     // Build `.dynsym`: index 0 = STN_UNDEF, indices 1..=N = imported symbols
@@ -444,7 +454,7 @@ pub fn compute_dynamic_layout(
     // Build SysV `.hash` (nbucket=1, nchain=sym_count, all 0 since we export no symbols)
     let mut hash_bytes: Vec<u8> = Vec::with_capacity(sym_count.wrapping_add(3).wrapping_mul(4));
     push_u32(&mut hash_bytes, 1);
-    push_u32(&mut hash_bytes, sym_count as u32);
+    push_u32(&mut hash_bytes, narrow(sym_count as u64));
     push_u32(&mut hash_bytes, 0); // bucket[0]
     i = 0;
     while i < sym_count {
@@ -524,7 +534,7 @@ pub fn compute_dynamic_layout(
         needed_offs,
         runpath_off,
     };
-    (layout, plan)
+    Ok((layout, plan))
 }
 
 /// Assemble a complete, zero-dependency 64-bit static-PIE ELF executable for `aarch64-linux`.
