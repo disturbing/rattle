@@ -1,0 +1,90 @@
+-- What a compiled function does, against MIR's call, one level of calls at a time.
+--
+-- MIR's tree for a call holds the calls it makes as nodes. `answers_at depth` says how a call may end
+-- if the calls inside it, `depth` levels deep, end as MIR says: level 0 ends no call, and each level
+-- runs the callee's tree with the level below. A compiled function given at most `depth` fuel ends as
+-- `answers_at (suc depth)` says (`Answered`): a call it makes runs with less fuel, so `Answered depth`
+-- gives the calls of `Answered (suc depth)`, and induction on the fuel gives every depth.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Operations use Call, Invocation, Op
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleMini.Item use Places
+from RattleFunction.Processor use Setting
+from RattleTrees.Tree use Tree
+from Wasm.Interpreter use Spent, Trapped, Host, Outcome, out_of_fuel, run, trapping
+from Wasm.Step use Stack, State, Store
+use Wasm.Syntax as W
+from Wasm.Syntax use Module, i64_of
+from Wasm.Numbers use zero_of
+from WasmBackend.Proof.Convention use Entry, Exit
+from WasmBackend.Proof.Reaches use
+    Answers, End, Now, Platform, Reaches, aborted, faulted, now_of, nowhere, returned, stopped, paused, pauses
+from RattleDenotation.Platform use Event, calls_in
+from WasmBackend.Proof.HostHistory use Exited, Seen
+from WasmBackend.Proof.Host use Declined
+
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from RattleTrees.Node use ◌⊕◌
+
+mod _ (platform : Platform) (enter : Invocation → Tree (Op ⊕ Call) Value) where
+  -- How a call may end when the calls inside it, `depth` levels deep, end as MIR says.
+  unfoldable pub answers_at : ℕ → Answers
+  answers_at zero = nowhere
+  answers_at (suc depth) = λ memory i later end. Reaches platform (answers_at depth) memory (enter i) later end
+
+mod _ (h : Host) (platform : Platform) (setting : Setting) (image : ℕ) (places : Places) where
+  -- How a compiled function's run may end, given how MIR's call may: `Mir later end`.
+  pub data Ends (Mir : Now → End Value → Type 0) {i : Invocation} {memory : Memory} {store : Store}
+      {params : List W.Value} (entry : Entry setting image places i memory store params)
+      : Outcome → Type 0 where
+    -- The fuel ran out: MIR has run so far, and the host has seen its calls.
+    runs_out : {later : Now} {t : Store} → Mir later paused
+        → Seen platform t.history (calls_in later.trace)
+        → Ends Mir entry (out_of_fuel t)
+    may_fault : {o : Outcome} {later : Now} → Mir later faulted → Ends Mir entry o
+    -- MIR aborts: the code traps, and the host has seen MIR's calls.
+    traps : {later : Now} {kind : AbortKind} {t : Store} → Mir later (aborted kind)
+        → Seen platform t.history (calls_in later.trace)
+        → Declined h kind t
+        → Ends Mir entry (trapping t)
+    -- A system call exited the program: the host, asked for it, gave no reply.
+    halts : {later : Now} {t : Store} → Mir later stopped → Exited h platform later.trace t
+        → Ends Mir entry (trapping t)
+    gives : {later : Now} {s : State} {rest : Stack} {first second : ℕ} {value : Value}
+        → Mir later (returned value)
+        → Exit setting image places entry later.memory s.store first second value
+        -- The host has seen MIR's calls.
+        → Seen platform s.store.history (calls_in later.trace)
+        → Ends Mir entry (Outcome.returning s (i64_of second ∷ i64_of first ∷ rest))
+
+mod _ (h : Host) (m : Module) (platform : Platform) (enter : Invocation → Tree (Op ⊕ Call) Value)
+    (setting : Setting) (image : ℕ) (places : Places)
+    -- Which of the module's functions are compiled for which calls: the link step says.
+    (IsFor : ℕ → W.Function → Invocation → Type 0) where
+  -- Every compiled function, with at most `depth` fuel, ends as MIR's call may.
+  abbrev pub Answered : ℕ → Type 0
+  Answered depth =
+      (x : ℕ) (f : W.Function) (i : Invocation) (memory : Memory) (trace : List Event) (store : Store)
+      (params : List W.Value) (fuel : ℕ)
+      → IsFor x f i
+      → (entry : Entry setting image places i memory store params)
+      → Seen platform store.history (calls_in trace)
+      → fuel ≤ depth
+      → Ends h platform setting image places (answers_at platform enter (suc depth) (now_of memory trace) i) entry
+          (run h m fuel (record { store = store; locals = params ++ map zero_of f.locals }) [] f.body)
+
+  -- With no fuel, nothing happens.
+  pub answered_zero : Answered zero
+  unfolding run answers_at
+  answered_zero x f i memory trace store params zero _ entry heard _ =
+      runs_out {later = now_of memory trace} pauses heard
+  answered_zero x f i memory trace store params (suc _) _ entry _ within = absurd (omega only within)
+
+  -- So, given the step from one depth to the next, at every depth.
+  pub answered_all : ((depth : ℕ) → Answered depth → Answered (suc depth)) → (depth : ℕ) → Answered depth
+  answered_all _ zero = answered_zero
+  answered_all next (suc depth) = next depth (answered_all next depth)

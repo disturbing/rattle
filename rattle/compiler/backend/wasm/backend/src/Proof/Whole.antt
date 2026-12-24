@@ -1,0 +1,418 @@
+-- The whole program: the module's entry runs `main` as MIR's program does.
+--
+-- The entry pushes `exit_group`'s name and `main`'s six words, calls `main` (the module's function
+-- `first_own`), and asks the host to exit with the first word it returns. From the module's first state,
+-- with MIR's first memory as `Launch` says, the run ends as MIR's call of `main` may: it runs out of
+-- fuel, MIR faults (and then anything goes), it traps where MIR aborts, or MIR returns and the entry
+-- asks the host to exit with `main`'s word.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use padded, type_size, word_bytes
+from RattleDenotation.Operations use Invocation
+from RattleFunction.Agreement use Agree, IsWellFormed, own_part
+from RattleFunction.Processor use Setting, in_cache
+from RattleFunction.Proofs.Frame use Start
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Value
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMini.Item use Places
+from RattleMini.Source use Source
+from Wasm.Interpreter use
+    Spent, Trapped, Host, Outcome, after_call, finished, out_of_fuel, perform, returning, run, trapping
+from Wasm.Observed use initial, initial_history
+from Wasm.Step use Stack, State, Store, entered, split
+from Wasm.Numbers use zero_of
+from WasmBackend.Proof.Kept use straight
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, function_in, i64_of, own, ◌then◌, ◌⨾◌
+from WasmBackend.Bodies use calls_system, first_own, fits_two_words, host_index, host_types, exit_number
+from WasmBackend.Program use
+    Layout, Tree, entry, first_frame, frame_for, image, laid, leaf, module_of, numbered, places_in,
+    stack_bottom, stack_size
+from WasmBackend.Proof.Convention use Described, Entry, HoldsIn, Shown, lent_by
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Areas use Ready
+from WasmBackend.Proof.Reaches use
+    End, Now, Platform, aborted, faulted, now_of, returned, returned_pauses, stopped, paused, pauses
+from WasmBackend.Proof.HostHistory use Exited, Seen
+from RattleDenotation.Platform use calls_in
+from WasmBackend.Proof.Linking use at_index, module_helps, module_hosts, one_tree, placed, places_fit
+from WasmBackend.Proof.Host use Declined, HostContract
+from WasmBackend.Proof.Entering use Stops
+from WasmBackend.Proof.SystemCalls use host_traps
+from WasmBackend.Proof.Linking use host_function
+from WasmBackend.Bodies use host_type, trap_host
+from RattleLanguage.Syntax use AbortKind, heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
+from WasmBackend.Proof.Indirect use tabled_here
+from Wasm.Step use entry_in
+from WasmBackend.Proof.WordCode use Helps
+use WasmBackend.Proof.Functions as F
+use WasmBackend.Proof.Specials as S
+from WasmBackend.Proof.Answering use Answered, Ends, answers_at
+from RattleDenotation.Program use enter
+from WasmBackend.Bodies use function_code
+from RattleMini.Item use Item, function_item
+from WasmBackend.Words use number_code
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The entry
+
+-- What the entry pushes before it calls `main`, from the bottom.
+abbrev pub pushes : Code
+pushes =
+    number_code (exit_number) then number_code first_frame then number_code image
+    then number_code 0 then number_code 0 then number_code 0 then number_code 0
+
+-- What it does once `main` returns, and its second word is dropped: asks the host to exit.
+abbrev pub exiting : Code
+exiting =
+    number_code 0 then number_code 0 then number_code 0 then number_code 0 then number_code 0
+    then W.call (host_index calls_system) ⨾ W.drop ⨾ done
+
+pub entry_is : entry.body ≡ pushes then (W.call first_own ⨾ W.drop ⨾ exiting)
+entry_is = refl
+
+-- The stack once it has pushed them, and `main`'s words, in WebAssembly's order.
+abbrev pub pushed : Stack
+pushed =
+    i64_of 0 ∷ i64_of 0 ∷ i64_of 0 ∷ i64_of 0 ∷ i64_of image ∷ i64_of first_frame
+    ∷ i64_of (exit_number % 2 ^ 64) ∷ []
+
+abbrev pub main_words : List W.Value
+main_words = i64_of first_frame ∷ i64_of image ∷ map i64_of (take 4 ([] ++ replicate 4 0))
+
+-- ---- How the program may end
+
+-- `Mir later end`: MIR's call of `main` may end so. `Gives later value word`: `word` is the word that
+-- `main` gives back for `value`.
+pub data ProgramEnds (h : Host) (m : Module) (platform : Platform) (Mir : Now → End Value → Type 0)
+    (Gives : Now → Value → ℕ → Type 0) : Outcome → Type 0
+    where
+  -- The fuel ran out: MIR has run so far, and the host has seen its calls.
+  runs_out : {later : Now} {t : Store} → Mir later paused
+      → Seen platform t.history (calls_in later.trace)
+      → ProgramEnds h m platform Mir Gives (out_of_fuel t)
+  may_fault : {o : Outcome} {later : Now} → Mir later faulted → ProgramEnds h m platform Mir Gives o
+  -- MIR aborts: the run traps, and the host has seen MIR's calls.
+  traps : {later : Now} {kind : RattleLanguage.Syntax.AbortKind} {t : Store} → Mir later (aborted kind)
+      → Seen platform t.history (calls_in later.trace)
+      → Declined h kind t
+      → ProgramEnds h m platform Mir Gives (trapping t)
+  -- MIR's program exits through a system call (`RattleMachine.Machine.stopped`): the host gives no
+  -- reply, so the run traps. The host has seen MIR's calls before it, and was asked for it.
+  calls_exit : {later : Now} {t : Store} → Mir later stopped → Exited h platform later.trace t
+      → ProgramEnds h m platform Mir Gives (trapping t)
+  exits : {later : Now} {value : Value} {word fuel : ℕ} {s : State}
+      → Mir later (returned value)
+      → Gives later value word
+      -- The host has seen MIR's calls.
+      → Seen platform s.store.history (calls_in later.trace)
+      → word < 2 ^ 64
+      → ProgramEnds h m platform Mir Gives
+          (run h m fuel s (i64_of word ∷ i64_of (exit_number % 2 ^ 64) ∷ []) exiting)
+
+-- ---- MIR's first memory
+
+-- What the module's first state shows of MIR's first memory: `Statics` proves it from the data.
+pub record Launch (setting : Setting) (places : Places) (m : Module) : Type 0 where
+  pub memory : Memory
+  -- MIR's first memory, with the statics where the module puts them.
+  pub placement : Placement setting.program.declarations.target
+  pub is_first : initial_memory setting.program placement ≡ done memory
+  pub well_formed : IsWellFormed setting memory (initial m).memory.bytes
+  pub agree : Agree (Described setting image places) memory (initial m).memory.bytes
+  pub shown : Shown setting image places memory (initial m).memory.bytes (initial m)
+  pub no_own : (id : BlockId) → own_part setting memory id ≡ none
+  pub exposed_are_real : ExposedAreReal memory
+  -- No thread local has a copy yet, and their areas hold zeros (`Held.locals_ready`).
+  pub locals_ready : Ready setting image places memory (initial m).memory.bytes
+
+-- ---- The host's contract ends the program for overflowing and panicking
+
+plain_stops : (kind : AbortKind) → host_type (trap_host kind) ≡ W.plain
+plain_stops user_abort = refl
+plain_stops stack_overflow = refl
+plain_stops heap_overflow = refl
+plain_stops type_overflow = refl
+plain_stops table_overflow = refl
+
+pub contract_stops : {h : Host} {m : Module} {setting : Setting} → HostContract h setting
+    → m.imports ≡ host_types → Stops h m
+contract_stops {h} {m} contract imports kind rest fuel s vs =
+    let declined = contract.stops s.store.history s.store.memory kind in
+    elim (host_traps h m {s = s} {vs = vs} (host_index (trap_host kind)) W.plain [] vs
+        ((W.unreachable ⨾ W.done) then rest) fuel
+        (host_function m imports (trap_host kind) ∙ ap (λ t. some (W.host t)) (plain_stops kind))
+        refl declined) [
+      | inl ran_out ↦ inl ran_out
+      | inr trapped ↦ inr (trapped, declined)
+    ]
+
+-- ---- The theorem
+
+mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of source layout ≡ some m)
+    (h : Host) (setting : Setting) (contract : HostContract h setting)
+    (same_declarations : setting.program.declarations ≡ source.declarations)
+    (same_functions : setting.program.functions ≡ source.functions)
+    (is_for_x86 : setting.program.declarations.target ≡ x86_64)
+    (same_stack : setting.stack ≡ range stack_bottom stack_size)
+    (tree : Tree) (end : ℕ)
+    (is_laid : laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf) ≡ some (tree, end))
+    (launch : Launch setting (places_in tree) m)
+    (main : Callee) (is_main : get_elem? layout.callees 0 ≡ some main) (result : Concrete)
+    -- The result comes back in `main`'s two words: its frame ends where the image starts.
+    (result_ok : fits_two_words (type_size setting.program.declarations result) ≡ true)
+    where
+  abbrev pub places : Places
+  places = places_in tree
+
+  -- Overflowing and panicking end the program, by the contract.
+  pub stops : Stops h m
+  stops = contract_stops contract (module_hosts source layout m is_module).0
+
+  abbrev pub main_call : Invocation
+  main_call = Invocation.call main [] result
+
+  abbrev start : Start setting
+  start = record {
+    top = image;
+    is_lent = lent_by setting image places result image;
+    memory = launch.memory;
+    bytes = (initial m).memory.bytes;
+    stack_is_free = λ id block found. absurd (none-ne-some _ (sym (launch.no_own id) ∙ found));
+  }
+
+  pub stack_end : end_of setting.stack ≡ image
+  stack_end = rw same_stack refl
+
+  -- The result comes back as `word`, its first 8 bytes the value's, and another (`Convention.Exit`).
+  abbrev pub Gives : Now → Value → ℕ → Type 0
+  Gives later value word =
+      (second : ℕ) × HoldsIn setting image places later.memory value (word_bytes (word + 2 ^ 64 * second))
+
+  -- `main` starts as the entry calls it.
+  pub main_entry : Entry setting image places main_call launch.memory (initial m) main_words
+  main_entry = record {
+    start = start;
+    same_memory = refl;
+    pointer = first_frame;
+    result = image;
+    words = [];
+    same_count = refl;
+    are_words = (omega only, omega only);
+    is_aligned = refl;
+    has_params = refl;
+    has_top = omega only;
+    is_inside = omega only stack_end;
+    spilled = λ index word found. absurd (none-ne-some word found);
+    in_spares = λ index word _ _ found. absurd (none-ne-some word found);
+    small_words = λ index word found. absurd (none-ne-some word found);
+    arguments = λ index word value found. absurd (none-ne-some value found);
+    has_result_place = λ by_address. absurd (cc only (sym result_ok ∙ by_address));
+    lends = λ address. refl;
+    well_formed = launch.well_formed;
+    agree = launch.agree;
+    shown = launch.shown;
+    exposed_are_real = launch.exposed_are_real;
+    locals_ready = launch.locals_ready;
+  }
+
+  -- ---- What `Functions` takes, from the link step
+
+  abbrev pub helps : Helps h m
+  helps = module_helps h source layout m is_module
+
+  setting_code : (c : Callee)
+      → function_code (frame_for source tree) stack_bottom source.declarations source.functions c
+        ≡ function_code (frame_for source tree) stack_bottom setting.program.declarations
+            setting.program.functions c
+  setting_code c = rw (same_declarations, same_functions) refl
+
+  pub placed_here : (callee : Callee) (index : ℕ) → places (function_item callee) ≡ some index
+      → function_in m (first_own + index)
+        ≡ some (own (function_code (frame_for source tree) stack_bottom setting.program.declarations
+            setting.program.functions callee))
+  placed_here callee index at =
+      let (tree', end', is_laid', each) = placed source layout m is_module in
+      let (same, _) = one_tree is_laid is_laid' in
+      let found =
+        each callee index (subst (λ t. places_in t (function_item callee) ≡ some index) same at) in
+      subst (λ t. function_in m (first_own + index)
+          ≡ some (own (function_code (frame_for source t) stack_bottom source.declarations
+              source.functions callee))) (sym same) found
+      ∙ ap (λ f. some (own f)) (setting_code callee)
+
+  pub entries_here : (callee : Callee) (index : ℕ) → places (function_item callee) ≡ some index
+      → entry_in m index ≡ some (first_own + index)
+  entries_here callee index at =
+      let (tree', end', is_laid', each) = tabled_here source layout m is_module in
+      let (same, _) = one_tree is_laid is_laid' in
+      each callee index (subst (λ t. places_in t (function_item callee) ≡ some index) same at)
+
+  pub fits_here : (item : Item) (offset : ℕ) → places item ≡ some offset
+      → (offset < 2 ^ 31) × (image + offset + 8 < 2 ^ 32)
+  fits_here item offset at =
+      let (tree', end', is_laid', each) = places_fit source layout m is_module in
+      let (same, _) = one_tree is_laid is_laid' in
+      each item offset (subst (λ t. places_in t item ≡ some offset) same at)
+
+  pub main_here : function_in m first_own
+      ≡ some (own (function_code (frame_for source tree) stack_bottom setting.program.declarations
+          setting.program.functions main))
+  main_here =
+      let (tree', end', is_laid', each) = at_index source layout m is_module in
+      let (same, _) = one_tree is_laid is_laid' in
+      subst (λ t. function_in m (first_own + 0)
+          ≡ some (own (function_code (frame_for source t) stack_bottom source.declarations
+              source.functions main))) (sym same) (each 0 main is_main)
+      ∙ ap (λ f. some (own f)) (setting_code main)
+
+  pub stack_start : setting.stack.start ≡ stack_bottom
+  stack_start = rw same_stack refl
+
+  mod _ (static_address : (id : RattleLanguage.Syntax.StaticId) (address : ℕ)
+          → RattleMiniProof.Host.IsAt image places (RattleMini.Item.static_item id) address
+          → setting.image.static_address id ≡ address)
+      (has_tables : WasmBackend.Proof.Image.HasTables setting.program.declarations setting.image image places)
+      where
+    abbrev pub low_limit : setting.stack.start ≤ stack_bottom
+    low_limit = omega only stack_start
+
+    abbrev pub stack_low : end_of setting.stack < 2 ^ 32
+    stack_low = omega only stack_end
+
+    -- The statements of parts 2 and 3.
+    abbrev pub RestHere : WasmBackend.Proof.Frame.Activation → ℕ → ℕ → Concrete → Type 1
+    RestHere =
+        F.Rest h m helps stops x86_64 setting image places 0 stack_bottom low_limit (omega only)
+          (omega only) refl stack_low (omega only) static_address has_tables fits_here is_for_x86 refl []
+
+    -- The module's imports and its memory's bound, from the link step.
+    pub module_imports : m.imports ≡ host_types
+    module_imports = (module_hosts source layout m is_module).0
+
+    pub module_max_pages : m.max_pages ≡ 65536
+    module_max_pages = (module_hosts source layout m is_module).1
+
+    pub rest_here : ((a : ℕ) → in_cache setting.image a ≡ false)
+        → (this : WasmBackend.Proof.Frame.Activation) → this.setting ≡ setting
+        → (t depth : ℕ) (result : Concrete)
+        → RestHere this t depth result
+    rest_here no_cache this same t depth result =
+        S.rest_from h m helps stops x86_64 setting image places 0 stack_bottom low_limit (omega only)
+          (omega only) refl stack_low (omega only) static_address has_tables fits_here is_for_x86 refl []
+          contract no_cache module_imports module_max_pages this same t depth result
+
+    mod _ (rest : (this : WasmBackend.Proof.Frame.Activation) → this.setting ≡ setting
+            → (t depth : ℕ) (result : Concrete) → RestHere this t depth result)
+        where
+      abbrev answered : (depth : ℕ)
+          → Answered h m (F.platform_of x86_64 setting) (enter setting.program) setting image places
+              (F.IsFor h m helps stops x86_64 setting image places 0 stack_bottom low_limit
+                (omega only) (omega only) refl stack_low (omega only) static_address has_tables fits_here
+                is_for_x86 refl [])
+              depth
+      answered =
+          F.all_answered h m helps stops x86_64 setting image places 0 stack_bottom low_limit
+            (omega only) (omega only) refl stack_low (omega only) static_address has_tables fits_here
+            is_for_x86 refl [] rest placed_here entries_here
+
+      abbrev pub IsForHere : ℕ → W.Function → Invocation → Type 0
+      IsForHere =
+          F.IsFor h m helps stops x86_64 setting image places 0 stack_bottom low_limit
+            (omega only) (omega only) refl stack_low (omega only) static_address has_tables fits_here
+            is_for_x86 refl []
+
+      abbrev pub main_code : W.Function
+      main_code =
+          function_code (frame_for source tree) stack_bottom setting.program.declarations
+            setting.program.functions main
+
+      abbrev pub first : State
+      first = record { store = initial m; locals = [] }
+
+      abbrev pub exit_name : W.Value
+      exit_name = i64_of (exit_number % 2 ^ 64)
+
+      -- MIR's call of `main`, with its calls at most `depth` deep.
+      abbrev pub Mir : ℕ → Now → End Value → Type 0
+      Mir depth =
+          answers_at (F.platform_of x86_64 setting) (enter setting.program) (suc depth) (now_of launch.memory [])
+            main_call
+
+      -- However `main` ends, the entry ends as the program may.
+      after_main : {depth fuel : ℕ} {o : Outcome}
+          → Ends h (F.platform_of x86_64 setting) setting image places (Mir depth) main_entry o
+          → ProgramEnds h m (F.platform_of x86_64 setting) (Mir depth) Gives
+              (WasmBackend.Proof.Runs.after_it h m fuel (W.drop ⨾ exiting) (after_call 2 first [ exit_name ] o))
+      unfolding after_call run perform Wasm.Interpreter.compute answers_at
+      after_main (Ends.runs_out it heard) = ProgramEnds.runs_out it heard
+      after_main (Ends.may_fault it) = ProgramEnds.may_fault it
+      after_main (Ends.traps it heard asked) = ProgramEnds.traps it heard asked
+      after_main (Ends.halts it exited) = ProgramEnds.calls_exit it exited
+      after_main {fuel = zero} (Ends.gives it exit heard) = ProgramEnds.runs_out (returned_pauses it) heard
+      after_main {fuel = suc zero} (Ends.gives it exit heard) = ProgramEnds.runs_out (returned_pauses it) heard
+      after_main {fuel = suc (suc more)} (Ends.gives {s = s} {second = second} it exit heard) =
+          ProgramEnds.exits {fuel = suc more} {s = record first { store = s.store }} it
+            (second, rw result_ok at exit.has_result) heard exit.are_words.0
+
+      -- Before the run, MIR has not started, and the host has seen nothing.
+      starts_paused : (depth : ℕ) → Mir depth (now_of launch.memory []) paused
+      unfolding answers_at
+      starts_paused depth = pauses
+
+      seen_at_start : {t : Store} → t.history ≡ (initial m).history → Seen (F.platform_of x86_64 setting) t.history []
+      seen_at_start same =
+          subst (λ history. Seen (F.platform_of x86_64 setting) history []) (sym (same ∙ initial_history m)) Seen.nothing
+
+      -- The call of `main`, one step in.
+      calls_main : (fuel : ℕ)
+          → perform h m (suc fuel) first pushed (W.call first_own)
+            ≡ after_call 2 first [ exit_name ]
+                (run h m fuel (record { store = initial m; locals = main_words ++ map zero_of main_code.locals })
+                  [] main_code.body)
+      unfolding perform after_call replicate
+      calls_main fuel =
+          rw (main_here, F.code_type h m helps stops x86_64 setting image places 0 stack_bottom low_limit
+              (omega only) (omega only) refl stack_low (omega only) static_address has_tables fits_here
+              is_for_x86 refl [] rest placed_here entries_here main) refl
+
+      is_for : IsForHere first_own main_code main_call
+      is_for = (main, [], result, refl, refl)
+
+      -- The theorem: the module's entry, from its first state, ends as MIR's call of `main` may.
+      pub program_ends : (fuel : ℕ)
+          → ProgramEnds h m (F.platform_of x86_64 setting) (Mir fuel) Gives (run h m fuel first [] entry.body)
+      unfolding run Wasm.Interpreter.compute
+      program_ends fuel =
+          elim (straight h m (W.call first_own ⨾ W.drop ⨾ exiting) first pushed pushes fuel first [] refl) [
+            | inl spent ↦
+                subst (ProgramEnds h m (F.platform_of x86_64 setting) (Mir fuel) Gives) (sym spent.1)
+                  (ProgramEnds.runs_out (starts_paused fuel) (seen_at_start {t = spent.0} spent.2))
+            | inr (more, within, is) ↦
+                subst (ProgramEnds h m (F.platform_of x86_64 setting) (Mir fuel) Gives) (sym is) (calling more within)
+          ]
+        where
+          calling : (more : ℕ) → more ≤ fuel
+              → ProgramEnds h m (F.platform_of x86_64 setting) (Mir fuel) Gives
+                  (run h m more first pushed (W.call first_own ⨾ W.drop ⨾ exiting))
+          calling zero _ = ProgramEnds.runs_out (starts_paused fuel) (seen_at_start {t = initial m} refl)
+          calling (suc zero) _ = ProgramEnds.runs_out (starts_paused fuel) (seen_at_start {t = initial m} refl)
+          calling (suc (suc more)) within =
+              let ends =
+                answered fuel first_own main_code main_call launch.memory [] (initial m) main_words more
+                  is_for main_entry
+                  (subst (λ history. Seen (F.platform_of x86_64 setting) history []) (sym (initial_history m)) Seen.nothing)
+                  (omega only within) in
+              rw (WasmBackend.Proof.Runs.begins h m (suc more) first pushed (W.call first_own) (W.drop ⨾ exiting),
+                  calls_main more)
+                (after_main {depth = fuel} {fuel = suc more} ends)

@@ -1,0 +1,436 @@
+-- Copying, filling and comparing runs of bytes.
+--
+-- Ported from Rattle's bootstrap proof, `Simple/Bulk.antt` (Copyright 2026 Anthropic PBC,
+-- Apache-2.0), for the WebAssembly frame. MIR's loads leave its memory as it was, and its store is
+-- the one that `Stores` catches up with. Both miss the promoted homes, so the commands are placed
+-- (`Promoting.Placed`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_unit
+from RattleDenotation.Bulk use
+    Transfer, bulk_transfer, comparing, finally, loading, storing, transfer_of
+from RattleDenotation.Context use Context, as_number, as_usize, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_transfer, write
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, in_range, range, read_number
+from RattleLanguage.Operators use ordering
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits_iff
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use
+    BulkOp, Local, Operand, compare_bytes, copy_bytes, copy_nonoverlapping, fill_bytes, i8,
+    local_types, u8
+from RattleLanguage.Target use Target, big_endian
+from RattleLanguage.Value use Pointer, Value, byte, int, no_provenance, ptr, unit
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Objects use Object
+use RattleMini.Operands as Operands
+from RattleMini.Operands use read_word
+from RattleMini.Simple use run_bulk, simple
+use RattleMini.Words
+from RattleMini.Words use Command, Word, move_bytes
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use
+    AllIn, CanCompute, CanRun, after, compared, written, value as value_of
+from RattleMiniProof.Machine.Scene use CanRunIn, Is, Scene, after_in
+from RattleMiniProof.Objects.Claims use SameOutside
+from RattleMiniProof.Simple.Bulk.Ordering use are_digits, gives_order
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Proof.Accesses use
+    AreMirs, HasStored, after_loading, after_storing, is_hidden, mirs_are_readable, stored_rights
+from WasmBackend.Proof.Assigning use
+    IsOwed, Poised, SameRights, View, finishes, object_of, same_rights, scene_at, scene_in, view_of
+from WasmBackend.Proof.Claims use IsSimple, set_placed
+use RattleDenotation.Denotation as Den
+from WasmBackend.Proof.Framed use word_framed
+from WasmBackend.Proof.Placing use mirs_clear
+from WasmBackend.Proof.Promoting use Placed
+from WasmBackend.Proof.Statements use IsDonePlaced, done_unplaced
+from WasmBackend.Proof.WordCode use Clear, PlacedWord, framed_placed
+from WasmBackend.Words use Promoted
+from WasmBackend.Proof.Frame use
+    Activation, Described, HasValue, IsFrame, PublicIn, Scope, encoding_in, frame_pointer, the_frame
+from WasmBackend.Proof.Homes use home_facts, with_value
+from WasmBackend.Proof.Located use number_value, on_x86, pointer_is, usize_is
+from WasmBackend.Proof.Moves use At, Computation, along, giving, if_found, regrouped, unless_fault
+from WasmBackend.Proof.Reading use local_found, read_word_is
+from WasmBackend.Proof.Steps use gives_word, sets_home, view_later
+from WasmBackend.Proof.Stores use caught_up
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {A B : Type 0} (f : A → Option B) where
+  first_of : (list : List A) (x : B) (xs : List B)
+      → traverse f list ≡ some (x ∷ xs)
+      → (a : A) × (rest : List A) × (list ≡ a ∷ rest) × (f a ≡ some x) × (traverse f rest ≡ some xs)
+  first_of [] _ _ never = absurd (cc only never)
+  first_of (a ∷ rest) x xs found =
+      let (y, is_y, more) = bind_found (f a) _ found in
+      let (ys, is_ys, same) = bind_found (traverse f rest) _ more in
+      (a, rest, refl, is_y ∙ cc only same, is_ys ∙ cc only same)
+
+  none_of : (list : List A) → traverse f list ≡ some [] → list ≡ []
+  none_of [] _ = refl
+  none_of (a ∷ rest) found =
+      let (_, _, more) = bind_found (f a) _ found in
+      let (_, _, same) = bind_found (traverse f rest) _ more in absurd (cc only same)
+
+  three_of : (list : List A) (x y z : B)
+      → traverse f list ≡ some [ x, y, z ]
+      → (a b c : A) × (list ≡ [ a, b, c ]) × (f a ≡ some x) × (f b ≡ some y) × (f c ≡ some z)
+  three_of list x y z found =
+      let (a, two, is_a, has_a, more) = first_of list x _ found in
+      let (b, one, is_b, has_b, last) = first_of two y _ more in
+      let (c, rest, is_c, has_c, end) = first_of one z _ last in
+      (a, b, c, rw (is_a, is_b, is_c, none_of rest end), has_a, has_b, has_c)
+
+three_words :
+    (context : Context) (plan places : _) (to : Object) (op : BulkOp) (words : List Word)
+    (command : Command)
+    → run_bulk context plan places to op words ≡ some command
+    → (x y z : Word) × (words ≡ [ x, y, z ])
+three_words _ _ _ _ _ [ x, y, z ] _ _ = (x, y, z, refl)
+three_words _ _ _ _ copy_bytes _ _ never = absurd (cc only never)
+three_words _ _ _ _ _ _ _ never = absurd (cc only never)
+
+three_values : (context : Context) (op : BulkOp) (values : List Value) (it : Transfer)
+    → bulk_transfer context op values ≡ some it
+    → (first : Pointer) × (second count : Value) × (values ≡ [ ptr first, second, count ])
+      × (bind (as_usize context count) (transfer_of op first second) ≡ some it)
+three_values _ _ [ ptr first, second, count ] _ found = (first, second, count, refl, found)
+three_values _ _ _ _ never = absurd (cc only never)
+
+-- The same part, clear.
+clear_at : {promoted : List Promoted} {pointer start start' count count' : ℕ}
+    → start ≡ start' → count ≡ count' → Clear promoted pointer start' count' → Clear promoted pointer start count
+clear_at start_is count_is clear x low high =
+    clear x (omega only (low, start_is)) (omega only (high, start_is, count_is))
+
+mod _ (to room : ℕ) (new old : ℕ → ℕ) where
+  written_inside : (i : ℕ) → i < room → written to room new old (to + i) ≡ new i
+  written_inside i inside =
+      let is_in : in_range (range to room) (to + i) ≡ true = grind_qf only inside in
+      rw is_in (ap new omega)
+
+  written_outside : SameOutside to room (written to room new old) old
+  written_outside address outside =
+      let is_out : in_range (range to room) address ≡ false = grind_qf only outside in rw is_out
+
+  written_bytes : ((i : ℕ) → new i < 256)
+      → ((a : ℕ) → old a < 256)
+      → (a : ℕ) → written to room new old a < 256
+  written_bytes are_new are_old a =
+      by_test (in_range (range to room) a)
+        (λ is_in. rw is_in (are_new (a - to)))
+        λ is_out. rw is_out (are_old a)
+
+mod _ (scene : Scene) (x y z : Word) (to from count : ℕ) (is_to : Is scene x to)
+    (is_from : Is scene y from) (is_count : Is scene z count) where
+  moves :
+      AllIn scene.rights.may_write to count
+      → AllIn scene.rights.may_read from count
+      → CanRunIn scene (move_bytes x y z)
+        × (after_in scene (move_bytes x y z)
+            ≡ written to count (λ i. scene.bytes (from + i)) scene.bytes)
+  unfolding CanRun after
+  moves may_write may_read = ((is_to.can_compute, is_from.can_compute, is_count.can_compute,
+        rw (is_to.has_value, is_count.has_value) may_write,
+        rw (is_from.has_value, is_count.has_value) may_read),
+      λ j.
+        written (is_to.has_value j) (is_count.has_value j)
+          (λ i. scene.bytes (is_from.has_value j + i)) scene.bytes)
+
+  fills :
+      AllIn scene.rights.may_write to count
+      → CanRunIn scene (Words.fill_bytes x y z)
+        × (after_in scene (Words.fill_bytes x y z) ≡ written to count (λ _. from % 256) scene.bytes)
+  unfolding CanRun after
+  fills may_write = ((is_to.can_compute, is_from.can_compute, is_count.can_compute,
+        rw (is_to.has_value, is_count.has_value) may_write),
+      λ j.
+        written (is_to.has_value j) (is_count.has_value j) (λ _. is_from.has_value j % 256)
+          scene.bytes)
+
+  compares :
+      AllIn scene.rights.may_read to count
+      → AllIn scene.rights.may_read from count
+      → Is scene (Words.compare_bytes x y z) (compared count to from scene.bytes)
+  unfolding CanCompute value_of
+  compares left right = record {
+    can_compute = (is_to.can_compute, is_from.can_compute, is_count.can_compute,
+        rw (is_to.has_value, is_count.has_value) left,
+        rw (is_from.has_value, is_count.has_value) right);
+    has_value =
+        λ j. compared (is_count.has_value j) (is_to.has_value j) (is_from.has_value j) scene.bytes;
+  }
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (tg : Target) {Goal : Memory → Computation → Type 0} (index : Local) (home : Home)
+    (is_home : this.plan.home index ≡ some home) (rest : Flow → Computation) where
+  abbrev ending : Value → Computation
+  ending value = finish_with this.context (local_types this.f) locals index value >>= rest
+
+  abbrev Then : Command → Type 0
+  Then command =
+      (changed : Locals) (later : Heap)
+      → SameRights this h later
+      → IsOwed this scope command changed later bytes
+      → Placed this.promoted (the_frame this) bytes command
+      → At tg Goal later.memory (rest (normally changed))
+
+  -- MIR stores a run of bytes, which the command then writes.
+  stores_run :
+      (now : Poised this scope locals h bytes) (command : Command) (to : Pointer)
+      (is_public : PublicIn this h.memory to.provenance) (count : ℕ) (encoded : Bytes) (new : ℕ → ℕ)
+      → ((i : ℕ) → i < count → encoding_in this h.memory (encoded i) (new i))
+      → ((i : ℕ) → new i < 256)
+      → ((memory : Memory)
+            (stored : HasStored h bytes now.frame now.well_formed to is_public count 1 encoded memory)
+          → let scene = scene_in (
+              view_later now (record { memory = memory; touched = h.touched }) stored.grows.0
+                stored.hidden) in
+            CanRunIn scene command
+            × (after_in scene command ≡ written (to.address % 2 ^ 64) count new bytes))
+      → (Clear this.promoted (frame_pointer this) (to.address % 2 ^ 64) count
+          → Placed this.promoted (the_frame this) bytes command)
+      → Then command
+      → At tg Goal h.memory (run_transfer (storing to count encoded) >>= ending)
+  stores_run now command to is_public count encoded new stands are_new runs placed next =
+      along tg (node-bind _ ending) (
+        after_storing h bytes now.frame now.well_formed to is_public count 1 tg encoded
+          (λ _. or_fault (some unit) >>= ending)
+          λ memory stored. along tg (pure-bind unit ending) (
+            unless_fault tg _ λ flow found.
+              let (changed, is_written, same) =
+                bind_found (write this.context (local_types this.f) locals index unit) _ found in
+              let (ty, listed, kept) =
+                bind_found (get_elem? (local_types this.f) index) _ is_written in
+              let (is_typed, is_update) =
+                only_if_found (has_type this.context unit ty) (update locals index unit) kept in
+              let (can_run, is_after) = runs memory stored in
+              let start = to.address % 2 ^ 64 in
+              let later : Heap = record { memory = memory; touched = h.touched } in
+              let new_bytes = written start count new bytes in
+              let caught =
+                caught_up now to is_public count 1 encoded memory new_bytes stored
+                  (written_outside start count new bytes)
+                  (written_bytes start count new bytes are_new now.well_formed.has_bytes)
+                  (λ i inside.
+                    rw (written_inside start count new bytes i inside) (stands i inside)) in
+              let unit_home : HasValue this memory new_bytes index unit = record {
+                type = ty;
+                home = home;
+                has_type_listed = listed;
+                is_home = is_home;
+                is_typed = is_typed;
+                holds =
+                    holds_unit this.context.declarations (on_x86 this) (Described this) memory _;
+              } in
+              along tg (ap rest (sym (some-injective _ _ same))) (
+                next changed later
+                  (stored_rights h bytes now.frame now.well_formed to is_public count 1 stored
+                    h.touched)
+                  (record {
+                    can_run = can_run;
+                    gives =
+                        subst⁻¹ (λ it. IsFrame this scope changed memory it) is_after
+                          (subst (λ it. IsFrame this scope it memory new_bytes) is_update
+                            (with_value caught.0 caught.1 index unit new_bytes unit_home
+                              λ _. inl refl));
+                    well_formed = subst⁻¹ (λ it. IsWellFormed this.setting memory it) is_after
+                          caught.1;
+                  })
+                  (placed (mirs_clear stored.hidden stored.are_mirs)))))
+
+  mod _ (now : Poised this scope locals h bytes) (a b c : Operand) (x y z : Word)
+      (is_x : read_word this.context this.plan this.places a ≡ some x)
+      (is_y : read_word this.context this.plan this.places b ≡ some y)
+      (is_z : read_word this.context this.plan this.places c ≡ some z) (first : Pointer)
+      (size : Value) (count : ℕ) (is_first : Meaning.read this.context locals a ≡ some (ptr first))
+      (is_size : Meaning.read this.context locals c ≡ some size)
+      (is_count : as_usize this.context size ≡ some count) where
+    points : (view : View this) (operand : Operand) (word : Word) (pointer : Pointer)
+        → read_word this.context this.plan this.places operand ≡ some word
+        → Meaning.read this.context view.locals operand ≡ some (ptr pointer)
+        → Is (scene_in view) word (pointer.address % 2 ^ 64)
+    points view operand word pointer is_word is_value =
+        (read_word_is view operand word (ptr pointer) _ is_word is_value refl).0
+
+    is_known : (operand : Operand) (word : Word) (pointer : Pointer)
+        → read_word this.context this.plan this.places operand ≡ some word
+        → Meaning.read this.context locals operand ≡ some (ptr pointer)
+        → PublicIn this h.memory pointer.provenance
+    is_known operand word pointer is_word is_value =
+        (pointer_is (view_of now) operand word (ptr pointer) is_word is_value pointer refl).1
+
+    -- The words read no promoted home through a pointer.
+    are_placed : PlacedWord this.promoted (the_frame this) bytes x × PlacedWord this.promoted (the_frame this) bytes y
+        × PlacedWord this.promoted (the_frame this) bytes z
+    are_placed =
+        let placed = λ (operand : Operand) (word : Word) (is_word : read_word this.context this.plan this.places operand ≡ some word).
+          framed_placed this.promoted (the_frame this) bytes word
+            (word_framed this.context this.plan this.places operand word is_word) in
+        (placed a x is_x, placed b y is_y, placed c z is_z)
+
+    counts_is : value_of (the_frame this) bytes z ≡ count
+    counts_is = (usize_is (view_of now) c z size is_z is_size count is_count).0.has_value
+
+    copies : (from : Pointer)
+        → Meaning.read this.context locals b ≡ some (ptr from)
+        → Then (move_bytes x y z)
+        → At tg Goal h.memory (run_transfer (loading from count (storing first count)) >>= ending)
+    copies from is_from next = along tg (node-bind _ ending) (
+        after_loading h bytes now.frame now.well_formed from (is_known b y from is_y is_from) count 1
+          tg (λ loaded. run_transfer (storing first count loaded) >>= ending)
+          λ loaded has.
+            stores_run now (move_bytes x y z) first (is_known a x first is_x is_first) count loaded
+              (λ i. bytes (from.address % 2 ^ 64 + i)) has.stands
+              (λ i. now.well_formed.has_bytes _)
+              (λ memory stored.
+                let view =
+                  view_later now (record { memory = memory; touched = h.touched })
+                    stored.grows.0 stored.hidden in
+                let are_mirs : AreMirs memory (from.address % 2 ^ 64) count = record {
+                  each = λ at low high. stored.keeps_bytes at ∙ has.are_mirs.each at low high;
+                } in
+                moves (scene_in view) x y z _ _ count (points view a x first is_x is_first)
+                  (points view b y from is_y is_from)
+                  (usize_is view c z size is_z is_size count is_count).0
+                  (stored.can_write h.touched)
+                  (mirs_are_readable stored.hidden are_mirs h.touched))
+              (λ clear.
+                (are_placed.0, are_placed.1, are_placed.2,
+                  clear_at (points (view_of now) a x first is_x is_first).has_value counts_is clear,
+                  clear_at (points (view_of now) b y from is_y is_from).has_value counts_is
+                    (mirs_clear (is_hidden now.frame.is_laid_out now.well_formed) has.are_mirs)))
+              next)
+
+    does : (op : BulkOp) (second : Value) (it : Transfer) (command : Command)
+        → Meaning.read this.context locals b ≡ some second
+        → transfer_of op first second count ≡ some it
+        → run_bulk this.context this.plan this.places (object_of home) op [ x, y, z ]
+          ≡ some command
+        → Then command
+        → At tg Goal h.memory (run_transfer it >>= ending)
+    does copy_bytes (ptr from) it command is_second is_it code next =
+        along tg (ap (λ t. run_transfer t >>= ending) (sym (some-injective _ it is_it)))
+          (copies from is_second (subst⁻¹ Then (some-injective _ command code) next))
+    does copy_nonoverlapping (ptr from) it command is_second is_it code next =
+        along tg (ap (λ t. run_transfer t >>= ending) (sym (only_if_found _ _ is_it).1))
+          (copies from is_second (subst⁻¹ Then (some-injective _ command code) next))
+    does fill_bytes second it command is_second is_it code next =
+        let (n, is_n, same) = bind_found (as_number u8 second) _ is_it in
+        let is_int = is_second ∙ ap some (number_value u8 second n is_n) in
+        let usable = (read_word_is (view_of now) b y (int u8 (pos n)) _ is_y is_int refl).1 in
+        let is_small : n < 256 = omega only ((fits_iff u8 (pos n)).0 usable).1 in
+        along tg (ap (λ t. run_transfer t >>= ending) (sym (some-injective _ it same))) (
+          stores_run now (Words.fill_bytes x y z) first (is_known a x first is_x is_first) count
+            (λ _. byte n no_provenance) (λ _. n % 2 ^ 64 % 256) (λ _ _. (omega only is_small, tt))
+            (λ _. omega only)
+            (λ memory stored.
+              let view =
+                view_later now (record { memory = memory; touched = h.touched }) stored.grows.0
+                  stored.hidden in
+              fills (scene_in view) x y z _ _ count (points view a x first is_x is_first)
+                (read_word_is view b y (int u8 (pos n)) _ is_y is_int refl).0
+                (usize_is view c z size is_z is_size count is_count).0 (stored.can_write h.touched))
+            (λ clear.
+              (are_placed.0, are_placed.1, are_placed.2,
+                clear_at (points (view_of now) a x first is_x is_first).has_value counts_is clear))
+            (subst⁻¹ Then (some-injective _ command code) next))
+    does compare_bytes (ptr other) it command is_second is_it code next =
+        let both = λ (left right : Bytes). finally (comparing count left right) in
+        let hidden = is_hidden now.frame.is_laid_out now.well_formed in
+        along tg
+          (ap (λ t. run_transfer t >>= ending) (sym (some-injective _ it is_it))
+            ∙ node-bind _ ending)
+          (after_loading h bytes now.frame now.well_formed first (is_known a x first is_x is_first)
+            count 1 tg (λ left. run_transfer (loading other count (both left)) >>= ending)
+            λ left has_left. along tg (node-bind _ ending) (
+              after_loading h bytes now.frame now.well_formed other
+                (is_known b y other is_y is_second) count 1 tg
+                (λ right. run_transfer (both left right) >>= ending)
+                λ right has_right.
+                  if_found tg ending (read_number big_endian count left) _ λ m is_m.
+                    if_found tg ending (read_number big_endian count right) _ λ n is_n.
+                      let result = int i8 (ordering (pos m) (pos n)) in
+                      let view = view_of now in
+                      let is =
+                        compares (scene_at now) x y z _ _ count
+                          (points view a x first is_x is_first)
+                          (points view b y other is_y is_second)
+                          (usize_is view c z size is_z is_size count is_count).0
+                          (mirs_are_readable hidden has_left.are_mirs h.touched)
+                          (mirs_are_readable hidden has_right.are_mirs h.touched) in
+                      let order =
+                        gives_order count _ _ bytes left right m n
+                          (are_digits (Described this) h.memory count left _
+                            λ i inside. (has_left.stands i inside, now.well_formed.has_bytes _))
+                          (are_digits (Described this) h.memory count right _
+                            λ i inside. (has_right.stands i inside, now.well_formed.has_bytes _))
+                          is_m is_n in
+                      giving tg ending result (
+                        finishes {target = tg} now index home command result rest is_home
+                          (sets_home now home _ command result _
+                            (home_facts this index home is_home) code refl tt
+                            (gives_word (scene_at now) 1 _ _ is.can_compute
+                              (ap (λ w. w % 256) is.has_value ∙ order)))
+                          λ changed owed. next changed h (same_rights this h) owed
+                            (set_placed this.promoted (the_frame this) bytes (object_of home) _ command code refl
+                              (are_placed.0, are_placed.1, are_placed.2,
+                                clear_at (points view a x first is_x is_first).has_value counts_is
+                                  (mirs_clear hidden has_left.are_mirs),
+                                clear_at (points view b y other is_y is_second).has_value counts_is
+                                  (mirs_clear hidden has_right.are_mirs))
+                              tt))))
+    does copy_bytes _ _ _ _ never _ _ = absurd (cc only never)
+    does _ _ _ _ _ never _ _ = absurd (cc only never)
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  pub bulk_is_placed : (local : Local) (op : BulkOp) (operands : List Operand) (command : Command)
+      → simple this.context this.plan this.places (Syn.bulk local op operands) ≡ some command
+      → IsDonePlaced this.promoted target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) (Syn.bulk local op operands) locals) command
+  unfolding simple
+  bulk_is_placed index op operands command found Goal locals h bytes rest now next =
+      let (to, is_local, more) =
+        bind_found (Operands.local this.context this.plan this.places index) _ found in
+      let (home, is_home, is_object) = local_found {this = this} index to is_local in
+      let (words, has_words, code) =
+        bind_found (traverse (read_word this.context this.plan this.places) operands) _ more in
+      let (x, y, z, is_three) =
+        three_words this.context this.plan this.places to op words command code in
+      let (a, b, c, is_operands, is_x, is_y, is_z) =
+        three_of (read_word this.context this.plan this.places) operands x y z
+          (has_words ∙ ap some is_three) in
+      regrouped target _ _ rest (
+        unless_fault target _ λ it is_it.
+          let (values, has_values, is_transfer) =
+            bind_found (traverse (Meaning.read this.context locals) operands) _ is_it in
+          let (first, second, size, is_values, made) =
+            three_values this.context op values it is_transfer in
+          let (d, e, f, same, is_d, is_e, is_f) =
+            three_of (Meaning.read this.context locals) operands _ _ _
+              (has_values ∙ ap some is_values) in
+          let equal : (a ≡ d) × (b ≡ e) × (c ≡ f) = (cc only (sym is_operands ∙ same),
+            cc only (sym is_operands ∙ same), cc only (sym is_operands ∙ same)) in
+          let (count, is_count, is_made) = bind_found (as_usize this.context size) _ made in
+          regrouped target _ _ rest (
+            does target index home is_home rest now a b c x y z is_x is_y is_z first size count
+              (rw equal.0 is_d) (rw equal.2 is_f) is_count op second it command (rw equal.1 is_e)
+              is_made (rw (is_three, is_object) at code) next))
+
+  pub simple_bulk : (local : Local) (op : BulkOp) (operands : List Operand)
+      → IsSimple target this scope (Syn.bulk local op operands)
+  simple_bulk index op operands command found = done_unplaced (bulk_is_placed index op operands command found)

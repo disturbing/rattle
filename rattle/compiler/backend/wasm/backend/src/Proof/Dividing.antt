@@ -1,0 +1,383 @@
+-- The division helper computes what `Helps` says that it does: each round of its loop is arithmetic
+-- on words, and the rounds together are long division.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Wasm.Interpreter use Host, compute
+from Wasm.Step use Stack, State, Store, entered
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, Value, done, function_in, i64_of, own, ◌then◌, ◌⨾◌
+from WasmBackend.Helpers use division_choice, division_round, long_division_function, long_division_helper
+from WasmBackend.Words use half_kind, number_code, one
+from WasmBackend.Proof.Calling use leads_call
+from WasmBackend.Proof.Helping use returns_by
+from RattleMini.Words use Half, high, low
+from RattleMiniProof.Machine.Meaning use half_of, joined
+from WasmBackend.Proof.Runs use
+    Exits, Leads, exits_after, exits_before, exits_br, exits_br_if, leads_as, leads_br_if, leads_loop, leads_straight,
+    leads_then, loops
+from WasmCompiler.Straight use execute
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bits use two-pow-pos
+from std.Logic use inl, inr, ◌⊎◌
+from native.Nat use
+    add-mul-div_right, add-mul-mod_self_right, div-add-mod, div-eq_of_lt, div-le_self, div-zero, le-mul_of_pos_right,
+    mod-eq_of_lt, mod-le, mod-lt, mod-zero, pow-suc, zero-div, zero-mod,
+    zero-lt-suc
+
+-- The words in the helper's locals that change from round to round.
+pub record Regs : Type 0 where
+  pub x0 : ℕ  -- N, low half, shifting out at the top
+  pub x1 : ℕ
+  pub n : ℕ  -- the rounds left
+  pub r6 : ℕ  -- R, low half
+  pub r7 : ℕ
+  pub q8 : ℕ  -- Q, low half
+  pub q9 : ℕ
+  pub g : ℕ  -- the last bit that Q took
+
+-- Whether the round takes D off R, as the code computes it: R, with the bit `carry` that it shifted
+-- out, reaches D, and D is not 0.
+abbrev pub flag_of : (carry r6 r7 c d : ℕ) → ℕ
+flag_of carry r6 r7 c d =
+    let reaches =
+      ((carry % 2 ^ 32 + cond (ltb d r7) 1 0) % 2 ^ 32 + cond (eqb r7 d) 1 0 * cond (leb c r6) 1 0 % 2 ^ 32)
+        % 2 ^ 32 in
+    let zero = cond (eqb c 0) 1 0 * cond (eqb d 0) 1 0 % 2 ^ 32 in
+    cond (eqb (cond (eqb reaches 0) 1 0) 0) 1 0 * cond (eqb zero 0) 1 0 % 2 ^ 32
+
+pub flag_is : (carry r6 r7 c d : ℕ) → carry < 2 → r6 < 2 ^ 64 → r7 < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → flag_of carry r6 r7 c d
+      ≡ cond (leb (c + 2 ^ 64 * d) (r6 + 2 ^ 64 * r7 + 2 ^ 128 * carry) && not (eqb (c + 2 ^ 64 * d) 0)) 1 0
+flag_is carry r6 r7 c d carry_small r6s r7s cs ds = grind_qf
+
+mod _ (c d : ℕ) where
+  -- One round, as the code computes it.
+  abbrev pub round : Regs → Regs
+  round r =
+      let carry = r.r7 / 2 ^ 63 in
+      let r7 = (r.r7 * 2 % 2 ^ 64 + r.r6 / 2 ^ 63) % 2 ^ 64 in
+      let r6 = (r.r6 * 2 % 2 ^ 64 + r.x1 / 2 ^ 63) % 2 ^ 64 in
+      let g = flag_of carry r6 r7 c d in
+      record {
+        x0 = r.x0 * 2 % 2 ^ 64;
+        x1 = (r.x1 * 2 % 2 ^ 64 + r.x0 / 2 ^ 63) % 2 ^ 64;
+        n = (r.n + (2 ^ 64 - 1)) % 2 ^ 64;
+        r6 = (r6 + (2 ^ 64 - c * g % 2 ^ 64)) % 2 ^ 64;
+        r7 = ((r7 + (2 ^ 64 - d * g % 2 ^ 64)) % 2 ^ 64 + (2 ^ 64 - cond (ltb r6 (c * g % 2 ^ 64)) 1 0)) % 2 ^ 64;
+        q8 = (r.q8 * 2 % 2 ^ 64 + g) % 2 ^ 64;
+        q9 = (r.q9 * 2 % 2 ^ 64 + r.q8 / 2 ^ 63) % 2 ^ 64;
+        g = g;
+      }
+
+
+mod _ (store : Store) (c d kind : ℕ) where
+  abbrev pub at : Regs → State
+  at r = record {
+    store = store;
+    locals = [ i64_of r.x0, i64_of r.x1, i64_of c, i64_of d, i64_of kind, i64_of r.n, i64_of r.r6, i64_of r.r7,
+      i64_of r.q8, i64_of r.q9, i64_of r.g ];
+  }
+
+  pub round_runs : (r : Regs) → execute division_round (at r) [] ≡ some (at (round c d r), [])
+  unfolding compute
+  round_runs r = refl
+
+-- ---- One step of long division
+
+-- Taking the next bit `top` of N into the remainder: whether D goes into it, and what is left.
+pub long_step : (H D top Rp g : ℕ) → top < 2 → Rp ≡ 2 * (H % D) + top
+    → g ≡ cond (leb D Rp && not (eqb D 0)) 1 0
+    → ((g ≡ 0) × ((2 * H + top) % D ≡ Rp) × ((2 * H + top) / D ≡ 2 * (H / D)) × ((Rp < D) ⊎ (D ≡ 0)))
+      ⊎ ((g ≡ 1) × (D ≤ Rp) × (Rp - D < D) × ((2 * H + top) % D ≡ Rp - D)
+        × ((2 * H + top) / D ≡ 2 * (H / D) + 1))
+long_step H zero top Rp g tops is_rp is_g =
+    let g_is : g ≡ 0 = grind_qf only is_g in
+    let rp_is : Rp ≡ 2 * H + top = rw (mod-zero H) at is_rp in
+    inl (g_is, rw (mod-zero (2 * H + top)) (sym rp_is), rw (div-zero (2 * H + top), div-zero H) refl, inr refl)
+long_step H (suc D') top Rp g tops is_rp is_g = by_test (leb (suc D') Rp) refl
+  where
+    D : ℕ
+    D = suc D'
+
+    pos : 0 < D
+    pos = zero-lt-suc D'
+
+    whole : D * (H / D) + H % D ≡ H
+    whole = div-add-mod H D
+
+    below : H % D < D
+    below = mod-lt H pos
+
+    by_test : (t : Bool) → leb D Rp ≡ t
+        → ((g ≡ 0) × ((2 * H + top) % D ≡ Rp) × ((2 * H + top) / D ≡ 2 * (H / D)) × ((Rp < D) ⊎ (D ≡ 0)))
+          ⊎ ((g ≡ 1) × (D ≤ Rp) × (Rp - D < D) × ((2 * H + top) % D ≡ Rp - D)
+            × ((2 * H + top) / D ≡ 2 * (H / D) + 1))
+    by_test true t_is =
+        let g_is : g ≡ 1 = grind_qf only (is_g, t_is) in
+        let reach : D ≤ Rp = grind_qf only t_is in
+        let rest_small : Rp - D < D = omega only (is_rp, below, reach, tops) in
+        let as_sum : 2 * H + top ≡ (Rp - D) + (2 * (H / D) + 1) * D = omega only (whole, is_rp, reach) in
+        inr (g_is, reach, rest_small,
+          rw as_sum (rw (add-mul-mod_self_right (Rp - D) (2 * (H / D) + 1) D, mod-eq_of_lt rest_small) refl),
+          rw as_sum (rw (add-mul-div_right (Rp - D) (2 * (H / D) + 1) pos, div-eq_of_lt rest_small) omega))
+    by_test false t_is =
+        let g_is : g ≡ 0 = grind_qf only (is_g, t_is) in
+        let short : Rp < D = grind_qf only t_is in
+        let as_sum : 2 * H + top ≡ Rp + (2 * (H / D)) * D = omega only (whole, is_rp) in
+        inl (g_is,
+          rw as_sum (rw (add-mul-mod_self_right Rp (2 * (H / D)) D, mod-eq_of_lt short) refl),
+          rw as_sum (rw (add-mul-div_right Rp (2 * (H / D)) pos, div-eq_of_lt short) omega),
+          inl short)
+
+-- ---- The words of a round
+
+-- N shifts left as two words, and its top bit goes.
+x_step : (x0 x1 : ℕ) → x0 < 2 ^ 64 → x1 < 2 ^ 64
+    → x0 * 2 % 2 ^ 64 + 2 ^ 64 * ((x1 * 2 % 2 ^ 64 + x0 / 2 ^ 63) % 2 ^ 64) + 2 ^ 128 * (x1 / 2 ^ 63)
+      ≡ 2 * (x0 + 2 ^ 64 * x1)
+x_step x0 x1 x0s x1s = omega
+
+-- R shifts left as two words, and takes N's top bit; what it shifts out is `carry`.
+r_step : (r6 r7 x1 : ℕ) → r6 < 2 ^ 64 → r7 < 2 ^ 64 → x1 < 2 ^ 64
+    → (r6 * 2 % 2 ^ 64 + x1 / 2 ^ 63) % 2 ^ 64 + 2 ^ 64 * ((r7 * 2 % 2 ^ 64 + r6 / 2 ^ 63) % 2 ^ 64)
+        + 2 ^ 128 * (r7 / 2 ^ 63)
+      ≡ 2 * (r6 + 2 ^ 64 * r7) + x1 / 2 ^ 63
+r_step r6 r7 x1 r6s r7s x1s = omega
+
+-- Q shifts left as two words and takes the bit `g`; it has room, as Q is below 2^127.
+q_step : (q8 q9 g : ℕ) → q8 < 2 ^ 64 → q9 < 2 ^ 64 → q8 + 2 ^ 64 * q9 < 2 ^ 127 → g < 2
+    → (q8 * 2 % 2 ^ 64 + g) % 2 ^ 64 + 2 ^ 64 * ((q9 * 2 % 2 ^ 64 + q8 / 2 ^ 63) % 2 ^ 64)
+      ≡ 2 * (q8 + 2 ^ 64 * q9) + g
+q_step q8 q9 g q8s q9s small gs = omega
+
+-- R takes off D `g` times, the high word with the low word's borrow.
+abbrev taken : (r6 r7 c d g : ℕ) → ℕ
+taken r6 r7 c d g =
+    (r6 + (2 ^ 64 - c * g % 2 ^ 64)) % 2 ^ 64
+    + 2 ^ 64 * (((r7 + (2 ^ 64 - d * g % 2 ^ 64)) % 2 ^ 64 + (2 ^ 64 - cond (ltb r6 (c * g % 2 ^ 64)) 1 0)) % 2 ^ 64)
+
+take_none : (r6 r7 c d g : ℕ) → g ≡ 0 → r6 < 2 ^ 64 → r7 < 2 ^ 64 → taken r6 r7 c d g ≡ r6 + 2 ^ 64 * r7
+take_none r6 r7 c d g g_is r6s r7s = grind_qf
+
+take_once : (r6 r7 c d g : ℕ) → g ≡ 1 → r6 < 2 ^ 64 → r7 < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+    → c + 2 ^ 64 * d ≤ r6 + 2 ^ 64 * r7
+    → taken r6 r7 c d g ≡ r6 + 2 ^ 64 * r7 - (c + 2 ^ 64 * d)
+take_once r6 r7 c d g g_is r6s r7s cs ds reach = grind_qf
+
+-- ---- The rounds together
+
+mod _ (a b c d : ℕ) where
+  -- With `k` rounds left: N's bits so far, `high`, are in R and Q as their remainder and quotient by D,
+  -- and the rest of N waits in the shift register, at its top.
+  pub record Holds (k : ℕ) (r : Regs) : Type 0 where
+    pub x0s : r.x0 < 2 ^ 64
+    pub x1s : r.x1 < 2 ^ 64
+    pub r6s : r.r6 < 2 ^ 64
+    pub r7s : r.r7 < 2 ^ 64
+    pub q8s : r.q8 < 2 ^ 64
+    pub q9s : r.q9 < 2 ^ 64
+    pub count : r.n ≡ k
+    pub few : k ≤ 128
+    pub high : ℕ
+    pub shifts : (high * 2 ^ 128 + (r.x0 + 2 ^ 64 * r.x1)) * 2 ^ k ≡ (a + 2 ^ 64 * b) * 2 ^ 128
+    pub rem : r.r6 + 2 ^ 64 * r.r7 ≡ high % (c + 2 ^ 64 * d)
+    pub quot : r.q8 + 2 ^ 64 * r.q9 ≡ high / (c + 2 ^ 64 * d)
+
+  pub round_holds : (j : ℕ) (r : Regs) → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+      → Holds (suc j) r → Holds j (round c d r)
+  round_holds j r a_small b_small cs ds h =
+      let H : ℕ = h.high in
+      let top : ℕ = r.x1 / 2 ^ 63 in
+      let carry : ℕ = r.r7 / 2 ^ 63 in
+      let r7a : ℕ = (r.r7 * 2 % 2 ^ 64 + r.r6 / 2 ^ 63) % 2 ^ 64 in
+      let r6a : ℕ = (r.r6 * 2 % 2 ^ 64 + r.x1 / 2 ^ 63) % 2 ^ 64 in
+      let g : ℕ = flag_of carry r6a r7a c d in
+      let shifts : (H * 2 ^ 128 + (r.x0 + 2 ^ 64 * r.x1)) * (2 ^ j * 2) ≡ (a + 2 ^ 64 * b) * 2 ^ 128 =
+        rw (pow-suc 2 j) at h.shifts in
+      let hp : H ≤ H * 2 ^ j = le-mul_of_pos_right H (two-pow-pos j) in
+      let h_small : H < 2 ^ 127 = omega only (shifts, hp, a_small, b_small) in
+      let r_is = r_step r.r6 r.r7 r.x1 h.r6s h.r7s h.x1s in
+      let rp_is : r6a + 2 ^ 64 * r7a + 2 ^ 128 * carry ≡ 2 * (H % (c + 2 ^ 64 * d)) + top =
+        omega only (r_is, h.rem) in
+      let rp_small : r6a + 2 ^ 64 * r7a + 2 ^ 128 * carry < 2 ^ 128 =
+        omega only (rp_is, mod-le H (c + 2 ^ 64 * d), h_small, h.x1s) in
+      let g_is = flag_is carry r6a r7a c d (omega only h.r7s) (omega) (omega) cs ds in
+      let q_small : r.q8 + 2 ^ 64 * r.q9 < 2 ^ 127 =
+        omega only (h.quot, div-le_self H (c + 2 ^ 64 * d), h_small) in
+      let x_is = x_step r.x0 r.x1 h.x0s h.x1s in
+      let y_step : ((2 * H + top) * 2 ^ 128
+            + (r.x0 * 2 % 2 ^ 64 + 2 ^ 64 * ((r.x1 * 2 % 2 ^ 64 + r.x0 / 2 ^ 63) % 2 ^ 64))) * 2 ^ j
+          ≡ (a + 2 ^ 64 * b) * 2 ^ 128 =
+        let doubled : (2 * H + top) * 2 ^ 128
+              + (r.x0 * 2 % 2 ^ 64 + 2 ^ 64 * ((r.x1 * 2 % 2 ^ 64 + r.x0 / 2 ^ 63) % 2 ^ 64))
+            ≡ 2 * (H * 2 ^ 128 + (r.x0 + 2 ^ 64 * r.x1)) = omega only x_is in
+        rw doubled (omega only shifts) in
+      let common : (rem : _) → (quot : _) → Holds j (round c d r) = λ rem quot. record {
+        x0s = omega;
+        x1s = omega;
+        r6s = omega;
+        r7s = omega;
+        q8s = omega;
+        q9s = omega;
+        count = omega only (h.count, h.few);
+        few = omega only h.few;
+        high = 2 * H + top;
+        shifts = y_step;
+        rem = rem;
+        quot = quot;
+      } in
+      elim (long_step H (c + 2 ^ 64 * d) top (r6a + 2 ^ 64 * r7a + 2 ^ 128 * carry) g (omega only h.x1s) rp_is g_is) [
+        | inl (g0, rem', quot', _) ↦
+            common
+              (take_none r6a r7a c d g g0 (omega) (omega) ∙ omega only (rem', rp_small))
+              (q_step r.q8 r.q9 g h.q8s h.q9s q_small (omega only g0) ∙ omega only (quot', h.quot, g0))
+        | inr (g1, reach, rest, rem', quot') ↦
+            common
+              (take_once r6a r7a c d g g1 (omega) (omega) cs ds (omega only (reach, rp_small))
+                ∙ omega only (rem', rp_small))
+              (q_step r.q8 r.q9 g h.q8s h.q9s q_small (omega only g1) ∙ omega only (quot', h.quot, g1))
+      ]
+
+-- ---- The helper's run
+
+-- What the helper leaves, from the kind and the last round's words.
+abbrev pub chosen : ℕ → Regs → Value
+chosen kind r =
+    cond (eqb (cond (leb 2 kind) 1 0) 0)
+      (cond (eqb (bit_and kind 1 % 2 ^ 32) 0) (i64_of r.q8) (i64_of r.q9))
+      (cond (eqb (bit_and kind 1 % 2 ^ 32) 0) (i64_of r.r6) (i64_of r.r7))
+
+-- The loop's body.
+abbrev pub division_body : Code
+division_body = W.local_get 5 ⨾ W.eqz W.i64 ⨾ W.br_if 1 ⨾ (division_round then W.br 0 ⨾ done)
+
+mod _ (h : Host) (m : Module) (store : Store) (a b c d kind : ℕ)
+    (a_small : a < 2 ^ 64) (b_small : b < 2 ^ 64) (c_small : c < 2 ^ 64) (d_small : d < 2 ^ 64) where
+  abbrev here : Regs → State
+  here = at store c d kind
+
+  abbrev Inv : ℕ → State → Type 0
+  Inv k s = (r : Regs) × (s ≡ here r) × Holds a b c d k r
+
+  round_exits : (r : Regs) (k : ℕ) → Holds a b c d (suc k) r
+      → Exits h m (here r) [] division_body 0 (here (round c d r)) []
+  unfolding compute
+  round_exits r k held =
+      let kept : eqb (cond (eqb r.n 0) 1 0) 0 ≡ true = grind_qf only held.count in
+      exits_after h m (leads_straight h m (W.local_get 5 ⨾ W.eqz W.i64 ⨾ done) refl)
+        (exits_after h m (leads_br_if h m 1 kept)
+          (exits_after h m (leads_straight h m division_round (round_runs store c d kind r)) (exits_br h m 0)))
+
+  last_exits : (r : Regs) → Holds a b c d 0 r → Exits h m (here r) [] division_body 1 (here r) []
+  unfolding compute
+  last_exits r held =
+      let taken : eqb (cond (eqb r.n 0) 1 0) 0 ≡ false = grind_qf only held.count in
+      exits_after h m (leads_straight h m (W.local_get 5 ⨾ W.eqz W.i64 ⨾ done) refl)
+        (exits_before h m (exits_br_if h m 1 taken))
+
+  again : (k : ℕ) (s : State) → Inv (suc k) s → (s₁ : State) × Exits h m s [] division_body 0 s₁ [] × Inv k s₁
+  again k s (r, is, held) =
+      (here (round c d r),
+        subst (λ s'. Exits h m s' [] division_body 0 (here (round c d r)) []) (sym is) (round_exits r k held),
+        (round c d r, refl, round_holds a b c d k r a_small b_small c_small d_small held))
+
+  out : (s : State) → Inv 0 s → (s' : State) × Exits h m s [] division_body 1 s' [] × Inv 0 s'
+  out s (r, is, held) =
+      (s, subst (λ s'. Exits h m s' [] division_body 1 s' []) (sym is) (last_exits r held), (r, is, held))
+
+  abbrev first : Regs
+  first = record { x0 = a; x1 = b; n = 128; r6 = 0; r7 = 0; q8 = 0; q9 = 0; g = 0 }
+
+  first_holds : Holds a b c d 128 first
+  first_holds = record {
+    x0s = a_small;
+    x1s = b_small;
+    r6s = omega;
+    r7s = omega;
+    q8s = omega;
+    q9s = omega;
+    count = refl;
+    few = omega;
+    high = 0;
+    shifts = omega;
+    rem = rw (zero-mod (c + 2 ^ 64 * d)) omega;
+    quot = rw (zero-div (c + 2 ^ 64 * d)) omega;
+  }
+
+  abbrev entering : State
+  entering = record {
+    store = store;
+    locals = entered long_division_helper [ i64_of kind, i64_of d, i64_of c, i64_of b, i64_of a ];
+  }
+
+  -- The helper's body ends with the words of its last round, and the half that the kind picks.
+  pub body_ends : (r : Regs) × Holds a b c d 0 r
+      × Leads h m entering [] long_division_helper.body (here r) [ chosen kind r ]
+  unfolding compute
+  body_ends =
+      let looped = loops h m division_body Inv (Inv 0) again out 128 (here first) (first, refl, first_holds) in
+      let (r, is, held) = looped.final in
+      (r, held,
+        leads_then h m (leads_straight h m (W.const (i64_of 128) ⨾ W.local_set 5 ⨾ done) refl)
+          (leads_then h m
+            (leads_as h m is refl (leads_loop h m division_body Inv (Inv 0) again out 128 (here first) (first, refl, first_holds)))
+            (leads_straight h m division_choice refl)))
+
+-- After the last round, Q and R are N / D and N % D.
+pub ends_with : (a b c d : ℕ) (r : Regs) → a < 2 ^ 64 → b < 2 ^ 64 → Holds a b c d 0 r
+    → (r.q8 + 2 ^ 64 * r.q9 ≡ (a + 2 ^ 64 * b) / (c + 2 ^ 64 * d))
+      × (r.r6 + 2 ^ 64 * r.r7 ≡ (a + 2 ^ 64 * b) % (c + 2 ^ 64 * d))
+ends_with a b c d r a_small b_small held =
+    let all_in : held.high ≡ a + 2 ^ 64 * b = omega only (held.shifts, held.x0s, held.x1s, a_small, b_small) in
+    (rw (← all_in) held.quot, rw (← all_in) held.rem)
+
+mod _ (h : Host) (m : Module) (is_own : function_in m long_division_function ≡ some (own long_division_helper)) where
+  -- The helper, called, leaves the half that the kind picks of the last round's words.
+  divides : (s : State) (kind a b c d : ℕ) (vs : Stack)
+      → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+      → (r : Regs) × Holds a b c d 0 r
+        × Leads h m s (i64_of kind ∷ i64_of d ∷ i64_of c ∷ i64_of b ∷ i64_of a ∷ vs)
+            (W.call long_division_function ⨾ done) s (chosen kind r ∷ vs)
+  divides s kind a b c d vs a_small b_small c_small d_small =
+      let (r, held, body) = body_ends h m s.store a b c d kind a_small b_small c_small d_small in
+      (r, held,
+        leads_call h m {args = [ i64_of kind, i64_of d, i64_of c, i64_of b, i64_of a ]} is_own refl
+          (returns_by h m body))
+
+  pub quotients_by : (s : State) (half : Half) (a b c d : ℕ) (vs : Stack)
+      → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+      → Leads h m s (i64_of d ∷ i64_of c ∷ i64_of b ∷ i64_of a ∷ vs)
+          (number_code (half_kind half) then one (W.call long_division_function)) s
+          (i64_of (half_of half (joined a b / joined c d)) ∷ vs)
+  unfolding compute
+  quotients_by s low a b c d vs a_small b_small c_small d_small =
+      let (r, held, called) = divides s 0 a b c d vs a_small b_small c_small d_small in
+      let (q, _) = ends_with a b c d r a_small b_small held in
+      leads_then h m (leads_straight h m (number_code 0) refl)
+        (leads_as h m refl (ap (λ v. i64_of v ∷ vs) (omega only (q, held.q8s, held.q9s))) called)
+  quotients_by s high a b c d vs a_small b_small c_small d_small =
+      let (r, held, called) = divides s 1 a b c d vs a_small b_small c_small d_small in
+      let (q, _) = ends_with a b c d r a_small b_small held in
+      leads_then h m (leads_straight h m (number_code 1) refl)
+        (leads_as h m refl (ap (λ v. i64_of v ∷ vs) (omega only (q, held.q8s, held.q9s))) called)
+
+  pub remainders_by : (s : State) (half : Half) (a b c d : ℕ) (vs : Stack)
+      → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → d < 2 ^ 64
+      → Leads h m s (i64_of d ∷ i64_of c ∷ i64_of b ∷ i64_of a ∷ vs)
+          (number_code (2 + half_kind half) then one (W.call long_division_function)) s
+          (i64_of (half_of half (joined a b % joined c d)) ∷ vs)
+  unfolding compute
+  remainders_by s low a b c d vs a_small b_small c_small d_small =
+      let (r, held, called) = divides s 2 a b c d vs a_small b_small c_small d_small in
+      let (_, rem) = ends_with a b c d r a_small b_small held in
+      leads_then h m (leads_straight h m (number_code 2) refl)
+        (leads_as h m refl (ap (λ v. i64_of v ∷ vs) (omega only (rem, held.r6s, held.r7s))) called)
+  remainders_by s high a b c d vs a_small b_small c_small d_small =
+      let (r, held, called) = divides s 3 a b c d vs a_small b_small c_small d_small in
+      let (_, rem) = ends_with a b c d r a_small b_small held in
+      leads_then h m (leads_straight h m (number_code 3) refl)
+        (leads_as h m refl (ap (λ v. i64_of v ∷ vs) (omega only (rem, held.r6s, held.r7s))) called)

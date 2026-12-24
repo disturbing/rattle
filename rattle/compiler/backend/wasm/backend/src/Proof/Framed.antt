@@ -1,0 +1,274 @@
+-- The words that operands, places, tests and arithmetic compile to read only homes (`Words.framed`):
+-- each of their loads is at an address in the frame. So their code takes nothing of the promoted homes
+-- (`WordCode.framed_placed`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use IntTy, Local, Operand, Place, constant, copy, deref, element_of, field_of, further, unaligned
+from RattleLanguage.Types use Concrete, array_of, simd_of
+from RattleLanguage.Value use is_signed, unsigned_of, width
+from RattleMini.Arithmetic use extended
+from RattleMini.Control use bits_of, has_key, integer_type, is_one_of, storage_at, without_sign
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places
+from RattleMini.Numbers use Number
+from RattleMini.Layouts use find_field
+from RattleMini.Objects use
+    Object, advance, as_integer, element, field, get, load_integer, load_narrow, minus, object, plus, set, size, store_integer,
+    times, width_for
+from RattleMini.Operands use constant_number, local, place, read, read_word, type_of
+from RattleMini.Words use
+    Command, Word, above, address_of, below, binary, choose, compare_bytes, load, long_quotient, long_remainder, number,
+    thread_pointer, unary
+from RattleMiniProof.Machine.Meaning use Frame
+from WasmBackend.Proof.WordCode use PlacedWord
+from RattleFunction.Proofs.Blocks use by_test
+from WasmBackend.Words use Promoted, framed, framed_command, is_framed
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Both words of a number read only homes.
+abbrev pub framed_number : Number → Bool
+framed_number it = framed it.low && framed it.high
+
+-- ---- Addresses
+
+pub plus_framed : (a : Word) (offset : ℕ) → framed a ≡ true → framed (plus a offset) ≡ true
+unfolding plus
+plus_framed a zero is = is
+plus_framed (below depth) (suc n) _ = by_test (leb (suc n) depth) (λ yes. rw yes refl) λ no. rw no refl
+plus_framed a (suc n) is = grind_qf only (is)
+
+-- An offset, or a number taken away, reads nothing more.
+pub minus_placed : (promoted : List Promoted) (frame : Frame) (bytes : ℕ → ℕ) (a : Word) (n : ℕ)
+    → PlacedWord promoted frame bytes a → PlacedWord promoted frame bytes (minus a n)
+minus_placed _ _ _ _ zero placed = placed
+minus_placed _ _ _ _ (suc _) placed = (placed, tt)
+
+pub plus_placed : (promoted : List Promoted) (frame : Frame) (bytes : ℕ → ℕ) (a : Word) (n : ℕ)
+    → PlacedWord promoted frame bytes a → PlacedWord promoted frame bytes (plus a n)
+unfolding plus
+plus_placed _ _ _ _ zero placed = placed
+plus_placed _ _ _ (below depth) (suc n) _ = by_test (leb (suc n) depth) (λ yes. rw yes tt) λ no. rw no (tt, tt)
+plus_placed _ _ _ (above height) (suc n) _ =
+    by_test (ltb (height + suc n) (2 ^ 31)) (λ yes. rw yes tt) λ no. rw no (tt, tt)
+plus_placed _ _ _ (number _) (suc _) _ = (tt, tt)
+plus_placed _ _ _ (address_of _) (suc _) _ = (tt, tt)
+plus_placed _ _ _ thread_pointer (suc _) _ = (tt, tt)
+plus_placed _ _ _ (load _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (unary _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (binary _ _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (choose _ _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (long_quotient _ _ _ _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (long_remainder _ _ _ _ _) (suc _) placed = (placed, tt)
+plus_placed _ _ _ (compare_bytes _ _ _) (suc _) placed = (placed, tt)
+
+pub times_framed : (a : Word) (factor : ℕ) → framed a ≡ true → framed (times a factor) ≡ true
+unfolding times
+times_framed a factor is = grind_qf only (is)
+
+-- The low word of an integer in the frame reads the frame.
+low_framed : (ty : IntTy) (depth : ℕ) → framed (load_integer ty (below depth)).low ≡ true
+unfolding load_integer
+low_framed ty depth = by_width (width_for (width ty / 8)) refl
+  where
+    by_signed : (w : Width) → framed_number (load_narrow true w (below depth)) ≡ true
+    by_signed Bits8 = refl
+    by_signed Bits16 = refl
+    by_signed Bits32 = refl
+    by_signed Bits64 = refl
+
+    by_width : (o : Option Width) → width_for (width ty / 8) ≡ o → framed (load_integer ty (below depth)).low ≡ true
+    by_width (some w) is = by_test (is_signed ty)
+      (λ yes. rw (is, yes) (grind_qf only (by_signed w))) λ no. rw (is, no) refl
+    by_width none is = rw is refl
+
+-- So does the high one, unless the integer goes past the frame pointer.
+load_framed : (ty : IntTy) (depth : ℕ) → 8 ≤ depth → framed_number (load_integer ty (below depth)) ≡ true
+unfolding load_integer plus
+load_framed ty depth deep = by_width (width_for (width ty / 8)) refl
+  where
+    by_signed : (w : Width) → framed_number (load_narrow true w (below depth)) ≡ true
+    by_signed Bits8 = refl
+    by_signed Bits16 = refl
+    by_signed Bits32 = refl
+    by_signed Bits64 = refl
+
+    within : leb 8 depth ≡ true
+    within = grind_qf only deep
+
+    by_width : (o : Option Width) → width_for (width ty / 8) ≡ o → framed_number (load_integer ty (below depth)) ≡ true
+    by_width (some w) is = by_test (is_signed ty)
+      (λ yes. rw (is, yes) (by_signed w)) λ no. rw (is, no) refl
+    by_width none is = rw (is, within) refl
+
+-- A number's store in a home reads and writes only homes, when the number's words do.
+pub set_framed : (to : Object) (it : Number) (command : Command) → set to it ≡ some command
+    → is_framed to.address ≡ true → framed_number it ≡ true → framed_command command ≡ true
+unfolding set store_integer
+set_framed to it command found at is =
+    let (ty, _, same) = bind_found (as_integer to.type) _ found in
+    ap framed_command (sym (some-injective _ _ same)) ∙ by_width ty (width_for (width ty / 8)) refl
+  where
+    by_width : (ty : IntTy) (o : Option Width) → width_for (width ty / 8) ≡ o
+        → framed_command (store_integer ty to.address it) ≡ true
+    by_width ty (some w) found = rw found (grind_qf only (at, is))
+    by_width ty none found = rw found (grind_qf only (at, is))
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  -- A local's address is in the frame.
+  pub local_framed : (index : Local) (it : Object) → local context plan places index ≡ some it
+      → is_framed it.address ≡ true
+  unfolding local
+  local_framed index it found =
+      let (home, _, same) = bind_found (plan.home index) _ found in
+      ap (λ (o : Object). is_framed o.address) (sym (some-injective _ _ same))
+
+  constant_framed : (own : Concrete) (bits : ℕ) (it : Number) → constant_number own bits ≡ some it
+      → framed_number it ≡ true
+  constant_framed own bits it is = grind_qf only (is)
+
+  -- A constant, both words.
+  pub number_framed : (ty : _) (bits : ℕ) (it : Number) → read context plan places (constant ty bits) ≡ some it
+      → framed_number it ≡ true
+  unfolding read
+  number_framed ty bits it found =
+      let (own, _, is_number) = bind_found (concrete context ty) _ found in constant_framed own bits it is_number
+
+  -- An operand's low word.
+  pub operand_framed : (a : Operand) (it : Number) → read context plan places a ≡ some it → framed it.low ≡ true
+  unfolding read local get
+  operand_framed (copy index) it found =
+      let (from, is_local, gets) = bind_found (local context plan places index) _ found in
+      let (home, _, same) = bind_found (plan.home index) _ is_local in
+      let (ty, _, loads) = bind_found (as_integer from.type) _ gets in
+      ap (λ (n : Number). framed n.low) (sym (some-injective _ _ loads))
+      ∙ ap (λ (o : Object). framed (load_integer ty o.address).low) (sym (some-injective _ _ same))
+      ∙ low_framed ty home.depth
+  operand_framed (constant ty bits) it found =
+      let (own, _, is_number) = bind_found (concrete context ty) _ found in
+      grind_qf only (constant_framed own bits it is_number)
+
+  -- Both words of an operand, when no home goes past the frame pointer.
+  pub read_framed : ((index : Local) (home : Home) → plan.home index ≡ some home → 8 ≤ home.depth)
+      → (a : Operand) (it : Number) → read context plan places a ≡ some it → framed_number it ≡ true
+  unfolding read local get
+  read_framed deep (copy index) it found =
+      let (from, is_local, gets) = bind_found (local context plan places index) _ found in
+      let (home, is_home, same) = bind_found (plan.home index) _ is_local in
+      let (ty, _, loads) = bind_found (as_integer from.type) _ gets in
+      ap framed_number (sym (some-injective _ _ loads))
+      ∙ ap (λ (o : Object). framed_number (load_integer ty o.address)) (sym (some-injective _ _ same))
+      ∙ load_framed ty home.depth (deep index home is_home)
+  read_framed _ (constant ty bits) it found =
+      let (own, _, is_number) = bind_found (concrete context ty) _ found in constant_framed own bits it is_number
+
+  pub word_framed : (a : Operand) (word : Word) → read_word context plan places a ≡ some word → framed word ≡ true
+  unfolding read_word
+  word_framed a word found =
+      let (it, is_read, same) = bind_found (read context plan places a) _ found in
+      ap framed (sym (some-injective _ _ same)) ∙ operand_framed a it is_read
+
+  field_framed : (it : Object) (variant index : ℕ) (part : Object)
+      → field context.declarations it variant index ≡ some part → framed it.address ≡ true → framed part.address ≡ true
+  unfolding field
+  field_framed it variant index part found is =
+      let (_, _, more) = bind_found (size context.declarations it.type) _ found in
+      let (at, _, same) = bind_found (find_field context.declarations it.type variant index) _ more in
+      ap (λ (o : Object). framed o.address) (sym (some-injective _ _ same)) ∙ plus_framed it.address at.0 is
+
+  advance_framed : (it : Object) (count : Word) (part : Object)
+      → advance context.declarations it count ≡ some part → framed it.address ≡ true → framed count ≡ true
+      → framed part.address ≡ true
+  unfolding advance
+  advance_framed it count part found is is_count =
+      let (bytes, _, same) = bind_found (size context.declarations it.type) _ found in
+      ap (λ (o : Object). framed o.address) (sym (some-injective _ _ same))
+      ∙ grind_qf only (is, times_framed count bytes is_count)
+
+  element_framed : (it : Object) (index : Word) (part : Object)
+      → element context.declarations it index ≡ some part → framed it.address ≡ true → framed index ≡ true
+      → framed part.address ≡ true
+  unfolding element
+  element_framed it index part found is is_index =
+      let (_, _, more) = bind_found (size context.declarations it.type) _ found in
+      by_type it.type more
+    where
+      by_type : (ty : Concrete)
+          → elim ty as (λ _. Option Object) [
+              | array_of of _ ↦ advance context.declarations (object it.address of) index
+              | simd_of of _ ↦ advance context.declarations (object it.address of) index
+              | _ ↦ none
+            ] ≡ some part
+          → framed part.address ≡ true
+      by_type (array_of of _) more = advance_framed (object it.address of) index part more is is_index
+      by_type (simd_of of _) more = advance_framed (object it.address of) index part more is is_index
+      by_type _ never = absurd (cc only never)
+
+  -- A place's address: what it is built from are operands.
+  pub place_framed : (name : Place) (it : Object) → place context plan places name ≡ some it → framed it.address ≡ true
+  unfolding place
+  place_framed (deref pointer ty) it found =
+      let (address, is_word, more) = bind_found (read_word context plan places pointer) _ found in
+      let (own, _, same) = bind_found (concrete context ty) _ more in
+      ap (λ (o : Object). framed o.address) (sym (some-injective _ _ same)) ∙ word_framed pointer address is_word
+  place_framed (field_of whole variant index) it found =
+      let (outer, is_place, more) = bind_found (place context plan places whole) _ found in
+      field_framed outer variant index it more (place_framed whole outer is_place)
+  place_framed (element_of whole index) it found =
+      let (outer, is_place, more) = bind_found (place context plan places whole) _ found in
+      let (word, is_word, last) = bind_found (read_word context plan places index) _ more in
+      element_framed outer word it last (place_framed whole outer is_place) (word_framed index word is_word)
+  place_framed (further first count) it found =
+      let (outer, is_place, more) = bind_found (place context plan places first) _ found in
+      let (word, is_word, last) = bind_found (read_word context plan places count) _ more in
+      advance_framed outer word it last (place_framed first outer is_place) (word_framed count word is_word)
+  place_framed (unaligned inner) it found = place_framed inner it found
+
+-- ---- Tests
+
+pub extended_framed : (ty : IntTy) (it : Number) → framed_number it ≡ true → framed_number (extended ty it) ≡ true
+unfolding extended
+extended_framed ty it is = grind_qf only (is)
+
+pub unsigned_framed : (ty : IntTy) (it : Number) → framed_number it ≡ true → framed_number (without_sign ty it) ≡ true
+unfolding without_sign
+unsigned_framed ty it is =
+    by_test (is_signed ty) (λ yes. rw yes (extended_framed (unsigned_of ty) it is)) λ no. rw no is
+
+pub key_framed : (is_long : Bool) (bits : Number) (key : ℕ) → framed_number bits ≡ true
+    → framed (has_key is_long bits key) ≡ true
+unfolding has_key
+key_framed is_long bits key is = grind_qf only (is)
+
+pub keys_framed : (is_long : Bool) (bits : Number) (keys : List ℕ) → framed_number bits ≡ true
+    → framed (is_one_of is_long bits keys) ≡ true
+unfolding is_one_of
+keys_framed _ _ [] _ = refl
+keys_framed is_long bits (key ∷ []) is = key_framed is_long bits key is
+keys_framed is_long bits (key ∷ next ∷ rest) is =
+    grind_qf only (key_framed is_long bits key is, keys_framed is_long bits (next ∷ rest) is)
+
+-- The words that a `switch` tests, when no home goes past the frame pointer.
+pub bits_framed : (context : Context) (plan : Plan) (places : Places) (result : Concrete)
+    → ((index : Local) (home : Home) → plan.home index ≡ some home → 8 ≤ home.depth)
+    → (a : Operand) (bits : Bool × Number) → bits_of places context plan result a ≡ some bits
+    → framed_number bits.1 ≡ true
+unfolding bits_of
+bits_framed context plan places result deep a bits found =
+    let (ty, _, more) = bind_found (bind (type_of context plan places a) integer_type) _ found in
+    let (it, is_read, same) = bind_found (read context plan places a) _ more in
+    ap (λ (b : Bool × Number). framed_number b.1) (sym (some-injective _ _ same))
+    ∙ unsigned_framed ty it (read_framed context plan places deep a it is_read)
+
+-- Where storage goes.
+pub storage_framed : (context : Context) (top bytes align : ℕ) → framed (storage_at context top bytes align).1 ≡ true
+unfolding storage_at
+storage_framed context top bytes align =
+    by_test (eqb (16 % align) 0) (λ yes. rw yes refl) λ no. rw no refl

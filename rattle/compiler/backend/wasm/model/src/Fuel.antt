@@ -1,0 +1,664 @@
+-- What more fuel changes. An outcome that did not run out stays as it is; one that ran out had made
+-- the first of the requests that the run with more fuel makes. So the requests of a run that ran
+-- out are a prefix of those of every longer run: its history is a suffix of theirs (the latest
+-- come first), unless the longer run gets stuck, which validation rules out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌
+from native.Nat use add-suc, add-zero
+from Wasm.Floats use Changed, changed, float_width, ill_typed, is_float, is_int, is_value
+from Wasm.Interpreter use
+    Host, Outcome, Reply, after_call, after_host, after_label, branching, compute, finish_change,
+    finished, out_of_fuel, perform, returning, run, stuck, trapping
+from Wasm.Memory use is_inside, size_of
+from Wasm.Numbers use binary_bits, value
+from Wasm.Step use Event, Stack, State, Store, entered, entry_in, is_reply, same_type, split
+from Wasm.Syntax use
+    Callee, Code, FunctionType, Instr, Module, Ty, Value, binary, block, br, br_if, br_table, call,
+    call_indirect, change, compare, const, done, drop, eqz, f32, f64, float_binary, float_compare,
+    float_of, float_unary, function_in, global_get, global_set, host, i32, i32_of, i64, i64_of, if,
+    load, load_float, local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow,
+    memory_size, nop, own, return, select, store, store_float, type_of, unary, unreachable, ◌⨾◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], IsSuffix, IsSuffix-trans, List, suffix-cons, suffix_refl, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- The requests that an outcome shows begin with `earlier`, where it has a store.
+abbrev pub Since : List Event → Outcome → Type 0
+Since earlier (finished s _) = IsSuffix earlier s.store.history
+Since earlier (branching _ s _) = IsSuffix earlier s.store.history
+Since earlier (returning s _) = IsSuffix earlier s.store.history
+Since earlier (trapping t) = IsSuffix earlier t.history
+Since _ stuck = Unit
+Since earlier (out_of_fuel t) = IsSuffix earlier t.history
+
+-- What an outcome may become with more fuel: itself, unless it ran out; then anything that shows
+-- the requests that it had made first.
+abbrev pub Grown : Outcome → Outcome → Type 0
+Grown (out_of_fuel t) later = Since t.history later
+Grown o later = o ≡ later
+
+pub since_earlier : {earlier later : List Event} (o : Outcome)
+    → IsSuffix earlier later → Since later o → Since earlier o
+since_earlier (finished _ _) first it = IsSuffix-trans first it
+since_earlier (branching _ _ _) first it = IsSuffix-trans first it
+since_earlier (returning _ _) first it = IsSuffix-trans first it
+since_earlier (trapping _) first it = IsSuffix-trans first it
+since_earlier stuck _ _ = tt
+since_earlier (out_of_fuel _) first it = IsSuffix-trans first it
+
+pub grown_refl : (o : Outcome) → Grown o o
+grown_refl (finished _ _) = refl
+grown_refl (branching _ _ _) = refl
+grown_refl (returning _ _) = refl
+grown_refl (trapping _) = refl
+grown_refl stuck = refl
+grown_refl (out_of_fuel t) = suffix_refl t.history
+
+since_grown : {earlier : List Event} (b c : Outcome) → Since earlier b → Grown b c → Since earlier c
+since_grown (out_of_fuel _) c first second = since_earlier c first second
+since_grown {earlier = earlier} _ _ first second = subst (Since earlier) second first
+
+pub grown_trans : (a b c : Outcome) → Grown a b → Grown b c → Grown a c
+grown_trans (out_of_fuel _) b c first second = since_grown b c first second
+grown_trans _ _ c first second = subst (λ (x : Outcome). Grown x c) (sym first) second
+
+-- ---- Steps that keep the requests
+
+kept : (s : State) → IsSuffix s.store.history s.store.history
+kept s = suffix_refl s.store.history
+
+either_keeps : {earlier : List Event} {yes other : Outcome}
+    → (b : Bool) → Since earlier yes → Since earlier other → Since earlier (cond b yes other)
+either_keeps true it _ = it
+either_keeps false _ other = other
+
+change_keeps : (s : State) (vs : Stack) (x : Changed) → Since s.store.history (finish_change s vs x)
+change_keeps s _ (is_int _ (some _)) = kept s
+change_keeps s _ (is_int _ none) = kept s
+change_keeps s _ (is_float _ _ _) = kept s
+change_keeps s _ (is_value _) = kept s
+change_keeps _ _ ill_typed = tt
+
+binary_keeps : (s : State) (vs : Stack) (ty : Ty) (c : Option ℕ)
+    → Since s.store.history
+        (elim c [ some c ↦ finished s (value ty c ∷ vs) | none ↦ trapping s.store ])
+binary_keeps s _ _ (some _) = kept s
+binary_keeps s _ _ none = kept s
+
+found_keeps : (s : State) (vs : Stack) (found : Option Value)
+    → Since s.store.history (elim found [ some v ↦ finished s (v ∷ vs) | none ↦ stuck ])
+found_keeps s _ (some _) = kept s
+found_keeps _ _ none = tt
+
+compute_keeps : (i : Instr) (s : State) (vs : Stack) → Since s.store.history (compute i s vs)
+unfolding compute
+compute_keeps nop s _ = kept s
+compute_keeps unreachable s _ = kept s
+compute_keeps drop s (_ ∷ _) = kept s
+compute_keeps select s (i32_of _ ∷ _ ∷ _ ∷ _) = kept s
+compute_keeps (const _) s _ = kept s
+compute_keeps (unary i32 _) s (i32_of _ ∷ _) = kept s
+compute_keeps (unary i64 _) s (i64_of _ ∷ _) = kept s
+compute_keeps (binary i32 op) s (i32_of b ∷ i32_of a ∷ vs) = binary_keeps s vs i32 (binary_bits op 32 a b)
+compute_keeps (binary i64 op) s (i64_of b ∷ i64_of a ∷ vs) = binary_keeps s vs i64 (binary_bits op 64 a b)
+compute_keeps (compare i32 _) s (i32_of _ ∷ i32_of _ ∷ _) = kept s
+compute_keeps (compare i64 _) s (i64_of _ ∷ i64_of _ ∷ _) = kept s
+compute_keeps (eqz i32) s (i32_of _ ∷ _) = kept s
+compute_keeps (eqz i64) s (i64_of _ ∷ _) = kept s
+compute_keeps (float_unary f32 _) s (float_of f32 _ ∷ _) = kept s
+compute_keeps (float_binary f32 _) s (float_of f32 _ ∷ float_of f32 _ ∷ _) = kept s
+compute_keeps (float_compare f32 _) s (float_of f32 _ ∷ float_of f32 _ ∷ _) = kept s
+compute_keeps (float_unary f64 _) s (float_of f64 _ ∷ _) = kept s
+compute_keeps (float_binary f64 _) s (float_of f64 _ ∷ float_of f64 _ ∷ _) = kept s
+compute_keeps (float_compare f64 _) s (float_of f64 _ ∷ float_of f64 _ ∷ _) = kept s
+compute_keeps (change c) s (v ∷ vs) = change_keeps s vs (changed c v)
+compute_keeps (local_get x) s vs = found_keeps s vs (get_elem? s.locals x)
+compute_keeps (local_set x) s (_ ∷ _) = either_keeps (ltb x (length s.locals)) (kept s) tt
+compute_keeps (local_tee x) s (_ ∷ _) = either_keeps (ltb x (length s.locals)) (kept s) tt
+compute_keeps (global_get x) s vs = found_keeps s vs (get_elem? s.store.globals x)
+compute_keeps (global_set x) s (_ ∷ _) = either_keeps (ltb x (length s.store.globals)) (kept s) tt
+compute_keeps (load _ w _ offset) s (i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (size_of w)) (kept s) (kept s)
+compute_keeps (store i32 w offset) s (i32_of _ ∷ i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (size_of w)) (kept s) (kept s)
+compute_keeps (store i64 w offset) s (i64_of _ ∷ i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (size_of w)) (kept s) (kept s)
+compute_keeps (load_float ty offset) s (i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (float_width ty / 8)) (kept s) (kept s)
+compute_keeps (store_float f32 offset) s (float_of f32 _ ∷ i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (float_width f32 / 8)) (kept s) (kept s)
+compute_keeps (store_float f64 offset) s (float_of f64 _ ∷ i32_of address ∷ _) =
+    either_keeps (is_inside s.store.memory (address + offset) (float_width f64 / 8)) (kept s) (kept s)
+compute_keeps memory_copy s (i32_of size ∷ i32_of from ∷ i32_of to ∷ _) =
+    either_keeps (is_inside s.store.memory from size && is_inside s.store.memory to size) (kept s) (kept s)
+compute_keeps memory_fill s (i32_of size ∷ i32_of _ ∷ i32_of to ∷ _) =
+    either_keeps (is_inside s.store.memory to size) (kept s) (kept s)
+compute_keeps memory_size s _ = kept s
+compute_keeps (br _) s _ = kept s
+compute_keeps (br_table _ _) s (i32_of _ ∷ _) = kept s
+compute_keeps return s _ = kept s
+compute_keeps (br_if _) s (i32_of c ∷ _) = either_keeps (eqb c 0) (kept s) (kept s)
+-- Whatever is left is ill typed.
+compute_keeps (binary i32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (binary i64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (compare i32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (compare i64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (store i32 _ _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (store i64 _ _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_unary f32 _) _ (float_of f64 _ ∷ _) = tt
+compute_keeps (float_binary f32 _) _ (float_of f64 _ ∷ _ ∷ _) = tt
+compute_keeps (float_binary f32 _) _ (float_of f32 _ ∷ float_of f64 _ ∷ _) = tt
+compute_keeps (float_compare f32 _) _ (float_of f64 _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f32 _) _ (float_of f32 _ ∷ float_of f64 _ ∷ _) = tt
+compute_keeps (store_float f32 _) _ (float_of f64 _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_unary f64 _) _ (float_of f32 _ ∷ _) = tt
+compute_keeps (float_binary f64 _) _ (float_of f32 _ ∷ _ ∷ _) = tt
+compute_keeps (float_binary f64 _) _ (float_of f64 _ ∷ float_of f32 _ ∷ _) = tt
+compute_keeps (float_compare f64 _) _ (float_of f32 _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f64 _) _ (float_of f64 _ ∷ float_of f32 _ ∷ _) = tt
+compute_keeps (store_float f64 _) _ (float_of f32 _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (binary i32 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_keeps (binary i64 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_keeps (compare i32 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_keeps (compare i64 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_keeps (store i32 _ _) _ (float_of _ _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (store i64 _ _) _ (float_of _ _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_binary f32 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f32 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (store_float f32 _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_binary f32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (store_float f32 _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_binary f64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_keeps (store_float f64 _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps (float_binary f64 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (float_compare f64 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_keeps (store_float f64 _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_keeps _ _ _ = tt
+
+after_label_keeps : {earlier : List Event} (outer : Stack) (o : Outcome)
+    → Since earlier o → Since earlier (after_label outer o)
+unfolding after_label
+after_label_keeps _ (finished _ _) it = it
+after_label_keeps _ (branching (suc _) _ _) it = it
+after_label_keeps _ (branching zero _ _) _ = tt
+after_label_keeps _ (returning _ _) it = it
+after_label_keeps _ (trapping _) it = it
+after_label_keeps _ stuck _ = tt
+after_label_keeps _ (out_of_fuel _) it = it
+
+-- What a branch to a label makes of its code's outcome, and of the rest.
+abbrev Reached : (n : ℕ) → (again : State → Stack → Outcome) → State → Option (Stack × Stack) → Outcome
+Reached n again s' found = elim found [ some (top, _) ↦ again s' top | none ↦ stuck ]
+
+abbrev Labelled : (rest : Stack) (n : ℕ) → (again : State → Stack → Outcome) → Outcome → Outcome
+Labelled rest n again o = elim o [
+  | branching zero s' inner ↦ elim (split n inner) [
+    | some (top, _) ↦ again s' top
+    | none ↦ stuck
+  ]
+  | other ↦ after_label rest other
+]
+
+reached_keeps : {earlier : List Event} (n : ℕ) (again : State → Stack → Outcome)
+    → ((s' : State) (top : Stack) → IsSuffix earlier s'.store.history → Since earlier (again s' top))
+    → (s' : State) → IsSuffix earlier s'.store.history
+    → (found : Option (Stack × Stack))
+    → Since earlier (elim found [ some (top, _) ↦ again s' top | none ↦ stuck ])
+reached_keeps _ _ goes s' since (some (top, _)) = goes s' top since
+reached_keeps _ _ _ _ _ none = tt
+
+label_keeps : {earlier : List Event} (rest : Stack) (n : ℕ) (again : State → Stack → Outcome)
+    → ((s' : State) (top : Stack) → IsSuffix earlier s'.store.history → Since earlier (again s' top))
+    → (o : Outcome) → Since earlier o → Since earlier (Labelled rest n again o)
+label_keeps _ n again goes (branching zero s' inner) it = reached_keeps n again goes s' it (split n inner)
+label_keeps rest _ _ _ o it = after_label_keeps rest o it
+
+begins_keeps : {earlier : List Event} (count n : ℕ) (vs : Stack)
+    → (go : Stack → Outcome) → ((arguments : Stack) → Since earlier (go arguments))
+    → (again : Stack → State → Stack → Outcome)
+    → ((vs' : Stack) (s' : State) (top : Stack)
+      → IsSuffix earlier s'.store.history → Since earlier (again vs' s' top))
+    → (found : Option (Stack × Stack))
+    → Since earlier (elim found [
+      | some (arguments, vs') ↦ elim (go arguments) [
+        | branching zero s' inner ↦ elim (split n inner) [
+          | some (top, _) ↦ again vs' s' top
+          | none ↦ stuck
+        ]
+        | other ↦ after_label vs' other
+      ]
+      | none ↦ stuck
+    ])
+begins_keeps _ n _ go is_since again goes (some (arguments, vs')) =
+    label_keeps vs' n (again vs') (goes vs') (go arguments) (is_since arguments)
+begins_keeps _ _ _ _ _ _ _ none = tt
+
+split_keeps : {earlier : List Event} (caller : State) (outer : Stack) (store_after : Store)
+    → IsSuffix earlier store_after.history
+    → (found : Option (Stack × Stack))
+    → Since earlier (elim found [
+      | some (top, _) ↦ finished (record caller { store = store_after }) (top ++ outer)
+      | none ↦ stuck
+    ])
+split_keeps _ _ _ it (some _) = it
+split_keeps _ _ _ _ none = tt
+
+after_call_keeps : {earlier : List Event} (count : ℕ) (caller : State) (outer : Stack) (o : Outcome)
+    → Since earlier o → Since earlier (after_call count caller outer o)
+unfolding after_call
+after_call_keeps _ _ _ (finished _ _) it = it
+after_call_keeps count caller outer (returning s vs) it = split_keeps caller outer s.store it (split count vs)
+after_call_keeps count caller outer (branching zero s vs) it =
+    split_keeps caller outer s.store it (split count vs)
+after_call_keeps _ _ _ (branching (suc _) _ _) _ = tt
+after_call_keeps _ _ _ (trapping _) it = it
+after_call_keeps _ _ _ stuck _ = tt
+after_call_keeps _ _ _ (out_of_fuel _) it = it
+
+chain_keeps : {earlier : List Event} (go : State → Stack → Outcome)
+    → ((s' : State) (vs' : Stack) → IsSuffix earlier s'.store.history → Since earlier (go s' vs'))
+    → (o : Outcome) → Since earlier o
+    → Since earlier (elim o [ finished s' vs' ↦ go s' vs' | other ↦ other ])
+chain_keeps _ goes (finished s' vs') it = goes s' vs' it
+chain_keeps _ _ (branching _ _ _) it = it
+chain_keeps _ _ (returning _ _) it = it
+chain_keeps _ _ (trapping _) it = it
+chain_keeps _ _ stuck _ = tt
+chain_keeps _ _ (out_of_fuel _) it = it
+
+mod _ (m : Module) where
+  host_keeps : (s : State) (x : ℕ) (type : FunctionType) (arguments rest : Stack) (reply : Option Reply)
+      → Since s.store.history (after_host m s x type arguments rest reply)
+  unfolding after_host
+  host_keeps s x type arguments rest (some reply) =
+      either_keeps (is_reply m type s.store.memory reply.results reply.received) (suffix-cons _ _) tt
+  host_keeps s _ _ _ _ none = kept s
+
+  call_keeps : (s : State) (vs : Stack) (x : ℕ) (go : State → Code → Outcome)
+      → ((s' : State) (es : Code) → Since s'.store.history (go s' es))
+      → (host_says : State → (type : FunctionType) → Stack → Option Reply)
+      → (f : Option Callee)
+      → Since s.store.history (elim f [
+        | some (own f) ↦ elim (split (length f.type.parameters) vs) [
+          | some (arguments, others) ↦
+              after_call (length f.type.results) s others
+                (go (record { store = s.store; locals = entered f arguments }) f.body)
+          | none ↦ stuck
+        ]
+        | some (host type) ↦ elim (split (length type.parameters) vs) [
+          | some (arguments, others) ↦
+              after_host m s x type arguments others (host_says s type arguments)
+          | none ↦ stuck
+        ]
+        | none ↦ stuck
+      ])
+  call_keeps s vs x go is_since _ (some (own f)) = finds (split (length f.type.parameters) vs)
+    where
+      finds : (found : Option (Stack × Stack))
+          → Since s.store.history (elim found [
+            | some (arguments, others) ↦
+                after_call (length f.type.results) s others
+                  (go (record { store = s.store; locals = entered f arguments }) f.body)
+            | none ↦ stuck
+          ])
+      finds (some (arguments, others)) =
+          after_call_keeps (length f.type.results) s others _
+            (is_since (record { store = s.store; locals = entered f arguments }) f.body)
+      finds none = tt
+  call_keeps s vs x _ _ host_says (some (host type)) = finds (split (length type.parameters) vs)
+    where
+      finds : (found : Option (Stack × Stack))
+          → Since s.store.history (elim found [
+            | some (arguments, others) ↦
+                after_host m s x type arguments others (host_says s type arguments)
+            | none ↦ stuck
+          ])
+      finds (some (arguments, others)) = host_keeps s x type arguments others (host_says s type arguments)
+      finds none = tt
+  call_keeps _ _ _ _ _ _ none = tt
+
+  callee_keeps : (s : State) (type : FunctionType) (x : ℕ) (go : ℕ → Outcome)
+      → Since s.store.history (go x)
+      → (found : Option Callee)
+      → Since s.store.history (elim found [
+        | some f ↦ cond (same_type (type_of f) type) (go x) (trapping s.store)
+        | none ↦ stuck
+      ])
+  callee_keeps s type _ _ it (some f) = either_keeps (same_type (type_of f) type) it (kept s)
+  callee_keeps _ _ _ _ _ none = tt
+
+  entry_keeps : (s : State) (type : FunctionType) (go : ℕ → Outcome)
+      → ((x : ℕ) → Since s.store.history (go x))
+      → (entry : Option ℕ)
+      → Since s.store.history (elim entry [
+        | some x ↦ elim (function_in m x) [
+          | some f ↦ cond (same_type (type_of f) type) (go x) (trapping s.store)
+          | none ↦ stuck
+        ]
+        | none ↦ trapping s.store
+      ])
+  entry_keeps s type go is_since (some x) = callee_keeps s type x go (is_since x) (function_in m x)
+  entry_keeps s _ _ _ none = kept s
+
+  -- ---- More fuel
+
+  chain_more : (o o' : Outcome) → Grown o o'
+      → (go go' : State → Stack → Outcome)
+      → ((s' : State) (vs' : Stack) → Grown (go s' vs') (go' s' vs'))
+      → ((s' : State) (vs' : Stack) → Since s'.store.history (go' s' vs'))
+      → Grown (elim o [ finished s' vs' ↦ go s' vs' | other ↦ other ])
+          (elim o' [ finished s' vs' ↦ go' s' vs' | other ↦ other ])
+  chain_more (finished s₁ vs₁) _ same go go' more _ =
+      subst (λ (y : Outcome). Grown (go s₁ vs₁) (elim y [ finished s' vs' ↦ go' s' vs' | other ↦ other ]))
+        same (more s₁ vs₁)
+  chain_more (out_of_fuel t) o' it _ go' _ grows =
+      chain_keeps go' (λ s' vs' since. since_earlier (go' s' vs') since (grows s' vs')) o' it
+  chain_more o _ same _ go' _ _ =
+      subst (λ (y : Outcome). Grown o (elim y [ finished s' vs' ↦ go' s' vs' | other ↦ other ]))
+        same (grown_refl o)
+
+  reached_more : (n : ℕ) (again again' : State → Stack → Outcome)
+      → ((s' : State) (top : Stack) → Grown (again s' top) (again' s' top))
+      → (s' : State) (found : Option (Stack × Stack))
+      → Grown (elim found [ some (top, _) ↦ again s' top | none ↦ stuck ])
+          (elim found [ some (top, _) ↦ again' s' top | none ↦ stuck ])
+  reached_more _ _ _ more s' (some (top, _)) = more s' top
+  reached_more _ _ _ _ _ none = refl
+
+  label_more : (rest : Stack) (n : ℕ) (again again' : State → Stack → Outcome)
+      → ((s' : State) (top : Stack) → Grown (again s' top) (again' s' top))
+      → ((s' : State) (top : Stack) → Since s'.store.history (again' s' top))
+      → (o o' : Outcome) → Grown o o'
+      → Grown (Labelled rest n again o) (Labelled rest n again' o')
+  unfolding after_label
+  label_more rest n again again' more _ (branching zero s₁ inner) _ same =
+      subst (λ (y : Outcome). Grown (Labelled rest n again (branching zero s₁ inner)) (Labelled rest n again' y))
+        same (reached_more n again again' more s₁ (split n inner))
+  label_more rest n _ again' _ grows (out_of_fuel t) o' it =
+      label_keeps rest n again' (λ s' top since. since_earlier (again' s' top) since (grows s' top)) o' it
+  label_more rest n again again' _ _ o _ same =
+      subst (λ (y : Outcome). Grown (Labelled rest n again o) (Labelled rest n again' y))
+        same (grown_refl (after_label rest o))
+
+  begins_more : (count n : ℕ) (vs : Stack)
+      → (go go' : Stack → Outcome) → ((arguments : Stack) → Grown (go arguments) (go' arguments))
+      → (again again' : Stack → State → Stack → Outcome)
+      → ((vs' : Stack) (s' : State) (top : Stack) → Grown (again vs' s' top) (again' vs' s' top))
+      → ((vs' : Stack) (s' : State) (top : Stack) → Since s'.store.history (again' vs' s' top))
+      → (found : Option (Stack × Stack))
+      → Grown
+          (elim found [
+            | some (arguments, vs') ↦ elim (go arguments) [
+              | branching zero s' inner ↦ elim (split n inner) [
+                | some (top, _) ↦ again vs' s' top
+                | none ↦ stuck
+              ]
+              | other ↦ after_label vs' other
+            ]
+            | none ↦ stuck
+          ])
+          (elim found [
+            | some (arguments, vs') ↦ elim (go' arguments) [
+              | branching zero s' inner ↦ elim (split n inner) [
+                | some (top, _) ↦ again' vs' s' top
+                | none ↦ stuck
+              ]
+              | other ↦ after_label vs' other
+            ]
+            | none ↦ stuck
+          ])
+  begins_more _ n _ go go' more again again' more_again grows (some (arguments, vs')) =
+      label_more vs' n (again vs') (again' vs') (more_again vs') (grows vs') (go arguments) (go' arguments)
+        (more arguments)
+  begins_more _ _ _ _ _ _ _ _ _ _ none = refl
+
+  after_call_more : (count : ℕ) (caller : State) (outer : Stack) (o o' : Outcome) → Grown o o'
+      → Grown (after_call count caller outer o) (after_call count caller outer o')
+  unfolding after_call
+  after_call_more count caller outer (out_of_fuel _) o' it = after_call_keeps count caller outer o' it
+  after_call_more count caller outer o _ same =
+      subst (λ (y : Outcome). Grown (after_call count caller outer o) (after_call count caller outer y))
+        same (grown_refl (after_call count caller outer o))
+
+  call_more : (s : State) (vs : Stack) (x : ℕ) (go go' : State → Code → Outcome)
+      → ((s' : State) (es : Code) → Grown (go s' es) (go' s' es))
+      → (host_says : State → (type : FunctionType) → Stack → Option Reply)
+      → (f : Option Callee)
+      → Grown
+          (elim f [
+            | some (own f) ↦ elim (split (length f.type.parameters) vs) [
+              | some (arguments, others) ↦
+                  after_call (length f.type.results) s others
+                    (go (record { store = s.store; locals = entered f arguments }) f.body)
+              | none ↦ stuck
+            ]
+            | some (host type) ↦ elim (split (length type.parameters) vs) [
+              | some (arguments, others) ↦
+                  after_host m s x type arguments others (host_says s type arguments)
+              | none ↦ stuck
+            ]
+            | none ↦ stuck
+          ])
+          (elim f [
+            | some (own f) ↦ elim (split (length f.type.parameters) vs) [
+              | some (arguments, others) ↦
+                  after_call (length f.type.results) s others
+                    (go' (record { store = s.store; locals = entered f arguments }) f.body)
+              | none ↦ stuck
+            ]
+            | some (host type) ↦ elim (split (length type.parameters) vs) [
+              | some (arguments, others) ↦
+                  after_host m s x type arguments others (host_says s type arguments)
+              | none ↦ stuck
+            ]
+            | none ↦ stuck
+          ])
+  call_more s vs x go go' more _ (some (own f)) = finds (split (length f.type.parameters) vs)
+    where
+      finds : (found : Option (Stack × Stack))
+          → Grown
+              (elim found [
+                | some (arguments, others) ↦
+                    after_call (length f.type.results) s others
+                      (go (record { store = s.store; locals = entered f arguments }) f.body)
+                | none ↦ stuck
+              ])
+              (elim found [
+                | some (arguments, others) ↦
+                    after_call (length f.type.results) s others
+                      (go' (record { store = s.store; locals = entered f arguments }) f.body)
+                | none ↦ stuck
+              ])
+      finds (some (arguments, others)) =
+          let own : State = record { store = s.store; locals = entered f arguments } in
+          after_call_more (length f.type.results) s others (go own f.body) (go' own f.body)
+            (more own f.body)
+      finds none = refl
+  call_more s vs x _ _ _ host_says (some (host type)) = finds (split (length type.parameters) vs)
+    where
+      finds : (found : Option (Stack × Stack))
+          → Grown
+              (elim found [
+                | some (arguments, others) ↦
+                    after_host m s x type arguments others (host_says s type arguments)
+                | none ↦ stuck
+              ])
+              (elim found [
+                | some (arguments, others) ↦
+                    after_host m s x type arguments others (host_says s type arguments)
+                | none ↦ stuck
+              ])
+      finds found = grown_refl (elim found [
+        | some (arguments, others) ↦ after_host m s x type arguments others (host_says s type arguments)
+        | none ↦ stuck
+      ])
+  call_more _ _ _ _ _ _ _ none = refl
+
+  either_more : (b : Bool) {yes yes' : Outcome} (other : Outcome)
+      → Grown yes yes' → Grown (cond b yes other) (cond b yes' other)
+  either_more true _ it = it
+  either_more false other _ = grown_refl other
+
+  callee_more : (s : State) (type : FunctionType) (x : ℕ) (go go' : ℕ → Outcome)
+      → Grown (go x) (go' x)
+      → (found : Option Callee)
+      → Grown
+          (elim found [
+            | some f ↦ cond (same_type (type_of f) type) (go x) (trapping s.store)
+            | none ↦ stuck
+          ])
+          (elim found [
+            | some f ↦ cond (same_type (type_of f) type) (go' x) (trapping s.store)
+            | none ↦ stuck
+          ])
+  callee_more s type _ _ _ it (some f) = either_more (same_type (type_of f) type) (trapping s.store) it
+  callee_more _ _ _ _ _ _ none = refl
+
+  entry_more : (s : State) (type : FunctionType) (go go' : ℕ → Outcome)
+      → ((x : ℕ) → Grown (go x) (go' x))
+      → (entry : Option ℕ)
+      → Grown
+          (elim entry [
+            | some x ↦ elim (function_in m x) [
+              | some f ↦ cond (same_type (type_of f) type) (go x) (trapping s.store)
+              | none ↦ stuck
+            ]
+            | none ↦ trapping s.store
+          ])
+          (elim entry [
+            | some x ↦ elim (function_in m x) [
+              | some f ↦ cond (same_type (type_of f) type) (go' x) (trapping s.store)
+              | none ↦ stuck
+            ]
+            | none ↦ trapping s.store
+          ])
+  entry_more s type go go' more (some x) = callee_more s type x go go' (more x) (function_in m x)
+  entry_more _ _ _ _ _ none = refl
+
+  mod _ (h : Host) where
+    -- A run's outcome shows the requests that it began with, and maybe more.
+    mutual
+      unfolding run perform
+      pub run_grows : (fuel : ℕ) (s : State) (vs : Stack) (es : Code)
+          → Since s.store.history (run h m fuel s vs es)
+      run_grows zero s _ _ = kept s
+      run_grows (suc _) s _ done = kept s
+      run_grows (suc fuel) s vs (i ⨾ es) =
+          chain_keeps (λ s' vs'. run h m fuel s' vs' es)
+            (λ s' vs' since. since_earlier (run h m fuel s' vs' es) since (run_grows fuel s' vs' es))
+            (perform h m fuel s vs i) (perform_grows fuel s vs i)
+
+      pub perform_grows : (fuel : ℕ) (s : State) (vs : Stack) (i : Instr)
+          → Since s.store.history (perform h m fuel s vs i)
+      perform_grows zero s _ _ = kept s
+      perform_grows (suc fuel) s vs (block type body) =
+          begins_keeps (length type.parameters) (length type.results) vs
+            (λ arguments. run h m fuel s arguments body) (λ arguments. run_grows fuel s arguments body)
+            (λ vs' s' top. finished s' (top ++ vs')) (λ _ _ _ since. since)
+            (split (length type.parameters) vs)
+      perform_grows (suc fuel) s vs (loop type body) =
+          begins_keeps (length type.parameters) (length type.parameters) vs
+            (λ arguments. run h m fuel s arguments body) (λ arguments. run_grows fuel s arguments body)
+            (λ vs' s' top. perform h m fuel s' (top ++ vs') (loop type body))
+            (λ vs' s' top since.
+              since_earlier (perform h m fuel s' (top ++ vs') (loop type body)) since
+                (perform_grows fuel s' (top ++ vs') (loop type body)))
+            (split (length type.parameters) vs)
+      perform_grows (suc fuel) s (i32_of c ∷ vs) (if type on_true on_false) =
+          perform_grows fuel s vs (block type (cond (eqb c 0) on_false on_true))
+      perform_grows (suc _) s (i32_of more ∷ _) memory_grow =
+          either_keeps (leb (s.store.memory.pages + more) m.max_pages) (kept s) (kept s)
+      perform_grows (suc fuel) s vs (call x) =
+          call_keeps s vs x (λ s' es. run h m fuel s' [] es) (λ s' es. run_grows fuel s' [] es)
+            (λ s type arguments. h s.store.history x arguments s.store.memory) (function_in m x)
+      perform_grows (suc fuel) s (i32_of i ∷ vs) (call_indirect type) =
+          entry_keeps s type (λ x. perform h m fuel s vs (call x)) (λ x. perform_grows fuel s vs (call x))
+            (entry_in m i)
+      perform_grows (suc _) s vs i = compute_keeps i s vs
+
+    -- One more unit of fuel.
+    mutual
+      unfolding run perform
+      pub run_more : (fuel : ℕ) (s : State) (vs : Stack) (es : Code)
+          → Grown (run h m fuel s vs es) (run h m (suc fuel) s vs es)
+      run_more zero s vs es = run_grows (suc zero) s vs es
+      run_more (suc _) _ _ done = refl
+      run_more (suc fuel) s vs (i ⨾ es) =
+          chain_more (perform h m fuel s vs i) (perform h m (suc fuel) s vs i) (perform_more fuel s vs i)
+            (λ s' vs'. run h m fuel s' vs' es) (λ s' vs'. run h m (suc fuel) s' vs' es)
+            (λ s' vs'. run_more fuel s' vs' es) (λ s' vs'. run_grows (suc fuel) s' vs' es)
+
+      pub perform_more : (fuel : ℕ) (s : State) (vs : Stack) (i : Instr)
+          → Grown (perform h m fuel s vs i) (perform h m (suc fuel) s vs i)
+      perform_more zero s vs i = perform_grows (suc zero) s vs i
+      perform_more (suc fuel) s vs (block type body) =
+          begins_more (length type.parameters) (length type.results) vs
+            (λ arguments. run h m fuel s arguments body) (λ arguments. run h m (suc fuel) s arguments body)
+            (λ arguments. run_more fuel s arguments body)
+            (λ vs' s' top. finished s' (top ++ vs')) (λ vs' s' top. finished s' (top ++ vs'))
+            (λ _ _ _. refl) (λ vs' s' _. kept s')
+            (split (length type.parameters) vs)
+      perform_more (suc fuel) s vs (loop type body) =
+          begins_more (length type.parameters) (length type.parameters) vs
+            (λ arguments. run h m fuel s arguments body) (λ arguments. run h m (suc fuel) s arguments body)
+            (λ arguments. run_more fuel s arguments body)
+            (λ vs' s' top. perform h m fuel s' (top ++ vs') (loop type body))
+            (λ vs' s' top. perform h m (suc fuel) s' (top ++ vs') (loop type body))
+            (λ vs' s' top. perform_more fuel s' (top ++ vs') (loop type body))
+            (λ vs' s' top. perform_grows (suc fuel) s' (top ++ vs') (loop type body))
+            (split (length type.parameters) vs)
+      perform_more (suc fuel) s (i32_of c ∷ vs) (if type on_true on_false) =
+          perform_more fuel s vs (block type (cond (eqb c 0) on_false on_true))
+      perform_more (suc fuel) s (i32_of more ∷ vs) memory_grow =
+          grown_refl (perform h m (suc fuel) s (i32_of more ∷ vs) memory_grow)
+      perform_more (suc fuel) s vs (call x) =
+          call_more s vs x (λ s' es. run h m fuel s' [] es) (λ s' es. run h m (suc fuel) s' [] es)
+            (λ s' es. run_more fuel s' [] es)
+            (λ s type arguments. h s.store.history x arguments s.store.memory) (function_in m x)
+      perform_more (suc fuel) s (i32_of i ∷ vs) (call_indirect type) =
+          entry_more s type (λ x. perform h m fuel s vs (call x)) (λ x. perform h m (suc fuel) s vs (call x))
+            (λ x. perform_more fuel s vs (call x)) (entry_in m i)
+      perform_more (suc _) s vs i = grown_refl (compute i s vs)
+
+    -- Any more fuel: an outcome that did not run out stays, and one that ran out with store `t`
+    -- becomes one whose requests begin with `t.history`.
+    pub run_more_fuel : (fuel extra : ℕ) (s : State) (vs : Stack) (es : Code)
+        → Grown (run h m fuel s vs es) (run h m (fuel + extra) s vs es)
+    run_more_fuel fuel zero s vs es =
+        subst (λ (f : ℕ). Grown (run h m fuel s vs es) (run h m f s vs es)) (sym (add-zero fuel))
+          (grown_refl (run h m fuel s vs es))
+    run_more_fuel fuel (suc extra) s vs es =
+        subst (λ (f : ℕ). Grown (run h m fuel s vs es) (run h m f s vs es)) (sym (add-suc fuel extra))
+          (grown_trans (run h m fuel s vs es) (run h m (fuel + extra) s vs es)
+            (run h m (suc (fuel + extra)) s vs es)
+            (run_more_fuel fuel extra s vs es) (run_more (fuel + extra) s vs es))
+
+    pub perform_more_fuel : (fuel extra : ℕ) (s : State) (vs : Stack) (i : Instr)
+        → Grown (perform h m fuel s vs i) (perform h m (fuel + extra) s vs i)
+    perform_more_fuel fuel zero s vs i =
+        subst (λ (f : ℕ). Grown (perform h m fuel s vs i) (perform h m f s vs i)) (sym (add-zero fuel))
+          (grown_refl (perform h m fuel s vs i))
+    perform_more_fuel fuel (suc extra) s vs i =
+        subst (λ (f : ℕ). Grown (perform h m fuel s vs i) (perform h m f s vs i)) (sym (add-suc fuel extra))
+          (grown_trans (perform h m fuel s vs i) (perform h m (fuel + extra) s vs i)
+            (perform h m (suc (fuel + extra)) s vs i)
+            (perform_more_fuel fuel extra s vs i) (perform_more (fuel + extra) s vs i))
+
+    -- So a run that ran out with store `t` shows `t`'s requests first in every run with more fuel,
+    pub ran_out_shows : (fuel extra : ℕ) (s : State) (vs : Stack) (es : Code) (t : Store)
+        → run h m fuel s vs es ≡ out_of_fuel t
+        → Since t.history (run h m (fuel + extra) s vs es)
+    ran_out_shows fuel extra s vs es t is =
+        subst (λ (o : Outcome). Grown o (run h m (fuel + extra) s vs es)) is (run_more_fuel fuel extra s vs es)
+
+    -- and one that trapped traps alike with more fuel (as do the other outcomes but running out).
+    pub trapped_stays : (fuel extra : ℕ) (s : State) (vs : Stack) (es : Code) (t : Store)
+        → run h m fuel s vs es ≡ trapping t
+        → run h m (fuel + extra) s vs es ≡ trapping t
+    trapped_stays fuel extra s vs es t is =
+        sym (subst (λ (o : Outcome). Grown o (run h m (fuel + extra) s vs es)) is (run_more_fuel fuel extra s vs es))

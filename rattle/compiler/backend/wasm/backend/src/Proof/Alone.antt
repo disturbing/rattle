@@ -1,0 +1,117 @@
+-- What MIR's requests to the world do when the program has one thread, on memory alone.
+--
+-- Rattle's machine (`RattleMachine.World.perform`, Apache-2.0, Anthropic PBC) answers a request from
+-- the world: memory, its history, the sleepers and the trace. With one thread no access races, and a
+-- read can only find the latest write, which memory holds (the message of age 0); so each request
+-- here is the machine's at age 0, with the history left out. An atomic is as in
+-- `RattleFunction.Operations.perform_atomic` (Apache-2.0, Anthropic PBC), MIR's side of an atomic
+-- instruction that runs with no other thread, but its checks are the machine's: a compare-exchange
+-- that fails needs writable memory, and keeps it as it was.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.MemoryOp use load, map_pages, store, unmap_pages
+from RattleLanguage.Options use is_some
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer
+from RattleMachine.World use atomic_answer, may_write, needs_a_number, written
+from RattleMemory.Memory use Memory, ThreadId, block_id, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌, ◌>>◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Exchange, OpenCall, SystemCall
+from RattleMachine.World use sent_numbers
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use from_list, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Options use all
+from RattleLanguage.Value use Value, byte, no_provenance
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.List use List, [], map, ◌∷◌
+from std.Bool use ◌&&◌
+from std.Bool use cond, not, ◌||◌
+from std.Option use Option, none, some
+
+-- `main` runs in thread 0, and with one thread every request is its.
+abbrev pub main_thread : ThreadId
+main_thread = 0
+
+-- An atomic: what it reads, and the memory after it. (`World.perform_atomic` at age 0.)
+abbrev pub atomic_alone :
+    Target → (o : AtomicOp) → Pointer → (size : ℕ) → Memory → Result (AtomicAnswer o × Memory)
+atomic_alone target o pointer size memory = do
+  old ← load_bytes memory pointer size size
+  _ ← required (block_id pointer)
+  require (not (needs_a_number o) || is_some (read_number target.endianness size old))
+  _ ← cond (may_write o) (store_bytes memory pointer size size old) (done memory)
+  elim (written target.endianness o size old) as (λ _. Result (AtomicAnswer o × Memory)) [
+    | none ↦ done (atomic_answer o old, memory)
+    | some new ↦ do
+      after ← store_bytes memory pointer size size new
+      done (atomic_answer o old, after)
+  ]
+
+-- The number that a wait compares with what it expects. (`World.perform (wait …)` at age 0.)
+abbrev pub futex_word : Target → Pointer → Memory → Result ℕ
+futex_word target pointer memory = do
+  current ← load_bytes memory pointer 4 4
+  _ ← required (block_id pointer)
+  required (read_number target.endianness 4 current)
+
+-- Moving pages to `address`, or refusing (`none`). (`World.perform (remap_pages …)`.)
+abbrev pub remap_alone :
+    Target → Pointer → (size new_size : ℕ) → Option ℕ → Memory → Result (Option Pointer × Memory)
+remap_alone _ _ _ _ none memory = done (none, memory)
+remap_alone target pointer size new_size (some address) memory = do
+  loaded ← perform_memory target (load pointer size 1) tt memory
+  freed ← perform_memory target (unmap_pages pointer size) tt loaded.1
+  mapped ← perform_memory target (map_pages new_size) (some address) freed.1
+  moved ← assumed mapped.0
+  stored ← perform_memory target (store moved new_size 1 loaded.0) tt mapped.1
+  done (some moved, stored.1)
+
+-- ---- A system call, with one thread (`RattleMachine.World.start_call` and `fill_buffers`, with
+-- `perform_memory` in place of `perform_plain`: with one thread no access races)
+
+-- The bytes of each buffer that the call sends. An uninitialized byte is sent as `junk` has it.
+abbrev pub send_alone : Target → (junk : ℕ → ℕ) → List Buffer → Memory → Result (List (List ℕ))
+send_alone _ _ [] _ = done []
+send_alone target junk (buffer ∷ rest) memory = do
+  loaded ← perform_memory target (load buffer.start buffer.size 1) tt memory
+  others ← send_alone target junk rest memory
+  done (sent_numbers buffer.size loaded.0 (λ i. junk (buffer.start.address + i)) ∷ others)
+
+-- The call's request, from its operands and the buffers that it reads. Memory stays as it was.
+abbrev pub start_call_alone :
+    Target → Option SystemCall → (name : String) (operands : List Value) (junk : ℕ → ℕ) → Memory
+    → Result OpenCall
+start_call_alone target found name operands junk memory = do
+  row ← required found
+  header ← perform_memory target (load (row.header operands).start (row.header operands).size 1) tt memory
+  list ←
+      perform_memory target (load (row.list header.0 operands).start (row.list header.0 operands).size 1) tt
+        memory
+  footprint ← required (row.footprint header.0 list.0 operands)
+  sent ← send_alone target junk footprint.sent memory
+  require (row.accepts sent)
+  done (record {
+    row = row;
+    request = record { name = name; arguments = footprint.arguments; sent = sent };
+    filled = footprint.filled;
+  })
+
+-- What the reply writes: each received list at the start of its buffer.
+abbrev pub fill_alone : Target → List Buffer → (received : List (List ℕ)) → Memory → Result Memory
+fill_alone _ [] received memory = assume (eqb (length received) 0) >> done memory
+fill_alone target (buffer ∷ rest) received memory = do
+  let new = map (λ n. byte n no_provenance) (get_or received 0 [])
+  assume (leb (length new) buffer.size && all is_byte new)
+  old ← load_bytes memory buffer.start buffer.size 1
+  let bytes = overwrite (range 0 (length new)) (from_list new) old
+  stored ← perform_memory target (store buffer.start buffer.size 1 bytes) tt memory
+  fill_alone target rest (drop 1 received) stored.1
+
+abbrev pub exchange_of : OpenCall → (received : List (List ℕ)) → ℤ → Exchange
+exchange_of opened received result =
+    record { request = opened.request; received = received; result = result }

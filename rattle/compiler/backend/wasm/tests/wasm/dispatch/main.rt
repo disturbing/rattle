@@ -1,0 +1,46 @@
+// Trait objects, closures and function pointers.
+#![targets("x86_64-linux")]
+
+use core::marker::Unconditional;
+
+trait Animal: Drop {
+    fn name(&self) -> &str;
+    fn legs(&self) -> u32;
+}
+
+#[derive(Drop)]
+struct Bird;
+#[derive(Drop)]
+struct Dog { age: u32 }
+
+impl Animal for Bird {
+    fn name(&self) -> &str { "bird" }
+    fn legs(&self) -> u32 { 2 }
+}
+
+impl Animal for Dog {
+    fn name(&self) -> &str { if self.age > 5 { "old dog" } else { "dog" } }
+    fn legs(&self) -> u32 { 4 }
+}
+
+// The pointer has the default contract: it requires nothing and promises nothing.
+fn twice(f: fn(u32) -> u32, x: u32) -> u32
+where
+    fn(u32) -> u32: Unconditional,
+{
+    f(f(x))
+}
+
+fn add_three(x: u32) -> u32 { x.wrapping_add(3) }
+
+#[unconfined]
+fn main() {
+    let zoo: Vec<Box<dyn Animal>> = vec![Box::new(Bird), Box::new(Dog { age: 7 }), Box::new(Dog { age: 2 })];
+    let legs: u32 = zoo.iter().map(|a| a.legs()).sum();
+    for animal in &zoo {
+        println!("{} has {} legs", animal.name(), animal.legs());
+    }
+    let scale: u32 = 10;
+    let scaled = |x: u32| x.wrapping_mul(scale);
+    println!("{} {} {}", legs, twice(add_three, 1), scaled(legs));
+}

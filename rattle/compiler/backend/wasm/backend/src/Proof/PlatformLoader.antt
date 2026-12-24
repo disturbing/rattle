@@ -1,0 +1,183 @@
+-- The program that the backend compiles is the one Rattle's claim is about: the crates, linked as
+-- `RattleGuarantees.Crates.link` does, with the statics that Linux's loader adds for a program
+-- given no arguments and no environment (`no_inputs`). So `IsVerified`'s `correct` gives that
+-- program's `IsCorrect`, and it starts from the first memory that `Theorem.launch` has.
+--
+-- The host gives a program no arguments and no environment, so the claim is for `no_inputs`, which
+-- Linux's loader may give (`no_inputs_given`). What the build must show, by computing, is
+-- `AreIndices`: the indices are the crates', and the listed statics are the crates' and then
+-- `input_statics no_inputs`.
+--
+-- After Rattle's bootstrap proof (Apache-2.0, Anthropic PBC): `bootstrap/proof/src/Index.antt`
+-- (`find-insert`, `find-index_of`, `finds`, `AreIndices`, `is_linked`), here with the loader's
+-- statics.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Setting
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Verified use IsVerified, StartsWith, loaded
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use Starts, State, running, start
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleMini.Index use Index, Indices, find, source_of
+from RattleMini.Program use statics_with
+from RattleMini.Source use Source, program_with
+from WasmBackend.Loading use AreIndices, index_of, insert, no_inputs
+from Wasm.Interpreter use Host
+from Wasm.Syntax use Module
+from WasmBackend.Program use Layout, module_of
+use WasmBackend.Proof.Theorem as T
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lookups in the crates' indices (`RattleMiniProof.Index`, where these are private)
+
+mod _ {X : Type 0} where
+  abbrev pick : Bool → X → Option X → Option X
+  pick test it other = elim test [ true ↦ some it | false ↦ other ]
+
+  find-insert : (id : ℕ) (it : X) (index : Index X) (wanted : ℕ)
+      → find (insert id it index) wanted ≡ pick (eqb id wanted) it (find index wanted)
+  unfolding find
+  find-insert id it Index.empty wanted = grind_qf
+  find-insert id it (Index.node lower own value higher) wanted =
+      grind_qf only (find-insert id it lower wanted, find-insert id it higher wanted)
+
+  find-index_of : (items : List (ℕ × X)) (id : ℕ) → find (index_of items) id ≡ with_id items id
+  unfolding find
+  find-index_of [] _ = refl
+  find-index_of (first ∷ rest) id = find-insert first.0 first.1 (index_of rest) id ∙ λ i.
+      pick (eqb first.0 id) first.1 (find-index_of rest id i)
+
+  pub finds :
+      {index : Index X} (items : List (ℕ × X)) → index ≡ index_of items → find index ≡ with_id items
+  finds items same = (λ i. find (same i)) ∙ fun_ext (find-index_of items)
+
+-- ---- The inputs
+
+
+pub no_inputs_given : linux_loader.may_give no_inputs ≡ true
+no_inputs_given = grind_qf
+
+-- ---- MIR's first state
+
+-- The machine's state as it is about to make its first call, from this memory.
+abbrev pub first_state : Invocation → Memory → State
+first_state invocation memory =
+    running [ new_thread invocation ]
+      (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+
+pub starts_from : (program : Program) (invocation : Invocation)
+    (placement : Placement program.declarations.target) (memory : Memory)
+    → initial_memory program placement ≡ done memory
+    → Starts program invocation (first_state invocation memory)
+starts_from _ invocation placement _ is_first = (placement, ap (start invocation) is_first)
+
+-- The call of `main` in the theorem (`Theorem.main`, `Theorem.result`) is Rattle's.
+pub same_call : (main : FunctionId)
+    → Invocation.call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8))
+      ≡ main_call main
+same_call _ = refl
+
+-- ---- The program
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (it : Indices) (main : FunctionId)
+    (ids : List StaticId) where
+  abbrev pub source : Source
+  source = source_of limits it main
+
+  -- What the backend compiles (`Emitted.program`, so `Theorem.setting.program`).
+  abbrev pub mir : Program
+  mir = program_with source (statics_with source ids)
+
+  -- What Rattle's claim is about, as Linux's loader gives it no inputs.
+  abbrev pub linked : Program
+  linked = loaded linux_loader (link x86_64 limits linux_calls crates) main no_inputs
+
+
+  pub is_loaded : AreIndices limits crates it main ids → mir ≡ linked
+  is_loaded are i = record linked {
+    declarations.types = finds (all_code crates).types are.types i;
+    declarations.impls = finds (all_code crates).impls are.impls i;
+    declarations.thread_locals = finds (all_code crates).thread_locals are.thread_locals i;
+    functions = finds (all_code crates).functions are.functions i;
+    statics = are.statics i;
+  }
+
+  -- From the backend's first memory, the loaded program starts as Rattle's claim needs.
+  pub starts_loaded : AreIndices limits crates it main ids
+      → (placement : Placement mir.declarations.target) (memory : Memory)
+      → initial_memory mir placement ≡ done memory
+      → StartsWith linux_loader (link x86_64 limits linux_calls crates) main no_inputs
+  starts_loaded are placement memory is_first = record {
+    is_given = no_inputs_given;
+    starts =
+        (first_state (main_call main) memory,
+          subst (λ (p : Program). Starts p (main_call main) (first_state (main_call main) memory))
+            (is_loaded are)
+            (starts_from mir (main_call main) placement memory is_first));
+  }
+
+  -- What is verified of the crates holds of the program that the backend compiles.
+  pub correct_here {κ μ} : {claim : Inputs → Claim {κ, μ}}
+      → AreIndices limits crates it main ids
+      → IsVerified x86_64 limits linux_calls linux_loader crates main claim
+      → (placement : Placement mir.declarations.target) (memory : Memory)
+      → initial_memory mir placement ≡ done memory
+      → IsCorrect mir main (claim no_inputs)
+  correct_here {claim = claim} are verified placement memory is_first =
+      subst (λ (p : Program). IsCorrect p main (claim no_inputs)) (sym (is_loaded are))
+        (verified.correct.given no_inputs (starts_loaded are placement memory is_first))
+
+-- ---- With the theorem's setting
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (it : Indices) (main : FunctionId)
+    (layout : Layout) (m : Module)
+    (is_module : module_of (source_of limits it main) layout ≡ some m)
+    (h : Host) where
+  abbrev pub setting_here : Setting
+  setting_here = T.setting (source_of limits it main) layout m is_module h refl
+
+  -- The theorem's setting has the program that the backend compiles.
+  pub setting_program : setting_here.program ≡ mir limits crates it main layout.statics
+  setting_program = refl
+
+  pub setting_is_linked : AreIndices limits crates it main layout.statics
+      → setting_here.program ≡ linked limits crates it main layout.statics
+  setting_is_linked are = is_loaded limits crates it main layout.statics are
+
+  -- MIR starts, from the memory that the theorem has (`Theorem.launch.memory`), as Rattle's
+  -- claim has the loaded program start.
+  pub starts_here : AreIndices limits crates it main layout.statics
+      → StartsWith linux_loader (link x86_64 limits linux_calls crates) main no_inputs
+  starts_here are =
+      starts_loaded limits crates it main layout.statics are
+        (T.launch (source_of limits it main) layout m is_module h refl).placement
+        (T.launch (source_of limits it main) layout m is_module h refl).memory
+        (T.starts (source_of limits it main) layout m is_module h refl)
+
+  -- The claim's `IsCorrect`, of the theorem's program.
+  pub correct_setting {κ μ} : {claim : Inputs → Claim {κ, μ}}
+      → AreIndices limits crates it main layout.statics
+      → IsVerified x86_64 limits linux_calls linux_loader crates main claim
+      → IsCorrect setting_here.program main (claim no_inputs)
+  correct_setting are verified =
+      correct_here limits crates it main layout.statics are verified
+        (T.launch (source_of limits it main) layout m is_module h refl).placement
+        (T.launch (source_of limits it main) layout m is_module h refl).memory
+        (T.starts (source_of limits it main) layout m is_module h refl)

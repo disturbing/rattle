@@ -1,0 +1,204 @@
+-- What the claim needs of MIR: facts about the runs that end, and nothing about others.
+--
+-- `PlatformSafety` and `PlatformClaim` read a run of the module back as a run of MIR that ends
+-- (`PlatformSafety.shows_mir`): a status and the requests and replies that it shows
+-- (`RattleBehavior.Behavior.Shows`). So of `IsCorrect` they need three parts, and only for such
+-- runs: how they end (`EndsAs`, which is `MayEndAs` without the exit's empty `sent`), `always` of
+-- what they show, and the limit on what they show and on panics. `EndsAsClaimed` has just those,
+-- `from_correct` gives them from `IsCorrect`, and `PlatformOptimized` carries them across Rattle's
+-- MIR optimizer, which keeps the behaviour of fair runs, and so of the runs that end.
+--
+-- `held_along`, `before_stop`, `ended_with` and `among_calls` are `PlatformClaim`'s (after Rattle's
+-- `Rattle.linux.specs.Lemmas.Claim`, Apache-2.0, Anthropic PBC), and `can_show` after that file's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Shows, Status, exited, has_aborted, has_exited, has_returned, status_for
+from RattleDenotation.Operations use Builtin, Invocation, abort
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, main_call
+from RattleGuarantees.Limit use KeepsWithin, RequestsOnly
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    AbortKind, FunctionId, heap_overflow, stack_overflow, table_overflow, type_overflow, u8, user_abort
+from RattleLanguage.Value use int
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Outcome, State, Steps, aborted, faulted, first_step, halted, no_steps,
+    returned, stopped
+from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
+from WasmBackend.Proof.PlatformSolo use one_step, steps_then
+
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, ∥∥₁_map
+from std.Option use Option, none, some
+from std.Bool use Bool, true
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ---- Traces
+
+same_parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+same_parts [] [] _ _ same = (refl, grind_qf)
+same_parts [] [ _ ] _ _ never = absurd grind_qf
+same_parts [] (_ ∷ _) _ _ never = absurd grind_qf
+same_parts [ _ ] [] _ _ never = absurd grind_qf
+same_parts (_ ∷ _) [] _ _ never = absurd grind_qf
+same_parts (_ ∷ a) (_ ∷ b) x y same =
+    let rest = same_parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+-- ---- How a run ends
+
+-- `IsExit` without `sent`: the exit's one argument is the status.
+pub record IsExitCall (last : Event) (status : ℕ) : Type 0 where
+  pub thread : ℕ
+  pub request : SystemRequest
+  pub is_it : requested thread request ≡ last
+  pub arguments : request.arguments ≡ [ status ]
+
+-- `MayEndAs`, with `IsExitCall` for `IsExit`.
+abbrev pub EndsAs {κ μ} : Claim {κ, μ} → Outcome → List Event → Type μ
+EndsAs claim (returned value) trace =
+    (status : ℕ) × status < 256
+    × (int u8 (pos status) ≡ value)
+    × claim.ensures status (calls_in trace)
+EndsAs claim stopped trace =
+    (earlier : List Event) × (last : Event) × (status : ℕ) × (earlier ++ [ last ] ≡ trace)
+    × IsExitCall last status
+    × claim.ensures (status % 256) (calls_in earlier)
+EndsAs claim (aborted user_abort) _ = Lift {0, μ} (claim.may_panic ≡ true)
+EndsAs _ (aborted _) _ = Unit {μ}
+EndsAs _ faulted _ = Lift {0, μ} ⊥
+
+pub as_ends {κ μ} : (claim : Claim {κ, μ}) (outcome : Outcome) (trace : List Event)
+    → MayEndAs claim outcome trace → EndsAs claim outcome trace
+as_ends _ (returned _) _ it = it
+as_ends _ stopped _ (earlier, last, status, same, exit, ensures) =
+    (earlier, last, status, same,
+      record { thread = exit.thread; request = exit.request; is_it = exit.is_it; arguments = exit.arguments },
+      ensures)
+as_ends _ (aborted user_abort) _ it = it
+as_ends _ (aborted stack_overflow) _ it = it
+as_ends _ (aborted heap_overflow) _ it = it
+as_ends _ (aborted type_overflow) _ it = it
+as_ends _ (aborted table_overflow) _ it = it
+as_ends _ faulted _ it = it
+
+-- What a run that ends so shows (`IsSafe`).
+pub can_show {κ μ} : (claim : Claim {κ, μ}) (outcome : Outcome) (trace : List Event)
+    → EndsAs claim outcome trace
+    → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+can_show _ (returned _) trace (status, _, is_value, _) =
+    (exited status, calls_in trace,
+      subst (λ v. Shows (halted (returned v) trace) (exited status) (calls_in trace)) is_value
+        has_returned)
+can_show _ stopped _ (earlier, _, status, same, exit, _) =
+    (exited (status % 256), calls_in earlier,
+      subst (λ t. Shows (halted stopped t) (exited (status % 256)) (calls_in earlier))
+        ((λ i. earlier ++ [ exit.is_it i ]) ∙ same)
+        (has_exited earlier exit.thread exit.request exit.arguments))
+can_show _ (aborted kind) trace _ = (status_for kind, calls_in trace, has_aborted)
+can_show _ faulted _ never = absurd never.lower
+
+-- ---- What the claim needs
+
+mod _ (program : Program) (main : Invocation) where
+  -- `DoesOnly`, of what runs that end show.
+  pub record EndsOnly (Allowed : Builtin → Type 0) : Type 0 where
+    pub requests : {outcome : Outcome} {trace : List Event} {status : Status} {shown : List Event}
+        → MayEnd program main outcome trace
+        → Shows (halted outcome trace) status shown
+        → ∥ RequestsOnly program.system_calls Allowed shown ∥₁
+    pub panics : (trace : List Event)
+        → MayEnd program main (aborted user_abort) trace
+        → ∥ Allowed (abort user_abort) ∥₁
+
+  -- `KeepsWithin`, of what runs that end show.
+  abbrev pub EndsWithin : (limit : Option (Builtin → Type 0)) → Type 0
+  EndsWithin none = Unit {0}
+  EndsWithin (some Allowed) =
+      (may : Builtin → Bool)
+      → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+      → EndsOnly λ operation. may operation ≡ true
+
+-- Of `IsCorrect`, what the module's runs need: how MIR's runs end, and what they show.
+pub record EndsAsClaimed {κ μ} (program : Program) (main : FunctionId) (claim : Claim {κ, μ})
+    : Type (κ ⊔ μ) where
+  pub ends_well : (outcome : Outcome) (trace : List Event)
+      → MayEnd program (main_call main) outcome trace
+      → ∥ EndsAs claim outcome trace ∥₁
+  pub always : {outcome : Outcome} {trace : List Event} {status : Status} {shown : List Event}
+      → MayEnd program (main_call main) outcome trace
+      → Shows (halted outcome trace) status shown
+      → ∥ claim.always shown ∥₁
+  pub keeps_limit : EndsWithin program (main_call main) claim.limit
+
+-- ---- From `IsCorrect`
+
+pub among_calls : (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (calls_in trace)
+among_calls _ _ [] _ = tt
+among_calls table Allowed (Event.requested _ _ ∷ rest) (first, more) =
+    (first, among_calls table Allowed rest more)
+among_calls table Allowed (_ ∷ rest) more = among_calls table Allowed rest more
+
+mod _ (program : Program) (main : Invocation) where
+  -- Each state of a run had its trace, and a run that has stopped had the one before its exit.
+  held_along : {first a b : State} → RattleMachine.Machine.Starts program main first
+      → Steps program first a
+      → Steps program a b
+      → HeldBeforeExit (MayHaveTrace program main) a
+      → HeldBeforeExit (MayHaveTrace program main) b
+  held_along _ _ (no_steps _) held = held
+  held_along {first} {a} starts before (first_step step more) held =
+      held_along starts (steps_then before (one_step step)) more
+        (before_exit (MayHaveTrace program main) step (first, a, starts, before, refl) held)
+
+  pub before_stop : {earlier : List Event} {last : Event}
+      → MayEnd program main stopped (earlier ++ [ last ])
+      → MayHaveTrace program main earlier
+  before_stop {earlier} {last} (first, starts, steps) =
+      let (earlier', last', same, had) =
+        held_along starts (no_steps first) steps
+          (no_exit_at_start (MayHaveTrace program main) main _ first starts.1) in
+      subst (MayHaveTrace program main) (same_parts earlier' earlier last' last same).0 had
+
+  pub ended_with : {outcome : Outcome} {trace : List Event}
+      → MayEnd program main outcome trace → MayHaveTrace program main trace
+  ended_with {outcome} {trace} (first, starts, steps) = (first, halted outcome trace, starts, steps, refl)
+
+  -- What a run that ends shows is a trace that MIR may have, but for refusals.
+  pub shown_had : {outcome : Outcome} {trace : List Event} {status : Status} {shown : List Event}
+      → MayEnd program main outcome trace
+      → Shows (halted outcome trace) status shown
+      → (had : List Event) × MayHaveTrace program main had × (calls_in had ≡ shown)
+  shown_had ends (has_aborted {trace = trace}) = (trace, ended_with ends, refl)
+  shown_had ends (has_returned {trace = trace}) = (trace, ended_with ends, refl)
+  shown_had ends (has_exited trace _ _ _) = (trace, before_stop ends, refl)
+  shown_had _ (Shows.is_deadlocked never) = absurd never
+
+  ends_within : (limit : Option (Builtin → Type 0))
+      → KeepsWithin program main limit
+      → EndsWithin program main limit
+  ends_within none _ = tt
+  ends_within (some _) keeps = λ may passes.
+      let within = keeps may passes in
+      record {
+        requests = λ ends shows.
+            let (had, possible, same) = shown_had ends shows in
+            ∥∥₁_map (within.requests had possible) λ asks.
+              subst (RequestsOnly program.system_calls (λ operation. may operation ≡ true)) same
+                (among_calls program.system_calls (λ operation. may operation ≡ true) had asks);
+        panics = within.panics;
+      }
+
+pub from_correct {κ μ} : {program : Program} {main : FunctionId} {claim : Claim {κ, μ}}
+    → IsCorrect program main claim → EndsAsClaimed program main claim
+from_correct {program} {main} {claim} correct = record {
+  ends_well = λ outcome trace ends.
+      ∥∥₁_map (correct.ends_well outcome trace ends) (as_ends claim outcome trace);
+  always = λ ends shows.
+      let (had, possible, same) = shown_had program (main_call main) ends shows in
+      ∥∥₁_map (correct.always had possible) (subst claim.always same);
+  keeps_limit = ends_within program (main_call main) claim.limit correct.keeps_limit;
+}

@@ -1,0 +1,558 @@
+-- One thread on Rattle's machine: its world keeps what MIR's memory has.
+--
+-- Rattle's machine (`RattleMachine.World`, `RattleMachine.History`, Apache-2.0, Anthropic PBC)
+-- answers each request against a world: memory, a history of accesses and atomic messages, the
+-- sleepers and the trace. With one thread `Good` holds of the history: thread 0 has seen every
+-- access, so no access races, and each location's latest message holds what memory holds there, so
+-- an atomic or a wait that reads the latest message (age 0) reads what MIR's memory has.
+--
+-- `Change` and `changes` follow `Change` and `operation_changes` in Rattle's
+-- `RattleMemory.Proofs.Memory` (Apache-2.0, Anthropic PBC), which keeps them private, with what a
+-- change keeps of each load.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, Range, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Value use BlockId, Pointer, to_block, uninit
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, empty_history, learn, record_access,
+    sees_conflicts
+from RattleMachine.Proofs.History use sees_conflicts_iff
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, deallocate, find_block,
+    holds_static, is_pages, is_stack, is_thread_local, load_bytes, mark_exposed, perform_memory, pointer_into,
+    store_bytes, unmap
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use assume, required
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, free_thread_local, load,
+    map_pages, store, unmap_pages
+from RattleLanguage.Target use Target
+from RattleMachine.World use World, perform_plain, plain_access, refusals
+from RattleDenotation.Platform use Event
+from RattleFunction.Proofs.Blocks use PointsInto
+from native.Bool use ltb
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Target use address_space
+from RattleLanguage.Options use all
+from RattleMemory.Memory use is_clear_of, new_block, pages, stack
+from RattleLanguage.Value use byte, no_provenance
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleFunction.Proofs.Blocks use by_equality, by_test, when_done
+from WasmBackend.Proof.Accesses use set_other, set_same, store_is_writable
+
+-- ---- Results
+
+pub done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} is = ap (λ r. elim r [ done x ↦ x | _ ↦ a ]) is
+
+pub undefined_not_done : {A : Type 0} {a : A} → ¬ (undefined ≡ done a)
+undefined_not_done is = false≢true (ap (λ r. elim r [ done _ ↦ true | _ ↦ false ]) is)
+
+pub impossible_not_done : {A : Type 0} {a : A} → ¬ (impossible ≡ done a)
+impossible_not_done is = false≢true (ap (λ r. elim r [ done _ ↦ true | _ ↦ false ]) is)
+
+pub nil_not_cons : {A : Type 0} {first : A} {rest : List A} → ¬ ([] ≡ first ∷ rest)
+nil_not_cons is = false≢true (ap (λ l. elim l [ [] ↦ false | _ ∷ _ ↦ true ]) is)
+
+-- What an access clears: the messages that it overlaps, if it writes.
+abbrev pub cleared : Option Access → Location → Bool
+cleared (some new) place = new.writes && collide place new.location
+cleared none _ = false
+
+-- ---- What memory holds at a location
+
+abbrev pub load_at : Memory → Location → Result Bytes
+load_at memory place =
+    load_bytes memory (pointer_into place.block place.addresses.start) place.addresses.size
+      place.addresses.size
+
+-- A load from a block, once the memory has found it.
+abbrev pub load_in : Block → Location → Result Bytes
+load_in block place =
+    require (eqb (place.addresses.start % place.addresses.size) 0)
+    >> cond (eqb place.addresses.size 0) (done λ _. uninit) (
+      require
+        (block.live && is_inside (range place.addresses.start place.addresses.size) block.addresses)
+      >> (require (not (any (overlap (range place.addresses.start place.addresses.size)) block.holes))
+        >> done
+          (overwrite (range 0 place.addresses.size) (from_offset place.addresses.start block.contents)
+            λ _. uninit)))
+
+reassociated : {X : Type 0} (a b : Bool) (x : X) (payload : X → Bytes)
+    → ((require a >> (require b >> done x)) >>= λ f. done (payload f))
+      ≡ (require a >> (require b >> done (payload x)))
+reassociated true true _ _ = refl
+reassociated true false _ _ = refl
+reassociated false _ _ _ = refl
+
+pub load_found : (memory : Memory) (place : Location) (block : Block)
+    → get_elem? memory place.block ≡ some block
+    → load_at memory place ≡ load_in block place
+load_found memory place block found =
+    rw (found,
+        reassociated {X = BlockId × Block}
+          (block.live && is_inside (range place.addresses.start place.addresses.size) block.addresses)
+          (not (any (overlap (range place.addresses.start place.addresses.size)) block.holes))
+          (place.block, block)
+          (λ f. overwrite (range 0 place.addresses.size) (from_offset place.addresses.start f.1.contents)
+            λ _. uninit))
+      refl
+
+pub load_same : (memory other : Memory) (place : Location)
+    → get_elem? other place.block ≡ get_elem? memory place.block
+    → load_at other place ≡ load_at memory place
+load_same memory other place same = rw (same) refl
+
+-- What a load that is done found.
+pub shape : (aligned empty live clear : Bool) (nothing here bytes : Bytes)
+    → (require aligned >> cond empty (done nothing) (require live >> (require clear >> done here)))
+      ≡ done bytes
+    → (aligned ≡ true)
+      × (((empty ≡ true) × (nothing ≡ bytes))
+        ⊎ ((empty ≡ false) × (live ≡ true) × (clear ≡ true) × (here ≡ bytes)))
+shape false _ _ _ _ _ _ never = absurd (undefined_not_done never)
+shape true true _ _ _ _ _ is = (refl, inl (refl, done_injective is))
+shape true false false _ _ _ _ never = absurd (undefined_not_done never)
+shape true false true false _ _ _ never = absurd (undefined_not_done never)
+shape true false true true _ _ _ is = (refl, inr (refl, refl, refl, done_injective is))
+
+unshape : (aligned empty live clear : Bool) (nothing here bytes : Bytes)
+    → aligned ≡ true
+    → ((empty ≡ true) × (nothing ≡ bytes))
+      ⊎ ((empty ≡ false) × (live ≡ true) × (clear ≡ true) × (here ≡ bytes))
+    → (require aligned >> cond empty (done nothing) (require live >> (require clear >> done here)))
+      ≡ done bytes
+unshape _ _ _ _ _ _ _ is_aligned (inl (is_empty, same)) = rw (is_aligned, is_empty) (ap done same)
+unshape _ _ _ _ _ _ _ is_aligned (inr (is_full, is_live, is_clear, same)) =
+    rw (is_aligned, is_full, is_live, is_clear) (ap done same)
+
+pub bytes_ext : {a b : Bytes} → ((i : ℕ) → a i ≡ b i) → a ≡ b
+bytes_ext each = λ k i. each i k
+
+-- Two blocks with the same bytes at a location load the same there.
+pub window : (size start : ℕ) (a b : Bytes)
+    → ((i : ℕ) → i < size → a (start + i) ≡ b (start + i))
+    → overwrite (range 0 size) (from_offset start a) (λ _. uninit)
+      ≡ overwrite (range 0 size) (from_offset start b) (λ _. uninit)
+window size start a b agree = bytes_ext λ i.
+    by_test (in_range (range 0 size) i)
+      (λ inside. rw (inside) (agree (i - 0) (grind_qf only inside)))
+      (λ outside. rw (outside) refl)
+
+-- A block that may have lost addresses, but has the same bytes at the location.
+pub record Narrower (old new : Block) (place : Location) : Type 0 where
+  pub stays_dead : new.live ≡ true → old.live ≡ true
+  pub same_addresses : new.addresses ≡ old.addresses
+  pub more_holes :
+      not (any (overlap (range place.addresses.start place.addresses.size)) new.holes) ≡ true
+      → not (any (overlap (range place.addresses.start place.addresses.size)) old.holes) ≡ true
+  pub same_bytes : (i : ℕ) → i < place.addresses.size
+      → new.contents (place.addresses.start + i) ≡ old.contents (place.addresses.start + i)
+
+pub narrower_loads : {old new : Block} {place : Location} {bytes : Bytes}
+    → Narrower old new place → load_in new place ≡ done bytes → load_in old place ≡ done bytes
+narrower_loads {old} {new} {place} {bytes} narrower loaded =
+    let at = range place.addresses.start place.addresses.size in
+    let facts = shape _ _ _ _ _ _ _ loaded in
+    unshape _ _ _ _ _ _ _ facts.0 (elim facts.1 [
+      | inl empty ↦ inl empty
+      | inr (is_full, is_live, is_clear, same) ↦
+          let lives : new.live ≡ true = grind_qf only is_live in
+          let inside : is_inside at new.addresses ≡ true = grind_qf only is_live in
+          let was_inside : is_inside at old.addresses ≡ true =
+            rw (narrower.same_addresses) at inside in
+          inr (is_full, grind_qf only (narrower.stays_dead lives, was_inside),
+            narrower.more_holes is_clear,
+            sym (window place.addresses.size place.addresses.start new.contents old.contents
+                narrower.same_bytes)
+              ∙ same)
+    ])
+
+-- ---- Lists
+
+pub length_set : {A : Type 0} (list : List A) (index : ℕ) (new : A)
+    → length (set list index new) ≡ length list
+length_set [] _ _ = refl
+length_set (_ ∷ _) zero _ = refl
+length_set (_ ∷ rest) (suc index) new = grind_qf only (length_set rest index new)
+
+pub length_snoc : {A : Type 0} (list : List A) (new : A) → length (list ++ [ new ]) ≡ suc (length list)
+length_snoc [] _ = refl
+length_snoc (_ ∷ rest) new = grind_qf only (length_snoc rest new)
+
+pub get_snoc : {A : Type 0} (list : List A) (index : ℕ) (new : A)
+    → index < length list → get_elem? (list ++ [ new ]) index ≡ get_elem? list index
+get_snoc [] _ _ below = absurd (grind_qf only below)
+get_snoc (_ ∷ _) zero _ _ = refl
+get_snoc (_ ∷ rest) (suc index) new below = get_snoc rest index new (grind_qf only below)
+
+-- ---- How an operation changes memory
+
+-- `clear` is what the operation's access clears: the loads there needn't stay.
+pub data Change (before : Memory) (clear : Location → Bool) : Memory → Type 0 where
+  unchanged : Change before clear before
+  updated : (id : BlockId) (old new : Block)
+      → get_elem? before id ≡ some old
+      → ((place : Location) → place.block ≡ id → clear place ≡ false → Narrower old new place)
+      → Change before clear (set before id new)
+  added : (new : Block) → Change before clear (before ++ [ new ])
+
+-- A location in a block that memory has, or of no bytes.
+abbrev pub Where : Memory → Location → Type 0
+Where memory place = (place.block < length memory) ⊎ (place.addresses.size ≡ 0)
+
+pub where_grows : {before after : Memory} {place : Location}
+    → length before ≤ length after → Where before place → Where after place
+where_grows longer (inl below) = inl (omega only (longer, below))
+where_grows _ (inr empty) = inr empty
+
+-- A load of no bytes doesn't look at memory.
+pub load_empty : (memory other : Memory) (place : Location)
+    → place.addresses.size ≡ 0 → load_at other place ≡ load_at memory place
+load_empty _ _ place empty =
+    let is_empty : eqb place.addresses.size 0 ≡ true = grind_qf only empty in
+    rw (is_empty) refl
+
+-- What a change keeps: each load of a block that was there, outside what is cleared.
+pub record Keeps (before after : Memory) (clear : Location → Bool) : Type 0 where
+  pub longer : length before ≤ length after
+  pub loads : (place : Location) (bytes : Bytes)
+      → Where before place
+      → clear place ≡ false
+      → load_at after place ≡ done bytes
+      → load_at before place ≡ done bytes
+
+pub change_keeps : {before after : Memory} {clear : Location → Bool}
+    → Change before clear after → Keeps before after clear
+change_keeps unchanged = record {
+  longer = omega;
+  loads = λ _ _ _ _ loaded. loaded;
+}
+change_keeps {before} {clear = clear} (updated id old new found narrower) = record {
+  longer = omega only (length_set before id new);
+  loads = λ place bytes below kept loaded.
+      by_equality place.block id
+        (λ same.
+          let found_new : get_elem? (set before id new) place.block ≡ some new =
+            rw (same) (set_same before id old new found) in
+          let found_old : get_elem? before place.block ≡ some old = rw (same) found in
+          load_found before place old found_old
+            ∙ narrower_loads (narrower place same kept)
+              (sym (load_found (set before id new) place new found_new) ∙ loaded))
+        (λ other.
+          sym (load_same before (set before id new) place (set_other before id place.block new other))
+            ∙ loaded);
+}
+change_keeps {before} (added new) = record {
+  longer = omega only (length_snoc before new);
+  loads = λ place bytes at _ loaded. elim at [
+    | inl below ↦
+        sym (load_same before (before ++ [ new ]) place (get_snoc before place.block new below)) ∙ loaded
+    | inr empty ↦ sym (load_empty before (before ++ [ new ]) place empty) ∙ loaded
+  ];
+}
+
+-- ---- Each operation is such a change
+
+pub bind_done : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b → (a : A) × (first ≡ done a) × (next a ≡ done b)
+bind_done (done a) _ went = (a, refl, went)
+bind_done undefined _ never = absurd (undefined_not_done never)
+bind_done impossible _ never = absurd (impossible_not_done never)
+
+assumed_three : {X : Type 0} (a b c : Bool) (x y : X)
+    → (assume a >> (assume b >> (assume c >> done x))) ≡ done y → x ≡ y
+assumed_three true true true _ _ is = done_injective is
+assumed_three true true false _ _ never = absurd (impossible_not_done never)
+assumed_three true false _ _ _ never = absurd (impossible_not_done never)
+assumed_three false _ _ _ _ never = absurd (impossible_not_done never)
+
+pub allocated : {target : Target} {new : Block} {align : ℕ} {memory : Memory} {r : Pointer × Memory}
+    → allocate target new align memory ≡ done r
+    → r ≡ (pointer_into (length memory) new.addresses.start, memory ++ [ new ])
+allocated {target} {new} {align} {memory} went =
+    sym (assumed_three (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory) _ _ went)
+
+access_points : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → IfDone (access memory pointer size) (PointsInto memory pointer size)
+access_points _ _ _ = grind_qf
+
+pub access_found : {memory : Memory} {pointer : Pointer} {size : ℕ} {found : BlockId × Block}
+    → access memory pointer size ≡ done found → PointsInto memory pointer size found
+access_found {memory} {pointer} {size} went =
+    when_done (PointsInto memory pointer size) _ went (access_points memory pointer size)
+
+freed : (memory : Memory) (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool) (after : Memory)
+    → deallocate memory pointer size may_free ≡ done after
+    → (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block)
+      × (set memory id (record block { live = false }) ≡ after)
+freed memory pointer size may_free after went =
+    let ((id, block), is_access, rest) = bind_done (access memory pointer size) _ went in
+    let (_, _, last) = bind_done (require (eqb size block.addresses.size && may_free block.kind))
+      (λ _. done (set memory id (record block { live = false }))) rest in
+    (id, block, (access_found is_access).1, done_injective last)
+
+unmapped : (memory : Memory) (pointer : Pointer) (page_size size : ℕ) (after : Memory)
+    → unmap memory pointer page_size size ≡ done after
+    → (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block)
+      × (set memory id (record block {
+          holes = range pointer.address size ∷ block.holes;
+          live = block.live && ltb size block.addresses.size;
+        })
+        ≡ after)
+unmapped memory pointer page_size size after went =
+    let ((id, block), is_access, rest) = bind_done (access memory pointer size) _ went in
+    let (_, _, last) = bind_done
+      (require (is_pages block.kind && eqb (pointer.address % page_size) 0
+        && (eqb (size % page_size) 0 || eqb (end_of (range pointer.address size)) (end_of block.addresses))))
+      (λ _. done (set memory id (record block {
+        holes = range pointer.address size ∷ block.holes;
+        live = block.live && ltb size block.addresses.size;
+      }))) rest in
+    (id, block, (access_found is_access).1, done_injective last)
+
+-- A block that only its flags changed.
+same_bytes_at : (block : Block) (place : Location) → Narrower block (record block { exposed = true }) place
+same_bytes_at _ _ = record {
+  stays_dead = λ live. live;
+  same_addresses = refl;
+  more_holes = λ clear. clear;
+  same_bytes = λ _ _. refl;
+}
+
+dead_narrower : (block : Block) (place : Location) → Narrower block (record block { live = false }) place
+dead_narrower _ _ = record {
+  stays_dead = λ never. absurd (false≢true never);
+  same_addresses = refl;
+  more_holes = λ clear. clear;
+  same_bytes = λ _ _. refl;
+}
+
+holed_narrower : (block : Block) (hole : Range) (live : Bool) (place : Location)
+    → Narrower block (record block { holes = hole ∷ block.holes; live = block.live && live }) place
+holed_narrower _ _ _ _ = record {
+  stays_dead = λ is_live. grind_qf only is_live;
+  same_addresses = refl;
+  more_holes = λ clear. grind_qf only clear;
+  same_bytes = λ _ _. refl;
+}
+
+-- A store keeps the bytes that it doesn't overlap.
+stored_narrower : (block : Block) (pointer : Pointer) (size : ℕ) (bytes : Bytes) (place : Location)
+    → overlap place.addresses (range pointer.address size) ≡ false
+    → Narrower block
+        (record block { contents = overwrite (range pointer.address size) bytes block.contents }) place
+stored_narrower block pointer size bytes place apart = record {
+  stays_dead = λ live. live;
+  same_addresses = refl;
+  more_holes = λ clear. clear;
+  same_bytes = λ i below.
+      by_test (in_range (range pointer.address size) (place.addresses.start + i))
+        (λ inside. absurd (false≢true (sym apart ∙ grind_qf only (inside, below))))
+        (λ outside. rw (outside) refl);
+}
+
+exposed_change : (memory : Memory) (clear : Location → Bool) (id : Option BlockId)
+    → Change memory clear (mark_exposed id memory)
+exposed_change _ _ none = unchanged
+exposed_change memory clear (some id) = by_block (get_elem? memory id) refl
+  where
+    by_block : (found : Option Block)
+        → get_elem? memory id ≡ found
+        → Change memory clear (elim found [
+          | some block ↦ set memory id (record block { exposed = true })
+          | none ↦ memory
+        ])
+    by_block (some block) is_found =
+        updated id block (record block { exposed = true }) is_found (λ place _ _. same_bytes_at block place)
+    by_block none _ = unchanged
+
+-- Memory after a change: the one that the result names.
+after_is : {A : Type 0} {x y : A × Memory} → done x ≡ done y → x.1 ≡ y.1
+after_is same = ap (λ r. r.1) (done_injective same)
+
+pub changes : (target : Target) (o : MemoryOp) (choice : MemoryChoice o) (memory after : Memory)
+    (answer : MemoryAnswer o)
+    → perform_memory target o choice memory ≡ done (answer, after)
+    → Change memory (cleared (plain_access o answer)) after
+changes _ (load pointer size align) _ memory after answer went =
+    let (_, _, last) = bind_done (load_bytes memory pointer size align) _ went in
+    subst (Change memory _) (after_is last) unchanged
+changes _ (store pointer size align bytes) _ memory after answer went =
+    let (changed, stored, last) = bind_done (store_bytes memory pointer size align bytes) _ went in
+    let is_after : changed ≡ after = after_is last in
+    by_equality size 0
+      (λ empty.
+        let empty' : eqb size 0 ≡ true = grind_qf only empty in
+        let (_, _, kept) =
+          bind_done (require (eqb (pointer.address % align) 0)) (λ _. done memory) (rw (empty') at stored) in
+        subst (Change memory _) (done_injective kept ∙ is_after) unchanged)
+      (λ full.
+        let (id, block, points, _, is_set) =
+          store_is_writable memory pointer size align bytes changed (omega only full) stored in
+        subst (Change memory _) (is_set ∙ is_after)
+          (updated id block _ points.1 λ place on_block kept.
+            let apart : overlap place.addresses (range pointer.address size) ≡ false =
+              grind_qf only (rw (points.0) at kept, on_block) in
+            stored_narrower block pointer size bytes place apart))
+changes target (allocate_stack size align) address memory after answer went =
+    subst (Change memory _) (ap (λ r. r.1) (sym (allocated {target = target} {new = new_block stack (range address size) λ _. uninit}
+      {align = align} went))) (added _)
+changes _ (free_stack pointer size) _ memory after answer went =
+    let (changed, gone, last) = bind_done (deallocate memory pointer size is_stack) _ went in
+    let (id, block, found, is_set) = freed memory pointer size is_stack changed gone in
+    subst (Change memory _) (is_set ∙ after_is last)
+      (updated id block _ found λ place _ _. dead_narrower block place)
+changes _ (free_thread_local pointer size) _ memory after answer went =
+    let (changed, gone, last) = bind_done (deallocate memory pointer size is_thread_local) _ went in
+    let (id, block, found, is_set) = freed memory pointer size is_thread_local changed gone in
+    subst (Change memory _) (is_set ∙ after_is last)
+      (updated id block _ found λ place _ _. dead_narrower block place)
+changes _ (map_pages _) none memory after answer went = subst (Change memory _) (after_is went) unchanged
+changes target (map_pages size) (some address) memory after answer went =
+    let (mapped, is_mapped, last) = bind_done (allocate target _ target.page_size memory) _ went in
+    subst (Change memory _) (ap (λ r. r.1) (sym (allocated {target = target}
+      {new = new_block pages (range address size) λ _. byte 0 no_provenance} {align = target.page_size}
+      is_mapped)) ∙ after_is last) (added _)
+changes target (unmap_pages pointer size) _ memory after answer went =
+    let (changed, gone, last) = bind_done (unmap memory pointer target.page_size size) _ went in
+    let (id, block, found, is_set) = unmapped memory pointer target.page_size size changed gone in
+    subst (Change memory _) (is_set ∙ after_is last)
+      (updated id block _ found λ place _ _.
+        holed_narrower block (range pointer.address size) (ltb size block.addresses.size) place)
+changes _ (expose pointer) _ memory after answer went =
+    subst (Change memory _) (after_is went) (exposed_change memory _ (block_id pointer))
+changes _ (find_exposed _) _ memory after answer went = subst (Change memory _) (after_is went) unchanged
+changes _ (find_static id) _ memory after answer went =
+    let (_, _, last) = bind_done (required (find_block (holds_static id) 0 memory)) _ went in
+    subst (Change memory _) (after_is last) unchanged
+
+-- ---- One thread's history
+
+pub record Good (memory : Memory) (history : History) : Type 0 where
+  -- Thread 0 has seen every access, so none races with it.
+  pub seen : (n : ℕ) → n < length history.accesses → history.views 0 n ≡ true
+  -- A location's latest message holds what memory holds there.
+  pub latest : (place : Location) (first : Message) (rest : List Message)
+      → history.messages place ≡ first ∷ rest
+      → Where memory place
+        × ((bytes : Bytes) → load_at memory place ≡ done bytes → first.bytes ≡ bytes)
+
+pub empty_good : (memory : Memory) → Good memory empty_history
+empty_good _ = record {
+  seen = λ n below. absurd (grind_qf only below);
+  latest = λ place first rest found. absurd (nil_not_cons found);
+}
+
+-- The history after thread 0's access.
+abbrev pub recorded : Access → History → History
+recorded new history =
+    learn 0 (eqb (length history.accesses)) (record history {
+      accesses = history.accesses ++ [ new ];
+      messages =
+          λ other. cond (new.writes && collide other new.location) [] (history.messages other);
+    })
+
+pub records : {memory : Memory} {history : History} (new : Access)
+    → Good memory history → record_access 0 new history ≡ done (recorded new history)
+records {history = history} new good =
+    let sees : sees_conflicts (history.views 0) new 0 history.accesses ≡ true =
+      (sees_conflicts_iff (history.views 0) new 0 history.accesses).1 λ i old found _.
+        let same : 0 + i ≡ i = omega in
+        ap (history.views 0) same ∙ good.seen i (index_in_bounds history.accesses i old found) in
+    rw (sees) refl
+
+pub recorded_good : {before after : Memory} {history : History} (new : Access)
+    → Good before history → Keeps before after (cleared (some new)) → Good after (recorded new history)
+recorded_good {history = history} new good keeps = record {
+  seen = λ n below.
+      let grown = length_snoc history.accesses new in
+      by_equality n (length history.accesses)
+        (λ same. grind_qf only same)
+        (λ other.
+          let earlier : n < length history.accesses = omega only (below, grown, other) in
+          grind_qf only (good.seen n earlier));
+  latest = λ place first rest found.
+      by_test (cleared (some new) place)
+        (λ yes. absurd (nil_not_cons (rw (yes) at found)))
+        (λ no.
+          let (below, agrees) = good.latest place first rest (rw (no) at found) in
+          (where_grows {place = place} keeps.longer below,
+            λ bytes loaded. agrees bytes (keeps.loads place bytes below no loaded)));
+}
+
+-- A change that clears nothing keeps the history good.
+pub kept_good : {before after : Memory} {history : History}
+    → Good before history → Keeps before after (cleared none) → Good after history
+kept_good good keeps = record {
+  seen = good.seen;
+  latest = λ place first rest found.
+      let (below, agrees) = good.latest place first rest found in
+      (where_grows {place = place} keeps.longer below,
+        λ bytes loaded. agrees bytes (keeps.loads place bytes below refl loaded));
+}
+
+-- Thread 0 may learn more, and the other views may change.
+pub viewed_good : {memory : Memory} {history : History} (after : History)
+    → Good memory history
+    → ((n : ℕ) → history.views 0 n ≡ true → after.views 0 n ≡ true)
+    → after.accesses ≡ history.accesses
+    → after.messages ≡ history.messages
+    → Good memory after
+viewed_good after good grows same_accesses same_messages = record {
+  seen = λ n below. grows n (good.seen n (rw (same_accesses) at below));
+  latest = λ place first rest found.
+      good.latest place first rest (sym (ap (λ m. m place) same_messages) ∙ found);
+}
+
+pub learned_good : {memory : Memory} {history : History} (view : View)
+    → Good memory history → Good memory (learn 0 view history)
+learned_good view good = viewed_good _ good (λ n seen. grind_qf only seen) refl refl
+
+-- ---- Plain accesses
+
+-- The world of one thread, which sleeps nowhere.
+abbrev pub world_of : Memory → History → List Event → World
+world_of memory history trace =
+    record { memory = memory; history = history; sleepers = []; trace = trace }
+
+pub plain_done : (target : Target) (o : MemoryOp) (choice : MemoryChoice o) {memory after : Memory}
+    {history : History} (trace : List Event) {answer : MemoryAnswer o}
+    → Good memory history
+    → perform_memory target o choice memory ≡ done (answer, after)
+    → (later : History) × Good after later
+      × (perform_plain target 0 o choice (world_of memory history trace)
+        ≡ done (answer, world_of after later (refusals o answer trace)))
+plain_done target o choice {memory} {after} {history} trace {answer} good went =
+    by_access (plain_access o answer) refl
+  where
+    keeps : Keeps memory after (cleared (plain_access o answer))
+    keeps = change_keeps (changes target o choice memory after answer went)
+
+    by_access : (found : Option Access) → plain_access o answer ≡ found
+        → (later : History) × Good after later
+          × (perform_plain target 0 o choice (world_of memory history trace)
+            ≡ done (answer, world_of after later (refusals o answer trace)))
+    by_access (some new) is =
+        (recorded new history,
+          recorded_good new good (subst (λ f. Keeps memory after (cleared f)) is keeps),
+          rw (went, is, records new good) refl)
+    by_access none is =
+        (history, kept_good good (subst (λ f. Keeps memory after (cleared f)) is keeps),
+          rw (went, is) refl)
+
+pub plain_undefined : (target : Target) (o : MemoryOp) (choice : MemoryChoice o) {memory : Memory}
+    (history : History) (trace : List Event)
+    → perform_memory target o choice memory ≡ undefined
+    → perform_plain target 0 o choice (world_of memory history trace) ≡ undefined
+plain_undefined _ _ _ _ _ went = rw (went) refl

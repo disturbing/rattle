@@ -1,0 +1,460 @@
+-- Loads and stores: MIR's memory is a set of blocks, and WebAssembly's is one array of bytes.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, digits, end_of, from_offset, in_range, is_inside, number_bytes, overlap, overwrite,
+    range, read_digits
+from RattleLanguage.MemoryOp use MemoryOp, load, store
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Byte, Pointer, Provenance, byte, no_provenance, uninit
+from RattleMemory.Memory use
+    Block, Memory, access, block_id, has_address, load_bytes, perform_memory, store_bytes, write_block
+from RattleMemory.Result use Result, done, require, required, undefined, ◌>>=◌, ◌>>◌
+from Wasm.Memory use page_size, read_number, write_number
+use Wasm.Memory as WM
+from WasmCompiler.Compile use wasm
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from native.List use get_elem?, get_elem?-eq-none, length, set
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Every byte of a live block is at its own address in the linear memory.
+pub record Holds (blocks : Memory) (memory : WM.Memory) : Type 0 where
+  pub few : memory.pages ≤ 65536
+  pub inside : (id : ℕ) (block : Block) (at : ℕ)
+      → get_elem? blocks id ≡ some block
+      → has_address block at ≡ true
+      → at < memory.pages * page_size
+  pub same : (id : ℕ) (block : Block) (at n : ℕ) (provenance : Provenance)
+      → get_elem? blocks id ≡ some block
+      → has_address block at ≡ true
+      → block.contents at ≡ byte n provenance
+      → (memory.bytes at ≡ n) × n < 256
+  pub apart : (id other : ℕ) (block another : Block) (at : ℕ)
+      → get_elem? blocks id ≡ some block
+      → get_elem? blocks other ≡ some another
+      → has_address block at ≡ true
+      → has_address another at ≡ true
+      → id ≡ other
+
+-- A list's new element.
+pub set_same : {A : Type 0} (l : List A) (x : ℕ) (a : A) → x < length l → get_elem? (set l x a) x ≡ some a
+set_same [] _ _ bad = absurd (omega (bad))
+set_same (_ ∷ _) zero _ _ = refl
+set_same (_ ∷ l) (suc x) a small = set_same l x a omega
+
+pub set_other : {A : Type 0} (l : List A) (x y : ℕ) (a : A)
+    → ¬ (y ≡ x)
+    → get_elem? (set l x a) y ≡ get_elem? l y
+set_other [] _ _ _ _ = refl
+set_other (_ ∷ _) zero zero _ other = absurd (other refl)
+set_other (_ ∷ _) zero (suc _) _ _ = refl
+set_other (_ ∷ _) (suc _) zero _ _ = refl
+set_other (_ ∷ l) (suc x) (suc y) a other = set_other l x y a λ same. other (ap suc same)
+
+
+pub in_list : {A : Type 0} (l : List A) (x : ℕ) {a : A} → get_elem? l x ≡ some a → x < length l
+in_list l x is = by_order (ltb x (length l)) refl
+  where
+    by_order : (b : Bool) → ltb x (length l) ≡ b → x < length l
+    by_order true b = (ltb-eq-true_iff x (length l)).0 b
+    by_order false b =
+        absurd (none-ne-some _ (sym (get_elem?-eq-none l ((ltb-eq-false_iff x (length l)).0 b)) ∙ is))
+
+some_is : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_is {a = a} is = ap (λ o. elim o [ some x ↦ x | none ↦ a ]) is
+
+both_hold : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_hold true _ is = (refl, is)
+both_hold false _ is = absurd (true≢false (sym is))
+
+neither_holds : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+neither_holds true _ is = absurd (true≢false is)
+neither_holds false _ is = (refl, is)
+
+is_false : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+is_false true never = absurd (never refl)
+is_false false _ = refl
+
+not_false : (b : Bool) → not b ≡ true → b ≡ false
+not_false true is = absurd (true≢false (sym is))
+not_false false _ = refl
+
+range_holds : (r : Range) (at : ℕ) → in_range r at ≡ true → (r.start ≤ at) × (at < end_of r)
+range_holds r at is =
+    let (low, high) = both_hold (leb r.start at) (ltb at (end_of r)) is in
+    ((leb-eq-true_iff r.start at).0 low, (ltb-eq-true_iff at (end_of r)).0 high)
+
+-- A hole that an access doesn't overlap has none of its addresses.
+out_of_holes : (at size : ℕ) (holes : List Range) (i : ℕ)
+    → i < size
+    → any (overlap (range at size)) holes ≡ false
+    → any (λ hole. in_range hole (at + i)) holes ≡ false
+out_of_holes _ _ [] _ _ _ = refl
+out_of_holes at size (hole ∷ holes) i small clear =
+    let (first, rest) = neither_holds (overlap (range at size) hole) (any (overlap (range at size)) holes) clear in
+    let apart = (ltb-eq-false_iff (max at hole.start) (min (at + size) (end_of hole))).0 first in
+    λ j.
+      is_false (in_range hole (at + i))
+          (λ is. let (low, high) = range_holds hole (at + i) is in omega (apart, low, high, small)) j
+      || out_of_holes at size holes i small rest j
+
+pub record Accessed (blocks : Memory) (pointer : Pointer) (size : ℕ) : Type 0 where
+  pub id : ℕ
+  pub block : Block
+  pub found : get_elem? blocks id ≡ some block
+  pub is : access blocks pointer size ≡ done (id, block)
+  pub has : (i : ℕ) → i < size → has_address block (pointer.address + i) ≡ true
+
+abbrev by_checks : ℕ → Block → Bool → Bool → Result (ℕ × Block)
+by_checks id block first second = require first >>= λ _. require second >>= λ _. done (id, block)
+
+abbrev from_block : Pointer → (size : ℕ) → ℕ → Option Block → Result (ℕ × Block)
+from_block pointer size id found = required found >>= λ block.
+    by_checks id block (block.live && is_inside (range pointer.address size) block.addresses)
+      (not (any (overlap (range pointer.address size)) block.holes))
+
+abbrev from_id : Memory → Pointer → (size : ℕ) → Option ℕ → Result (ℕ × Block)
+from_id blocks pointer size found =
+    required found >>= λ id. from_block pointer size id (get_elem? blocks id)
+
+accessed : (blocks : Memory) (pointer : Pointer) (size : ℕ)
+    → (access blocks pointer size ≡ undefined) ⊎ Accessed blocks pointer size
+accessed blocks pointer size = by_id (block_id pointer) refl
+  where
+    by_id : (id : Option ℕ)
+        → block_id pointer ≡ id
+        → (access blocks pointer size ≡ undefined) ⊎ Accessed blocks pointer size
+    by_id none is = inl (ap (from_id blocks pointer size) is)
+    by_id (some id) is = by_block (get_elem? blocks id) refl
+      where
+        here : access blocks pointer size ≡ from_block pointer size id (get_elem? blocks id)
+        here = ap (from_id blocks pointer size) is
+
+        by_block : (found : Option Block)
+            → get_elem? blocks id ≡ found
+            → (access blocks pointer size ≡ undefined) ⊎ Accessed blocks pointer size
+        by_block none found = inl (here ∙ ap (from_block pointer size id) found)
+        by_block (some block) found =
+            by_check (block.live && is_inside (range pointer.address size) block.addresses)
+              (any (overlap (range pointer.address size)) block.holes) refl refl
+          where
+            by_check : (first second : Bool)
+                → (block.live && is_inside (range pointer.address size) block.addresses) ≡ first
+                → any (overlap (range pointer.address size)) block.holes ≡ second
+                → (access blocks pointer size ≡ undefined) ⊎ Accessed blocks pointer size
+            by_check first second first_is second_is = decide first second refl refl
+              where
+                there : access blocks pointer size ≡ by_checks id block first (not second)
+                there =
+                    here ∙ ap (from_block pointer size id) found
+                    ∙ λ i. by_checks id block (first_is i) (not (second_is i))
+
+                decide : (a b : Bool)
+                    → first ≡ a
+                    → second ≡ b
+                    → (access blocks pointer size ≡ undefined) ⊎ Accessed blocks pointer size
+                decide false _ a _ = inl (there ∙ ap (λ x. by_checks id block x (not second)) a)
+                decide true true a b = inl (there ∙ λ i. by_checks id block (a i) (not (b i)))
+                decide true false a b =
+                    let (live, inside) = both_hold block.live (is_inside (range pointer.address size) block.addresses) (first_is ∙ a) in
+                    let (low, high) =
+                      both_hold (leb block.addresses.start pointer.address)
+                        (leb (pointer.address + size) (end_of block.addresses)) inside in
+                    let low_is = (leb-eq-true_iff block.addresses.start pointer.address).0 low in
+                    let high_is = (leb-eq-true_iff (pointer.address + size) (end_of block.addresses)).0 high in
+                    inr (record {
+                      id = id;
+                      block = block;
+                      found = found;
+                      is = there ∙ λ i. by_checks id block (a i) (not (b i));
+                      has = λ i small j.
+                          live j
+                          && ((leb-eq-true_iff block.addresses.start (pointer.address + i)).1 omega j
+                          && (ltb-eq-true_iff (pointer.address + i) (end_of block.addresses)).1 omega j)
+                          && not (out_of_holes pointer.address size block.holes i small (second_is ∙ b) j);
+                    })
+
+nothing_more : (n : ℕ) → n ≡ n + 0
+nothing_more n = omega
+
+nothing_less : (n : ℕ) → n ≡ n - 0
+nothing_less n = omega
+
+-- A number's bytes agree on both sides.
+digits_agree : (size : ℕ) (bytes : Bytes) (memory : ℕ → ℕ) (base n : ℕ)
+    → ((i k : ℕ) (provenance : Provenance)
+      → i < size
+      → bytes i ≡ byte k provenance
+      → (memory (base + i) ≡ k) × k < 256)
+    → read_digits size bytes ≡ some n
+    → (read_number memory base size ≡ n) × n < 256 ^ size
+digits_agree zero _ _ _ n _ is = (some_is is, subst (λ k. k < 1) (some_is is) omega)
+digits_agree (suc size) bytes memory base n agree is =
+    by_first (bytes 0) refl (digits_agree size (λ i. bytes (suc i)) memory (base + 1))
+      (read_digits size λ i. bytes (suc i)) refl is
+  where
+    later : (i k : ℕ) (provenance : Provenance)
+        → i < size
+        → bytes (suc i) ≡ byte k provenance
+        → (memory (base + 1 + i) ≡ k) × k < 256
+    later i k provenance small same =
+        let (at, few) = agree (suc i) k provenance omega same in
+        (ap memory omega ∙ at, few)
+
+    by_first : (first : Byte)
+        → bytes 0 ≡ first
+        → ((high : ℕ)
+          → ((i k : ℕ) (provenance : Provenance)
+            → i < size
+            → bytes (suc i) ≡ byte k provenance
+            → (memory (base + 1 + i) ≡ k) × k < 256)
+          → (read_digits size λ i. bytes (suc i)) ≡ some high
+          → (read_number memory (base + 1) size ≡ high) × high < 256 ^ size)
+        → (rest : Option ℕ)
+        → (read_digits size λ i. bytes (suc i)) ≡ rest
+        → bind (byte_number first) (λ low. bind rest λ high. some (low + 256 * high)) ≡ some n
+        → (read_number memory base (suc size) ≡ n) × n < 256 ^ suc size
+    by_first uninit _ _ _ _ is = absurd (none-ne-some _ is)
+    by_first (byte _ _) _ _ none _ is = absurd (none-ne-some _ is)
+    by_first (byte low provenance) first ih (some high) rest is =
+        let (high_same, high_few) = ih high later rest in
+        let (low_same, low_few) = agree 0 low provenance omega first in
+        let n_is = some_is is in (
+        (λ i. ap memory (nothing_more base) i + 256 * high_same i) ∙ (λ i. low_same i + 256 * high) ∙ n_is,
+        subst (λ k. n < k) (sym (pow-succ' 256 size)) (omega (high_few, low_few, n_is)))
+
+abbrev loading : Memory → Pointer → (aligned : Bool) → Result (ℕ × Block) → Result (Bytes × Memory)
+loading blocks pointer aligned found =
+    (require aligned >> (found >>= λ (_, block).
+      done (overwrite (range 0 8) (from_offset pointer.address block.contents) λ _. uninit)))
+    >>= λ bytes. done (bytes, blocks)
+
+-- An access that MIR allows is inside the linear memory.
+fits_inside : {blocks : Memory} {memory : WM.Memory} (pointer : Pointer)
+    → Holds blocks memory
+    → Accessed blocks pointer 8
+    → pointer.address + 8 ≤ memory.pages * page_size
+fits_inside pointer holds it =
+    let last = holds.inside it.id it.block (pointer.address + 7) it.found (it.has 7 omega) in omega (last)
+
+-- A load of a `u64` that MIR allows.
+pub loads : (blocks : Memory) (memory : WM.Memory) (pointer : Pointer)
+    → Holds blocks memory
+    → (perform_memory wasm (load pointer 8 8) tt blocks ≡ undefined)
+      ⊎ ((bytes : Bytes)
+        × (perform_memory wasm (load pointer 8 8) tt blocks ≡ done (bytes, blocks))
+        × (pointer.address + 8 ≤ memory.pages * page_size)
+        × ((n : ℕ)
+          → read_digits 8 bytes ≡ some n
+          → (read_number memory.bytes pointer.address 8 ≡ n) × n < 2 ^ 64))
+loads blocks memory pointer holds =
+    by_align (eqb (pointer.address % 8) 0) refl (accessed blocks pointer 8)
+  where
+    by_align : (b : Bool)
+        → eqb (pointer.address % 8) 0 ≡ b
+        → (access blocks pointer 8 ≡ undefined) ⊎ Accessed blocks pointer 8
+        → (perform_memory wasm (load pointer 8 8) tt blocks ≡ undefined)
+          ⊎ ((bytes : Bytes)
+            × (perform_memory wasm (load pointer 8 8) tt blocks ≡ done (bytes, blocks))
+            × (pointer.address + 8 ≤ memory.pages * page_size)
+            × ((n : ℕ)
+              → read_digits 8 bytes ≡ some n
+              → (read_number memory.bytes pointer.address 8 ≡ n) × n < 2 ^ 64))
+    by_align false is _ = inl (ap (λ b. loading blocks pointer b (access blocks pointer 8)) is)
+    by_align true is (inl bad) = inl (λ i. loading blocks pointer (is i) (bad i))
+    by_align true is (inr it) =
+        let bytes = overwrite (range 0 8) (from_offset pointer.address it.block.contents) λ _. uninit in
+        inr (
+          bytes, (λ i. loading blocks pointer (is i) (it.is i)), fits_inside pointer holds it,
+          λ n reads. digits_agree 8 bytes memory.bytes pointer.address n
+            (λ i k provenance small same.
+              let within : in_range (range 0 8) i ≡ true =
+                λ j. (leb-eq-true_iff 0 i).1 omega j && (ltb-eq-true_iff i 8).1 small j in
+              holds.same it.id it.block (pointer.address + i) k provenance it.found (it.has i small)
+                (ap it.block.contents (ap (λ k. pointer.address + k) (nothing_less i))
+                ∙ sym (ap (λ b. elim b [
+                    | true ↦ it.block.contents (pointer.address + (i - 0))
+                    | false ↦ uninit
+                  ]) within)
+                ∙ same))
+            reads)
+
+-- A number's stored bytes.
+digits_are : (i n : ℕ) (provenance : Provenance) → digits n provenance i ≡ byte (n / 256 ^ i % 256) provenance
+digits_are zero n provenance = ap (λ k. byte (k % 256) provenance) omega
+digits_are (suc i) n provenance =
+    digits_are i (n / 256) provenance
+    ∙ ap (λ k. byte (k % 256) provenance)
+        (div-div-eq-div-mul n 256 (256 ^ i) ∙ ap (λ k. n / k) (sym (pow-succ' 256 i)))
+
+abbrev number_of : Byte → ℕ
+number_of (byte n _) = n
+number_of uninit = 0
+
+abbrev storing : Memory → Pointer → Bytes → (aligned : Bool) → Result (ℕ × Block) → Result (Unit {0} × Memory)
+storing blocks pointer bytes aligned found =
+    (require aligned >> (found >>= write_block blocks pointer 8 bytes))
+    >>= λ changed. done (tt, changed)
+
+abbrev written : Pointer → Bytes → Block → Block
+written pointer bytes block = record block {
+  contents = overwrite (range pointer.address 8) bytes block.contents;
+}
+
+-- The linear memory after WebAssembly's own store.
+abbrev pub stored : WM.Memory → (address n : ℕ) → WM.Memory
+stored memory address n = record memory { bytes = write_number memory.bytes address 8 n }
+
+mod _ (blocks : Memory) (memory : WM.Memory) (pointer : Pointer) (n : ℕ) (small : n < 2 ^ 64)
+    (holds : Holds blocks memory) (it : Accessed blocks pointer 8) where
+  abbrev bytes : Bytes
+  bytes = number_bytes little_endian 8 (n % 2 ^ 64) no_provenance
+
+  abbrev new : Block
+  new = written pointer bytes it.block
+
+  abbrev after : Memory
+  after = set blocks it.id new
+
+  -- Each block is the written one, or an old one elsewhere.
+  which : (k : ℕ) (block : Block)
+      → get_elem? after k ≡ some block
+      → ((k ≡ it.id) × (new ≡ block)) ⊎ ((¬ (k ≡ it.id)) × (get_elem? blocks k ≡ some block))
+  which k block found = by_id (eqb k it.id) refl
+    where
+      by_id : (same : Bool)
+          → eqb k it.id ≡ same
+          → ((k ≡ it.id) × (new ≡ block)) ⊎ ((¬ (k ≡ it.id)) × (get_elem? blocks k ≡ some block))
+      by_id true same =
+          let k_is = (eqb-eq-true_iff k it.id).0 same in
+          inl (k_is, some_is (
+            sym (set_same blocks it.id new (in_list blocks it.id it.found))
+            ∙ ap (get_elem? after) (sym k_is)
+            ∙ found))
+      by_id false other =
+          let k_not = (eqb-eq-false_iff k it.id).0 other in
+          inr (k_not, sym (set_other blocks it.id k new k_not) ∙ found)
+
+  was : (k : ℕ) (block : Block) (at : ℕ)
+      → get_elem? after k ≡ some block
+      → has_address block at ≡ true
+      → (old : Block) × (get_elem? blocks k ≡ some old) × (has_address old at ≡ true)
+  was k block at found has = elim (which k block found) [
+    | inl (k_is, same) ↦ (
+      it.block, ap (get_elem? blocks) k_is ∙ it.found, ap (λ b. has_address b at) same ∙ has)
+    | inr (_, old) ↦ (block, old, has)
+  ]
+
+  abbrev Same : ℕ → Byte → Type 0
+  Same at found = (k : ℕ) (provenance : Provenance)
+      → found ≡ byte k provenance
+      → ((stored memory pointer.address n).bytes at ≡ k) × k < 256
+
+  in_written : (at : ℕ) → has_address it.block at ≡ true → Same at (new.contents at)
+  in_written at has = by_range (in_range (range pointer.address 8) at)
+    where
+      by_range : (inside : Bool) (k : ℕ) (provenance : Provenance)
+          → elim inside [ true ↦ bytes (at - pointer.address) | false ↦ it.block.contents at ]
+            ≡ byte k provenance
+          → (cond inside (n / 256 ^ (at - pointer.address) % 256) (memory.bytes at) ≡ k) × k < 256
+      by_range true k provenance is =
+          let same =
+            ap (λ v. v / 256 ^ (at - pointer.address) % 256) omega
+            ∙ ap number_of (sym (digits_are (at - pointer.address) (n % 2 ^ 64) no_provenance) ∙ is) in
+          (same, subst (λ v. v < 256) same omega)
+      by_range false k provenance is = holds.same it.id it.block at k provenance it.found has is
+
+  in_other : (k : ℕ) (block : Block) (at : ℕ)
+      → ¬ (k ≡ it.id)
+      → get_elem? blocks k ≡ some block
+      → has_address block at ≡ true
+      → Same at (block.contents at)
+  in_other k block at k_not found has v provenance is =
+      let outside = is_false (in_range (range pointer.address 8) at) λ inside.
+        let (low, high) = range_holds (range pointer.address 8) at inside in
+        k_not (
+          sym (
+            holds.apart it.id k it.block block at it.found found
+              (subst (λ x. has_address it.block x ≡ true) omega (it.has (at - pointer.address) (omega (low, high))))
+              has)) in
+      let (same, few) = holds.same k block at v provenance found has is in
+      (ap (λ b. cond b (n / 256 ^ (at - pointer.address) % 256) (memory.bytes at)) outside ∙ same, few)
+
+  still_holds : Holds after (stored memory pointer.address n)
+  still_holds = record {
+    few = holds.few;
+    inside = λ k block at found has.
+        let (old, old_found, old_has) = was k block at found has in
+        holds.inside k old at old_found old_has;
+    same = λ k block at v provenance found has is. elim (which k block found) [
+      | inl (_, same) ↦
+          in_written at (ap (λ b. has_address b at) same ∙ has) v provenance
+            (ap (λ b. b.contents at) same ∙ is)
+      | inr (k_not, old) ↦ in_other k block at k_not old has v provenance is
+    ];
+    apart = λ k other block another at found other_found has other_has.
+        let (old, old_found, old_has) = was k block at found has in
+        let (old_other, old_other_found, old_other_has) = was other another at other_found other_has in
+        holds.apart k other old old_other at old_found old_other_found old_has old_other_has;
+  }
+
+abbrev stored_bytes : ℕ → Bytes
+stored_bytes n = number_bytes little_endian 8 (n % 2 ^ 64) no_provenance
+
+abbrev to_writable : Memory → Pointer → ℕ → ℕ → Block → Bool → Result (Unit {0} × Memory)
+to_writable blocks pointer n id block writable =
+    (require writable >> done (set blocks id (written pointer (stored_bytes n) block)))
+    >>= λ changed. done (tt, changed)
+
+-- A store of a `u64` that MIR allows.
+pub stores : (blocks : Memory) (memory : WM.Memory) (pointer : Pointer) (n : ℕ)
+    → n < 2 ^ 64
+    → Holds blocks memory
+    → let o = store pointer 8 8 (number_bytes little_endian 8 (n % 2 ^ 64) no_provenance) in
+      (perform_memory wasm o tt blocks ≡ undefined)
+      ⊎ ((after : Memory)
+        × (perform_memory wasm o tt blocks ≡ done (tt, after))
+        × (pointer.address + 8 ≤ memory.pages * page_size)
+        × Holds after (stored memory pointer.address n))
+stores blocks memory pointer n small holds =
+    by_align (eqb (pointer.address % 8) 0) refl (accessed blocks pointer 8)
+  where
+    by_align : (b : Bool)
+        → eqb (pointer.address % 8) 0 ≡ b
+        → (access blocks pointer 8 ≡ undefined) ⊎ Accessed blocks pointer 8
+        → (perform_memory wasm (store pointer 8 8 (number_bytes little_endian 8 (n % 2 ^ 64) no_provenance)) tt blocks
+            ≡ undefined)
+          ⊎ ((after : Memory)
+            × (perform_memory wasm (store pointer 8 8 (number_bytes little_endian 8 (n % 2 ^ 64) no_provenance)) tt blocks
+              ≡ done (tt, after))
+            × (pointer.address + 8 ≤ memory.pages * page_size)
+            × Holds after (stored memory pointer.address n))
+    by_align false is _ =
+        inl (ap (λ b. storing blocks pointer (stored_bytes n) b (access blocks pointer 8)) is)
+    by_align true is (inl bad) = inl (λ i. storing blocks pointer (stored_bytes n) (is i) (bad i))
+    by_align true is (inr it) = by_writable it.block.writable refl
+      where
+        here : perform_memory wasm (store pointer 8 8 (stored_bytes n)) tt blocks
+            ≡ storing blocks pointer (stored_bytes n) true (done (it.id, it.block))
+        here i = storing blocks pointer (stored_bytes n) (is i) (it.is i)
+
+        by_writable : (b : Bool)
+            → it.block.writable ≡ b
+            → (perform_memory wasm (store pointer 8 8 (stored_bytes n)) tt blocks ≡ undefined)
+              ⊎ ((after : Memory)
+                × (perform_memory wasm (store pointer 8 8 (stored_bytes n)) tt blocks ≡ done (tt, after))
+                × (pointer.address + 8 ≤ memory.pages * page_size)
+                × Holds after (stored memory pointer.address n))
+        by_writable false w = inl (here ∙ ap (λ b. to_writable blocks pointer n it.id it.block b) w)
+        by_writable true w =
+            inr (
+              set blocks it.id (written pointer (stored_bytes n) it.block),
+              here ∙ ap (λ b. to_writable blocks pointer n it.id it.block b) w,
+              fits_inside pointer holds it, still_holds blocks memory pointer n small holds it)

@@ -1,0 +1,492 @@
+-- MIR's own loads and stores through a pointer reach none of the promoted homes: the bytes MIR
+-- reads or writes are MIR's (`AreMirs`), and the promoted homes are the frame's own, which MIR can't
+-- reach (`IsHidden`). So the command of a load or a store statement is placed (`Promoting.Placed`), and
+-- its code goes to memory there (`Statements.IsDonePlaced`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use ltb
+from Rattle.assembler.specs.Machine use byte_count
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleDenotation.Context use Action, concrete, performs, with_layout
+from RattleDenotation.Denotation use Flow, normally, or_fault, run_action
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals, holds_of, needed_align, store_action
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Rules use Arrangement
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Operand, Place, Ty, constant, copy, local_types
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Pointer, Value, has_nan, unit, width
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Numbers use Number
+from RattleMini.Layouts use arrangement
+from RattleMini.Objects use
+    Object, Run, as_integer, get_variant, look_up, minus, move, plus, read_tag, runs, set, size, store_integer, width_for
+from RattleMini.Operands use local, place, read, write
+from RattleMini.Simple use evaluate, simple, sized_place
+from RattleMini.Words use
+    Command, Word, binary, choose, compare_bytes, long_quotient, long_remainder, number, store_long, unary
+from RattleMini.Words use load as load_word, store as Command_store
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, Frame, Rights, value as value_of
+from RattleMiniProof.Machine.Scene use Is, Scene
+from RattleMiniProof.Objects.Building use move_found, move_writes
+from RattleMiniProof.Objects.Claims use IsOf, Points
+from RattleMiniProof.Objects.Layouts use arrangement_found, size_found
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, IsUsable, gives_of_denotes, scalar_has_size, set_writes
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Objects.Typing use is_of_encoded, size_of_value
+from RattleMiniProof.Operands.Constants use constant_is_read
+from RattleMiniProof.Encodings.Laws use holds_of_decode
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use node-bind, pure-bind
+from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from WasmBackend.Proof.Claims use EvaluatesPlaced
+from WasmBackend.Proof.Accesses use
+    AreMirs, HasStored, IsHidden, after_loading, after_storing, is_hidden, is_not_mirs, mirs_are_apart,
+    mirs_are_readable, stored_rights
+from WasmBackend.Proof.Assigning use
+    Poised, SameRights, WritesHome, can_write_home, home_is, object_of, same_rights, scene_at, View, scene_in, view_of
+from WasmBackend.Proof.Frame use Activation, Described, PublicIn, Scope, encoding_in, frame_pointer, rights_in, the_frame
+from WasmBackend.Proof.Homes use IsHome, home_address, home_facts, home_is_ours
+from WasmBackend.Proof.Located use by_option, located, on_x86, still_points
+from WasmBackend.Proof.Moves use At, Computation, along, if_found, no_action, regrouped, unless_fault
+from WasmBackend.Proof.Reading use local_found
+from WasmBackend.Proof.Steps use as_action, layout_found, view_later
+from WasmBackend.Proof.Stores use has_no_nan, picks_nans, stores_operand
+from WasmBackend.Proof.Framed use framed_number, minus_placed, number_framed, place_framed, plus_framed, plus_placed
+from WasmBackend.Proof.Promoting use Placed
+from WasmBackend.Proof.Statements use IsDonePlaced
+from WasmBackend.Proof.WordCode use Clear, PlacedWord, framed_placed, outside
+from WasmBackend.Words use Promoted, framed, is_framed
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from Rattle.assembler.specs.Instructions use Width
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- MIR's bytes are none of the promoted homes.
+pub mirs_clear : {this : Activation} {scope : Scope this} {memory : Memory}
+    → IsHidden scope memory → {address size : ℕ} → AreMirs memory address size
+    → Clear this.promoted (frame_pointer this) address size
+mirs_clear {this} {scope} hidden {address} {size} are_mirs x low high =
+    by_test (outside this.promoted (frame_pointer this) x) (λ out. out)
+      λ home. absurd (omega only (low, high,
+        is_not_mirs hidden are_mirs x (home_is_ours this scope this.promoted this.promoted_inside x home)))
+
+-- ---- Rights with no write to a promoted home
+
+-- What MIR's own store may write: no promoted home. Reading is as before.
+abbrev pub narrowed : List Promoted → (pointer : ℕ) → Rights → Rights
+narrowed promoted pointer rights = record {
+  may_read = rights.may_read;
+  may_write = λ address. rights.may_write address && outside promoted pointer address;
+}
+
+-- Computing a word reads only, so it needs the same rights either way.
+pub computes_narrowed : (promoted : List Promoted) (frame : Frame) (rights : Rights) (bytes : ℕ → ℕ) (w : Word)
+    → CanCompute frame rights bytes w → CanCompute frame (narrowed promoted frame.pointer rights) bytes w
+unfolding CanCompute
+computes_narrowed promoted frame rights bytes (load_word _ a) can =
+    (computes_narrowed promoted frame rights bytes a can.0, can.1)
+computes_narrowed promoted frame rights bytes (unary _ a) can = computes_narrowed promoted frame rights bytes a can
+computes_narrowed promoted frame rights bytes (binary _ a b) can =
+    (computes_narrowed promoted frame rights bytes a can.0, computes_narrowed promoted frame rights bytes b can.1, can.2)
+computes_narrowed promoted frame rights bytes (choose test a b) can =
+    (computes_narrowed promoted frame rights bytes test can.0,
+      (λ other. computes_narrowed promoted frame rights bytes a (can.1 other)),
+      λ zero. computes_narrowed promoted frame rights bytes b (can.2 zero))
+computes_narrowed promoted frame rights bytes (long_quotient _ a b c d) can =
+    (computes_narrowed promoted frame rights bytes a can.0, computes_narrowed promoted frame rights bytes b can.1,
+      computes_narrowed promoted frame rights bytes c can.2, computes_narrowed promoted frame rights bytes d can.3, can.4)
+computes_narrowed promoted frame rights bytes (long_remainder _ a b c d) can =
+    (computes_narrowed promoted frame rights bytes a can.0, computes_narrowed promoted frame rights bytes b can.1,
+      computes_narrowed promoted frame rights bytes c can.2, computes_narrowed promoted frame rights bytes d can.3, can.4)
+computes_narrowed promoted frame rights bytes (compare_bytes l r c) can =
+    (computes_narrowed promoted frame rights bytes l can.0, computes_narrowed promoted frame rights bytes r can.1,
+      computes_narrowed promoted frame rights bytes c can.2, can.3, can.4)
+computes_narrowed _ _ _ _ _ can = can
+
+-- An integer's store, with no write to a promoted home, is placed.
+placed_integer : (promoted : List Promoted) (frame : Frame) (rights : Rights) (bytes : ℕ → ℕ) (ty : IntTy)
+    (address : Word) (it : Number)
+    → framed address ≡ true → framed_number it ≡ true
+    → CanRun frame (narrowed promoted frame.pointer rights) bytes (store_integer ty address it)
+    → Placed promoted frame bytes (store_integer ty address it)
+unfolding store_integer CanRun
+placed_integer promoted frame rights bytes ty address it is_address is_number can = by_width (width_for (width ty / 8)) refl
+  where
+    clear : (count : ℕ) → AllIn (narrowed promoted frame.pointer rights).may_write (value_of frame bytes address) count
+        → Clear promoted frame.pointer (value_of frame bytes address) count
+    clear _ all x low high = grind_qf only (all x low high)
+
+    by_width : (o : Option Width) → width_for (width ty / 8) ≡ o → Placed promoted frame bytes (store_integer ty address it)
+    by_width (some w) is =
+        let writes : CanRun frame (narrowed promoted frame.pointer rights) bytes (Command_store w address it.low) =
+          rw is at can in
+        rw is (framed_placed promoted frame bytes address is_address,
+          framed_placed promoted frame bytes it.low (grind_qf only is_number), λ _. clear (byte_count w) writes.2)
+    by_width none is =
+        let writes : CanRun frame (narrowed promoted frame.pointer rights) bytes (store_long address it.low it.high) =
+          rw is at can in
+        rw is (framed_placed promoted frame bytes address is_address,
+          framed_placed promoted frame bytes it.low (grind_qf only is_number),
+          framed_placed promoted frame bytes it.high (grind_qf only is_number), λ _. clear 16 writes.3)
+
+abbrev pub narrow_scene : List Promoted → Scene → Scene
+narrow_scene promoted scene = record scene { rights = narrowed promoted scene.frame.pointer scene.rights }
+
+-- ---- Words of a tag
+
+-- What is looked up by a word reads what the word does.
+look_up_placed : (promoted : List Promoted) (frame : Frame) (bytes : ℕ → ℕ) (tag : Word) (entries : List Run)
+    (default : ℕ) (word : Word)
+    → look_up tag entries default ≡ some word → PlacedWord promoted frame bytes tag
+    → PlacedWord promoted frame bytes word
+unfolding look_up
+look_up_placed promoted frame bytes tag [] default word found _ =
+    let (same, _) = only_if_found (ltb default (2 ^ 64)) (number default) found in
+    subst (PlacedWord promoted frame bytes) (some-injective _ _ (rw same at found)) tt
+look_up_placed promoted frame bytes tag ((key, answer, count) ∷ rest) default word found placed =
+    let (other, is_other, more) = bind_found (look_up tag rest default) _ found in
+    let (_, same) = only_if_found _ _ more in
+    let from_key = minus_placed promoted frame bytes tag key placed in
+    subst (PlacedWord promoted frame bytes) same
+      ((from_key, tt), plus_placed promoted frame bytes (minus tag key) answer from_key,
+        look_up_placed promoted frame bytes tag rest default other is_other placed)
+
+-- The word for a place's variant reads only its tag, where the layout has it.
+pub variant_placed : (promoted : List Promoted) (frame : Frame) (bytes : ℕ → ℕ) (declarations : Declarations)
+    (it : Object) (word : Word) (shape : Shape)
+    → get_variant declarations it ≡ some word
+    → shape_of declarations it.type ≡ some shape
+    → framed it.address ≡ true
+    → Clear promoted frame.pointer (value_of frame bytes (plus it.address shape.tag.start)) shape.tag.size
+    → PlacedWord promoted frame bytes word
+unfolding get_variant
+variant_placed promoted frame bytes declarations it word shape found has_shape is_framed clear =
+    let (_, _, more) = bind_found (size declarations it.type) _ found in by_type it.type refl more
+  where
+    by_type : (ty : Concrete) → it.type ≡ ty
+        → elim ty as (λ _. Option Word) [
+            | array_of _ _ ↦ some (number 0)
+            | simd_of _ _ ↦ some (number 0)
+            | other ↦
+                bind (arrangement declarations other) λ own. bind (read_tag own it.address) λ tag.
+                look_up tag (runs 0 own.tags) (elim own.untagged [ some variant ↦ variant | none ↦ 0 ])
+          ] ≡ some word
+        → PlacedWord promoted frame bytes word
+    by_type (array_of _ _) _ is = subst (PlacedWord promoted frame bytes) (some-injective _ _ is) tt
+    by_type (simd_of _ _) _ is = subst (PlacedWord promoted frame bytes) (some-injective _ _ is) tt
+    by_type ty is_type is =
+        let (own, has_own, tagged) = bind_found (arrangement declarations ty) _ is in
+        let (tag, has_tag, looked) = bind_found (read_tag own it.address) _ tagged in
+        let (other, has_other, same_tag, _, _) = arrangement_found declarations ty own has_own in
+        let same_shape : other ≡ shape =
+          some-injective _ _ (sym has_other ∙ ap (shape_of declarations) (sym is_type) ∙ has_shape) in
+        let tag_is : own.tag ≡ shape.tag = sym same_tag ∙ ap (λ (one : Shape). one.tag) same_shape in
+        look_up_placed promoted frame bytes tag (runs 0 own.tags) _ word looked (by_size own tag has_tag tag_is own.tag.size refl)
+      where
+        by_size : (own : Arrangement) (tag : Word) → read_tag own it.address ≡ some tag → own.tag ≡ shape.tag
+            → (n : ℕ) → own.tag.size ≡ n → PlacedWord promoted frame bytes tag
+        by_size own tag has_tag _ zero is_size =
+            subst (PlacedWord promoted frame bytes) (some-injective _ _ (rw is_size at has_tag)) tt
+        by_size own tag has_tag tag_is (suc n) is_size =
+            let (w, has_width, same) =
+              bind_found (width_for (suc n)) (λ w. some (load_word w (plus it.address own.tag.start))) (rw is_size at has_tag) in
+            let count_is : byte_count w ≡ shape.tag.size =
+              grind_qf only has_width ∙ sym is_size ∙ ap (λ (r : Range). r.size) tag_is in
+            let at_start : own.tag.start ≡ shape.tag.start = ap (λ (r : Range). r.start) tag_is in
+            subst (PlacedWord promoted frame bytes) (some-injective _ _ same)
+              (framed_placed promoted frame bytes (plus it.address own.tag.start)
+                  (plus_framed it.address own.tag.start is_framed),
+                λ _. rw (at_start, count_is) clear)
+
+-- ---- Loads
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) (tg : Target) {goal : Memory → Computation → Type 0} where
+  -- MIR loads a value, which the command then copies to the home. What it reads is clear of the promoted homes.
+  pub loads_into :
+      (home : Home) (from : Object) (command : Command) (pointer : Pointer) (ty : Concrete)
+      (layout : Layout) (align : ℕ) (next : Value → Computation)
+      → IsHome this home
+      → move this.context.declarations (object_of home) from ≡ some command
+      → framed from.address ≡ true
+      → layout_of this.context.declarations ty ≡ some layout
+      → PublicIn this h.memory pointer.provenance
+      → Points (scene_at now) from.address pointer.address
+      → ((value : Value) (later : Heap) → SameRights this h later
+          → (still : Poised this scope locals later bytes)
+          → WritesHome still command home value
+          → (IsOf this.context.declarations value home.type → Placed this.promoted (the_frame this) bytes command)
+          → At tg goal later.memory (next value))
+      → At tg goal h.memory
+          (run_action (performs (on_memory (load pointer layout.size align)) layout.decode) >>= next)
+  loads_into home from command pointer ty layout align next facts moves is_framed has_layout is_public points rest =
+      along tg (node-bind _ next) (
+        after_loading h bytes now.frame now.well_formed pointer is_public layout.size align tg
+          (λ loaded. or_fault (layout.decode loaded) >>= next)
+          λ loaded it. unless_fault tg (layout.decode loaded) λ value decodes.
+            let source = pointer.address % 2 ^ 64 in
+            let hidden = is_hidden now.frame.is_laid_out now.well_formed in
+            let (holds, sized) =
+              holds_of_decode this.context.declarations (on_x86 this) (Described this)
+                h.memory ty layout loaded value (λ i. bytes (source + i)) has_layout decodes
+                λ i inside. (it.stands i inside, now.well_formed.has_bytes _) in
+            let same_size : IsOf this.context.declarations value home.type → layout.size ≡ home.size =
+              λ is_of. sym sized
+                ∙ size_of_value this.context.declarations value home.type home.size is_of facts.has_size in
+            let (room, has_room, is_copy) =
+              move_found this.context.declarations (object_of home) from command moves in
+            let room_is : room ≡ home.size = some-injective _ _ (sym has_room ∙ facts.has_size) in
+            let from_is : value_of (the_frame this) bytes from.address ≡ source = points.has_value in
+            let clear = mirs_clear hidden it.are_mirs in
+            rest value h (same_rights this h) now
+              (λ is_of.
+                move_writes this.context.declarations (encoding_in this h.memory)
+                  (scene_at now) (object_of home) from command
+                  (home_address this home) source home.size value moves facts.has_size is_of
+                  (home_is this h bytes now.well_formed.has_bytes home facts)
+                  points (can_write_home now home facts)
+                  (rw (← same_size is_of) (mirs_are_readable hidden it.are_mirs h.touched))
+                  (omega only (same_size is_of,
+                    mirs_are_apart hidden it.are_mirs (home_address this home) home.size
+                      λ a low high. inl (inl (omega only (facts.is_inside, low, high)))))
+                  holds)
+              λ is_of.
+                let fits : home.size ≡ layout.size = sym (same_size is_of) in
+                subst⁻¹ (Placed this.promoted (the_frame this) bytes) is_copy
+                  (tt, framed_placed this.promoted (the_frame this) bytes from.address is_framed,
+                    (λ never. absurd (cc only never)),
+                    λ _ x low high. clear x (omega only (low, from_is)) (omega only (high, from_is, room_is, fits))))
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- A load.
+  pub evaluates_load : (from : Place) → EvaluatesPlaced target this scope (Mir.load from)
+  unfolding evaluate
+  evaluates_load from local home command is_home found goal locals h bytes next now rest =
+      let (it, is_sized, moves) =
+        bind_found (sized_place this.context this.plan this.places from) _ found in
+      let (own, is_place, more) =
+        bind_found (place this.context this.plan this.places from) _ is_sized in
+      let (room, has_room, same) = bind_found (size this.context.declarations own.type) _ more in
+      let (layout, has_layout, _) = size_found this.context.declarations own.type room has_room in
+      let then = λ (pointer : Pointer) (layout : Layout).
+        performs (on_memory (load pointer layout.size (needed_align from layout.align)))
+          layout.decode in
+      let action =
+        λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer) in
+      elim (located (view_of now) from own is_place) [
+        | inl faults ↦ as_action now target next (faults action) (no_action target next)
+        | inr (pointer, finds, _, is_public) ↦
+            as_action now target next
+              (finds action ∙ layout_found this.context own.type layout (then pointer) has_layout)
+              (loads_into now target home own command pointer own.type layout _ next
+                (home_facts this local home is_home) (rw (some-injective own it same) moves)
+                (place_framed this.context this.plan this.places from own is_place) has_layout is_public
+                (still_points (view_of now) from own pointer is_place finds)
+                rest)
+      ]
+
+-- ---- Stores
+
+abbrev usable_public : {Public : _} (value : Value) → IsUsable Public value → HasPublicProvenance Public value
+usable_public (Value.ptr _) usable = usable.0
+usable_public (Value.int _ _) _ = tt
+usable_public (Value.bool _) _ = tt
+usable_public _ _ = tt
+
+mod _ {this : Activation} (view : View this) where
+  -- A constant's store may run with no write to a promoted home, when its bytes are none of them.
+  narrowed_runs : (ty : Ty) (bits : ℕ) (to : Object) (command : Command) (address room : ℕ) (value : Value)
+      → write this.context this.plan this.places (constant ty bits) to ≡ some command
+      → Meaning.read this.context view.locals (constant ty bits) ≡ some value
+      → IsOf this.context.declarations value to.type
+      → size this.context.declarations to.type ≡ some room
+      → Is (scene_in view) to.address address
+      → AllIn (rights_in this view.h).may_write address room
+      → Clear this.promoted (frame_pointer this) address room
+      → CanRun (the_frame this) (narrowed this.promoted (frame_pointer this) (rights_in this view.h)) view.bytes command
+  unfolding write CanRun read
+  narrowed_runs ty bits to command address room value found is_set is_of has_room is_at may clear =
+      by_kind (as_integer to.type) refl
+    where
+      by_kind : (kind : Option IntTy) → as_integer to.type ≡ kind
+          → CanRun (the_frame this) (narrowed this.promoted (frame_pointer this) (rights_in this view.h)) view.bytes
+              command
+      by_kind none is_k =
+          subst (CanRun (the_frame this) (narrowed this.promoted (frame_pointer this) (rights_in this view.h)) view.bytes)
+            (some-injective _ _ (rw is_k at found)) tt
+      by_kind (some k) is_k =
+          let scene = narrow_scene this.promoted (scene_in view) in
+          let (it, is_it, sets) =
+            bind_found (read this.context this.plan this.places (constant ty bits)) (set to) (rw is_k at found) in
+          let (own, is_own, has) = bind_found (concrete this.context ty) _ is_it in
+          let (n, is_n, denotes, usable) =
+            constant_is_read this.context (on_x86 this) (Described this) view.h.memory ty bits value
+              is_set scene own it is_own has in
+          let declarations = this.context.declarations in
+          let sized : room ≡ scalar_size value = some-injective _ _ (
+            sym has_room
+            ∙ scalar_has_size declarations (on_x86 this) (Described this) view.h.memory value to.type n
+                is_n is_of) in
+          let at : Is scene to.address address = record {
+            can_compute =
+                computes_narrowed this.promoted (the_frame this) (rights_in this view.h) view.bytes to.address
+                  is_at.can_compute;
+            has_value = is_at.has_value;
+          } in
+          (set_writes declarations (on_x86 this) (Described this) view.h.memory scene to it
+            command address value n sets is_of is_n (usable_public value usable) at
+            (λ x low high. grind_qf only (may x low (omega only (high, sized)), clear x low (omega only (high, sized))))
+            (gives_of_denotes scene it value n is_n denotes)).changes.can_run
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap}
+    {bytes : ℕ → ℕ} (now : Poised this scope locals h bytes) (name : Place) (to : Object)
+    (is_place : place this.context this.plan this.places name ≡ some to) (command : Command)
+    (pointer : Pointer)
+    (finds : (next : Pointer → Concrete → Option Action)
+      → Meaning.with_place this.context locals name next ≡ next pointer to.type)
+    (is_public : PublicIn this h.memory pointer.provenance) (layout : Layout)
+    (has_layout : layout_of this.context.declarations to.type ≡ some layout)
+    (has_size : size this.context.declarations to.type ≡ some layout.size) (value : Value) where
+  -- What the command stores is clear of the promoted homes.
+  pub placed_store : (a : Operand)
+      → write this.context this.plan this.places a to ≡ some command
+      → Meaning.read this.context locals a ≡ some value
+      → (nans : ℕ) (encoded : Bytes) (memory : Memory)
+      → layout.encode (cond (has_nan value) nans 0) value ≡ some encoded
+      → HasStored h bytes now.frame now.well_formed pointer is_public layout.size
+          (needed_align name layout.align) encoded memory
+      → Placed this.promoted (the_frame this) bytes command
+  unfolding write set
+  placed_store (copy index) writes _ _ _ _ _ stored =
+      let (from, is_local, moves) =
+        bind_found (local this.context this.plan this.places index) _ writes in
+      let (home, _, is_object) = local_found {this = this} index from is_local in
+      let (room, has_room, is_copy) = move_found this.context.declarations to from command moves in
+      let same_room : room ≡ layout.size = some-injective _ _ (sym has_room ∙ has_size) in
+      let points = still_points (view_of now) name to pointer is_place finds in
+      let to_is : value_of (the_frame this) bytes to.address ≡ pointer.address % 2 ^ 64 = points.has_value in
+      let clear = mirs_clear stored.hidden stored.are_mirs in
+      subst⁻¹ (Placed this.promoted (the_frame this) bytes) is_copy
+        (framed_placed this.promoted (the_frame this) bytes to.address
+            (place_framed this.context this.plan this.places name to is_place),
+          rw is_object tt,
+          (λ _ x low high. clear x (omega only (low, to_is)) (omega only (high, to_is, same_room))),
+          λ never. absurd (cc only (rw is_object at never)))
+  placed_store (constant ty bits) writes is_value nans encoded memory encodes stored =
+      let plain =
+        has_no_nan this ty bits to command value locals writes is_value
+          (own_layout this.context.declarations to.type layout _ value encoded has_layout encodes).4 in
+      let at_zero : layout.encode 0 value ≡ some encoded = rw plain at encodes in
+      let is_of = is_of_encoded this.context.declarations value to.type layout encoded has_layout at_zero in
+      let later : Heap = record { memory = memory; touched = h.touched } in
+      let view = view_later now later stored.grows.0 stored.hidden in
+      let points = still_points view name to pointer is_place finds in
+      let clear = mirs_clear stored.hidden stored.are_mirs in
+      let runs =
+        narrowed_runs view ty bits to command (pointer.address % 2 ^ 64) layout.size value writes is_value is_of has_size
+          points (stored.can_write h.touched) clear in
+      by_kind (rights_in this later) (as_integer to.type) refl runs
+    where
+      by_kind : (rights : Rights) (kind : Option IntTy) → as_integer to.type ≡ kind
+          → CanRun (the_frame this) (narrowed this.promoted (frame_pointer this) rights) bytes command
+          → Placed this.promoted (the_frame this) bytes command
+      by_kind _ none is_k _ =
+          subst (Placed this.promoted (the_frame this) bytes) (some-injective _ _ (rw is_k at writes)) tt
+      by_kind rights (some k) is_k can =
+          let (it, is_it, sets) =
+            bind_found (read this.context this.plan this.places (constant ty bits))
+              (λ (n : Number). some (store_integer k to.address n)) (rw is_k at writes) in
+          let is_store : store_integer k to.address it ≡ command = some-injective _ _ sets in
+          subst (Placed this.promoted (the_frame this) bytes) is_store
+            (placed_integer this.promoted (the_frame this) rights bytes k to.address it
+              (place_framed this.context this.plan this.places name to is_place)
+              (number_framed this.context this.plan this.places ty bits it is_it)
+              (subst⁻¹ (CanRun (the_frame this) (narrowed this.promoted (frame_pointer this) rights) bytes) is_store can))
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- A store statement. As `Stores.stores`.
+  pub store_is_placed : (name : Place) (a : Operand) (command : Command)
+      → simple this.context this.plan this.places (Mir.store name a) ≡ some command
+      → IsDonePlaced this.promoted target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) (Mir.store name a) locals) command
+  unfolding simple
+  store_is_placed name a command found goal locals h bytes rest now next =
+      let (it, is_sized, writes) =
+        bind_found (sized_place this.context this.plan this.places name) _ found in
+      let (to, is_place, more) =
+        bind_found (place this.context this.plan this.places name) _ is_sized in
+      let (room, has_room, same) = bind_found (size this.context.declarations to.type) _ more in
+      let (layout, has_layout, is_room) =
+        size_found this.context.declarations to.type room has_room in
+      let has_size = has_room ∙ ap some (sym is_room) in
+      let source = Meaning.read this.context locals a in
+      let ending : Value → Tree (Op ⊕ Call) Flow = λ _. pure (normally locals) in
+      let then = λ (nans : ℕ). run_action (store_action this.context locals name a nans) >>= ending in
+      let afterwards = λ (it : Value). ending it >>= rest in
+      let storing = λ (pointer : Pointer) (layout : Layout) (bytes : Bytes).
+        performs (on_memory (store pointer layout.size (needed_align name layout.align) bytes))
+          λ _. some unit in
+      let encoding = λ (nans : ℕ) (pointer : Pointer) (layout : Layout).
+        bind (bind source (layout.encode nans)) (storing pointer layout) in
+      let action = λ (nans : ℕ) (pointer : Pointer) (ty : Concrete).
+        with_layout this.context ty (encoding nans pointer) in
+      regrouped target _ then rest (elim (located (view_of now) name to is_place) [
+        | inl faults ↦
+            picks_nans now target (holds_of source has_nan) 0 (λ nans. then nans >>= rest)
+              (regrouped target _ ending rest
+                (as_action now target afterwards (faults (action _)) (no_action target afterwards)))
+        | inr (pointer, finds, _, is_public) ↦
+            let laid = λ (nans : ℕ).
+              finds (action nans)
+              ∙ layout_found this.context to.type layout (encoding nans pointer) has_layout in
+            by_option source
+              (λ missing.
+                picks_nans now target (holds_of source has_nan) 0 (λ nans. then nans >>= rest)
+                  (regrouped target _ ending rest (
+                    as_action now target afterwards
+                      (laid _
+                        ∙ ap
+                            (λ it.
+                              bind (bind it (layout.encode (cond (holds_of source has_nan) 0 0)))
+                                (storing pointer layout))
+                            missing)
+                      (no_action target afterwards))))
+              λ value is_value.
+                let writes_to : write this.context this.plan this.places a to ≡ some command =
+                  rw (some-injective to it same) writes in
+                let (nans, does) =
+                  stores_operand now name to is_place command pointer finds is_public layout
+                    has_layout has_size value a writes_to is_value in
+                let chosen = cond (holds_of source has_nan) nans 0 in
+                picks_nans now target (holds_of source has_nan) nans (λ nans. then nans >>= rest)
+                  (regrouped target _ ending rest (
+                    as_action now target afterwards (laid chosen) (
+                      if_found target afterwards (bind source (layout.encode chosen))
+                        (storing pointer layout)
+                        λ encoded encodes. along target (node-bind _ afterwards) (
+                          after_storing h bytes now.frame now.well_formed pointer is_public
+                            layout.size _ target encoded (λ _. or_fault (some unit) >>= afterwards)
+                            λ memory stored.
+                              along target (pure-bind unit afterwards ∙ pure-bind (normally locals) rest) (
+                                next locals _ (stored_rights h bytes now.frame now.well_formed pointer
+                                    is_public layout.size _ stored h.touched)
+                                  (does encoded memory (rw is_value at encodes) stored)
+                                  (placed_store now name to is_place command pointer finds is_public layout
+                                    has_layout has_size value a writes_to is_value nans encoded memory
+                                    (rw is_value at encodes) stored))))))
+      ])

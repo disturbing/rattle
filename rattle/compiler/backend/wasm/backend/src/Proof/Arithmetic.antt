@@ -1,0 +1,185 @@
+-- WebAssembly's integer operations, `Wasm.Numbers`, give what the bootstrap's words mean,
+-- `RattleMiniProof.Machine.Meaning`, where the two are written differently.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use load as read, signed_shr
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use count_leading_zeros_unique
+use RattleIeee.Round
+from Wasm.Memory use read_number
+from Wasm.Numbers use bit, extend, ones, run_length, shifted_right
+from Wasm.Syntax use signed
+from native.Bool use eqb, leb, ltb
+from native.Nat use
+    add-div_right, add-mul-div_left, div-div-eq-div-mul, div-eq_of_lt, div-one, mod-add-div,
+    div-lt_iff_lt-mul, le-div_iff_mul-le, mod-eq_of_lt, mod-lt, pow-add, pow-suc
+from native.Bits use two-pow-pos
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Shifts
+
+-- With `a` negative, shifting right brings in ones from the top.
+negative_shift : (a k : ℕ) → a < 2 ^ 64 → k ≤ 64
+    → 2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / 2 ^ k ≡ a / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k))
+negative_shift a k small short =
+    let x : ℕ = 2 ^ 64 - 1 - a in
+    let p : ℕ = 2 ^ k in
+    let q : ℕ = x / p in
+    let r : ℕ = x % p in
+    let positive : 0 < p = two-pow-pos k in
+    let parts : r + p * q ≡ x = mod-add-div x p in
+    let low : r < p = mod-lt x positive in
+    let exponent : k + (64 - k) ≡ 64 = omega only short in
+    let whole : p * 2 ^ (64 - k) ≡ 2 ^ 64 = sym (pow-add 2 k (64 - k)) ∙ ap (λ e. 2 ^ e) exponent in
+    let first : (a + p + p * q) / p ≡ (a + p) / p + q = add-mul-div_left (a + p) q positive in
+    let second : (a + p) / p ≡ a / p + 1 = add-div_right a positive in
+    let third : (p - 1 - r + p * 2 ^ (64 - k)) / p ≡ (p - 1 - r) / p + 2 ^ (64 - k) =
+      add-mul-div_left (p - 1 - r) (2 ^ (64 - k)) positive in
+    let fourth : (p - 1 - r) / p ≡ 0 = div-eq_of_lt (omega only low) in
+    let same : a + p + p * q ≡ p - 1 - r + p * 2 ^ (64 - k) = omega only (small, parts, low, whole) in
+    let quotient : a / p + 1 + q ≡ 2 ^ (64 - k) =
+      omega only (first, second, third, fourth, ap (λ n. n / p) same) in
+    omega only (quotient, small, whole)
+
+pub signed_shift : (a k : ℕ) → a < 2 ^ 64 → k < 64 → shifted_right signed 64 a k ≡ signed_shr a k
+unfolding signed_shr
+signed_shift a k small short =
+    by_test (leb (2 ^ 63) a)
+      (λ negative. rw negative (sym (negative_shift a k small (omega only short))))
+      λ positive. rw positive refl
+
+-- ---- Extending signs
+
+pub extended : (k a : ℕ) → 0 < k → k < 64 → extend signed k 64 (a % 2 ^ k) ≡ sign_extend k a
+unfolding sign_extend
+extended k a positive short =
+    by_test (ltb (a % 2 ^ k) (2 ^ (k - 1)))
+      (λ small. let not_negative : leb (2 ^ (k - 1)) (a % 2 ^ k) ≡ false = grind_qf only small in
+        rw small (rw not_negative refl))
+      λ large. let negative : leb (2 ^ (k - 1)) (a % 2 ^ k) ≡ true = grind_qf only large in
+        rw large (rw negative refl)
+
+-- ---- Counting bits
+
+-- `run_length` tests its places one by one, so equal tests give equal counts.
+pub same_run : (count : ℕ) (f g : ℕ → Bool) → ((i : ℕ) → f i ≡ g i) → run_length count f ≡ run_length count g
+same_run zero _ _ _ = refl
+same_run (suc count) f g same =
+    ap₂ (λ first rest. cond first (suc rest) 0) (same 0)
+      (same_run count (λ i. f (suc i)) (λ i. g (suc i)) λ i. same (suc i))
+
+-- The bit `place + 1` of a number is the bit `place` of its half.
+halved_bit : (a place : ℕ) → bit (a / 2) place ≡ bit a (suc place)
+halved_bit a place =
+    ap (λ n. n % 2) (div-div-eq-div-mul a 2 (2 ^ place) ∙ ap (λ d. a / d) (omega only (pow-suc 2 place)))
+
+pub same_trailing : (count a : ℕ)
+    → run_length count (λ i. eqb (bit a i) 0) ≡ count_trailing_zeros count a
+unfolding count_trailing_zeros
+same_trailing zero _ = refl
+same_trailing (suc count) a =
+    let rest = same_run count (λ i. eqb (bit a (suc i)) 0) (λ i. eqb (bit (a / 2) i) 0)
+      (λ i. ap (λ n. eqb n 0) (sym (halved_bit a i))) ∙ same_trailing count (a / 2) in
+    let lowest : bit a 0 ≡ a % 2 = ap (λ n. n % 2) (div-one a) in
+    by_test (eqb (a % 2) 0)
+      (λ even. let zero_bit : a % 2 ≡ 0 = grind_qf only even in
+        rw (lowest ∙ zero_bit) (rw zero_bit (ap suc rest)))
+      λ odd. let low_odd : ¬ (a % 2 ≡ 0) = grind_qf only odd in
+        let one_bit : a % 2 ≡ 1 = omega only (mod-lt a {m = 2} omega, low_odd) in
+        rw (lowest ∙ one_bit) (rw one_bit refl)
+
+-- Counting from the bottom one more place adds the bit there.
+low_ones_more : (count a : ℕ) → count_low_ones (suc count) a ≡ count_low_ones count a + bit a count
+unfolding count_low_ones
+low_ones_more zero a = omega only (div-one a)
+low_ones_more (suc count) a =
+    omega only (low_ones_more count (a / 2), halved_bit a count)
+
+pub same_ones : (count a : ℕ) → ones count a ≡ count_low_ones count a
+unfolding count_low_ones
+same_ones zero _ = refl
+same_ones (suc count) a = omega only (same_ones count a, low_ones_more count a)
+
+-- What the count of leading zeros says of a number that fits `width` bits.
+mod _ (a : ℕ) where
+  abbrev leading : (width : ℕ) → ℕ
+  leading width = run_length width (λ i. eqb (bit a (width - 1 - i)) 0)
+
+  -- The bit at the top is the number's top part.
+  top_bit : (width : ℕ) → a < 2 ^ suc width → bit a width ≡ a / 2 ^ width
+  top_bit width small =
+      mod-eq_of_lt ((div-lt_iff_lt-mul {k = 2 ^ width} {x = a} {y = 2} (two-pow-pos width)).1
+        (omega only (small, pow-suc 2 width)))
+
+  leading_step : (width : ℕ) → leading (suc width) ≡ cond (eqb (bit a width) 0) (suc (leading width)) 0
+  leading_step width =
+      ap₂ (λ first rest. cond first (suc rest) 0) (ap (λ n. eqb (bit a n) 0) (omega only))
+        (same_run width (λ i. eqb (bit a (suc width - 1 - suc i)) 0) (λ i. eqb (bit a (width - 1 - i)) 0)
+          λ i. ap (λ n. eqb (bit a n) 0) (omega only))
+
+  abbrev Bounds : (width count : ℕ) → Type 0
+  Bounds width count =
+      (count ≤ width) × (a < 2 ^ (width - count)) × (count < width → 2 ^ (width - count - 1) ≤ a)
+
+  pub leading_bounds : (width : ℕ) → a < 2 ^ width → Bounds width (leading width)
+  leading_bounds zero small = (omega only, small, λ never. absurd (omega only never))
+  leading_bounds (suc width) small =
+      by_test (eqb (bit a width) 0)
+        (λ clear.
+          let clear_bit : bit a width ≡ 0 = grind_qf only clear in
+          let is_zero : a / 2 ^ width ≡ 0 = sym (top_bit width small) ∙ clear_bit in
+          let fewer : a < 2 ^ width =
+            omega only ((div-lt_iff_lt-mul {k = 2 ^ width} {x = a} {y = 1} (two-pow-pos width)).0
+              (omega only is_zero)) in
+          let (le, below, above) = leading_bounds width fewer in
+          let rest_size : width - leading width ≡ suc width - suc (leading width) = omega only le in
+          let rest_top : width - leading width - 1 ≡ suc width - suc (leading width) - 1 = omega only le in
+          subst (Bounds (suc width))
+            (sym (leading_step width ∙ ap (λ t. cond t (suc (leading width)) 0) clear))
+            (omega only le,
+              subst (λ e. a < 2 ^ e) rest_size below,
+              λ shorter. subst (λ e. 2 ^ e ≤ a) rest_top (above (omega only shorter))))
+        λ set.
+          let set_bit : ¬ (bit a width ≡ 0) = grind_qf only set in
+          let top : 1 ≤ a / 2 ^ width = omega only (top_bit width small, set_bit) in
+          let all_size : suc width ≡ suc width - 0 = omega only in
+          let all_top : width ≡ suc width - 0 - 1 = omega only in
+          subst (Bounds (suc width))
+            (sym (leading_step width ∙ ap (λ t. cond t (suc (leading width)) 0) set))
+            (omega only,
+              subst (λ e. a < 2 ^ e) all_size small,
+              λ _. subst (λ e. 2 ^ e ≤ a) all_top
+                (omega only ((le-div_iff_mul-le {k = 2 ^ width} {x = 1} {y = a} (two-pow-pos width)).0 top)))
+
+pub same_leading : (a : ℕ) → a < 2 ^ 64
+    → run_length 64 (λ i. eqb (bit a (64 - 1 - i)) 0) ≡ count_leading_zeros 64 a
+same_leading a small =
+    let (le, below, above) = leading_bounds a 64 small in
+    let count : ℕ = leading a 64 in
+    count_leading_zeros_unique 64 a count (64 - count) (omega only le) below
+      (by_test (eqb count 64)
+        (λ all. let is_all : count ≡ 64 = grind_qf only all in
+          let none_left : 64 - count ≡ 0 = omega only is_all in
+          rw none_left (omega only))
+        λ fewer. let not_all : ¬ (count ≡ 64) = grind_qf only fewer in
+          let less : count < 64 = omega only (le, not_all) in
+          let doubled : 2 ^ (64 - count) ≡ 2 ^ (64 - count - 1) * 2 =
+            ap (λ e. 2 ^ e) (omega only less) ∙ pow-suc 2 (64 - count - 1) in
+          omega only (doubled, above less))
+
+-- ---- Memory
+
+-- Bytes that agree on a place read as the same number.
+pub reads_same : (memory bytes : ℕ → ℕ) → ((address : ℕ) → bytes address < 256)
+    → (count start : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + count → memory address ≡ bytes address)
+    → read_number memory start count ≡ read count start bytes
+unfolding read
+reads_same _ _ _ zero _ _ = refl
+reads_same memory bytes are (suc count) start same =
+    ap₂ (λ first rest. first + 256 * rest)
+      (same start (omega only) (omega only) ∙ sym (mod-eq_of_lt (are start)))
+      (reads_same memory bytes are count (start + 1) λ address low high. same address (omega only low) (omega only high))

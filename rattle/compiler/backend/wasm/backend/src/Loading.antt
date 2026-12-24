@@ -1,0 +1,68 @@
+-- What the build adds to the crates, and what it checks of them by computing.
+--
+-- The host gives a program no arguments and no environment. Linux's loader gives such a program
+-- three statics (`input_statics no_inputs`), so the build adds them to the crates' statics, after
+-- the crates' own, in that order. `Proof.PlatformLoader` proves that, when `AreIndices` holds, the
+-- program that the backend compiles is the one that Rattle's claim is about.
+--
+-- `insert` and `index_of` are Rattle's bootstrap proof's (`bootstrap/proof/src/Index.antt`,
+-- Apache-2.0, Anthropic PBC), and so is `AreIndices`, here with the loader's statics. This module
+-- needs no proof, so that a build can check it cheaply.
+
+from Prim.Native.Nat use ℕ
+from RattleGuarantees.Crates use CrateCode, all_code
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Static, StaticId
+from RattleLinuxInputs.Inputs use Inputs, input_statics
+from RattleMini.Index use Index, Indices, empty, node, source_of
+from RattleMini.Program use statics_with
+from RattleMini.Source use Source
+from native.Bool use eqb, ltb
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+mod _ {X : Type 0} where
+  abbrev pub insert : (id : ℕ) → X → Index X → Index X
+  insert id it empty = node empty id (λ _. it) empty
+  insert id it (node lower own value higher) = elim (eqb own id) [
+    | true ↦ node lower own (λ _. it) higher
+    | false ↦ elim (ltb id own) [
+      | true ↦ node (insert id it lower) own value higher
+      | false ↦ node lower own value (insert id it higher)
+    ]
+  ]
+
+  -- The last item goes in first, so that the first with an id is the one that stays.
+  abbrev pub index_of : List (ℕ × X) → Index X
+  index_of [] = empty
+  index_of (first ∷ rest) = insert first.0 first.1 (index_of rest)
+
+-- No arguments, not even the program's name, and no environment.
+abbrev pub no_inputs : Inputs
+no_inputs = record { arguments = []; environment = [] }
+
+abbrev pub add_statics : List Static → Index Static → Index Static
+add_statics [] index = index
+add_statics (first ∷ rest) index = add_statics rest (insert first.id first index)
+
+-- The crates' indices, with the loader's statics.
+abbrev pub with_inputs : Indices → Indices
+with_inputs it = record it { statics = add_statics (input_statics no_inputs) it.statics }
+
+-- The ids of the loader's statics, in order: they go after the crates' in the build's list.
+abbrev pub input_ids : List StaticId
+input_ids = 2000 ∷ 2002 ∷ 2001 ∷ []
+
+mod _ (limits : CompilationConfig) (crates : List CrateCode) (it : Indices) (main : FunctionId)
+    (ids : List StaticId) where
+  abbrev pub source : Source
+  source = source_of limits it main
+
+  -- Each of these holds by computing.
+  pub record AreIndices : Type 0 where
+    pub types : it.types ≡ index_of (all_code crates).types
+    pub impls : it.impls ≡ index_of (all_code crates).impls
+    pub functions : it.functions ≡ index_of (all_code crates).functions
+    pub thread_locals : it.thread_locals ≡ index_of (all_code crates).thread_locals
+    pub statics : statics_with source ids ≡ (all_code crates).statics ++ input_statics no_inputs

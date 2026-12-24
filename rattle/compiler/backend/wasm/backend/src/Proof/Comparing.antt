@@ -1,0 +1,191 @@
+-- The compare helper computes what `Helps` says that it does: its loop goes through the bytes until
+-- two differ or none are left, and the answer comes from the last two.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Wasm.Interpreter use Host, compute
+from Wasm.Memory use is_inside, page_size
+from Wasm.Step use Stack, State, Store, entered
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, function_in, i32_of, i64_of, own, ◌then◌, ◌⨾◌
+from WasmBackend.Proof.Runs use
+    Exits, Leads, exits_after, exits_before, exits_br, exits_br_if, leads_as, leads_br_if, leads_stopping, leads_straight,
+    leads_then, stops
+from RattleMiniProof.Machine.Meaning use compared
+from WasmBackend.Helpers use compare_answer, compare_bytes_function, compare_bytes_helper, compare_next, compare_round
+from WasmBackend.Proof.Calling use leads_call
+from WasmBackend.Proof.Helping use returns_by
+from WasmCompiler.Straight use execute
+from native.Bool use eqb, leb-eq-true_iff, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+
+mod _ (store : Store) where
+  abbrev pub at : (left right count b3 b4 : ℕ) → State
+  at left right count b3 b4 = record {
+    store = store;
+    locals = [ i64_of left, i64_of right, i64_of count, i64_of b3, i64_of b4 ];
+  }
+
+  abbrev bytes : ℕ → ℕ
+  bytes = store.memory.bytes
+
+  pub round_runs : (left right count b3 b4 : ℕ)
+      → left < store.memory.pages * page_size → right < store.memory.pages * page_size
+      → store.memory.pages * page_size < 2 ^ 32
+      → execute compare_round (at left right count b3 b4) []
+        ≡ some (at left right count (bytes left + 256 * 0) (bytes right + 256 * 0), [])
+  unfolding compute
+  round_runs left right count b3 b4 left_in right_in small =
+      let l32 : left % 2 ^ 32 ≡ left = mod-eq_of_lt (omega only (left_in, small)) in
+      let r32 : right % 2 ^ 32 ≡ right = mod-eq_of_lt (omega only (right_in, small)) in
+      let l0 : left + 0 ≡ left = omega in
+      let r0 : right + 0 ≡ right = omega in
+      let inside_l : is_inside store.memory left 1 ≡ true =
+        (leb-eq-true_iff (left + 1) (store.memory.pages * page_size)).1 (omega only left_in) in
+      let inside_r : is_inside store.memory right 1 ≡ true =
+        (leb-eq-true_iff (right + 1) (store.memory.pages * page_size)).1 (omega only right_in) in
+      rw (l32, l0, inside_l) (rw (r32, r0, inside_r) refl)
+
+  pub next_runs : (left right count b3 b4 : ℕ)
+      → execute compare_next (at left right count b3 b4) []
+        ≡ some (at ((left + 1) % 2 ^ 64) ((right + 1) % 2 ^ 64) ((count + (2 ^ 64 - 1)) % 2 ^ 64) b3 b4, [])
+  unfolding compute
+  next_runs left right count b3 b4 = refl
+
+  abbrev pub answer : (b3 b4 : ℕ) → ℕ
+  answer b3 b4 = (cond (ltb b4 b3) 1 0 + (2 ^ 64 - cond (ltb b3 b4) 1 0)) % 2 ^ 64
+
+  pub answer_runs : (left right count b3 b4 : ℕ)
+      → execute compare_answer (at left right count b3 b4) [] ≡ some (at left right count b3 b4, [ i64_of (answer b3 b4) ])
+  unfolding compute
+  answer_runs left right count b3 b4 = refl
+
+-- The loop's body.
+abbrev pub compare_body : Code
+compare_body =
+    W.local_get 2 ⨾ W.eqz W.i64 ⨾ W.br_if 1
+    ⨾ (compare_round then W.local_get 3 ⨾ W.local_get 4 ⨾ W.compare W.i64 W.ne ⨾ W.br_if 1
+      ⨾ (compare_next then W.br 0 ⨾ done))
+
+mod _ (h : Host) (m : Module) (store : Store) (left right count : ℕ)
+    (left_small : left < 2 ^ 64) (right_small : right < 2 ^ 64) (count_small : count < 2 ^ 64)
+    (small : store.memory.pages * page_size < 2 ^ 32)
+    (left_in : (i : ℕ) → i < count → left + i < store.memory.pages * page_size)
+    (right_in : (i : ℕ) → i < count → right + i < store.memory.pages * page_size) where
+  abbrev memory_bytes : ℕ → ℕ
+  memory_bytes = store.memory.bytes
+
+  -- With `k` memory_bytes left after the first `i`, which are the same, and the last two read, `b`.
+  abbrev Inv : ℕ → State → Type 0
+  Inv k s = (i : ℕ) × (b : ℕ) × (s ≡ at store (left + i) (right + i) k b b) × (i + k ≡ count)
+      × (compared count left right memory_bytes ≡ compared k (left + i) (right + i) memory_bytes)
+
+  -- Out of the loop, with the answer in the last two memory_bytes.
+  abbrev Final : State → Type 0
+  Final s = (l : ℕ) × (r : ℕ) × (k : ℕ) × (b3 : ℕ) × (b4 : ℕ) × (s ≡ at store l r k b3 b4)
+      × (answer store b3 b4 ≡ compared count left right memory_bytes)
+
+  out : (s : State) → Inv 0 s → (s' : State) × Exits h m s [] compare_body 1 s' [] × Final s'
+  unfolding compute compared
+  out s (i, b, is, sum, val) =
+      (s,
+        subst (λ s'. Exits h m s' [] compare_body 1 s' []) (sym is)
+          (exits_after h m (leads_straight h m (W.local_get 2 ⨾ W.eqz W.i64 ⨾ done) refl)
+            (exits_before h m (exits_br_if h m 1 refl))),
+        (left + i, right + i, 0, b, b, is, grind_qf only val))
+
+  step : (k : ℕ) (s : State) → Inv (suc k) s
+      → ((s₁ : State) × Exits h m s [] compare_body 0 s₁ [] × Inv k s₁)
+        ⊎ ((s' : State) × Exits h m s [] compare_body 1 s' [] × Final s')
+  unfolding compute compared
+  step k s (i, b, is, sum, val) = by_same (eqb x y) refl
+    where
+      l : ℕ
+      l = left + i
+      r : ℕ
+      r = right + i
+      x : ℕ
+      x = memory_bytes l + 256 * 0
+      y : ℕ
+      y = memory_bytes r + 256 * 0
+      l_in : l < store.memory.pages * page_size
+      l_in = left_in i (omega only sum)
+      r_in : r < store.memory.pages * page_size
+      r_in = right_in i (omega only sum)
+      kept : eqb (cond (eqb (suc k) 0) 1 0) 0 ≡ true
+      kept = grind_qf
+      read : Leads h m (at store l r (suc k) b b) []
+          (W.local_get 2 ⨾ W.eqz W.i64 ⨾ W.br_if 1 ⨾ compare_round) (at store l r (suc k) x y) []
+      read = leads_then h m (leads_straight h m (W.local_get 2 ⨾ W.eqz W.i64 ⨾ done) refl)
+          (leads_then h m (leads_br_if h m 1 kept)
+            (leads_straight h m compare_round (round_runs store l r (suc k) b b l_in r_in small)))
+      tested : Leads h m (at store l r (suc k) x y) [] (W.local_get 3 ⨾ W.local_get 4 ⨾ W.compare W.i64 W.ne ⨾ done)
+          (at store l r (suc k) x y) [ i32_of (cond (not (eqb x y)) 1 0) ]
+      tested = leads_straight h m (W.local_get 3 ⨾ W.local_get 4 ⨾ W.compare W.i64 W.ne ⨾ done) refl
+
+      by_same : (t : Bool) → eqb x y ≡ t
+          → ((s₁ : State) × Exits h m s [] compare_body 0 s₁ [] × Inv k s₁)
+            ⊎ ((s' : State) × Exits h m s [] compare_body 1 s' [] × Final s')
+      by_same false differ =
+          inr (at store l r (suc k) x y,
+            subst (λ s'. Exits h m s' [] compare_body 1 (at store l r (suc k) x y) []) (sym is)
+              (exits_after h m read
+                (exits_after h m tested (exits_before h m (exits_br_if h m 1 (grind_qf only differ))))),
+            (l, r, suc k, x, y, refl, grind_qf only (val, differ)))
+      by_same true same =
+          let s₁ : State = at store (left + (i + 1)) (right + (i + 1)) k x x in
+          let moved : at store ((l + 1) % 2 ^ 64) ((r + 1) % 2 ^ 64) ((suc k + (2 ^ 64 - 1)) % 2 ^ 64) x y ≡ s₁ =
+            let l1 : (l + 1) % 2 ^ 64 ≡ left + (i + 1) = omega only (l_in, small) in
+            let r1 : (r + 1) % 2 ^ 64 ≡ right + (i + 1) = omega only (r_in, small) in
+            let k1 : (suc k + (2 ^ 64 - 1)) % 2 ^ 64 ≡ k = omega only (sum, count_small) in
+            let yx : y ≡ x = grind_qf only same in
+            rw (l1, r1, k1, yx) refl in
+          inl (s₁,
+            subst (λ s'. Exits h m s' [] compare_body 0 s₁ []) (sym is)
+              (exits_after h m read
+                (exits_after h m tested
+                  (exits_after h m (leads_br_if h m 1 (grind_qf only same))
+                    (exits_after h m (leads_as h m moved refl (leads_straight h m compare_next (next_runs store l r (suc k) x y)))
+                      (exits_br h m 0))))),
+            (i + 1, x, refl, omega only sum,
+              let next_l : l + 1 ≡ left + (i + 1) = omega in
+              let next_r : r + 1 ≡ right + (i + 1) = omega in
+              rw (← next_l, ← next_r) (grind_qf only (val, same))))
+
+  first : Inv count (at store left right count 0 0)
+  first =
+      let l0 : left + 0 ≡ left = omega in
+      let r0 : right + 0 ≡ right = omega in
+      (0, 0, rw (l0, r0) refl, omega, rw (l0, r0) refl)
+
+  -- The helper's body ends with the answer, in some state of the same store.
+  pub body_ends : (l r k b3 b4 : ℕ)
+      × Leads h m (record { store = store; locals = entered compare_bytes_helper [ i64_of count, i64_of right, i64_of left ] }) []
+          compare_bytes_helper.body (at store l r k b3 b4) [ i64_of (compared count left right memory_bytes) ]
+  body_ends =
+      let stopped = stops h m compare_body Inv Final step out count (at store left right count 0 0) first in
+      let (l, r, k, b3, b4, is_f, ans) = stopped.final in
+      (l, r, k, b3, b4,
+        leads_then h m
+          (leads_as h m is_f refl
+            (leads_stopping h m compare_body Inv Final step out count (at store left right count 0 0) first))
+          (leads_as h m refl (ap (λ v. [ i64_of v ]) ans)
+            (leads_straight h m compare_answer (answer_runs store l r k b3 b4))))
+
+mod _ (h : Host) (m : Module) (is_own : function_in m compare_bytes_function ≡ some (own compare_bytes_helper)) where
+  -- The compare helper, called, leaves `compared`.
+  pub compares_by : (s : State) (left right count : ℕ) (vs : Stack)
+      → left < 2 ^ 64 → right < 2 ^ 64 → count < 2 ^ 64
+      → s.store.memory.pages * page_size < 2 ^ 32
+      → ((i : ℕ) → i < count → left + i < s.store.memory.pages * page_size)
+      → ((i : ℕ) → i < count → right + i < s.store.memory.pages * page_size)
+      → Leads h m s (i64_of count ∷ i64_of right ∷ i64_of left ∷ vs) (W.call compare_bytes_function ⨾ done) s
+          (i64_of (compared count left right s.store.memory.bytes) ∷ vs)
+  compares_by s left right count vs left_small right_small count_small small left_in right_in =
+      let (_, _, _, _, _, body) =
+        body_ends h m s.store left right count left_small right_small count_small small left_in right_in in
+      leads_call h m {args = [ i64_of count, i64_of right, i64_of left ]} is_own refl (returns_by h m body)

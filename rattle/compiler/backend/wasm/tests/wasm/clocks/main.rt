@@ -1,0 +1,27 @@
+// clock_gettime and clock_getres share their first eight bytes, `clock_ge`, which was all of a
+// name that the backend once passed to the host. It now passes the call's number in Linux (228 and
+// 229), so the host tells them apart: the resolution of CLOCK_MONOTONIC is 1 ns, as Linux gives on
+// x86-64, and not what the clock reads. The time itself differs between runs, so only the result
+// of clock_gettime is printed.
+#![targets("x86_64-linux")]
+
+fn word(bytes: &[u8; 16], at: usize) -> u64
+    requires { at ≤ 8 }
+{
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        n = n | ((bytes[at + i] as u64) << (8 * i as u32));
+        i += 1;
+    }
+    n
+}
+
+#[unconfined]
+fn main() {
+    let mut resolution = [0u8; 16];
+    let a = std::os::linux::clock_getres(1, &mut resolution);
+    let mut now = [0u8; 16];
+    let b = std::os::linux::clock_gettime(1, &mut now);
+    println!("{a} {b} {} {}", word(&resolution, 0), word(&resolution, 8));
+}

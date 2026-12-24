@@ -1,0 +1,203 @@
+-- Floating point, after section 4.3.3. Rattle's own IEEE 754 library does the arithmetic, so a
+-- compiler from MIR has nothing to prove about rounding.
+--
+-- Bits go in and bits come out. The standard leaves some of a NaN's bits to the engine. `Allows`
+-- says which it may choose, and `settled` chooses one, for the interpreter.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RattleIeee.Arithmetic as A
+from RattleIeee.Bits use hid, nan_bits, of_bits, ones, quiet, to_bits, top
+use RattleIeee.Compare as C
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, down, fin, inf, is_nan, is_sign_negative, nan,
+    up, with_sign
+from RattleIeee.Round use round
+from Wasm.Numbers use extend, is_negative, magnitude, negated, value, width, width_bits
+from Wasm.Syntax use
+    Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Sign, Ty, Value, abs,
+    at_least, at_most, ceil, convert, copysign, demote, equal, extend_i32, extend_low, f32, f64, float_of,
+    floor, greater, i32, i32_of, i64, i64_of, less, maximum, minimum, minus, nearest, neg, over, plus,
+    promote, signed, sqrt, times, to_float, to_int, trunc, truncate, truncate_saturating, unequal,
+    unsigned, wrap_i64
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub format : FloatTy → Format
+format f32 = binary32
+format f64 = binary64
+
+abbrev pub float_width : FloatTy → ℕ
+float_width f32 = 32
+float_width f64 = 64
+
+abbrev pub canonical_bits : FloatTy → ℕ
+canonical_bits ty = to_bits (format ty) canonical_nan
+
+-- ---- Section 4.3.3's sets of NaNs
+
+abbrev pub is_canonical : FloatTy → (bits : ℕ) → Bool
+is_canonical ty bits = eqb (bits % top (format ty)) (canonical_bits ty)
+
+-- With the top digit of its fraction set.
+abbrev pub is_arithmetic : FloatTy → (bits : ℕ) → Bool
+is_arithmetic ty bits =
+    nan_bits (format ty) bits && leb (quiet (format ty)) (bits % hid (format ty))
+    && ltb bits (2 ^ float_width ty)
+
+-- No operand is a NaN other than the canonical one.
+abbrev pub are_canonical : FloatTy → (operands : List ℕ) → Bool
+are_canonical _ [] = true
+are_canonical ty (a ∷ rest) = (not (nan_bits (format ty) a) || is_canonical ty a) && are_canonical ty rest
+
+-- The bits that an engine may give for this result.
+abbrev pub allows : FloatTy → (all_canonical : Bool) → Float → (bits : ℕ) → Bool
+allows ty all_canonical x bits =
+    cond (is_nan x) (cond all_canonical (is_canonical ty bits && ltb bits (2 ^ float_width ty)) (is_arithmetic ty bits))
+      (eqb bits (to_bits (format ty) x))
+
+abbrev pub settled : FloatTy → Float → ℕ
+settled ty x = cond (is_nan x) (canonical_bits ty) (to_bits (format ty) x)
+
+-- ---- Operations
+
+abbrev pub is_minus : FloatTy → (bits : ℕ) → Bool
+is_minus ty a = leb (top (format ty)) a
+
+-- These work on bits, and keep those of a NaN.
+abbrev pub signed_as : FloatTy → (negative : Bool) → (bits : ℕ) → ℕ
+signed_as ty negative a = a % top (format ty) + cond negative (top (format ty)) 0
+
+abbrev pub least : Float → Float → Float
+least (nan _ _ _) _ = canonical_nan
+least a (nan _ _ _) = canonical_nan
+least a b = cond (C.lt a b) a (cond (C.lt b a) b (with_sign (is_sign_negative a || is_sign_negative b) a))
+
+abbrev pub most : Float → Float → Float
+most (nan _ _ _) _ = canonical_nan
+most a (nan _ _ _) = canonical_nan
+most a b = cond (C.lt a b) b (cond (C.lt b a) a (with_sign (is_sign_negative a && is_sign_negative b) a))
+
+-- An operation gives exactly these bits, or this number, with a NaN's bits left open.
+pub data Answer : Type 0 where
+  bits : ℕ → Answer
+  number : Float → Answer
+
+abbrev pub float_unary_of : FloatTy → FloatUnaryOp → (a : ℕ) → Answer
+float_unary_of ty abs a = bits (signed_as ty false a)
+float_unary_of ty neg a = bits (signed_as ty (not (is_minus ty a)) a)
+float_unary_of ty ceil a = number (A.to_whole A.toward_positive (format ty) (of_bits (format ty) a))
+float_unary_of ty floor a = number (A.to_whole A.toward_negative (format ty) (of_bits (format ty) a))
+float_unary_of ty trunc a = number (A.to_whole A.toward_zero (format ty) (of_bits (format ty) a))
+float_unary_of ty nearest a = number (A.to_whole A.ties_even (format ty) (of_bits (format ty) a))
+float_unary_of ty sqrt a = number (A.sqrt (format ty) (of_bits (format ty) a))
+
+abbrev pub float_binary_of : FloatTy → FloatBinaryOp → (a b : ℕ) → Answer
+float_binary_of ty plus a b = number (A.add (format ty) (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty minus a b = number (A.sub (format ty) (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty times a b = number (A.mul (format ty) (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty over a b = number (A.div (format ty) (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty minimum a b = number (least (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty maximum a b = number (most (of_bits (format ty) a) (of_bits (format ty) b))
+float_binary_of ty copysign a b = bits (signed_as ty (is_minus ty b) a)
+
+abbrev pub float_compare_of : FloatTy → FloatComparison → (a b : ℕ) → Bool
+float_compare_of ty equal a b = C.eq (of_bits (format ty) a) (of_bits (format ty) b)
+float_compare_of ty unequal a b = C.ne (of_bits (format ty) a) (of_bits (format ty) b)
+float_compare_of ty less a b = C.lt (of_bits (format ty) a) (of_bits (format ty) b)
+float_compare_of ty greater a b = C.lt (of_bits (format ty) b) (of_bits (format ty) a)
+float_compare_of ty at_most a b = C.le (of_bits (format ty) a) (of_bits (format ty) b)
+float_compare_of ty at_least a b = C.le (of_bits (format ty) b) (of_bits (format ty) a)
+
+abbrev pub answers : FloatTy → (operands : List ℕ) → Answer → (result : ℕ) → Bool
+answers _ _ (bits a) result = eqb result a
+answers ty operands (number x) result = allows ty (are_canonical ty operands) x result
+
+abbrev pub chosen : FloatTy → Answer → ℕ
+chosen _ (bits a) = a
+chosen ty (number x) = settled ty x
+
+-- ---- Conversions
+
+-- The integer part, if it fits.
+abbrev pub truncated : (n : ℕ) → Sign → Float → Option ℕ
+truncated _ _ (nan _ _ _) = none
+truncated _ _ (inf _) = none
+truncated n unsigned (fin negative m e) =
+    let whole = m * up e / down e in
+    cond (negative && not (eqb whole 0)) none (cond (ltb whole (2 ^ n)) (some whole) none)
+truncated n signed (fin negative m e) =
+    let whole = m * up e / down e in
+    cond negative (cond (leb whole (2 ^ (n - 1))) (some (negated n whole)) none)
+      (cond (ltb whole (2 ^ (n - 1))) (some whole) none)
+
+abbrev pub bound : (n : ℕ) → Sign → (negative : Bool) → ℕ
+bound n unsigned negative = cond negative 0 (2 ^ n - 1)
+bound n signed negative = cond negative (2 ^ (n - 1)) (2 ^ (n - 1) - 1)
+
+abbrev pub saturated : (n : ℕ) → Sign → Float → ℕ
+saturated _ _ (nan _ _ _) = 0
+saturated n sign (inf negative) = bound n sign negative
+saturated n sign (fin negative m e) = elim (truncated n sign (fin negative m e)) [
+  | some a ↦ a
+  | none ↦ bound n sign negative
+]
+
+abbrev pub converted : FloatTy → (n : ℕ) → Sign → (a : ℕ) → Float
+converted to _ unsigned a = round (format to) false a 1
+converted to n signed a = round (format to) (is_negative n a) (magnitude n a) 1
+
+-- `none` is a trap.
+pub data Changed : Type 0 where
+  is_int : Ty → Option ℕ → Changed
+  is_float : (to : FloatTy) → (all_canonical : Bool) → Float → Changed
+  is_value : Value → Changed
+  ill_typed : Changed
+
+abbrev pub is_quiet_enough : FloatTy → (a : ℕ) → Bool
+is_quiet_enough ty a = are_canonical ty [ a ]
+
+abbrev pub float_operand : (to from : FloatTy) → (a : ℕ) → Changed
+float_operand to from a = is_float to (is_quiet_enough from a) (rounded (format to) (of_bits (format from) a))
+
+abbrev pub same_float : FloatTy → FloatTy → Bool
+same_float f32 f32 = true
+same_float f64 f64 = true
+same_float _ _ = false
+
+abbrev pub int_operand : Ty → Value → Option ℕ
+int_operand i32 (i32_of a) = some a
+int_operand i64 (i64_of a) = some a
+int_operand _ _ = none
+
+abbrev pub float_bits : FloatTy → Value → Option ℕ
+float_bits f32 (float_of f32 a) = some a
+float_bits f64 (float_of f64 a) = some a
+float_bits _ _ = none
+
+abbrev pub with_operand : Option ℕ → (ℕ → Changed) → Changed
+with_operand (some a) f = f a
+with_operand none _ = ill_typed
+
+abbrev pub int_like : FloatTy → Ty
+int_like f32 = i32
+int_like f64 = i64
+
+abbrev pub changed : Conversion → Value → Changed
+changed wrap_i64 v = with_operand (int_operand i64 v) λ a. is_value (i32_of (a % 2 ^ 32))
+changed (extend_i32 sign) v = with_operand (int_operand i32 v) λ a. is_value (i64_of (extend sign 32 64 a))
+changed (extend_low ty w) v = with_operand (int_operand ty v) λ a.
+    is_value (value ty (extend signed (width_bits w) (width ty) (a % 2 ^ width_bits w)))
+changed (truncate to from sign) v = with_operand (float_bits from v) λ a.
+    is_int to (truncated (width to) sign (of_bits (format from) a))
+changed (truncate_saturating to from sign) v = with_operand (float_bits from v) λ a.
+    is_int to (some (saturated (width to) sign (of_bits (format from) a)))
+changed (convert to from sign) v = with_operand (int_operand from v) λ a.
+    is_float to true (converted to (width from) sign a)
+changed demote v = with_operand (float_bits f64 v) (float_operand f32 f64)
+changed promote v = with_operand (float_bits f32 v) (float_operand f64 f32)
+changed (to_float ty) v = with_operand (int_operand (int_like ty) v) λ a. is_value (float_of ty a)
+changed (to_int ty) v = with_operand (float_bits ty v) λ a. is_value (value (int_like ty) a)

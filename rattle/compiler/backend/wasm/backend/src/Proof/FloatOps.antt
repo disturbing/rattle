@@ -1,0 +1,2034 @@
+-- The float statements that `Bodies.special` compiles: a binary operation and a rounding cast.
+--
+-- MIR's arithmetic and the WebAssembly model's are both Rattle's IEEE 754 library, so what is left
+-- is the bits. An operand's word holds its value's bits, and a NaN without bits is held as some
+-- NaN's, which both sides make the same canonical NaN of. The interpreter settles a result's NaN
+-- as the canonical one (`Wasm.Floats.settled`), which MIR allows: strict arithmetic on a `float`
+-- faults where it gives a NaN, on a `maybe_nan` it gives a NaN without bits, which any NaN's bits
+-- hold, and `any_nan` arithmetic chooses the bits, among them the canonical NaN's.
+--
+-- Uses `RattleSep.Proofs.Floats` (Rattle logic/sep/src/Proofs/Floats.antt, Apache-2.0, Anthropic PBC) for
+-- what MIR's operators give, and
+-- keeps a result's word in its home as `Returned.after_return` does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleMini.Words use below
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use bit_count, byte_count, load, stored
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMiniProof.Machine.Scene use Scene
+from Wasm.Memory use is_inside, page_size
+from WasmBackend.Proof.Frame use IsFrame, StandsP
+from WasmBackend.Proof.Statements use from_some
+from WasmBackend.Proof.WordCode use Clear, Held, View, access_memory, code_frame_in, held_home, held_in, outside, shows_in, small_in, view_in, of_word_runs, to_word_runs
+from WasmBackend.Proof.Promoting use
+    AddressesIn, addresses_run_in, found_inside, held_kept, held_set, held_temporary, home_range, index_not_pointer, local_set_shows,
+    low_home, low_replaced, low_runs, low_small, low_store_runs, missed, powers, read_low_stored, read_small, read_stored,
+    width_size
+from WasmBackend.Proof.Passing use at_word, pushes_passed_in
+from WasmBackend.Words use
+    Access, Promoted, address_code, as_address, home_access, in_local, in_low, in_memory, indexed_below, number_code, one,
+    refused, valid, low_part, low_store, width_for, held_value, of_word, to_word
+from WasmBackend.Words use frame_pointer as fp_local
+from native.Bool use eqb, leb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from native.List use length
+from Rattle.x64_refinement.specs.Convention use Holds, padded, type_of, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, eq_of_eqb_Format, extend, holds_moves, holds_of_represents, on_x86, represents_of_holds,
+    value_size, word_bytes-stored
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use finish_with, normally, or_fault, run_action, write
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals, gives_in, update, with_bits
+from RattleFunction.Agreement use Encodes, IsPublic, is_private
+from RattleFunction.Processor use Setting
+use RattleIeee.Arithmetic as A
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+use RattleIeee.Compare as C
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, fin, inf, is_nan, nan
+use RattleLanguage.Floats as LF
+from RattleLanguage.Operators use binary_mode, binary_value, rounded_value
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Mode, Operand, Ty, any_nan, assign, copy_sign, local_types, saturating, strict, wrapping
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Provenance
+use RattleLanguage.Value as V
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Item use Places
+from RattleMini.Statements.Calls use Passed, as_word, is_word, word_at
+use RattleMachine.History
+from RattleMiniProof.Control.Passing use same_kind, stored_elsewhere, word_is_small
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleSep.Proofs.Floats use
+    Denotes, a_number, a_pattern, binary_on, bits_are_pattern, cannot_round, on_floats, read_as_float,
+    rounded_on, rounded_same, the_nan
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, of_bits-fits, of_bits-to_bits, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Fits use add-fits, div-fits, mul-fits, rounded-fits, sub-fits
+from RattleTrees.Node use ω
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use ◌>>=◌
+from Wasm.Interpreter use Spent, Trapped, Host, Outcome, compute, finished, perform, run
+from Wasm.Step use Stack, State
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Instr, Module, done, float_of, i32_of, i64_of, ◌then◌, ◌⨾◌
+from Wasm.Floats use canonical_bits, chosen, float_binary_of, float_compare_of, format, settled
+from WasmBackend.Proof.Assigning use stays_well_formed
+from WasmBackend.Proof.Commands use get_set_other, get_set_same, inside_of, room_kept, set_temporary, sets_local, writes_stored
+from WasmBackend.Proof.HostHistory use Seen, heard_after
+from RattleDenotation.Platform use calls_in
+from WasmBackend.Proof.Control use After, Follows, goes_on, may_fault, ran_out_seen, returns, spent
+from WasmBackend.Proof.Entering use Stops
+from WasmBackend.Proof.Frame use
+    Activation, Described, HasValue, Scope, Stands, encoding_in, rights_in, scene_of, the_frame
+from WasmBackend.Proof.Homes use
+    IsScratch, frame_is_writable, home_address, home_facts, is_ordered, is_unreachable, with_value
+from WasmBackend.Proof.Moves use
+    At, Computation, arrives, giving, if_found, no_action, picking, reached
+from WasmBackend.Proof.Passing use IsInside, context_is_for_x86, pushes_passed, word_for, word_found
+from WasmBackend.Proof.Reaches use Now, Platform, Trace, now_of, Answers, faults, pauses
+from WasmBackend.Proof.Returned use keeps_word, stored_has_bytes, stored_in, stored_same
+from WasmBackend.Proof.Returning use passed_is_small
+use WasmBackend.Proof.Returning as Returning
+from RattleMini.Item use Item, static_item
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use StaticId
+use RattleMiniProof.Host as MiniHost
+from WasmBackend.Proof.Image use HasTables
+from WasmBackend.Proof.Runs use Leads, after_it, begins, leads_as, leads_done, leads_straight, leads_then
+from WasmBackend.Proof.WordCode use Helps, Shows, code_frame
+use WasmBackend.Proof.Functions as F
+from WasmBackend.Proof.Kept use Goes, Spends
+use WasmBackend.Bodies as B
+from native.Bool use ltb-eq-true_iff
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Floats that agree but for a NaN's bits
+
+-- The WebAssembly float `w` and MIR's `x` are the same, or `w` is some NaN where `x` is the canonical
+-- one.
+abbrev pub Agrees : Float → Float → Type 0
+Agrees w x = (w ≡ x) ⊎ ((is_nan w ≡ true) × (x ≡ canonical_nan))
+
+pub nan_shape : (x : Float) → is_nan x ≡ true → (s : Bool) × (q : Bool) × (p : ℕ) × (x ≡ nan s q p)
+nan_shape (nan s q p) _ = (s, q, p, refl)
+nan_shape (inf _) never = absurd (cc only never)
+nan_shape (fin _ _ _) never = absurd (cc only never)
+
+mod _ {R : Type 0} where
+  -- A function that sees no NaN's bits gives the same for floats that agree.
+  pub agree1 : (g : Float → R)
+      → ((s q : Bool) (p : ℕ) → g (nan s q p) ≡ g canonical_nan)
+      → {w x : Float} → Agrees w x → g w ≡ g x
+  agree1 g blind (inl same) = ap g same
+  agree1 g blind {w} (inr (is, canonical)) =
+      let (s, q, p, shape) = nan_shape w is in
+      ap g shape ∙ blind s q p ∙ ap g (sym canonical)
+
+  pub agree2 : (g : Float → Float → R)
+      → ((s q : Bool) (p : ℕ) (y : Float) → g (nan s q p) y ≡ g canonical_nan y)
+      → ((x : Float) (s q : Bool) (p : ℕ) → g x (nan s q p) ≡ g x canonical_nan)
+      → {w x u y : Float} → Agrees w x → Agrees u y → g w u ≡ g x y
+  agree2 g left right {w} {x} {u} {y} first second =
+      agree1 (λ a. g a u) (λ s q p. left s q p u) first
+      ∙ agree1 (λ b. g x b) (λ s q p. right x s q p) second
+
+-- What each operation gives with a NaN does not see its bits.
+mod _ (f : Format) where
+  pub add_right : (x : Float) (s q : Bool) (p : ℕ) → A.add f x (nan s q p) ≡ A.add f x canonical_nan
+  add_right (nan _ _ _) _ _ _ = refl
+  add_right (inf _) _ _ _ = refl
+  add_right (fin _ _ _) _ _ _ = refl
+
+  pub mul_right : (x : Float) (s q : Bool) (p : ℕ) → A.mul f x (nan s q p) ≡ A.mul f x canonical_nan
+  mul_right (nan _ _ _) _ _ _ = refl
+  mul_right (inf _) _ _ _ = refl
+  mul_right (fin _ _ _) _ _ _ = refl
+
+  pub div_right : (x : Float) (s q : Bool) (p : ℕ) → A.div f x (nan s q p) ≡ A.div f x canonical_nan
+  div_right (nan _ _ _) _ _ _ = refl
+  div_right (inf _) _ _ _ = refl
+  div_right (fin _ _ _) _ _ _ = refl
+
+  pub sub_right : (x : Float) (s q : Bool) (p : ℕ) → A.sub f x (nan s q p) ≡ A.sub f x canonical_nan
+  sub_right (nan _ _ _) _ _ _ = refl
+  sub_right (inf _) _ _ _ = refl
+  sub_right (fin _ _ _) _ _ _ = refl
+
+pub lt_right : (x : Float) (s q : Bool) (p : ℕ) → C.lt x (nan s q p) ≡ C.lt x canonical_nan
+lt_right (nan _ _ _) _ _ _ = refl
+lt_right (inf _) _ _ _ = refl
+lt_right (fin _ _ _) _ _ _ = refl
+
+pub eq_right : (x : Float) (s q : Bool) (p : ℕ) → C.eq x (nan s q p) ≡ C.eq x canonical_nan
+eq_right (nan _ _ _) _ _ _ = refl
+eq_right (inf _) _ _ _ = refl
+eq_right (fin _ _ _) _ _ _ = refl
+
+pub le_right : (x : Float) (s q : Bool) (p : ℕ) → C.le x (nan s q p) ≡ C.le x canonical_nan
+le_right (nan _ _ _) _ _ _ = refl
+le_right (inf _) _ _ _ = refl
+le_right (fin _ _ _) _ _ _ = refl
+
+pub ne_right : (x : Float) (s q : Bool) (p : ℕ) → C.ne x (nan s q p) ≡ C.ne x canonical_nan
+ne_right (nan _ _ _) _ _ _ = refl
+ne_right (inf _) _ _ _ = refl
+ne_right (fin _ _ _) _ _ _ = refl
+
+-- ---- The instructions
+
+-- The bits of a float of this type that a word holds.
+abbrev pub low : W.FloatTy → ℕ → ℕ
+low W.f32 w = w % 2 ^ 32
+low W.f64 w = w
+
+-- The bits that `float_change` leaves.
+abbrev pub changed_bits : (from into : W.FloatTy) → ℕ → ℕ
+changed_bits W.f32 W.f64 a = settled W.f64 (rounded binary64 (of_bits binary32 a))
+changed_bits W.f64 W.f32 a = settled W.f32 (rounded binary32 (of_bits binary64 a))
+changed_bits _ _ a = a
+
+mod _ (h : Host) (wasm : Module) where
+  ran_out : (s : State) (vs : Stack) (code : Code) → Spends s (run h wasm zero s vs code)
+  unfolding run
+  ran_out _ _ _ = (_, refl, refl)
+
+  ran_out_after : (s : State) (vs : Stack) (i : Instr) (rest : Code)
+      → Spends s (run h wasm (suc zero) s vs (i ⨾ rest))
+  unfolding run perform
+  ran_out_after _ _ _ _ = (_, refl, refl)
+
+  goes_computed : {s s' : State} {vs vs' : Stack} (i : Instr)
+      → ((fuel : ℕ) → perform h wasm (suc fuel) s vs i ≡ finished s' vs')
+      → s'.store.history ≡ s.store.history
+      → (rest : Code) (fuel : ℕ) → Goes h wasm fuel (run h wasm fuel s vs (i ⨾ rest)) s' vs' rest
+  goes_computed {s} {vs = vs} i _ kept rest zero = let r = ran_out s vs (i ⨾ rest) in inl (r.0, r.1, r.2 ∙ sym kept)
+  goes_computed {s} {vs = vs} i _ kept rest (suc zero) =
+      let r = ran_out_after s vs i rest in inl (r.0, r.1, r.2 ∙ sym kept)
+  goes_computed {s} {vs = vs} i performs _ rest (suc (suc fuel)) =
+      inr (suc fuel, omega, begins h wasm (suc fuel) s vs i rest ∙ ap (after_it h wasm (suc fuel) rest) (performs fuel))
+
+  -- An instruction that only computes, whatever the fuel.
+  pub leads_computed : {s s' : State} {vs vs' : Stack} (i : Instr)
+      → ((fuel : ℕ) → perform h wasm (suc fuel) s vs i ≡ finished s' vs')
+      → s'.store.history ≡ s.store.history
+      → Leads h wasm s vs (i ⨾ done) s' vs'
+  leads_computed i performs kept = record { goes = goes_computed i performs kept; keeps = kept }
+
+  pub to_float_leads : (s : State) (f : W.FloatTy) (w : ℕ) (vs : Stack)
+      → Leads h wasm s (i64_of w ∷ vs) (B.to_float f) s (float_of f (low f w) ∷ vs)
+  unfolding compute
+  to_float_leads s W.f32 w vs = leads_straight h wasm _ refl
+  to_float_leads s W.f64 w vs = leads_straight h wasm _ refl
+
+  pub from_float_leads : (s : State) (f : W.FloatTy) (a : ℕ) (vs : Stack)
+      → Leads h wasm s (float_of f a ∷ vs) (B.from_float f) s (i64_of a ∷ vs)
+  unfolding compute
+  from_float_leads s W.f32 a vs = leads_straight h wasm _ refl
+  from_float_leads s W.f64 a vs = leads_straight h wasm _ refl
+
+  pub binary_leads : (s : State) (f : W.FloatTy) (op : W.FloatBinaryOp) (a b : ℕ) (vs : Stack)
+      → Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) (W.float_binary f op ⨾ done) s
+          (float_of f (chosen f (float_binary_of f op a b)) ∷ vs)
+  unfolding perform compute
+  binary_leads s W.f32 op a b vs = leads_computed (W.float_binary W.f32 op) (λ _. refl) refl
+  binary_leads s W.f64 op a b vs = leads_computed (W.float_binary W.f64 op) (λ _. refl) refl
+
+  pub test_leads : (s : State) (f : W.FloatTy) (c : W.FloatComparison) (a b : ℕ) (vs : Stack)
+      → Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) (B.float_test f c) s
+          (i64_of (cond (float_compare_of f c a b) 1 0) ∷ vs)
+  unfolding perform compute
+  test_leads s W.f32 c a b vs =
+      leads_then h wasm {a = W.float_compare W.f32 c ⨾ done}
+        (leads_computed (W.float_compare W.f32 c) (λ _. refl) refl) (leads_straight h wasm _ refl)
+  test_leads s W.f64 c a b vs =
+      leads_then h wasm {a = W.float_compare W.f64 c ⨾ done}
+        (leads_computed (W.float_compare W.f64 c) (λ _. refl) refl) (leads_straight h wasm _ refl)
+
+  -- What a rounding cast's code gives from the operand's bits.
+  pub change_leads : (s : State) (from into : W.FloatTy) (a : ℕ) (vs : Stack)
+      → Leads h wasm s (float_of from a ∷ vs) (B.float_change from into) s
+          (float_of into (changed_bits from into a) ∷ vs)
+  unfolding compute
+  change_leads s W.f32 W.f64 a vs = leads_straight h wasm _ refl
+  change_leads s W.f64 W.f32 a vs = leads_straight h wasm _ refl
+  change_leads s W.f32 W.f32 a vs = leads_done h wasm
+  change_leads s W.f64 W.f64 a vs = leads_done h wasm
+
+-- ---- Bits and MIR's values
+
+pub some_of_only_if : {X : Type 0} (b : Bool) (a c : X) → some c ≡ only_if (not b) a → (b ≡ false) × (c ≡ a)
+some_of_only_if true _ _ never = absurd (cc only never)
+some_of_only_if false a c same = (refl, some-injective c a same)
+
+pub none_of_only_if : {X : Type 0} (b : Bool) (a : X) → none ≡ only_if (not b) a → b ≡ true
+none_of_only_if true _ _ = refl
+none_of_only_if false _ never = absurd (cc only never)
+
+pub extend_low : (f : W.FloatTy) (w : ℕ) → extend (a_float (format f)) w ≡ low f w
+extend_low W.f32 _ = refl
+extend_low W.f64 _ = refl
+
+pub agrees_in : (f : W.FloatTy) (w : ℕ) {fmt : Format} {x : Float} → fmt ≡ format f
+    → Agrees (of_bits fmt (extend (a_float fmt) w)) x
+    → Agrees (of_bits (format f) (low f w)) x
+agrees_in f w {x = x} same it =
+    rw (← extend_low f w) (subst (λ g. Agrees (of_bits g (extend (a_float g) w)) x) same it)
+
+pub pattern_in : (f : W.FloatTy) (w : ℕ) {fmt : Format} → fmt ≡ format f
+    → LF.is_pattern fmt (extend (a_float fmt) w) ≡ true
+    → LF.is_pattern (format f) (low f w) ≡ true
+pattern_in f w same it =
+    rw (← extend_low f w) (subst (λ g. LF.is_pattern g (extend (a_float g) w) ≡ true) same it)
+
+pub pattern_lt : (fmt : Format) (a : ℕ) → LF.is_pattern fmt a ≡ true → a < 2 * top fmt
+pattern_lt binary32 a is = (ltb-eq-true_iff a 4294967296).0 is
+pattern_lt binary64 a is = (ltb-eq-true_iff a 18446744073709551616).0 is
+
+pub canonical_pattern : (f : W.FloatTy) → LF.is_pattern (format f) (canonical_bits f) ≡ true
+canonical_pattern W.f32 = refl
+canonical_pattern W.f64 = refl
+
+pub canonical_nan_bits : (f : W.FloatTy) → nan_bits (format f) (canonical_bits f) ≡ true
+canonical_nan_bits W.f32 = refl
+canonical_nan_bits W.f64 = refl
+
+pub canonical_keeps_nan : (y : Float) → is_nan (canonicalize y) ≡ is_nan y
+canonical_keeps_nan (nan _ _ _) = refl
+canonical_keeps_nan (inf _) = refl
+canonical_keeps_nan (fin _ _ _) = refl
+
+pub canonical_keeps : (y : Float) → is_nan y ≡ false → canonicalize y ≡ y
+canonical_keeps (nan _ _ _) never = absurd (cc only never)
+canonical_keeps (inf _) _ = refl
+canonical_keeps (fin _ _ _) _ = refl
+
+-- A result's bits: a pattern, a NaN's exactly where the result is one, and the result's own
+-- bits where it is a number.
+abbrev pub Settles : Format → Float → ℕ → Type 0
+Settles fmt z w =
+    (LF.is_pattern fmt w ≡ true) × (nan_bits fmt w ≡ is_nan z) × (is_nan z ≡ false → to_bits fmt z ≡ w)
+
+pub settled_settles : (f : W.FloatTy) (z : Float)
+    → LF.is_pattern (format f) (to_bits (format f) z) ≡ true
+    → of_bits (format f) (to_bits (format f) z) ≡ z
+    → Settles (format f) z (settled f z)
+settled_settles f z pattern back = by_nan (is_nan z) refl
+  where
+    by_nan : (b : Bool) → is_nan z ≡ b → Settles (format f) z (settled f z)
+    by_nan true e =
+        let w_is : settled f z ≡ canonical_bits f =
+          ap (λ b. cond b (canonical_bits f) (to_bits (format f) z)) e in
+        subst (λ w. Settles (format f) z w) (sym w_is)
+          (canonical_pattern f, canonical_nan_bits f ∙ sym e, λ never. absurd (cc only (e, never)))
+    by_nan false e =
+        let w_is : settled f z ≡ to_bits (format f) z =
+          ap (λ b. cond b (canonical_bits f) (to_bits (format f) z)) e in
+        subst (λ w. Settles (format f) z w) (sym w_is)
+          (pattern,
+            nan_bits_is (format f) (to_bits (format f) z) ∙ ap is_nan back,
+            λ _. refl)
+
+-- Rounding to the operand's own format keeps its bits.
+pub same_format_settles : (fmt : Format) (a : ℕ) (x : Float)
+    → Agrees (of_bits fmt a) x
+    → LF.is_pattern fmt a ≡ true
+    → Settles fmt (rounded fmt x) a
+same_format_settles fmt a _ (inl same) pattern =
+    let y = of_bits fmt a in
+    let r_same : rounded fmt y ≡ canonicalize y = rounded_same fmt y (of_bits-fits fmt a) in
+    let nan_same : is_nan (rounded fmt y) ≡ is_nan y = ap is_nan r_same ∙ canonical_keeps_nan y in
+    rw (← same) (pattern,
+      nan_bits_is fmt a ∙ sym nan_same,
+      λ not_nan.
+        ap (to_bits fmt) (r_same ∙ canonical_keeps y (sym nan_same ∙ not_nan))
+        ∙ to_bits-of_bits fmt a (pattern_lt fmt a pattern))
+same_format_settles fmt a _ (inr (is, canonical)) pattern =
+    rw canonical (pattern, nan_bits_is fmt a ∙ is, λ never. absurd (cc only never))
+
+pub cast_settles : (from into : W.FloatTy) (a : ℕ) (x : Float)
+    → Agrees (of_bits (format from) a) x
+    → LF.is_pattern (format from) a ≡ true
+    → Settles (format into) (rounded (format into) x) (changed_bits from into a)
+cast_settles W.f32 W.f64 a x agrees _ =
+    rw (agree1 (rounded binary64) (λ _ _ _. refl) agrees)
+      (settled_settles W.f64 (rounded binary64 x) (bits_are_pattern binary64 _ (rounded-fits binary64 x))
+        (of_bits-to_bits binary64 _ (rounded-fits binary64 x)))
+cast_settles W.f64 W.f32 a x agrees _ =
+    rw (agree1 (rounded binary32) (λ _ _ _. refl) agrees)
+      (settled_settles W.f32 (rounded binary32 x) (bits_are_pattern binary32 _ (rounded-fits binary32 x))
+        (of_bits-to_bits binary32 _ (rounded-fits binary32 x)))
+cast_settles W.f32 W.f32 a x agrees pattern = same_format_settles binary32 a x agrees pattern
+cast_settles W.f64 W.f64 a x agrees pattern = same_format_settles binary64 a x agrees pattern
+
+mod _ {P : Provenance → Type 0} where
+  maybe_represents : (fmt : Format) (z : Float) (w : ℕ) → Settles fmt z w
+      → Represents P w (V.maybe_nan fmt (only_if (not (is_nan z)) (to_bits fmt z)))
+  maybe_represents fmt z w (pattern, same_nan, same_bits) = (pattern, by_nan (is_nan z) refl)
+    where
+      by_nan : (b : Bool) → is_nan z ≡ b
+          → only_if (not (is_nan z)) (to_bits fmt z) ≡ only_if (not (nan_bits fmt w)) w
+      by_nan true e = rw (e, same_nan ∙ e) refl
+      by_nan false e = rw (e, same_nan ∙ e, same_bits e) refl
+
+  float_represents : (fmt : Format) (z : Float) (w : ℕ) → Settles fmt z w → is_nan z ≡ false
+      → Represents P w (V.float fmt (to_bits fmt z))
+  float_represents fmt z w (pattern, _, same_bits) e = (rw (same_bits e) pattern, sym (same_bits e))
+
+  -- MIR's result of arithmetic is held by the bits.
+  pub result_represents : (mode : Mode) (ty : LF.FloatTy) (z : Float) (w : ℕ) (r : V.Value)
+      → Settles ty.format z w → LF.float_result mode ty z ≡ some r → Represents P w r
+  result_represents strict ty z w r settles found =
+      let (ok, same) = only_if_found _ _ found in
+      rw (← same) (by_kind ty.is_maybe_nan ok)
+    where
+      by_kind : (m : Bool) → (m || not (is_nan z)) ≡ true
+          → Represents P w (LF.float_value (record ty { is_maybe_nan = m }) z)
+      by_kind true _ = maybe_represents ty.format z w settles
+      by_kind false ok = float_represents ty.format z w settles (grind_qf only ok)
+  result_represents any_nan ty z w r settles found =
+      rw (← some-injective _ _ found) (maybe_represents ty.format z w settles)
+  result_represents wrapping _ _ _ _ _ found = absurd (cc only found)
+  result_represents saturating _ _ _ _ _ found = absurd (cc only found)
+
+
+  pub round_represents : {r : V.Value} {x : Float} {word : ℕ} (mode : Mode) (k : Ty) (tyk : LF.FloatTy)
+      → LF.as_float_type k ≡ some tyk → (c : Bool)
+      → cond c none (bind (LF.as_float_type k) λ ty. LF.float_result mode ty (rounded ty.format x)) ≡ some r
+      → Settles tyk.format (rounded tyk.format x) word
+      → Represents P word r
+  round_represents _ _ _ _ true never _ = absurd (cc only never)
+  round_represents {r} {x} {word} mode k tyk k_ty false found settles =
+      result_represents mode tyk (rounded tyk.format x) word r settles (rw k_ty at found)
+
+  -- A word holds a value of a word's type.
+  pub represents_word : {w : ℕ} (v : V.Value) → Represents P w v → is_word (type_of v) ≡ true
+  represents_word (V.int Syn.u128 _) (_, _, never) = absurd never
+  represents_word (V.int Syn.i128 _) (_, _, never) = absurd never
+  represents_word (V.int _ _) _ = refl
+  represents_word (V.bool _) _ = refl
+  represents_word (V.float _ _) _ = refl
+  represents_word (V.maybe_nan _ _) _ = refl
+  represents_word (V.ptr _) _ = refl
+  represents_word _ never = absurd never
+
+-- MIR gives the value, or chooses a NaN's bits: the word's.
+mod _ (target : Target) {Goal : Memory → Computation → Type 0} {m : Memory}
+    (next : V.Value → Computation) {P : Provenance → Type 0} where
+  with_any : (r : V.Value) (w : ℕ) → Represents P w r
+      → ((v : V.Value) → Represents P w v → At target Goal m (next v))
+      → At target Goal m (run_action (with_bits r) >>= next)
+  with_any (V.maybe_nan fmt (some bits)) w (pattern, same) go =
+      let (_, is_w) = some_of_only_if (nan_bits fmt w) w bits same in
+      giving target next (V.float fmt bits) (go _ (rw is_w pattern, sym is_w))
+  with_any (V.maybe_nan fmt none) w (pattern, same) go =
+      let is_nan_w = none_of_only_if (nan_bits fmt w) w same in
+      let chosen_w : LF.some_nan fmt w ≡ w = nans_are_choices fmt w pattern is_nan_w in
+      picking target next ω (λ choice. some (V.float fmt (LF.some_nan fmt choice))) w λ value found.
+        rw (← some-injective _ _ found) (go _ (rw chosen_w pattern, sym chosen_w))
+  with_any _ _ _ _ = no_action target next
+
+  pub delivers : (mode : Mode) (r : V.Value) (w : ℕ) → Represents P w r
+      → ((v : V.Value) → Represents P w v → At target Goal m (next v))
+      → At target Goal m (run_action (gives_in mode r) >>= next)
+  delivers strict r _ rep go = giving target next r (go r rep)
+  delivers wrapping r _ rep go = giving target next r (go r rep)
+  delivers saturating r _ rep go = giving target next r (go r rep)
+  delivers any_nan r w rep go = with_any r w rep go
+
+-- ---- Operands
+
+-- A float operand: what it denotes, and its word's bits.
+pub record FloatOperand (w : ℕ) (v : V.Value) : Type 0 where
+  pub ty : LF.FloatTy
+  pub x : Float
+  pub denotes : Denotes ty v x
+  pub pattern : LF.is_pattern ty.format (extend (a_float ty.format) w) ≡ true
+  pub agrees : Agrees (of_bits ty.format (extend (a_float ty.format) w)) x
+
+pub operand_format : {w : ℕ} {v : V.Value} {p : LF.FloatTy × Float} {fmt : Format} (it : FloatOperand w v)
+    → LF.as_float v ≡ some p → p.0.format ≡ fmt → it.ty.format ≡ fmt
+operand_format it found same =
+    sym (ap (λ (q : LF.FloatTy × Float). q.0.format) (some-injective _ _ (sym found ∙ read_as_float it.denotes)))
+    ∙ same
+
+pub via_common : {X : Type 0} (left right : LF.FloatTy) (g : LF.FloatTy → Option X) {r : X}
+    → bind (LF.common_type left right) g ≡ some r
+    → (ty : LF.FloatTy) × (ty.format ≡ left.format) × (right.format ≡ left.format) × (g ty ≡ some r)
+via_common left right g found =
+    let (ty, is_common, gives) = bind_found (LF.common_type left right) g found in
+    let (same, is_ty) = only_if_found _ _ is_common in
+    (ty, ap (λ (u : LF.FloatTy). u.format) (sym is_ty), sym (eq_of_eqb_Format _ _ same), gives)
+
+-- A binary operation of floats needs a float on the right too.
+pub needs_float : (op : BinaryOp) {left : LF.FloatTy} {va : V.Value} {x : Float} (vb : V.Value)
+    {r : V.Value}
+    → Denotes left va x
+    → binary_value op va vb ≡ some r
+    → (p : LF.FloatTy × Float) × (LF.as_float vb ≡ some p)
+needs_float _ (V.float _ _) _ _ = (_, refl)
+needs_float _ (V.maybe_nan _ _) _ _ = (_, refl)
+needs_float copy_sign _ (a_pattern _ _) found = absurd (cc only found)
+needs_float copy_sign _ (a_number _ _) found = absurd (cc only found)
+needs_float copy_sign _ (the_nan _) found = absurd (cc only found)
+needs_float _ _ (a_pattern _ _) found = absurd (cc only found)
+needs_float _ _ (a_number _ _) found = absurd (cc only found)
+needs_float _ _ (the_nan _) found = absurd (cc only found)
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  pub operand_of : (w : ℕ) (v : V.Value) {p : LF.FloatTy × Float}
+      → w < 2 ^ 64
+      → Holds declarations (Encodes Describes memory) v (word_bytes w)
+      → LF.as_float v ≡ some p
+      → FloatOperand w v
+  operand_of w (V.float fmt bits) small holds _ =
+      let (pattern, same) =
+        represents_of_holds declarations is_for_x86 Describes memory w (V.float fmt bits) (a_float fmt)
+          refl small holds in
+      record {
+        ty = record { format = fmt; is_maybe_nan = false };
+        x = of_bits fmt bits;
+        denotes = a_pattern fmt bits;
+        pattern = rw same pattern;
+        agrees = inl (ap (of_bits fmt) same);
+      }
+  operand_of w (V.maybe_nan fmt (some bits)) small holds _ =
+      let (pattern, same) =
+        represents_of_holds declarations is_for_x86 Describes memory w (V.maybe_nan fmt (some bits))
+          (a_float fmt) refl small holds in
+      let (_, is_bits) = some_of_only_if (nan_bits fmt (extend (a_float fmt) w)) _ bits same in
+      record {
+        ty = record { format = fmt; is_maybe_nan = true };
+        x = of_bits fmt bits;
+        denotes = a_number fmt bits;
+        pattern = pattern;
+        agrees = inl (ap (of_bits fmt) (sym is_bits));
+      }
+  operand_of w (V.maybe_nan fmt none) small holds _ =
+      let (pattern, same) =
+        represents_of_holds declarations is_for_x86 Describes memory w (V.maybe_nan fmt none)
+          (a_float fmt) refl small holds in
+      record {
+        ty = record { format = fmt; is_maybe_nan = true };
+        x = canonical_nan;
+        denotes = the_nan fmt;
+        pattern = pattern;
+        agrees =
+            inr (sym (nan_bits_is fmt _) ∙ none_of_only_if (nan_bits fmt (extend (a_float fmt) w)) _ same,
+              refl);
+      }
+  operand_of _ _ _ _ never = absurd (cc only never)
+
+  float_typed : (fmt : Format) (v : V.Value) → IsOf declarations v (scalar (Ty.float fmt))
+      → (p : LF.FloatTy × Float) × (LF.as_float v ≡ some p) × (p.0.format ≡ fmt)
+  float_typed binary32 (V.float binary32 _) _ = (_, refl, refl)
+  float_typed binary64 (V.float binary64 _) _ = (_, refl, refl)
+  float_typed fmt v typed =
+      absurd (cc only (subst (λ l. is_some (bind l (λ (layout : Layout). layout.encode 0 v)) ≡ true)
+        (on_x86 declarations is_for_x86 Describes memory (Ty.float fmt)) typed))
+
+  maybe_typed : (fmt : Format) (v : V.Value) → IsOf declarations v (scalar (Ty.maybe_nan fmt))
+      → (p : LF.FloatTy × Float) × (LF.as_float v ≡ some p) × (p.0.format ≡ fmt)
+  maybe_typed binary32 (V.maybe_nan binary32 _) _ = (_, refl, refl)
+  maybe_typed binary64 (V.maybe_nan binary64 _) _ = (_, refl, refl)
+  maybe_typed fmt (V.maybe_nan g (some b)) typed =
+      absurd (cc only (subst (λ l. is_some (bind l (λ (layout : Layout). layout.encode 0 (V.maybe_nan g (some b)))) ≡ true)
+        (on_x86 declarations is_for_x86 Describes memory (Ty.maybe_nan fmt)) typed))
+  maybe_typed fmt (V.maybe_nan g none) typed =
+      absurd (cc only (subst (λ l. is_some (bind l (λ (layout : Layout). layout.encode 0 (V.maybe_nan g none))) ≡ true)
+        (on_x86 declarations is_for_x86 Describes memory (Ty.maybe_nan fmt)) typed))
+  maybe_typed fmt v typed =
+      absurd (cc only (subst (λ l. is_some (bind l (λ (layout : Layout). layout.encode 0 v)) ≡ true)
+        (on_x86 declarations is_for_x86 Describes memory (Ty.maybe_nan fmt)) typed))
+
+  -- A value of a float type is a float of its format.
+  pub typed_format : (own : Concrete) (f : W.FloatTy) (v : V.Value)
+      → B.float_type own ≡ some f → IsOf declarations v own
+      → (p : LF.FloatTy × Float) × (LF.as_float v ≡ some p) × (p.0.format ≡ format f)
+  typed_format (scalar (Ty.float binary32)) f v is_f typed =
+      rw (← some-injective _ _ is_f) (float_typed binary32 v typed)
+  typed_format (scalar (Ty.float binary64)) f v is_f typed =
+      rw (← some-injective _ _ is_f) (float_typed binary64 v typed)
+  typed_format (scalar (Ty.maybe_nan binary32)) f v is_f typed =
+      rw (← some-injective _ _ is_f) (maybe_typed binary32 v typed)
+  typed_format (scalar (Ty.maybe_nan binary64)) f v is_f typed =
+      rw (← some-injective _ _ is_f) (maybe_typed binary64 v typed)
+  typed_format _ _ _ never _ = absurd (cc only never)
+
+pub target_type : (own : Concrete) (f : W.FloatTy) → B.float_type own ≡ some f
+    → (k : Ty) × (own ≡ scalar k) × (ty : LF.FloatTy) × (LF.as_float_type k ≡ some ty) × (ty.format ≡ format f)
+target_type (scalar (Ty.float binary32)) f is_f = (_, refl, _, refl, rw (← some-injective _ _ is_f) refl)
+target_type (scalar (Ty.float binary64)) f is_f = (_, refl, _, refl, rw (← some-injective _ _ is_f) refl)
+target_type (scalar (Ty.maybe_nan binary32)) f is_f = (_, refl, _, refl, rw (← some-injective _ _ is_f) refl)
+target_type (scalar (Ty.maybe_nan binary64)) f is_f = (_, refl, _, refl, rw (← some-injective _ _ is_f) refl)
+target_type _ _ never = absurd (cc only never)
+
+-- ---- Each operation
+
+-- A float's bits fit in a word.
+pub small_of_pattern : (f : W.FloatTy) (w : ℕ) → LF.is_pattern (format f) w ≡ true → w < 2 ^ 64
+small_of_pattern W.f32 w is = let lt : w < 4294967296 = (ltb-eq-true_iff w 4294967296).0 is in omega only lt
+small_of_pattern W.f64 w is = (ltb-eq-true_iff w 18446744073709551616).0 is
+
+pub settled_small : (f : W.FloatTy) (z : Float) → LF.is_pattern (format f) (to_bits (format f) z) ≡ true
+    → settled f z < 2 ^ 64
+settled_small f z pattern = by_nan (is_nan z) refl
+  where
+    by_nan : (b : Bool) → is_nan z ≡ b → settled f z < 2 ^ 64
+    by_nan true e =
+        let w_is : settled f z ≡ canonical_bits f = ap (λ b. cond b (canonical_bits f) (to_bits (format f) z)) e in
+        subst (λ w. w < 2 ^ 64) (sym w_is) (small_of_pattern f (canonical_bits f) (canonical_pattern f))
+    by_nan false e =
+        let w_is : settled f z ≡ to_bits (format f) z = ap (λ b. cond b (canonical_bits f) (to_bits (format f) z)) e in
+        subst (λ w. w < 2 ^ 64) (sym w_is) (small_of_pattern f _ pattern)
+
+pub cond_small : (b : Bool) → cond b 1 0 < 2 ^ 64
+cond_small true = omega
+cond_small false = omega
+
+mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
+  -- What the code for an operation leaves, and that MIR's result is held by it.
+  pub record OpSpec (op : BinaryOp) (f : W.FloatTy) (code : Code) : Type 0 where
+    pub word : ℕ → ℕ → ℕ
+    pub leads : (s : State) (a b : ℕ) (vs : Stack)
+        → Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) code s (i64_of (word a b) ∷ vs)
+    pub small : (a b : ℕ) → word a b < 2 ^ 64
+    -- An `f64` operation's float, before it is a word.
+    pub direct : (wop : W.FloatBinaryOp) → B.float_arith op f ≡ some wop → (s : State) (a b : ℕ) (vs : Stack)
+        → Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) (W.float_binary f wop ⨾ done) s (float_of f (word a b) ∷ vs)
+    pub gives : (left right : LF.FloatTy) (x y : Float) (wa wb : ℕ) (r : V.Value)
+        → left.format ≡ format f
+        → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+        → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+        → on_floats op left right x y ≡ some r
+        → Represents P (word (low f wa) (low f wb)) r
+
+  arith_gives : (OP : Format → Float → Float → Float)
+      → ((fmt : Format) (x y : Float) → LF.is_pattern fmt (to_bits fmt (OP fmt x y)) ≡ true)
+      → ((fmt : Format) (x y : Float) → of_bits fmt (to_bits fmt (OP fmt x y)) ≡ OP fmt x y)
+      → ((fmt : Format) (s q : Bool) (p : ℕ) (y : Float) → OP fmt (nan s q p) y ≡ OP fmt canonical_nan y)
+      → ((fmt : Format) (x : Float) (s q : Bool) (p : ℕ) → OP fmt x (nan s q p) ≡ OP fmt x canonical_nan)
+      → (mode : Mode) (f : W.FloatTy) (left right : LF.FloatTy) (x y : Float)
+        (wa wb : ℕ) (r : V.Value)
+      → left.format ≡ format f
+      → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+      → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+      → bind (LF.common_type left right) (λ ty. LF.float_result mode ty (OP ty.format x y)) ≡ some r
+      → Represents P
+          (settled f (OP (format f) (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb)))) r
+  arith_gives OP pattern_op back_op left_blind right_blind mode f left right x y wa wb r is_left first second found =
+      let (ty, ty_left, right_left, gives) = via_common left right _ found in
+      let ty_f : ty.format ≡ format f = ty_left ∙ is_left in
+      let same :
+            OP (format f) (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb))
+            ≡ OP (format f) x y =
+        agree2 (OP (format f)) (left_blind (format f)) (right_blind (format f))
+          (agrees_in f wa is_left first) (agrees_in f wb (right_left ∙ is_left) second) in
+      let settles :
+            Settles (format f) (OP (format f) x y)
+              (settled f (OP (format f) (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb)))) =
+        rw same (settled_settles f (OP (format f) x y) (pattern_op (format f) x y) (back_op (format f) x y)) in
+      result_represents mode ty (OP ty.format x y) _ r (rw ty_f settles) gives
+
+  cmp_gives : (CMP : Float → Float → Bool)
+      → ((s q : Bool) (p : ℕ) (y : Float) → CMP (nan s q p) y ≡ CMP canonical_nan y)
+      → ((x : Float) (s q : Bool) (p : ℕ) → CMP x (nan s q p) ≡ CMP x canonical_nan)
+      → (f : W.FloatTy) (left right : LF.FloatTy) (x y : Float) (wa wb : ℕ)
+        (r : V.Value)
+      → left.format ≡ format f
+      → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+      → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+      → bind (LF.common_type left right) (λ _. some (V.bool (CMP x y))) ≡ some r
+      → Represents P (cond (CMP (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb))) 1 0) r
+  cmp_gives CMP left_blind right_blind f left right x y wa wb r is_left first second found =
+      let (_, _, right_left, gives) = via_common left right _ found in
+      let same =
+        agree2 CMP left_blind right_blind (agrees_in f wa is_left first)
+          (agrees_in f wb (right_left ∙ is_left) second) in
+      rw (← some-injective _ _ gives, same) refl
+
+  arith_spec : (OP : Format → Float → Float → Float) (wop : W.FloatBinaryOp) (op : BinaryOp) (f : W.FloatTy)
+      → ((a b : ℕ) → chosen f (float_binary_of f wop a b)
+          ≡ settled f (OP (format f) (of_bits (format f) a) (of_bits (format f) b)))
+      → ((x y : Float) → LF.is_pattern (format f) (to_bits (format f) (OP (format f) x y)) ≡ true)
+      → ((left right : LF.FloatTy) (x y : Float) (wa wb : ℕ) (r : V.Value)
+          → left.format ≡ format f
+          → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+          → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+          → on_floats op left right x y ≡ some r
+          → Represents P
+              (settled f (OP (format f) (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb)))) r)
+      → ((wop' : W.FloatBinaryOp) → B.float_arith op f ≡ some wop' → wop' ≡ wop)
+      → OpSpec op f (W.float_binary f wop ⨾ B.from_float f)
+  arith_spec OP wop op f is_chosen pattern gives only = record {
+    word = λ a b. settled f (OP (format f) (of_bits (format f) a) (of_bits (format f) b));
+    leads = λ s a b vs.
+        leads_then h wasm {a = W.float_binary f wop ⨾ done} (binary_leads h wasm s f wop a b vs)
+          (leads_as h wasm refl (ap (λ n. i64_of n ∷ vs) (is_chosen a b))
+            (from_float_leads h wasm s f (chosen f (float_binary_of f wop a b)) vs));
+    small = λ a b. settled_small f _ (pattern _ _);
+    direct = λ wop' is s a b vs.
+        subst (λ o. Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) (W.float_binary f o ⨾ done) s
+            (float_of f (settled f (OP (format f) (of_bits (format f) a) (of_bits (format f) b))) ∷ vs))
+          (sym (only wop' is))
+          (leads_as h wasm refl (ap (λ n. float_of f n ∷ vs) (is_chosen a b)) (binary_leads h wasm s f wop a b vs));
+    gives = gives;
+  }
+
+  cmp_spec : (CMP : Float → Float → Bool) (c : W.FloatComparison) (op : BinaryOp) (f : W.FloatTy)
+      → ((a b : ℕ) → float_compare_of f c a b ≡ CMP (of_bits (format f) a) (of_bits (format f) b))
+      → ((left right : LF.FloatTy) (x y : Float) (wa wb : ℕ) (r : V.Value)
+          → left.format ≡ format f
+          → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+          → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+          → on_floats op left right x y ≡ some r
+          → Represents P (cond (CMP (of_bits (format f) (low f wa)) (of_bits (format f) (low f wb))) 1 0) r)
+      → B.float_arith op f ≡ none
+      → OpSpec op f (B.float_test f c)
+  cmp_spec CMP c op f is_compared gives no_arith = record {
+    word = λ a b. cond (CMP (of_bits (format f) a) (of_bits (format f) b)) 1 0;
+    leads = λ s a b vs. rw (← is_compared a b) (test_leads h wasm s f c a b vs);
+    small = λ a b. cond_small _;
+    direct = λ wop is. absurd (cc only (sym no_arith ∙ is));
+    gives = gives;
+  }
+
+  -- Only an `f64`'s operation stays a float.
+  f64_only : (op : BinaryOp) (wop : W.FloatBinaryOp) → B.float_arith op W.f32 ≡ none
+      → B.float_arith op W.f64 ≡ some wop
+      → (f : W.FloatTy) (wop' : W.FloatBinaryOp) → B.float_arith op f ≡ some wop' → wop' ≡ wop
+  f64_only _ _ _ is64 W.f64 _ is = some-injective _ _ (sym is ∙ is64)
+  f64_only _ _ is32 _ W.f32 _ is = absurd (cc only (sym is32 ∙ is))
+
+  pub op_spec : (op : BinaryOp) (f : W.FloatTy) (code : Code) → B.float_operation op f ≡ some code
+      → OpSpec op f code
+  op_spec (Syn.add mode) f code found =
+      rw (← some-injective _ _ found)
+        (arith_spec A.add W.plus (Syn.add mode) f (λ _ _. refl)
+          (λ x y. bits_are_pattern (format f) _ (add-fits (format f) x y))
+          (arith_gives A.add (λ fmt x y. bits_are_pattern fmt _ (add-fits fmt x y))
+            (λ fmt x y. of_bits-to_bits fmt _ (add-fits fmt x y)) (λ _ _ _ _ _. refl) add_right mode f)
+          (f64_only (Syn.add mode) W.plus refl refl f))
+  op_spec (Syn.sub mode) f code found =
+      rw (← some-injective _ _ found)
+        (arith_spec A.sub W.minus (Syn.sub mode) f (λ _ _. refl)
+          (λ x y. bits_are_pattern (format f) _ (sub-fits (format f) x y))
+          (arith_gives A.sub (λ fmt x y. bits_are_pattern fmt _ (sub-fits fmt x y))
+            (λ fmt x y. of_bits-to_bits fmt _ (sub-fits fmt x y)) (λ _ _ _ _ _. refl) sub_right mode f)
+          (f64_only (Syn.sub mode) W.minus refl refl f))
+  op_spec (Syn.mul mode) f code found =
+      rw (← some-injective _ _ found)
+        (arith_spec A.mul W.times (Syn.mul mode) f (λ _ _. refl)
+          (λ x y. bits_are_pattern (format f) _ (mul-fits (format f) x y))
+          (arith_gives A.mul (λ fmt x y. bits_are_pattern fmt _ (mul-fits fmt x y))
+            (λ fmt x y. of_bits-to_bits fmt _ (mul-fits fmt x y)) (λ _ _ _ _ _. refl) mul_right mode f)
+          (f64_only (Syn.mul mode) W.times refl refl f))
+  op_spec (Syn.div mode) f code found =
+      rw (← some-injective _ _ found)
+        (arith_spec A.div W.over (Syn.div mode) f (λ _ _. refl)
+          (λ x y. bits_are_pattern (format f) _ (div-fits (format f) x y))
+          (arith_gives A.div (λ fmt x y. bits_are_pattern fmt _ (div-fits fmt x y))
+            (λ fmt x y. of_bits-to_bits fmt _ (div-fits fmt x y)) (λ _ _ _ _ _. refl) div_right mode f)
+          (f64_only (Syn.div mode) W.over refl refl f))
+  op_spec Syn.eq f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec C.eq W.equal Syn.eq f (λ _ _. refl) (cmp_gives C.eq (λ _ _ _ _. refl) eq_right f) refl)
+  op_spec Syn.ne f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec C.ne W.unequal Syn.ne f (λ _ _. refl) (cmp_gives C.ne (λ _ _ _ _. refl) ne_right f) refl)
+  op_spec Syn.lt f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec C.lt W.less Syn.lt f (λ _ _. refl) (cmp_gives C.lt (λ _ _ _ _. refl) lt_right f) refl)
+  op_spec Syn.le f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec C.le W.at_most Syn.le f (λ _ _. refl) (cmp_gives C.le (λ _ _ _ _. refl) le_right f) refl)
+  op_spec Syn.gt f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec (λ u v. C.lt v u) W.greater Syn.gt f (λ _ _. refl)
+          (cmp_gives (λ u v. C.lt v u) (λ s q p y. lt_right y s q p) (λ _ _ _ _. refl) f) refl)
+  op_spec Syn.ge f code found =
+      rw (← some-injective _ _ found)
+        (cmp_spec (λ u v. C.le v u) W.at_least Syn.ge f (λ _ _. refl)
+          (cmp_gives (λ u v. C.le v u) (λ s q p y. le_right y s q p) (λ _ _ _ _. refl) f) refl)
+  op_spec _ _ _ never = absurd (cc only never)
+
+-- ---- Keeping the result
+
+mod _ (h : Host) (wasm : Module) (this : Activation) (scope : Scope this) (touched : List History.Access)
+    (t : ℕ) (helps : Helps h wasm) (stack_limit : ℕ) where
+  -- The code keeps the word in the local's home: after `Returned.after_return`.
+  pub keeps_value : {memory : Memory} {locals : Locals} {s : State}
+      (st : Stands this scope touched t memory locals s)
+      (target : ℕ) (home : Home) (is_home : this.plan.home target ≡ some home)
+      (ty : Ty) (listed : get_elem? (local_types this.f) target ≡ some ty)
+      (value : V.Value) (typed : has_type this.context value ty ≡ true)
+      (word : ℕ) (holds : Holds this.context.declarations (encoding_in this memory) value (word_bytes word))
+      (is_word_value : is_word (type_of value) ≡ true)
+      (vs : Stack)
+      → (s' : State)
+        × Leads h wasm s (i64_of word ∷ vs) (B.keep (code_frame (the_frame this)) stack_limit t home) s' vs
+        × Stands this scope touched t memory (update locals target value) s'
+  unfolding compute
+  keeps_value {memory} {locals} {s} st target home is_home ty listed value typed word holds is_word_value vs =
+      let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home target home is_home in
+      let is_typed =
+        is_of_type this.context value ty home.type
+          (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+      let facts = home_facts this target home is_home in
+      let sized =
+        size_of_value this.context.declarations value home.type home.size is_typed facts.has_size in
+      let is_word_home : is_word home.type ≡ true =
+        sym (same_kind this.context.declarations value home.type is_typed) ∙ is_word_value in
+      let small =
+        word_is_small this.context.declarations (context_is_for_x86 this) home.type home.size is_word_home
+          facts.has_size in
+      by_size home.size refl small sized
+    where
+      by_size : (n : ℕ) → home.size ≡ n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (s' : State)
+            × Leads h wasm s (i64_of word ∷ vs) (B.keep (code_frame (the_frame this)) stack_limit t home) s' vs
+            × Stands this scope touched t memory (update locals target value) s'
+      by_size zero is_size _ sized =
+          let has : HasValue this memory st.bytes target value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside. absurd (omega only (inside, sized, is_size));
+          } in
+          (s,
+            rw is_size (leads_straight h wasm _ refl),
+            record {
+              bytes = st.bytes;
+              well_formed = st.well_formed;
+              frame = with_value st.frame st.well_formed target value st.bytes has λ _. inl refl;
+              seen = st.seen;
+              shows = st.shows;
+              room = st.room;
+            })
+      by_size (suc n) is_size small sized =
+          let order = is_ordered this in
+          let facts = home_facts this target home is_home in
+          let hp : Heap = record { memory = memory; touched = st.seen } in
+          let rights = rights_in this hp in
+          let address = home_address this home in
+          let writable : AllIn rights.may_write address 8 =
+            frame_is_writable st.frame.is_laid_out st.well_formed hp refl address 8
+              (inl (omega only (is_size, facts.is_inside, order.has_plan, order.has_frame)))
+              λ a low high. inl (inl (omega only (is_size, facts.is_inside, low, high))) in
+          let leads =
+            keeps_word h wasm this helps stack_limit {hp = hp} {bytes = st.bytes}
+              {are = st.well_formed.has_bytes} s t home n word vs is_size st.shows st.room facts writable in
+          let s1 = record s { locals = set s.locals t (i64_of word) } in
+          let shows1 : Shows (scene_of this hp st.bytes st.well_formed.has_bytes) s1 =
+            set_temporary h wasm (the_frame this) this.fits rights helps s t t (i64_of word) st.room
+              omega omega st.shows in
+          let room1 = room_kept h wasm (the_frame this) this.fits rights helps s t t (i64_of word) st.room in
+          let new = stored 8 address word st.bytes in
+          let are_new = stored_has_bytes 8 address word st.bytes st.well_formed.has_bytes in
+          let has : HasValue this memory new target value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside.
+                word_bytes-stored 8 address word i st.bytes (omega only (inside, sized, small));
+          } in
+          let changes : (a : ℕ) → (new a ≡ st.bytes a)
+              ⊎ (((address ≤ a) × (a < address + padded home.size)) ⊎ IsScratch this scope a) =
+            λ a.
+              let cases : ((a < address) ⊎ (address + 8 ≤ a))
+                  ⊎ ((address ≤ a) × (a < address + padded home.size)) =
+                omega only is_size in
+              elim cases [
+                | inl apart ↦ inl (stored_elsewhere 8 address word st.bytes a apart)
+                | inr inside ↦ inr (inl inside)
+              ] in
+          let private_changes : (a : ℕ) → (new a ≡ st.bytes a) ⊎ (is_private this.setting memory a ≡ true) =
+            λ a. elim (changes a) [
+              | inl same ↦ inl same
+              | inr (inl inside) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a
+                  (inl (inl (omega only (inside, facts.is_inside)))))
+              | inr (inr scratch) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a (inr scratch))
+            ] in
+          (stored_in s1 address 8 word,
+            leads,
+            record {
+              bytes = new;
+              well_formed = stays_well_formed new st.well_formed are_new private_changes;
+              frame = with_value st.frame st.well_formed target value new has changes;
+              seen = st.seen;
+              shows = record {
+                pointer = shows1.pointer;
+                small = shows1.small;
+                readable = shows1.readable;
+                writable = shows1.writable;
+                has_bytes = λ a readable.
+                    writes_stored 8 address word s1.store.memory.bytes a
+                    ∙ stored_same 8 address word _ _ a (shows1.has_bytes a readable);
+              };
+              room = record { apart = room1.apart; fits = room1.fits };
+            })
+
+-- ---- The statements
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
+    (limit stack_limit : ℕ) where
+  abbrev target : Target
+  target = platform.target
+
+  abbrev Then : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then = After h wasm platform answers (Stands this scope touched t) Gives limit
+
+  abbrev Keeps : State → Stack → Home → Code → ℕ → Type 0
+  Keeps s vs home code word =
+      (s' : State)
+      → Leads h wasm s (i64_of word ∷ vs) (B.keep (code_frame (the_frame this)) stack_limit t home) s' vs
+      → Leads h wasm s vs code s' vs
+
+  -- Where MIR has its value: held by the word that the code leaves for `keep`.
+  abbrev pub Ends : Memory → Locals → State → Stack → ℕ → Home → Code → Memory → Computation → Type 0
+  Ends before locals s vs to home code m' t' =
+      (m' ≡ before) × (v : V.Value) × (word : ℕ) × Represents (IsPublic (Described this) before) word v
+      × (t' ≡ finish_with this.context (local_types this.f) locals to v) × Keeps s vs home code word
+
+  -- The code keeps the word, and MIR writes the value.
+  finish_word : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+      (st : Stands this scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
+      (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
+      (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home) (code : Code)
+      (v : V.Value) (word : ℕ) (rep : Represents (IsPublic (Described this) before) word v)
+      (joins : Keeps s vs home code word)
+      → Then labels (now_of before trace) (finish_with this.context (local_types this.f) locals to v) vs rest
+          (run h wasm fuel s vs (code then rest))
+  finish_word {labels} {before} {trace} {locals} {s} {vs} st heard rest fuel within to home is_home code v word rep joins =
+      by_write (Den.write this.context (local_types this.f) locals to v) refl
+    where
+      by_write : (o : Option Locals) → Den.write this.context (local_types this.f) locals to v ≡ o
+          → Then labels (now_of before trace) (or_fault (bind o λ changed. some (normally changed))) vs rest
+              (run h wasm fuel s vs (code then rest))
+      by_write none _ = may_fault (faults (root-node _))
+      by_write (some changed) found =
+          let (ty, listed, ok) = bind_found (get_elem? (local_types this.f) to) _ found in
+          let (typed, is_changed) = only_if_found _ _ ok in
+          let holds =
+            holds_of_represents this.context.declarations (context_is_for_x86 this) (Described this) before word v
+              rep in
+          let (s', keeps, st') =
+            keeps_value h wasm this scope touched t helps stack_limit st to home is_home ty listed v typed word
+              holds (represents_word v rep) vs in
+          elim ((joins s' keeps).goes rest fuel) [
+            | inl ran_out ↦
+                spent pauses (ran_out_seen (now_of before trace) s ran_out.0 (ran_out.2 ∙ (joins s' keeps).keeps) heard)
+                  ran_out.1
+            | inr (more, more_le, is) ↦
+                goes_on {fuel = more}
+                  (returns h wasm platform answers (Stands this scope touched t) Gives limit (normally changed))
+                  (subst (λ l. Stands this scope touched t before l s') is_changed st')
+                  (heard_after {trace = trace} {trace' = trace} {s = s} {s' = s'} (joins s' keeps).keeps refl heard)
+                  (omega only (more_le, within))
+                  is
+          ]
+
+  finish_at : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+      (st : Stands this scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
+      (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
+      (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home) (code : Code) (tree : Computation)
+      → At target (Ends before locals s vs to home code) before tree
+      → Then labels (now_of before trace) tree vs rest (run h wasm fuel s vs (code then rest))
+  finish_at {labels} {before} {trace} {locals} {s} {vs} st heard rest fuel within to home is_home code tree at =
+      reached h wasm platform answers (Stands this scope touched t) Gives limit at λ m' t' goal trace' same_calls.
+        let (is_m, v, word, rep, is_t, joins) = goal in
+        subst (λ m. Then labels (now_of m trace') t' vs rest (run h wasm fuel s vs (code then rest))) (sym is_m)
+          (subst (λ tr. Then labels (now_of before trace') tr vs rest (run h wasm fuel s vs (code then rest))) (sym is_t)
+            (finish_word st (heard_after {trace = trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard)
+              rest fuel within to home is_home code v word rep joins))
+
+  pub binary_follows : (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty) (a b : Operand) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.binary op ty a b)
+        ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.binary op ty a b)) locals)
+          code
+  binary_follows labels to op ty a b code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (f, is_f, found2) = bind_found (bind (concrete this.context ty) B.float_type) _ found1 in
+      let (own, is_own, own_f) = bind_found (concrete this.context ty) B.float_type is_f in
+      let (opcode, is_op, found3) = bind_found (B.float_operation op f) _ found2 in
+      let (first, is_first, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+      let (second, is_second, found5) = bind_found (as_word this.context this.plan b) _ found4 in
+      let spec = op_spec h wasm (IsPublic (Described this) before) op f opcode is_op in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let decl = this.context.declarations in
+      let x86 = context_is_for_x86 this in
+      let wa = word_for this st.bytes first in
+      let wb = word_for this st.bytes second in
+      let at : At target (Ends before locals s vs to home code) before
+            (run_action (Mir.evaluate this.context locals (Syn.binary op ty a b)) >>= next) =
+        if_found target next (Mir.read_as this.context locals ty a) _ λ va found_a.
+          let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+          let (typed_a, same_a) = only_if_found _ _ ok_a in
+          if_found target next (Mir.read this.context locals b) _ λ vb read_b.
+            if_found target next (binary_value op va vb) (gives_in (binary_mode op)) λ r is_r.
+              let (inside_a, holds_a, _) =
+                word_found this a first va is_first (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+              let (inside_b, holds_b, _) =
+                word_found this b second vb is_second read_b st.frame st.well_formed.has_bytes in
+              let (pa, as_a, fmt_a) =
+                typed_format decl x86 (Described this) before own f va own_f
+                  (is_of_type this.context va ty own is_own (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a)) in
+              let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes first) holds_a as_a in
+              let (pb, as_b) = needs_float op vb oa.denotes is_r in
+              let ob = operand_of decl x86 (Described this) before wb vb (passed_is_small this st.bytes second) holds_b as_b in
+              let rep =
+                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees
+                  (sym (binary_on op oa.denotes ob.denotes) ∙ is_r) in
+              let word = spec.word (low f wa) (low f wb) in
+              delivers target next (binary_mode op) r word rep λ v rep_v.
+                arrives (refl, v, word, rep_v, refl, λ s' keeps.
+                  subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found5)
+                    (leads_then h wasm (pushes_passed h wasm this helps st stack_limit first inside_a vs)
+                      (leads_then h wasm (to_float_leads h wasm s f wa vs)
+                        (leads_then h wasm
+                          (pushes_passed h wasm this helps st stack_limit second inside_b (float_of f (low f wa) ∷ vs))
+                          (leads_then h wasm (to_float_leads h wasm s f wb (float_of f (low f wa) ∷ vs))
+                            (leads_then h wasm (spec.leads s (low f wa) (low f wb) vs) keeps)))))) in
+      finish_at st heard rest fuel within to home is_home code _ at
+
+  pub cast_follows : (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.rounding_cast mode old new a) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
+          code
+  cast_follows labels to mode old new a code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (from, is_from, found2) = bind_found (bind (concrete this.context old) B.float_type) _ found1 in
+      let (own, is_own, own_f) = bind_found (concrete this.context old) B.float_type is_from in
+      let (into, is_into, found3) = bind_found (bind (concrete this.context new) B.float_type) _ found2 in
+      let (cto, is_cto, cto_f) = bind_found (concrete this.context new) B.float_type is_into in
+      let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let decl = this.context.declarations in
+      let x86 = context_is_for_x86 this in
+      let wa = word_for this st.bytes it in
+      let (k, cto_k, tyk, k_ty, tyk_f) = target_type cto into cto_f in
+      let at : At target (Ends before locals s vs to home code) before
+            (run_action (Mir.evaluate this.context locals (Syn.rounding_cast mode old new a)) >>= next) =
+        if_found target next (Mir.cast_by this.context locals (rounded_value mode) old new a) (gives_in mode)
+          λ r found_r.
+            let (va, found_a, converted) = bind_found (Mir.read_as this.context locals old a) _ found_r in
+            let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+            let (typed_a, same_a) = only_if_found _ _ ok_a in
+            let (cto', is_cto', conv) = bind_found (concrete this.context new) _ converted in
+            let same_cto : cto' ≡ scalar k = some-injective _ _ (sym is_cto' ∙ is_cto) ∙ cto_k in
+            let rounds : rounded_value mode k va ≡ some r =
+              subst (λ c. elim c [ scalar ty ↦ rounded_value mode ty va | _ ↦ none ] ≡ some r) same_cto conv in
+            let (inside_a, holds_a, _) =
+              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+            let (pa, as_a, fmt_a) =
+              typed_format decl x86 (Described this) before own from va own_f
+                (is_of_type this.context va old own is_own (subst (λ u. has_type this.context u old ≡ true) same_a typed_a)) in
+            let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes it) holds_a as_a in
+            let oa_f : oa.ty.format ≡ format from = operand_format oa as_a fmt_a in
+            let word = changed_bits from into (low from wa) in
+            let settles : Settles tyk.format (rounded tyk.format oa.x) word =
+              subst (λ g. Settles g (rounded g oa.x) word) (sym tyk_f)
+                (cast_settles from into (low from wa) oa.x (agrees_in from wa oa_f oa.agrees)
+                  (pattern_in from wa oa_f oa.pattern)) in
+            let rep : Represents (IsPublic (Described this) before) word r =
+              round_represents mode k tyk k_ty (cannot_round mode k) (sym (rounded_on mode k oa.denotes) ∙ rounds)
+                settles in
+            delivers target next mode r word rep λ v rep_v.
+              arrives (refl, v, word, rep_v, refl, λ s' keeps.
+                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found4)
+                  (leads_then h wasm (pushes_passed h wasm this helps st stack_limit it inside_a vs)
+                    (leads_then h wasm (to_float_leads h wasm s from wa vs)
+                      (leads_then h wasm (change_leads h wasm s from into (low from wa) vs)
+                        (leads_then h wasm (from_float_leads h wasm s into word vs) keeps))))) in
+      finish_at st heard rest fuel within to home is_home code _ at
+
+-- ---- With promoted homes
+
+pub width_bytes : (w : Width) → byte_count w ≤ 8
+width_bytes Bits8 = omega
+width_bytes Bits16 = omega
+width_bytes Bits32 = omega
+width_bytes Bits64 = omega
+
+mod _ (h : Host) (wasm : Module) (this : Activation) (scope : Scope this) (touched : List History.Access)
+    (t : ℕ) (helps : Helps h wasm) (stack_limit : ℕ) (promoted : List Promoted) (ok : valid promoted ≡ true) where
+  abbrev cfp : WasmBackend.Words.Frame
+  cfp = code_frame_in promoted (the_frame this)
+
+  -- `keep_in`'s memory case: no promoted home has a byte of the word's 8.
+  abbrev keep_mem : Home → Option Code
+  keep_mem home = elim (home_access promoted home.depth Bits64) [
+    | in_local _ _ ↦ none
+    | in_low _ ↦ none
+    | in_memory ↦ cond (indexed_below t promoted) (some (B.keep cfp stack_limit t home)) none
+    | refused ↦ none
+  ]
+
+  -- `keep_in`, by the home's size.
+  abbrev keep_at : Home → ℕ → Option Code
+  keep_at home size = elim size [
+    | zero ↦ some (one W.drop)
+    | suc m ↦ elim (width_for (suc m)) [
+        | some w ↦ elim (home_access promoted home.depth w) [
+            | in_local index float ↦ some (low_part w then of_word float then one (W.local_set index))
+            | in_low index ↦ some (low_store w index)
+            | in_memory ↦ keep_mem home
+            | refused ↦ keep_mem home
+          ]
+        | none ↦ keep_mem home
+      ]
+  ]
+
+  -- The code keeps the word in the local's home, or in the home's local if it is promoted.
+  pub keeps_value_in : {memory : Memory} {locals : Locals} {s : State}
+      (st : StandsP this promoted scope touched t memory locals s)
+      (target : ℕ) (home : Home) (is_home : this.plan.home target ≡ some home)
+      (ty : Ty) (listed : get_elem? (local_types this.f) target ≡ some ty)
+      (value : V.Value) (typed : has_type this.context value ty ≡ true)
+      (word : ℕ) (holds : Holds this.context.declarations (encoding_in this memory) value (word_bytes word))
+      (is_word_value : is_word (type_of value) ≡ true) (small_word : word < 2 ^ 64)
+      (kept : Code) (is_kept : B.keep_in cfp stack_limit this.context this.plan t home ≡ some kept)
+      (vs : Stack)
+      → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+        × StandsP this promoted scope touched t memory (update locals target value) s'
+  unfolding compute WasmBackend.Words.word_code RattleMiniProof.Machine.Meaning.CanCompute RattleMiniProof.Machine.Meaning.value
+  keeps_value_in {memory} {locals} {s} st target home is_home ty listed value typed word holds is_word_value small_word
+      kept is_kept vs =
+      let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home target home is_home in
+      let is_typed =
+        is_of_type this.context value ty home.type
+          (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+      let facts = home_facts this target home is_home in
+      let sized =
+        size_of_value this.context.declarations value home.type home.size is_typed facts.has_size in
+      let is_word_home : is_word home.type ≡ true =
+        sym (same_kind this.context.declarations value home.type is_typed) ∙ is_word_value in
+      let small =
+        word_is_small this.context.declarations (context_is_for_x86 this) home.type home.size is_word_home
+          facts.has_size in
+      by_size home.size refl small sized is_kept
+    where
+      -- The new bytes, `count` of the word's, and that the frame holds the value in them.
+      stored_frame : (n count : ℕ) → home.size ≡ suc n → home.size ≤ count → count ≤ 8 → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (well_formed : IsWellFormed this.setting memory (stored count (home_address this home) word st.bytes))
+            × IsFrame this scope (update locals target value) memory (stored count (home_address this home) word st.bytes)
+      stored_frame n count is_size enough le small sized =
+          let facts = home_facts this target home is_home in
+          let address = home_address this home in
+          let new = stored count address word st.bytes in
+          let are_new = stored_has_bytes count address word st.bytes st.well_formed.has_bytes in
+          let has : HasValue this memory new target value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside.
+                word_bytes-stored count address word i st.bytes (omega only (inside, sized, small, enough, le));
+          } in
+          let changes : (a : ℕ) → (new a ≡ st.bytes a)
+              ⊎ (((address ≤ a) × (a < address + padded home.size)) ⊎ IsScratch this scope a) =
+            λ a.
+              let cases : ((a < address) ⊎ (address + count ≤ a))
+                  ⊎ ((address ≤ a) × (a < address + padded home.size)) =
+                omega only (is_size, le) in
+              elim cases [
+                | inl apart ↦ inl (stored_elsewhere count address word st.bytes a apart)
+                | inr inside ↦ inr (inl inside)
+              ] in
+          let private_changes : (a : ℕ) → (new a ≡ st.bytes a) ⊎ (is_private this.setting memory a ≡ true) =
+            λ a. elim (changes a) [
+              | inl same ↦ inl same
+              | inr (inl inside) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a
+                  (inl (inl (omega only (inside, facts.is_inside)))))
+              | inr (inr scratch) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a (inr scratch))
+            ] in
+          (stays_well_formed new st.well_formed are_new private_changes,
+            with_value st.frame st.well_formed target value new has changes)
+
+      -- The home is a promoted home's, of width `w`: the word's low bytes go to its local.
+      to_local : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (w : Width) → suc n ≡ byte_count w
+          → (i : ℕ) (f : Bool) → home_access promoted home.depth w ≡ in_local i f
+          → some (low_part w then of_word f then one (W.local_set i)) ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      to_local n is_size small sized w is_width i f found is =
+          let facts = home_facts this target home is_home in
+          let order = is_ordered this in
+          let hp : Heap = record { memory = memory; touched = st.seen } in
+          let rights = rights_in this hp in
+          let scene = scene_of this hp st.bytes st.well_formed.has_bytes in
+          let view = view_in promoted st.shows in
+          let held = held_in promoted st.shows in
+          let fp = this.pointer in
+          let bw = byte_count w in
+          let d_in : home.depth ≤ fp = omega only (facts.is_inside, order.has_plan, order.has_frame) in
+          let address = home_address this home in
+          let new = stored bw address word st.bytes in
+          let (well_formed, frame) =
+            stored_frame n bw is_size (omega only (is_size, is_width)) (width_bytes w) small sized in
+          let scene' = scene_of this hp new well_formed.has_bytes in
+          let old = held_home scene s promoted home.depth w i f found held in
+          let inside : i < length s.locals = found_inside s.locals i _ old in
+          let low : ℕ = word % 2 ^ bit_count w in
+          let s1 = record s { locals = set s.locals i (held_value f low) } in
+          let away : (x : ℕ) → (x < fp - home.depth) ⊎ (fp - home.depth + bw ≤ x) → new x ≡ st.bytes x =
+            λ x apart. stored_elsewhere bw address word st.bytes x apart in
+          let reads : load bw (fp - home.depth) new ≡ low =
+            read_stored bw address word st.bytes ∙ ap (λ k. word % k) (sym (powers w)) in
+          let view1 : View promoted scene' s1 = record {
+            pointer =
+              get_set_other s.locals i 0 (held_value f low) (index_not_pointer promoted home.depth w i found ok)
+              ∙ view.pointer;
+            small = view.small;
+            readable = view.readable;
+            writable = view.writable;
+            has_bytes = λ x r.
+              let out : outside promoted fp x ≡ true = grind_qf only r in
+              let apart : (x < fp - home.depth) ⊎ (fp - home.depth + bw ≤ x) =
+                elim (home_range promoted home.depth w i fp x found out) [
+                  | inl below_home ↦ inl (omega only (below_home, d_in))
+                  | inr above_home ↦ inr (omega only (above_home, d_in))
+                ] in
+              view.has_bytes x r ∙ sym (away x apart);
+          } in
+          let held1 : Held promoted scene' s1 =
+            held_set promoted home.depth w i scene scene' s low found ok refl d_in away reads held in
+          let is_kept : low_part w then of_word f then one (W.local_set i) ≡ kept = some-injective _ _ is in
+          (s1,
+            subst (λ c. Leads h wasm s (i64_of word ∷ vs) c s1 vs) is_kept
+              (leads_then h wasm (low_runs h wasm (the_frame this) this.fits rights helps s w word small_word vs)
+                (leads_then h wasm (of_word_runs h wasm s f low (low_small w word small_word) vs)
+                  (leads_straight h wasm _
+                    (sets_local h wasm (the_frame this) this.fits rights helps s i (held_value f low) vs inside)))),
+            record {
+              bytes = new;
+              well_formed = well_formed;
+              frame = frame;
+              seen = st.seen;
+              shows = shows_in promoted view1 held1 (small_in promoted st.shows);
+              room = room_kept h wasm (the_frame this) this.fits rights helps s t i (held_value f low) st.room;
+            })
+
+      -- The home is the low bytes of a promoted home: the word's low bytes go there, and the local keeps the rest.
+      to_low : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (w : Width) → suc n ≡ byte_count w
+          → (i : ℕ) → home_access promoted home.depth w ≡ in_low i
+          → some (low_store w i) ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      to_low n is_size small sized w is_width i found is =
+          let facts = home_facts this target home is_home in
+          let order = is_ordered this in
+          let hp : Heap = record { memory = memory; touched = st.seen } in
+          let rights = rights_in this hp in
+          let scene = scene_of this hp st.bytes st.well_formed.has_bytes in
+          let view = view_in promoted st.shows in
+          let held = held_in promoted st.shows in
+          let d_in : home.depth ≤ this.pointer = omega only (facts.is_inside, order.has_plan, order.has_frame) in
+          let address = home_address this home in
+          let new = stored (byte_count w) address word st.bytes in
+          let (well_formed, frame) =
+            stored_frame n (byte_count w) is_size (omega only (is_size, is_width)) (width_bytes w) small sized in
+          let (wide, narrower, whole) = low_home promoted home.depth w i found ok in
+          let old : ℕ = load (byte_count wide) address st.bytes in
+          let got : get_elem? s.locals i ≡ some (i64_of old) = held_home scene s promoted home.depth wide i false whole held in
+          let made : ℕ = low_replaced w word old in
+          let shown =
+            local_set_shows promoted home.depth wide i false scene new well_formed.has_bytes s made whole ok d_in
+              (λ x apart. stored_elsewhere (byte_count w) address word st.bytes x (elim apart [
+                | inl before ↦ inl before
+                | inr beyond ↦ inr (omega only (beyond, narrower))
+              ]))
+              (read_low_stored w wide address word st.bytes narrower) view held in
+          (record s { locals = set s.locals i (i64_of made) },
+            subst (λ c. Leads h wasm s (i64_of word ∷ vs) c (record s { locals = set s.locals i (i64_of made) }) vs)
+              (some-injective _ _ is)
+              (low_store_runs h wasm (the_frame this) this.fits rights helps s w wide i word old narrower small_word
+                (read_small wide address st.bytes) got vs),
+            record {
+              bytes = new;
+              well_formed = well_formed;
+              frame = frame;
+              seen = st.seen;
+              shows = shows_in promoted shown.0 shown.1 (small_in promoted st.shows);
+              room = room_kept h wasm (the_frame this) this.fits rights helps s t i (i64_of made) st.room;
+            })
+
+      -- No promoted home has a byte of the word's 8: they go to memory.
+      to_memory : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (x : Access) → home_access promoted home.depth Bits64 ≡ x
+          → elim x [
+              | in_local _ _ ↦ none
+              | in_low _ ↦ none
+              | in_memory ↦ cond (indexed_below t promoted) (some (B.keep cfp stack_limit t home)) none
+              | refused ↦ none
+            ] ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      to_memory _ _ _ _ (in_local _ _) _ never = absurd (cc only never)
+      to_memory _ _ _ _ (in_low _) _ never = absurd (cc only never)
+      to_memory n is_size small sized in_memory found is =
+          by_test (indexed_below t promoted)
+            (λ indexed.
+              let facts = home_facts this target home is_home in
+              let is_kept : B.keep cfp stack_limit t home ≡ kept =
+                some-injective _ _ (subst (λ b. cond b (some (B.keep cfp stack_limit t home)) none ≡ some kept) indexed is) in
+              let order = is_ordered this in
+              let hp : Heap = record { memory = memory; touched = st.seen } in
+              let rights = rights_in this hp in
+              let scene = scene_of this hp st.bytes st.well_formed.has_bytes in
+              let view = view_in promoted st.shows in
+              let held = held_in promoted st.shows in
+              let fp = this.pointer in
+              let d_in : home.depth ≤ fp = omega only (facts.is_inside, order.has_plan, order.has_frame) in
+              let address = home_address this home in
+              let writable : AllIn rights.may_write address 8 =
+                frame_is_writable st.frame.is_laid_out st.well_formed hp refl address 8
+                  (inl (omega only (is_size, facts.is_inside, order.has_plan, order.has_frame)))
+                  λ a low high. inl (inl (omega only (is_size, facts.is_inside, low, high))) in
+              let new = stored 8 address word st.bytes in
+              let (well_formed, frame) = stored_frame n 8 is_size small omega small sized in
+              let scene' = scene_of this hp new well_formed.has_bytes in
+              let inside_locals : t < length s.locals = omega only (st.room.apart, st.room.fits) in
+              let s1 = record s { locals = set s.locals t (i64_of word) } in
+              let view1 : View promoted scene s1 = record {
+                pointer = get_set_other s.locals t 0 (i64_of word) (λ zero. omega only (st.room.apart, zero)) ∙ view.pointer;
+                small = view.small;
+                readable = view.readable;
+                writable = view.writable;
+                has_bytes = view.has_bytes;
+              } in
+              let held1 : Held promoted scene s1 = held_temporary promoted scene s t (i64_of word) indexed held in
+              let last : address + 7 < s.store.memory.pages * page_size =
+                view.writable _ (writable (address + 7) (omega only) (omega only)) in
+              let unwrapped_address : address % 2 ^ 32 ≡ address = mod-eq_of_lt (omega only (last, view.small)) in
+              let set_first : Leads h wasm s (i64_of word ∷ vs) (W.local_set t ⨾ done) s1 vs =
+                leads_straight h wasm _
+                  (sets_local h wasm (the_frame this) this.fits rights helps s t (i64_of word) vs inside_locals) in
+              let addresses : Leads h wasm s1 vs
+                  (W.local_get fp_local ⨾ number_code home.depth then W.binary W.i64 W.sub ⨾ as_address)
+                  s1 (i32_of (address % 2 ^ 32) ∷ vs) =
+                from_some
+                  {P = AddressesIn h wasm (the_frame this) this.fits rights helps promoted (below home.depth)}
+                  (address_code cfp (below home.depth)) refl
+                  (addresses_run_in h wasm (the_frame this) this.fits rights helps promoted (below home.depth) refl)
+                  st.bytes st.well_formed.has_bytes s1 view1 held1 (small_in promoted st.shows) d_in vs in
+              let inside_memory : is_inside s1.store.memory address 8 ≡ true =
+                inside_of h wasm (the_frame this) this.fits rights helps s1 address 8 omega
+                  λ x low high. (leb-eq-true_iff (x + 1) (s.store.memory.pages * page_size)).1
+                    (omega only (view.writable x (writable x low high))) in
+              let plus_zero : address + 0 ≡ address = omega in
+              let s2 = stored_in s1 address 8 word in
+              let store_last : Leads h wasm s1 (i32_of address ∷ vs)
+                  (W.local_get t ⨾ W.store W.i64 W.bits64 0 ⨾ done) s2 vs =
+                leads_straight h wasm _
+                  (rw (get_set_same s.locals t (i64_of word) inside_locals, plus_zero, inside_memory) refl) in
+              let clear : Clear promoted fp address 8 =
+                access_memory scene promoted (below home.depth) Bits64 (at_word promoted home.depth ∙ found) d_in
+                  (λ never. absurd (cc only never)) in
+              let view2 : View promoted scene' s2 = record {
+                pointer = view1.pointer;
+                small = view1.small;
+                readable = view1.readable;
+                writable = view1.writable;
+                has_bytes = λ a r.
+                    writes_stored 8 address word s1.store.memory.bytes a
+                    ∙ stored_same 8 address word _ _ a (view1.has_bytes a r);
+              } in
+              let held2 : Held promoted scene' s2 =
+                held_kept promoted scene scene' s1 s2 refl refl
+                  (λ x out. stored_elsewhere 8 address word st.bytes x (missed clear x out)) held1 in
+              let room1 = room_kept h wasm (the_frame this) this.fits rights helps s t t (i64_of word) st.room in
+              (s2,
+                subst (λ c. Leads h wasm s (i64_of word ∷ vs) c s2 vs) is_kept
+                  (rw is_size (leads_then h wasm set_first
+                    (leads_then h wasm addresses (rw unwrapped_address store_last)))),
+                record {
+                  bytes = new;
+                  well_formed = well_formed;
+                  frame = frame;
+                  seen = st.seen;
+                  shows = shows_in promoted view2 held2
+                    (λ x out. (subst (λ v. v < 256)
+                      (sym (writes_stored 8 address word s1.store.memory.bytes x
+                        ∙ stored_elsewhere 8 address word s1.store.memory.bytes x (missed clear x out)))
+                      (small_in promoted st.shows x out).0,
+                      (small_in promoted st.shows x out).1));
+                  room = record { apart = room1.apart; fits = room1.fits };
+                }))
+            λ no. absurd (cc only (subst (λ b. cond b (some (B.keep cfp stack_limit t home)) none ≡ some kept) no is))
+      to_memory _ _ _ _ refused _ never = absurd (cc only never)
+
+      by_local : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (w : Width) → suc n ≡ byte_count w
+          → (x : Access) → home_access promoted home.depth w ≡ x
+          → elim x [
+              | in_local index float ↦ some (low_part w then of_word float then one (W.local_set index))
+              | in_low index ↦ some (low_store w index)
+              | in_memory ↦ keep_mem home
+              | refused ↦ keep_mem home
+            ] ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      by_local n is_size small sized w is_width (in_local i f) found is =
+          to_local n is_size small sized w is_width i f found is
+      by_local n is_size small sized w is_width (in_low i) found is =
+          to_low n is_size small sized w is_width i found is
+      by_local n is_size small sized _ _ in_memory _ is =
+          to_memory n is_size small sized (home_access promoted home.depth Bits64) refl is
+      by_local n is_size small sized _ _ refused _ is =
+          to_memory n is_size small sized (home_access promoted home.depth Bits64) refl is
+
+      by_width : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (o : Option Width) → width_for (suc n) ≡ o
+          → elim o [
+              | some w ↦ elim (home_access promoted home.depth w) [
+                  | in_local index float ↦ some (low_part w then of_word float then one (W.local_set index))
+                  | in_low index ↦ some (low_store w index)
+                  | in_memory ↦ keep_mem home
+                  | refused ↦ keep_mem home
+                ]
+              | none ↦ keep_mem home
+            ] ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      by_width n is_size small sized (some w) found is =
+          by_local n is_size small sized w (width_size (suc n) w found) (home_access promoted home.depth w) refl is
+      by_width n is_size small sized none _ is =
+          to_memory n is_size small sized (home_access promoted home.depth Bits64) refl is
+
+      by_size : (n : ℕ) → home.size ≡ n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → B.keep_in cfp stack_limit this.context this.plan t home ≡ some kept
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) kept s' vs
+          × StandsP this promoted scope touched t memory (update locals target value) s'
+      by_size zero is_size _ sized is =
+          let has : HasValue this memory st.bytes target value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside. absurd (omega only (inside, sized, is_size));
+          } in
+          let is_kept : one W.drop ≡ kept =
+            some-injective _ _ (subst (λ k. keep_at home k ≡ some kept) is_size is) in
+          (s,
+            subst (λ c. Leads h wasm s (i64_of word ∷ vs) c s vs) is_kept (leads_straight h wasm _ refl),
+            record {
+              bytes = st.bytes;
+              well_formed = st.well_formed;
+              frame = with_value st.frame st.well_formed target value st.bytes has λ _. inl refl;
+              seen = st.seen;
+              shows = st.shows;
+              room = st.room;
+            })
+      by_size (suc n) is_size small sized is =
+          by_width n is_size small sized (width_for (suc n)) refl
+            (subst (λ k. keep_at home k ≡ some kept) is_size is)
+
+  -- `keep_float`, by the home's size.
+  abbrev keep_float_at : Home → ℕ → Option Code
+  keep_float_at home size = elim size [
+    | zero ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ kept. some (to_word true then kept)
+    | suc m ↦ elim (home_access promoted home.depth Bits64) [
+        | in_local index float ↦ cond (float && eqb (suc m) 8) (some (one (W.local_set index)))
+            (bind (B.keep_in cfp stack_limit this.context this.plan t home) λ kept. some (to_word true then kept))
+        | in_low _ ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ kept. some (to_word true then kept)
+        | in_memory ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ kept. some (to_word true then kept)
+        | refused ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ kept. some (to_word true then kept)
+      ]
+  ]
+
+  -- The code keeps an `f64` from the stack: in the home's `f64` local, or as its word.
+  pub keeps_float_in : {memory : Memory} {locals : Locals} {s : State}
+      (st : StandsP this promoted scope touched t memory locals s)
+      (target : ℕ) (home : Home) (is_home : this.plan.home target ≡ some home)
+      (ty : Ty) (listed : get_elem? (local_types this.f) target ≡ some ty)
+      (value : V.Value) (typed : has_type this.context value ty ≡ true)
+      (word : ℕ) (holds : Holds this.context.declarations (encoding_in this memory) value (word_bytes word))
+      (is_word_value : is_word (type_of value) ≡ true) (small_word : word < 2 ^ 64)
+      (kept : Code) (is_kept : B.keep_float cfp stack_limit this.context this.plan t home ≡ some kept)
+      (vs : Stack)
+      → (s' : State) × Leads h wasm s (held_value true word ∷ vs) kept s' vs
+        × StandsP this promoted scope touched t memory (update locals target value) s'
+  unfolding compute WasmBackend.Words.word_code RattleMiniProof.Machine.Meaning.CanCompute RattleMiniProof.Machine.Meaning.value
+  keeps_float_in {memory} {locals} {s} st target home is_home ty listed value typed word holds is_word_value small_word
+      kept is_kept vs =
+      let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home target home is_home in
+      let is_typed =
+        is_of_type this.context value ty home.type
+          (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+      let facts = home_facts this target home is_home in
+      let sized =
+        size_of_value this.context.declarations value home.type home.size is_typed facts.has_size in
+      let is_word_home : is_word home.type ≡ true =
+        sym (same_kind this.context.declarations value home.type is_typed) ∙ is_word_value in
+      let small =
+        word_is_small this.context.declarations (context_is_for_x86 this) home.type home.size is_word_home
+          facts.has_size in
+      by_size home.size refl small sized (subst (λ k. keep_float_at home k ≡ some kept) refl is_kept)
+    where
+      -- As a word, where `keep_in` has it.
+      as_word : (kept' : Code)
+          → bind (B.keep_in cfp stack_limit this.context this.plan t home) (λ k. some (to_word true then k)) ≡ some kept'
+          → (s' : State) × Leads h wasm s (held_value true word ∷ vs) kept' s' vs
+            × StandsP this promoted scope touched t memory (update locals target value) s'
+      as_word kept' is =
+          let (k, is_k, same) = bind_found (B.keep_in cfp stack_limit this.context this.plan t home) _ is in
+          let (s', leads, st') =
+            keeps_value_in st target home is_home ty listed value typed word holds is_word_value small_word k is_k vs in
+          (s',
+            subst (λ c. Leads h wasm s (held_value true word ∷ vs) c s' vs) (some-injective _ _ same)
+              (leads_then h wasm (to_word_runs h wasm s true word small_word vs) leads),
+            st')
+
+      -- The home is a promoted home's `f64` local, of 8 bytes: the float goes there.
+      to_float_local : (n : ℕ) → home.size ≡ suc n → home.size ≤ 8 → suc n ≡ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (i : ℕ) → home_access promoted home.depth Bits64 ≡ in_local i true
+          → (s' : State) × Leads h wasm s (held_value true word ∷ vs) (one (W.local_set i)) s' vs
+            × StandsP this promoted scope touched t memory (update locals target value) s'
+      to_float_local n is_size small eight sized i found =
+          let facts = home_facts this target home is_home in
+          let order = is_ordered this in
+          let hp : Heap = record { memory = memory; touched = st.seen } in
+          let rights = rights_in this hp in
+          let scene = scene_of this hp st.bytes st.well_formed.has_bytes in
+          let view = view_in promoted st.shows in
+          let held = held_in promoted st.shows in
+          let fp = this.pointer in
+          let d_in : home.depth ≤ fp = omega only (facts.is_inside, order.has_plan, order.has_frame) in
+          let address = home_address this home in
+          let new = stored 8 address word st.bytes in
+          let are_new = stored_has_bytes 8 address word st.bytes st.well_formed.has_bytes in
+          let has : HasValue this memory new target value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ j inside.
+                word_bytes-stored 8 address word j st.bytes (omega only (inside, sized, small));
+          } in
+          let changes : (a : ℕ) → (new a ≡ st.bytes a)
+              ⊎ (((address ≤ a) × (a < address + padded home.size)) ⊎ IsScratch this scope a) =
+            λ a.
+              let cases : ((a < address) ⊎ (address + 8 ≤ a))
+                  ⊎ ((address ≤ a) × (a < address + padded home.size)) =
+                omega only (is_size, eight) in
+              elim cases [
+                | inl apart ↦ inl (stored_elsewhere 8 address word st.bytes a apart)
+                | inr inside ↦ inr (inl inside)
+              ] in
+          let private_changes : (a : ℕ) → (new a ≡ st.bytes a) ⊎ (is_private this.setting memory a ≡ true) =
+            λ a. elim (changes a) [
+              | inl same ↦ inl same
+              | inr (inl inside) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a
+                  (inl (inl (omega only (inside, facts.is_inside)))))
+              | inr (inr scratch) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a (inr scratch))
+            ] in
+          let well_formed = stays_well_formed new st.well_formed are_new private_changes in
+          let frame = with_value st.frame st.well_formed target value new has changes in
+          let scene' = scene_of this hp new well_formed.has_bytes in
+          let old = held_home scene s promoted home.depth Bits64 i true found held in
+          let inside : i < length s.locals = found_inside s.locals i _ old in
+          let s1 = record s { locals = set s.locals i (held_value true word) } in
+          let away : (x : ℕ) → (x < fp - home.depth) ⊎ (fp - home.depth + 8 ≤ x) → new x ≡ st.bytes x =
+            λ x apart. stored_elsewhere 8 address word st.bytes x apart in
+          let reads : load 8 (fp - home.depth) new ≡ word =
+            read_stored 8 address word st.bytes
+              ∙ mod-eq_of_lt (subst (λ k. word < k) (powers Bits64) small_word) in
+          let view1 : View promoted scene' s1 = record {
+            pointer =
+              get_set_other s.locals i 0 (held_value true word) (index_not_pointer promoted home.depth Bits64 i found ok)
+              ∙ view.pointer;
+            small = view.small;
+            readable = view.readable;
+            writable = view.writable;
+            has_bytes = λ x r.
+              let out : outside promoted fp x ≡ true = grind_qf only r in
+              let apart : (x < fp - home.depth) ⊎ (fp - home.depth + 8 ≤ x) =
+                elim (home_range promoted home.depth Bits64 i fp x found out) [
+                  | inl below_home ↦ inl (omega only (below_home, d_in))
+                  | inr above_home ↦ inr (omega only (above_home, d_in))
+                ] in
+              view.has_bytes x r ∙ sym (away x apart);
+          } in
+          let held1 : Held promoted scene' s1 =
+            held_set promoted home.depth Bits64 i scene scene' s word found ok refl d_in away reads held in
+          (s1,
+            leads_straight h wasm _
+              (sets_local h wasm (the_frame this) this.fits rights helps s i (held_value true word) vs inside),
+            record {
+              bytes = new;
+              well_formed = well_formed;
+              frame = frame;
+              seen = st.seen;
+              shows = shows_in promoted view1 held1 (small_in promoted st.shows);
+              room = room_kept h wasm (the_frame this) this.fits rights helps s t i (held_value true word) st.room;
+            })
+
+      by_local : (m : ℕ) → home.size ≡ suc m → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → (x : Access) → home_access promoted home.depth Bits64 ≡ x
+          → elim x [
+              | in_local index float ↦ cond (float && eqb (suc m) 8) (some (one (W.local_set index)))
+                  (bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k))
+              | in_low _ ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k)
+              | in_memory ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k)
+              | refused ↦ bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k)
+            ] ≡ some kept
+          → (s' : State) × Leads h wasm s (held_value true word ∷ vs) kept s' vs
+            × StandsP this promoted scope touched t memory (update locals target value) s'
+      by_local m is_size small sized (in_local i fl) found is =
+          by_test (fl && eqb (suc m) 8)
+            (λ yes.
+              let is_float : fl ≡ true = grind_qf only yes in
+              let eight : suc m ≡ 8 = grind_qf only yes in
+              let is_kept' : one (W.local_set i) ≡ kept =
+                some-injective _ _ (subst (λ b. cond b (some (one (W.local_set i)))
+                    (bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k))
+                  ≡ some kept) yes is) in
+              let (s', leads, st') =
+                to_float_local m is_size small eight sized i (subst (λ b. home_access promoted home.depth Bits64 ≡ in_local i b) is_float found) in
+              (s', subst (λ c. Leads h wasm s (held_value true word ∷ vs) c s' vs) is_kept' leads, st'))
+            λ no. as_word kept (subst (λ b. cond b (some (one (W.local_set i)))
+                (bind (B.keep_in cfp stack_limit this.context this.plan t home) λ k. some (to_word true then k))
+              ≡ some kept) no is)
+      by_local _ _ _ _ (in_low _) _ is = as_word kept is
+      by_local _ _ _ _ in_memory _ is = as_word kept is
+      by_local _ _ _ _ refused _ is = as_word kept is
+
+      by_size : (n : ℕ) → home.size ≡ n → home.size ≤ 8
+          → value_size this.context.declarations value ≡ home.size
+          → keep_float_at home home.size ≡ some kept
+          → (s' : State) × Leads h wasm s (held_value true word ∷ vs) kept s' vs
+            × StandsP this promoted scope touched t memory (update locals target value) s'
+      by_size zero is_size _ _ is = as_word kept (subst (λ k. keep_float_at home k ≡ some kept) is_size is)
+      by_size (suc m) is_size small sized is =
+          by_local m is_size small sized (home_access promoted home.depth Bits64) refl
+            (subst (λ k. keep_float_at home k ≡ some kept) is_size is)
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
+    (limit stack_limit : ℕ) (promoted : List Promoted) (ok : valid promoted ≡ true) where
+  abbrev target_in : Target
+  target_in = platform.target
+
+  abbrev cfq : WasmBackend.Words.Frame
+  cfq = code_frame_in promoted (the_frame this)
+
+  abbrev ThenIn : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  ThenIn = After h wasm platform answers (StandsP this promoted scope touched t) Gives limit
+
+  abbrev KeepsIn : State → Stack → Code → Code → W.Value → Type 0
+  KeepsIn s vs kept code top =
+      (s' : State) → Leads h wasm s (top ∷ vs) kept s' vs → Leads h wasm s vs code s' vs
+
+  -- Where a value goes from the stack: as a word (`keep_in`), or as an `f64` (`keep_float`).
+  abbrev keep_any : Bool → Home → Option Code
+  keep_any false home = B.keep_in cfq stack_limit this.context this.plan t home
+  keep_any true home = B.keep_float cfq stack_limit this.context this.plan t home
+
+  -- Where MIR has its value: held by the word, of 64 bits, that the code leaves for `kept`, as a
+  -- word or as an `f64` (`g`).
+  abbrev pub EndsIn : Memory → Locals → State → Stack → ℕ → Bool → Code → Code → Memory → Computation → Type 0
+  EndsIn before locals s vs to g kept code m' t' =
+      (m' ≡ before) × (v : V.Value) × (word : ℕ) × (word < 2 ^ 64)
+      × Represents (IsPublic (Described this) before) word v
+      × (t' ≡ finish_with this.context (local_types this.f) locals to v) × KeepsIn s vs kept code (held_value g word)
+
+  finish_word_in : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+      (st : StandsP this promoted scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
+      (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
+      (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home)
+      (g : Bool) (kept : Code) (is_kept : keep_any g home ≡ some kept) (code : Code)
+      (v : V.Value) (word : ℕ) (small_word : word < 2 ^ 64) (rep : Represents (IsPublic (Described this) before) word v)
+      (joins : KeepsIn s vs kept code (held_value g word))
+      → ThenIn labels (now_of before trace) (finish_with this.context (local_types this.f) locals to v) vs rest
+          (run h wasm fuel s vs (code then rest))
+  finish_word_in {labels} {before} {trace} {locals} {s} {vs} st heard rest fuel within to home is_home g kept is_kept code v
+      word small_word rep joins =
+      by_write (Den.write this.context (local_types this.f) locals to v) refl
+    where
+      keeps_any : (g' : Bool) → keep_any g' home ≡ some kept
+          → (ty : Ty) → get_elem? (local_types this.f) to ≡ some ty → has_type this.context v ty ≡ true
+          → Holds this.context.declarations (encoding_in this before) v (word_bytes word)
+          → (s' : State) × Leads h wasm s (held_value g' word ∷ vs) kept s' vs
+            × StandsP this promoted scope touched t before (update locals to v) s'
+      keeps_any false is ty listed typed holds =
+          keeps_value_in h wasm this scope touched t helps stack_limit promoted ok st to home is_home ty listed v typed
+            word holds (represents_word v rep) small_word kept is vs
+      keeps_any true is ty listed typed holds =
+          keeps_float_in h wasm this scope touched t helps stack_limit promoted ok st to home is_home ty listed v typed
+            word holds (represents_word v rep) small_word kept is vs
+
+      by_write : (o : Option Locals) → Den.write this.context (local_types this.f) locals to v ≡ o
+          → ThenIn labels (now_of before trace) (or_fault (bind o λ changed. some (normally changed))) vs rest
+              (run h wasm fuel s vs (code then rest))
+      by_write none _ = may_fault (faults (root-node _))
+      by_write (some changed) found =
+          let (ty, listed, ok_write) = bind_found (get_elem? (local_types this.f) to) _ found in
+          let (typed, is_changed) = only_if_found _ _ ok_write in
+          let holds =
+            holds_of_represents this.context.declarations (context_is_for_x86 this) (Described this) before word v
+              rep in
+          let (s', keeps, st') = keeps_any g is_kept ty listed typed holds in
+          elim ((joins s' keeps).goes rest fuel) [
+            | inl ran_out ↦
+                spent pauses (ran_out_seen (now_of before trace) s ran_out.0 (ran_out.2 ∙ (joins s' keeps).keeps) heard)
+                  ran_out.1
+            | inr (more, more_le, is) ↦
+                goes_on {fuel = more}
+                  (returns h wasm platform answers (StandsP this promoted scope touched t) Gives limit (normally changed))
+                  (subst (λ l. StandsP this promoted scope touched t before l s') is_changed st')
+                  (heard_after {trace = trace} {trace' = trace} {s = s} {s' = s'} (joins s' keeps).keeps refl heard)
+                  (omega only (more_le, within))
+                  is
+          ]
+
+  finish_at_in : {labels : ℕ → ℕ} {before : Memory} {trace : Trace} {locals : Locals} {s : State} {vs : Stack}
+      (st : StandsP this promoted scope touched t before locals s) (heard : Seen platform s.store.history (calls_in trace))
+      (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
+      (to : ℕ) (home : Home) (is_home : this.plan.home to ≡ some home)
+      (g : Bool) (kept : Code) (is_kept : keep_any g home ≡ some kept)
+      (code : Code) (tree : Computation)
+      → At target_in (EndsIn before locals s vs to g kept code) before tree
+      → ThenIn labels (now_of before trace) tree vs rest (run h wasm fuel s vs (code then rest))
+  finish_at_in {labels} {before} {trace} {locals} {s} {vs} st heard rest fuel within to home is_home g kept is_kept code tree
+      at =
+      reached h wasm platform answers (StandsP this promoted scope touched t) Gives limit at λ m' t' goal trace' same_calls.
+        let (is_m, v, word, small_word, rep, is_t, joins) = goal in
+        subst (λ m. ThenIn labels (now_of m trace') t' vs rest (run h wasm fuel s vs (code then rest))) (sym is_m)
+          (subst (λ tr. ThenIn labels (now_of before trace') tr vs rest (run h wasm fuel s vs (code then rest)))
+            (sym is_t)
+            (finish_word_in st (heard_after {trace = trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard)
+              rest fuel within to home is_home g kept is_kept code v word small_word rep joins))
+
+  -- The code for an operand pushes it as a float: from its `f64` local, or from its word.
+  pushes_float_in : {before : Memory} {locals : Locals} {s : State}
+      (st : StandsP this promoted scope touched t before locals s) (f : W.FloatTy) (it : Passed) (c : Code)
+      → B.float_pushed cfq stack_limit this.context this.plan t f it ≡ some c
+      → IsInside this it → (vs : Stack)
+      → Leads h wasm s vs c s (float_of f (low f (word_for this st.bytes it)) ∷ vs)
+  unfolding compute
+  pushes_float_in {before} {locals} {s} st f it c found inside vs =
+      by_local (B.float_local cfq stack_limit this.context this.plan t f it) refl found
+    where
+      from_local : (f' : W.FloatTy) (it' : Passed) (i : ℕ)
+          → B.float_local cfq stack_limit this.context this.plan t f' it' ≡ some i
+          → Leads h wasm s vs (one (W.local_get i)) s (float_of f' (low f' (word_for this st.bytes it')) ∷ vs)
+      from_local W.f64 (word_at depth) i is = by_access (home_access promoted depth Bits64) refl is
+        where
+          by_access : (x : Access) → home_access promoted depth Bits64 ≡ x
+              → elim x [
+                  | in_local index float ↦ cond float (some index) none
+                  | in_low _ ↦ none
+                  | in_memory ↦ none
+                  | refused ↦ none
+                ] ≡ some i
+              → Leads h wasm s vs (one (W.local_get i)) s
+                  (float_of W.f64 (low W.f64 (word_for this st.bytes (word_at depth))) ∷ vs)
+          by_access (in_local j fl) access_is is' =
+              by_test fl
+                (λ yes.
+                  let same : j ≡ i = some-injective _ _ (subst (λ b. cond b (some j) none ≡ some i) yes is') in
+                  let got = held_home _ s promoted depth Bits64 j true
+                    (subst (λ b. home_access promoted depth Bits64 ≡ in_local j b) yes access_is)
+                    (held_in promoted st.shows) in
+                  leads_straight h wasm _ (rw (← same) (rw got refl)))
+                λ no. absurd (cc only (subst (λ b. cond b (some j) none ≡ some i) no is'))
+          by_access (in_low _) _ never = absurd (cc only never)
+          by_access in_memory _ never = absurd (cc only never)
+          by_access refused _ never = absurd (cc only never)
+      from_local _ _ _ never = absurd (cc only never)
+
+      by_local : (o : Option ℕ) → B.float_local cfq stack_limit this.context this.plan t f it ≡ o
+          → elim o [
+              | some index ↦ some (one (W.local_get index))
+              | none ↦ bind (B.passed_word cfq stack_limit it) λ code. some (code then B.to_float f)
+            ] ≡ some c
+          → Leads h wasm s vs c s (float_of f (low f (word_for this st.bytes it)) ∷ vs)
+      by_local (some i) is found' =
+          subst (λ code. Leads h wasm s vs code s (float_of f (low f (word_for this st.bytes it)) ∷ vs))
+            (some-injective _ _ found') (from_local f it i is)
+      by_local none _ found' =
+          let (c', is_c', same) = bind_found (B.passed_word cfq stack_limit it) _ found' in
+          subst (λ code. Leads h wasm s vs code s (float_of f (low f (word_for this st.bytes it)) ∷ vs))
+            (some-injective _ _ same)
+            (leads_then h wasm (pushes_passed_in h wasm this helps st stack_limit it c' is_c' inside s
+                (view_in promoted st.shows) (held_in promoted st.shows) (small_in promoted st.shows) vs)
+              (to_float_leads h wasm s f (word_for this st.bytes it) vs))
+
+  -- An `f32`'s operation is never kept as a float.
+  arith_f32 : (op : BinaryOp) → B.float_arith op W.f32 ≡ none
+  arith_f32 (Syn.add _) = refl
+  arith_f32 (Syn.sub _) = refl
+  arith_f32 (Syn.mul _) = refl
+  arith_f32 (Syn.div _) = refl
+  arith_f32 _ = refl
+
+  -- After a float operation: the result's word or float, and where it goes.
+  binary_kept : {P : Provenance → Type 0} (op : BinaryOp) (f : W.FloatTy) (opcode : Code)
+      (spec : OpSpec h wasm P op f opcode) (home : Home) (kept : Code)
+      (o : Option W.FloatBinaryOp) → B.float_arith op f ≡ o
+      → B.binary_keep cfq stack_limit this.context this.plan t o f opcode home ≡ some kept
+      → (g : Bool) × (k0 : Code) × (keep_any g home ≡ some k0)
+        × ((s s' : State) (a b : ℕ) (vs : Stack) → Leads h wasm s (held_value g (spec.word a b) ∷ vs) k0 s' vs
+            → Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) kept s' vs)
+  binary_kept op W.f64 opcode spec home kept (some wop) is found =
+      let (k0, is_k0, same) = bind_found (B.keep_float cfq stack_limit this.context this.plan t home) _ found in
+      (true, k0, is_k0, λ s s' a b vs keeps.
+        subst (λ c. Leads h wasm s (float_of W.f64 b ∷ float_of W.f64 a ∷ vs) c s' vs) (some-injective _ _ same)
+          (leads_then h wasm (spec.direct wop is s a b vs) keeps))
+  binary_kept op W.f32 _ _ _ _ (some _) is _ = absurd (cc only (sym (arith_f32 op) ∙ is))
+  binary_kept op f opcode spec home kept none _ found =
+      let (k0, is_k0, same) = bind_found (B.keep_in cfq stack_limit this.context this.plan t home) _ found in
+      (false, k0, is_k0, λ s s' a b vs keeps.
+        subst (λ c. Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) c s' vs) (some-injective _ _ same)
+          (leads_then h wasm (spec.leads s a b vs) keeps))
+
+  -- After a rounding cast: the result's word or float, and where it goes.
+  cast_kept : (into : W.FloatTy) (home : Home) (kept : Code)
+      → B.cast_keep cfq stack_limit this.context this.plan t into home ≡ some kept
+      → (g : Bool) × (k0 : Code) × (keep_any g home ≡ some k0)
+        × ((s s' : State) (n : ℕ) (vs : Stack) → Leads h wasm s (held_value g n ∷ vs) k0 s' vs
+            → Leads h wasm s (float_of into n ∷ vs) kept s' vs)
+  cast_kept W.f64 home kept found = (true, kept, found, λ s s' n vs keeps. keeps)
+  cast_kept W.f32 home kept found =
+      let (k0, is_k0, same) = bind_found (B.keep_in cfq stack_limit this.context this.plan t home) _ found in
+      (false, k0, is_k0, λ s s' n vs keeps.
+        subst (λ c. Leads h wasm s (float_of W.f32 n ∷ vs) c s' vs) (some-injective _ _ same)
+          (leads_then h wasm (from_float_leads h wasm s W.f32 n vs) keeps))
+
+  pub binary_follows_in : (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty) (a b : Operand) (code : Code)
+      → B.float_code cfq stack_limit this.context this.plan t to (Syn.binary op ty a b) ≡ some code
+      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.binary op ty a b)) locals)
+          code
+  binary_follows_in labels to op ty a b code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (f, is_f, found2) = bind_found (bind (concrete this.context ty) B.float_type) _ found1 in
+      let (own, is_own, own_f) = bind_found (concrete this.context ty) B.float_type is_f in
+      let (opcode, is_op, found3) = bind_found (B.float_operation op f) _ found2 in
+      let (first, is_first, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+      let (second, is_second, found5) = bind_found (as_word this.context this.plan b) _ found4 in
+      let (first', is_first', found6) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f first) _ found5 in
+      let (second', is_second', found7) =
+        bind_found (B.float_pushed cfq stack_limit this.context this.plan t f second) _ found6 in
+      let (kept, is_kept, found8) =
+        bind_found (B.binary_keep cfq stack_limit this.context this.plan t (B.float_arith op f) f opcode home) _ found7 in
+      let spec = op_spec h wasm (IsPublic (Described this) before) op f opcode is_op in
+      let (g, k0, is_k0, joins_k) = binary_kept op f opcode spec home kept (B.float_arith op f) refl is_kept in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let decl = this.context.declarations in
+      let x86 = context_is_for_x86 this in
+      let wa = word_for this st.bytes first in
+      let wb = word_for this st.bytes second in
+      let view = view_in promoted st.shows in
+      let held = held_in promoted st.shows in
+      let at : At target_in (EndsIn before locals s vs to g k0 code) before
+            (run_action (Mir.evaluate this.context locals (Syn.binary op ty a b)) >>= next) =
+        if_found target_in next (Mir.read_as this.context locals ty a) _ λ va found_a.
+          let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+          let (typed_a, same_a) = only_if_found _ _ ok_a in
+          if_found target_in next (Mir.read this.context locals b) _ λ vb read_b.
+            if_found target_in next (binary_value op va vb) (gives_in (binary_mode op)) λ r is_r.
+              let (inside_a, holds_a, _) =
+                word_found this a first va is_first (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+              let (inside_b, holds_b, _) =
+                word_found this b second vb is_second read_b st.frame st.well_formed.has_bytes in
+              let (pa, as_a, fmt_a) =
+                typed_format decl x86 (Described this) before own f va own_f
+                  (is_of_type this.context va ty own is_own (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a)) in
+              let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes first) holds_a as_a in
+              let (pb, as_b) = needs_float op vb oa.denotes is_r in
+              let ob = operand_of decl x86 (Described this) before wb vb (passed_is_small this st.bytes second) holds_b as_b in
+              let rep =
+                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees
+                  (sym (binary_on op oa.denotes ob.denotes) ∙ is_r) in
+              let word = spec.word (low f wa) (low f wb) in
+              delivers target_in next (binary_mode op) r word rep λ v rep_v.
+                arrives (refl, v, word, spec.small (low f wa) (low f wb), rep_v, refl, λ s' keeps.
+                  subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found8)
+                    (leads_then h wasm (pushes_float_in st f first first' is_first' inside_a vs)
+                      (leads_then h wasm (pushes_float_in st f second second' is_second' inside_b (float_of f (low f wa) ∷ vs))
+                        (joins_k s s' (low f wa) (low f wb) vs keeps)))) in
+      finish_at_in st heard rest fuel within to home is_home g k0 is_k0 code _ at
+
+  pub cast_follows_in : (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
+      → B.float_code cfq stack_limit this.context this.plan t to (Syn.rounding_cast mode old new a) ≡ some code
+      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
+          code
+  cast_follows_in labels to mode old new a code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (from, is_from, found2) = bind_found (bind (concrete this.context old) B.float_type) _ found1 in
+      let (own, is_own, own_f) = bind_found (concrete this.context old) B.float_type is_from in
+      let (into, is_into, found3) = bind_found (bind (concrete this.context new) B.float_type) _ found2 in
+      let (cto, is_cto, cto_f) = bind_found (concrete this.context new) B.float_type is_into in
+      let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+      let (it', is_it', found5) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t from it) _ found4 in
+      let (kept, is_kept, found6) = bind_found (B.cast_keep cfq stack_limit this.context this.plan t into home) _ found5 in
+      let (g, k0, is_k0, joins_k) = cast_kept into home kept is_kept in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let decl = this.context.declarations in
+      let x86 = context_is_for_x86 this in
+      let wa = word_for this st.bytes it in
+      let view = view_in promoted st.shows in
+      let held = held_in promoted st.shows in
+      let (k, cto_k, tyk, k_ty, tyk_f) = target_type cto into cto_f in
+      let at : At target_in (EndsIn before locals s vs to g k0 code) before
+            (run_action (Mir.evaluate this.context locals (Syn.rounding_cast mode old new a)) >>= next) =
+        if_found target_in next (Mir.cast_by this.context locals (rounded_value mode) old new a) (gives_in mode)
+          λ r found_r.
+            let (va, found_a, converted) = bind_found (Mir.read_as this.context locals old a) _ found_r in
+            let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+            let (typed_a, same_a) = only_if_found _ _ ok_a in
+            let (cto', is_cto', conv) = bind_found (concrete this.context new) _ converted in
+            let same_cto : cto' ≡ scalar k = some-injective _ _ (sym is_cto' ∙ is_cto) ∙ cto_k in
+            let rounds : rounded_value mode k va ≡ some r =
+              subst (λ c. elim c [ scalar ty ↦ rounded_value mode ty va | _ ↦ none ] ≡ some r) same_cto conv in
+            let (inside_a, holds_a, _) =
+              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+            let (pa, as_a, fmt_a) =
+              typed_format decl x86 (Described this) before own from va own_f
+                (is_of_type this.context va old own is_own (subst (λ u. has_type this.context u old ≡ true) same_a typed_a)) in
+            let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes it) holds_a as_a in
+            let oa_f : oa.ty.format ≡ format from = operand_format oa as_a fmt_a in
+            let word = changed_bits from into (low from wa) in
+            let settles_into : Settles (format into) (rounded (format into) oa.x) word =
+              cast_settles from into (low from wa) oa.x (agrees_in from wa oa_f oa.agrees)
+                (pattern_in from wa oa_f oa.pattern) in
+            let settles : Settles tyk.format (rounded tyk.format oa.x) word =
+              subst (λ g. Settles g (rounded g oa.x) word) (sym tyk_f) settles_into in
+            let rep : Represents (IsPublic (Described this) before) word r =
+              round_represents mode k tyk k_ty (cannot_round mode k) (sym (rounded_on mode k oa.denotes) ∙ rounds)
+                settles in
+            delivers target_in next mode r word rep λ v rep_v.
+              arrives (refl, v, word, small_of_pattern into word settles_into.0, rep_v, refl, λ s' keeps.
+                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found6)
+                  (leads_then h wasm (pushes_float_in st from it it' is_it' inside_a vs)
+                    (leads_then h wasm (change_leads h wasm s from into (low from wa) vs)
+                      (joins_k s s' word vs keeps)))) in
+      finish_at_in st heard rest fuel within to home is_home g k0 is_k0 code _ at
+
+-- ---- In `Functions.Rest.specials`' terms
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (target : Target)
+    (setting : Setting) (image : ℕ) (places : Places) (thread : ℕ)
+    (stack_limit : ℕ) (low_limit : setting.stack.start ≤ stack_limit) (small_limit : stack_limit < 2 ^ 32)
+    (small_thread : thread < 2 ^ 64) (no_thread : thread ≡ 0)
+    (stack_low : end_of setting.stack < 2 ^ 32)
+    (image_not_null : 0 < image)
+    (static_address : (id : StaticId) (address : ℕ) → MiniHost.IsAt image places (static_item id) address
+        → setting.image.static_address id ≡ address)
+    (has_tables : HasTables setting.program.declarations setting.image image places)
+    (places_fit : (item : Item) (offset : ℕ) → places item ≡ some offset
+        → offset < 2 ^ 31 × image + offset + 8 < 2 ^ 32)
+    (is_for_x86 : setting.program.declarations.target ≡ x86_64)
+    (target_is : target ≡ x86_64)
+    (touched : List History.Access) (this : Activation) (t depth : ℕ) (result : Concrete) where
+  abbrev platform : Platform
+  platform = F.platform_of target setting
+
+  abbrev answers : ℕ → Answers
+  answers =
+      F.answers h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+        small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is touched
+
+  pub follows_binary : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty)
+      (a b : Operand) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.binary op ty a b)
+        ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (Stands this scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.binary op ty a b)) locals)
+          code
+  follows_binary scope =
+      binary_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
+        (suc depth) stack_limit
+
+  pub follows_rounding_cast : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty)
+      (a : Operand) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.rounding_cast mode old new a) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (Stands this scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
+          code
+  follows_rounding_cast scope =
+      cast_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
+        (suc depth) stack_limit
+
+  pub follows_binary_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
+      (labels : ℕ → ℕ) (to : ℕ) (op : BinaryOp) (ty : Ty) (a b : Operand) (code : Code)
+      → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.binary op ty a b) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.binary op ty a b)) locals)
+          code
+  follows_binary_in promoted ok scope =
+      binary_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
+        (Returning.Gives this result scope) (suc depth) stack_limit promoted ok
+
+  pub follows_rounding_cast_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
+      (labels : ℕ → ℕ) (to : ℕ) (mode : Mode) (old new : Ty) (a : Operand) (code : Code)
+      → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.rounding_cast mode old new a) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f) (assign to (Syn.rounding_cast mode old new a)) locals)
+          code
+  follows_rounding_cast_in promoted ok scope =
+      cast_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
+        (Returning.Gives this result scope) (suc depth) stack_limit promoted ok

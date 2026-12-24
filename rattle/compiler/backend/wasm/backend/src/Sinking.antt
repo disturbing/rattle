@@ -1,0 +1,240 @@
+-- Sinking: a value that only one branch reads is built in that branch.
+--
+-- A bounds check builds its panic's `Location` before it tests, so a loop builds it each time
+-- round. Here
+--
+--     x = construct(…); y₁ = e₁; …; yₙ = eₙ; if a { T } else { F }
+--
+-- becomes `y₁ = e₁; …; yₙ = eₙ; if a { x = construct(…); T } else { F }`, where `F` (or `T`) is left
+-- as it is if it doesn't read `x`. The locals that sink (`dead`) may be read nowhere but in such a
+-- branch; the `yᵢ` aren't among them, and the fields don't read them. `sink_body` gives `none` if
+-- the body doesn't keep to that, and the function is then left as it is. `Proof.Sinking` proves that
+-- the new body refines the old one, and `Proof.Sunk` that a program refines its source.
+--
+-- The build runs it over the indices of the crates that `listing optimize` gives (`sunk_indices`),
+-- so what is sunk is computed here, and nothing about it is trusted.
+
+from Prim.Native.Nat use ℕ
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty,
+    abort, address_of, align_from, arm, assign, binary, bit_cast, block, bulk, call, cast,
+    choose_bits, constant, construct, copy, deref, element_of, exit, extract, field_of, from_table,
+    function, function_pointer, further, indirect, indirect_c, intrinsic, is_same, known, label,
+    load, loop, method, mul_add, operand, otherwise, read_constant, return, rounding_cast,
+    saturating_cast, size_from, skip, store, switch, table_part, truncating_cast, unaligned, unary,
+    unreachable, variant_at, variant_of, vector, with_storage, with_witness, ◌⨾◌
+from RattleMini.Index use Index, Indices, empty, node
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- The locals that sink.
+abbrev pub Dead : Type 0
+Dead = Local → Bool
+
+abbrev pub minus : Dead → Local → Dead
+minus dead x z = dead z && not (eqb z x)
+
+abbrev pub first_of : {A : Type 0} → Option A → Option A → Option A
+first_of (some a) _ = some a
+first_of none other = other
+
+-- ---- What reads none of them
+
+mod _ (dead : Dead) where
+  abbrev pub operand_ok : Operand → Bool
+  operand_ok (copy z) = not (dead z)
+  operand_ok (constant _ _) = true
+
+  abbrev pub operands_ok : List Operand → Bool
+  operands_ok [] = true
+  operands_ok (a ∷ rest) = operand_ok a && operands_ok rest
+
+  abbrev pub place_ok : Place → Bool
+  place_ok (deref a _) = operand_ok a
+  place_ok (field_of p _ _) = place_ok p
+  place_ok (element_of p a) = place_ok p && operand_ok a
+  place_ok (further p a) = place_ok p && operand_ok a
+  place_ok (unaligned p) = place_ok p
+
+  abbrev pub argument_ok : GenericArg → Bool
+  argument_ok (known _) = true
+  argument_ok (from_table a) = operand_ok a
+  argument_ok (table_part a _) = operand_ok a
+
+  abbrev pub arguments_ok : List GenericArg → Bool
+  arguments_ok [] = true
+  arguments_ok (a ∷ rest) = argument_ok a && arguments_ok rest
+
+  abbrev pub callee_ok : FunctionRef → Bool
+  callee_ok (function _ arguments) = arguments_ok arguments
+  callee_ok (method witness _ _ arguments) = argument_ok witness && arguments_ok arguments
+  callee_ok (indirect a) = operand_ok a
+  callee_ok (indirect_c a) = operand_ok a
+
+  abbrev pub rvalue_ok : Rvalue → Bool
+  rvalue_ok (operand a) = operand_ok a
+  rvalue_ok (unary _ _ a) = operand_ok a
+  rvalue_ok (binary _ _ a b) = operand_ok a && operand_ok b
+  rvalue_ok (mul_add _ _ a b c) = operand_ok a && (operand_ok b && operand_ok c)
+  rvalue_ok (cast _ _ a) = operand_ok a
+  rvalue_ok (truncating_cast _ _ a) = operand_ok a
+  rvalue_ok (saturating_cast _ _ a) = operand_ok a
+  rvalue_ok (bit_cast _ _ a) = operand_ok a
+  rvalue_ok (rounding_cast _ _ _ a) = operand_ok a
+  rvalue_ok (choose_bits _ a) = operand_ok a
+  rvalue_ok (construct _ _ fields) = operands_ok fields
+  rvalue_ok (extract a _ _) = operand_ok a
+  rvalue_ok (variant_of a) = operand_ok a
+  rvalue_ok (load p) = place_ok p
+  rvalue_ok (address_of p) = place_ok p
+  rvalue_ok (variant_at p) = place_ok p
+  rvalue_ok (size_from g) = argument_ok g
+  rvalue_ok (align_from g) = argument_ok g
+  rvalue_ok (is_same g h) = argument_ok g && argument_ok h
+  rvalue_ok (function_pointer f) = callee_ok f
+  rvalue_ok (intrinsic _ sources) = operands_ok sources
+  rvalue_ok _ = true
+
+-- `x = construct(…)` in front of a body.
+abbrev pub built_first : Local → Ty → ℕ → List Operand → Body → Body
+built_first x ty variant fields body = assign x (construct ty variant fields) ⨾ body
+
+-- A branch as it is, if it can be; else with the value built first.
+abbrev pub prefixed : Local → Ty → ℕ → List Operand → (plain moved : Option Body) → Option Body
+prefixed x ty variant fields plain moved =
+    first_of plain (bind moved λ body. some (built_first x ty variant fields body))
+
+-- Where a dead local is built: what `next` gives of the rest of the body.
+abbrev pub window_of :
+    Dead → Statement → (Local → Ty → ℕ → List Operand → Option Body) → Option Body
+window_of dead (assign x (construct ty variant fields)) next =
+    cond (dead x && operands_ok dead fields) (next x ty variant fields) none
+window_of _ _ _ = none
+
+-- ---- The pass
+
+abbrev mutual
+  pub sink_body : Dead → Body → Option Body
+  sink_body _ skip = some skip
+  sink_body dead (first ⨾ rest) =
+      first_of (window_of dead first λ x ty variant fields. window dead x ty variant fields rest) (
+        bind (sink_statement dead first) λ first'.
+          bind (sink_body dead rest) λ rest'. some (first' ⨾ rest'))
+
+  pub sink_statement : Dead → Statement → Option Statement
+  sink_statement dead (assign x e) = cond (rvalue_ok dead e) (some (assign x e)) none
+  sink_statement dead (store p a) =
+      cond (place_ok dead p && operand_ok dead a) (some (store p a)) none
+  sink_statement _ (vector _ _) = none
+  sink_statement dead (bulk x operation sources) =
+      cond (operands_ok dead sources) (some (bulk x operation sources)) none
+  sink_statement dead (call x f arguments) =
+      cond (callee_ok dead f && operands_ok dead arguments) (some (call x f arguments)) none
+  sink_statement dead (read_constant x witness trait index) =
+      cond (argument_ok dead witness) (some (read_constant x witness trait index)) none
+  sink_statement dead (with_storage x ty body) =
+      bind (sink_body dead body) λ body'. some (with_storage x ty body')
+  sink_statement _ (with_witness _ _ _ _ _) = none
+  sink_statement dead (Statement.cond a on_true on_false) =
+      cond (operand_ok dead a)
+        (bind (sink_body dead on_true) λ on_true'.
+          bind (sink_body dead on_false) λ on_false'. some (Statement.cond a on_true' on_false'))
+        none
+  sink_statement dead (switch a arms) =
+      cond (operand_ok dead a) (bind (sink_arms dead arms) λ arms'. some (switch a arms')) none
+  sink_statement dead (block body) = bind (sink_body dead body) λ body'. some (block body')
+  sink_statement dead (loop body) = bind (sink_body dead body) λ body'. some (loop body')
+  sink_statement _ (exit depth) = some (exit depth)
+  sink_statement dead (return a) = cond (operand_ok dead a) (some (return a)) none
+  sink_statement _ (label number) = some (label number)
+  sink_statement _ (abort kind) = some (abort kind)
+  sink_statement _ unreachable = some unreachable
+
+  pub sink_arms : Dead → Arms → Option Arms
+  sink_arms dead (arm keys body rest) =
+      bind (sink_body dead body) λ body'. bind (sink_arms dead rest) λ rest'. some (arm keys body' rest')
+  sink_arms dead (otherwise body) = bind (sink_body dead body) λ body'. some (otherwise body')
+
+  -- What follows where a dead local is built: assignments that don't change its fields, then the branch.
+  pub window : Dead → Local → Ty → ℕ → List Operand → Body → Option Body
+  window dead x ty variant fields (assign y e ⨾ rest) =
+      cond (not (dead y) && (rvalue_ok dead e && operands_ok (λ z. eqb z y) fields))
+        (bind (window dead x ty variant fields rest) λ rest'. some (assign y e ⨾ rest'))
+        none
+  window dead x ty variant fields (Statement.cond a on_true on_false ⨾ rest) =
+      cond (operand_ok dead a)
+        (bind
+            (prefixed x ty variant fields (sink_body dead on_true)
+              (sink_body (minus dead x) on_true))
+            λ on_true'.
+          bind
+            (prefixed x ty variant fields (sink_body dead on_false)
+              (sink_body (minus dead x) on_false))
+            λ on_false'.
+          bind (sink_body dead rest) λ rest'. some (Statement.cond a on_true' on_false' ⨾ rest'))
+        none
+  window _ _ _ _ _ _ = none
+
+-- ---- Which locals sink
+
+-- The locals that a body builds from operands.
+abbrev mutual
+  pub built_in : Body → List Local
+  built_in skip = []
+  built_in (first ⨾ rest) = built_by first ++ built_in rest
+
+  pub built_by : Statement → List Local
+  built_by (assign x (construct _ _ _)) = [ x ]
+  built_by (with_storage _ _ body) = built_in body
+  built_by (Statement.cond _ on_true on_false) = built_in on_true ++ built_in on_false
+  built_by (switch _ arms) = built_in_arms arms
+  built_by (block body) = built_in body
+  built_by (loop body) = built_in body
+  built_by _ = []
+
+  pub built_in_arms : Arms → List Local
+  built_in_arms (arm _ body rest) = built_in body ++ built_in_arms rest
+  built_in_arms (otherwise body) = built_in body
+
+abbrev pub is_among : List Local → Dead
+is_among [] _ = false
+is_among (x ∷ rest) z = eqb z x || is_among rest z
+
+-- Those that sink one at a time.
+abbrev pub alone : Body → List Local → List Local
+alone _ [] = []
+alone body (x ∷ rest) =
+    cond (is_some (sink_body (λ z. eqb z x) body)) (x ∷ alone body rest) (alone body rest)
+
+-- The locals to sink in a function: those built that sink on their own.
+abbrev pub dead_in : Function → Dead
+dead_in f = is_among (alone f.body (built_in f.body))
+
+abbrev pub sunk_with : Function → Option Body → Function
+sunk_with f (some body) = record f { body = body }
+sunk_with f none = f
+
+abbrev pub sink_function : Function → Function
+sink_function f = sunk_with f (sink_body (dead_in f) f.body)
+
+-- ---- Over the crates and their indices
+
+abbrev pub sunk_index : Index Function → Index Function
+sunk_index empty = empty
+sunk_index (node lower id value higher) =
+    node (sunk_index lower) id (λ u. sink_function (value u)) (sunk_index higher)
+
+abbrev pub sunk_indices : Indices → Indices
+sunk_indices it = record it { functions = sunk_index it.functions }
+
+abbrev pub sunk_functions : List (ℕ × Function) → List (ℕ × Function)
+sunk_functions [] = []
+sunk_functions (first ∷ rest) = (first.0, sink_function first.1) ∷ sunk_functions rest
+
+abbrev pub sunk_crates : List CrateCode → List CrateCode
+sunk_crates [] = []
+sunk_crates (one ∷ rest) = record one { functions = sunk_functions one.functions } ∷ sunk_crates rest

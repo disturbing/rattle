@@ -1,0 +1,324 @@
+-- Checks: a test that earlier tests decide is dropped.
+--
+-- Going forward through a body, the pass keeps facts about locals (`Fact`): a local holds a word
+-- that fits (`small`), one local's integer is less than another's (`ordered`) or than nothing
+-- below one (`positive`), a local holds a known boolean (`holds`), or, if a local holds a given
+-- boolean, some fact (`given`). A comparison `c = x < y` (or `x >= y`) on words gives `given`
+-- facts about `c`, and in each branch of `if c` they hold. An assignment forgets what it changes.
+--
+-- A comparison that the facts decide (`decide`) gives a fact that its result is known, and an
+-- `if` on a known result is replaced by the branch it takes. So, for `while i < n { … }` with
+-- `i + 1` checked in the loop, the check `i > usize::MAX - 1` goes, since `i < n` and `n` fits a
+-- word; after a bounds check `i >= len` fails, the same; and `j < 1` goes once `i < j` is known.
+--
+-- Facts go no further than the code they were learned in can be left: where control joins (after
+-- a block, a loop, or an `if` both of whose branches go on) the facts are those from before it that
+-- mention no local it assigns (`keep`). A function with vector operations or witnesses is left as
+-- it is (`plain`). `Proof.Checking` proves that the new body refines the old one.
+--
+-- The build runs it over the indices of the crates that it compiles (`checked_indices`), so what
+-- is dropped is computed here, and nothing about it is trusted.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Coroutine use append
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Operand, Rvalue, Statement, Ty, abort, arm, assign, binary, block,
+    bulk, call, constant, copy, exit, ge, gt, local_types, loop, lt, otherwise, read_constant,
+    return, skip, switch, unreachable, usize, vector, with_storage, with_witness, ◌⨾◌
+from RattleMini.Index use Index, Indices, empty, node
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Facts
+
+pub data Fact : Type 0 where
+  small : Local → Fact
+  ordered : Local → Local → Fact
+  positive : Local → Fact
+  holds : Local → Bool → Fact
+  given : Local → Bool → Fact → Fact
+
+abbrev pub Facts : Type 0
+Facts = List Fact
+
+-- `z` is another local than `x`.
+abbrev pub off : Local → Local → Bool
+off x z = not (eqb z x)
+
+abbrev pub ignores : Local → Fact → Bool
+ignores x (small z) = off x z
+ignores x (ordered a b) = off x a && off x b
+ignores x (positive z) = off x z
+ignores x (holds c _) = off x c
+ignores x (given c _ f) = off x c && ignores x f
+
+abbrev pub only : (Fact → Bool) → Facts → Facts
+only _ [] = []
+only p (f ∷ rest) = cond (p f) (f ∷ only p rest) (only p rest)
+
+abbrev pub any : (Fact → Bool) → Facts → Bool
+any _ [] = false
+any p (f ∷ rest) = p f || any p rest
+
+abbrev pub kill : Local → Facts → Facts
+kill x = only (ignores x)
+
+-- A fact that a statement can't change.
+abbrev mutual
+  pub frees : Fact → Body → Bool
+  frees _ skip = true
+  frees f (first ⨾ rest) = frees_one f first && frees f rest
+
+  pub frees_one : Fact → Statement → Bool
+  frees_one f (assign x _) = ignores x f
+  frees_one f (vector x _) = ignores x f
+  frees_one f (bulk x _ _) = ignores x f
+  frees_one f (call x _ _) = ignores x f
+  frees_one f (read_constant x _ _ _) = ignores x f
+  frees_one f (with_storage x _ body) = ignores x f && frees f body
+  frees_one _ (with_witness _ _ _ _ _) = false
+  frees_one f (Statement.cond _ on_true on_false) = frees f on_true && frees f on_false
+  frees_one f (switch _ arms) = frees_arms f arms
+  frees_one f (block body) = frees f body
+  frees_one f (loop body) = frees f body
+  frees_one _ _ = true
+
+  pub frees_arms : Fact → Arms → Bool
+  frees_arms f (arm _ body rest) = frees f body && frees_arms f rest
+  frees_arms f (otherwise body) = frees f body
+
+-- The facts that hold however a body is left.
+abbrev pub keep : Body → Facts → Facts
+keep body = only λ f. frees f body
+
+-- What this pass handles.
+abbrev mutual
+  pub plain : Body → Bool
+  plain skip = true
+  plain (first ⨾ rest) = plain_one first && plain rest
+
+  pub plain_one : Statement → Bool
+  plain_one (vector _ _) = false
+  plain_one (with_witness _ _ _ _ _) = false
+  plain_one (with_storage _ _ body) = plain body
+  plain_one (Statement.cond _ on_true on_false) = plain on_true && plain on_false
+  plain_one (switch _ arms) = plain_arms arms
+  plain_one (block body) = plain body
+  plain_one (loop body) = plain body
+  plain_one _ = true
+
+  pub plain_arms : Arms → Bool
+  plain_arms (arm _ body rest) = plain body && plain_arms rest
+  plain_arms (otherwise body) = plain body
+
+-- ---- Finding facts
+
+abbrev pub is_small : Local → Fact → Bool
+is_small x (small z) = eqb z x
+is_small _ _ = false
+
+abbrev pub is_ordered : Local → Local → Fact → Bool
+is_ordered x y (ordered a b) = eqb a x && eqb b y
+is_ordered _ _ _ = false
+
+abbrev pub is_positive : Local → Fact → Bool
+is_positive x (positive z) = eqb z x
+is_positive _ _ = false
+
+abbrev pub same_bool : Bool → Bool → Bool
+same_bool true b = b
+same_bool false b = not b
+
+abbrev pub is_holding : Local → Bool → Fact → Bool
+is_holding c v (holds d w) = eqb d c && same_bool v w
+is_holding _ _ _ = false
+
+-- `x` is less than a local that fits a word.
+abbrev pub is_bounded : Facts → Local → Fact → Bool
+is_bounded facts x (ordered a b) = eqb a x && any (is_small b) facts
+is_bounded _ _ _ = false
+
+-- What holds in the branch where `c` is `v`.
+abbrev pub fired : Local → Bool → Facts → Facts
+fired _ _ [] = []
+fired c v (given d w f ∷ rest) = cond (eqb d c && same_bool v w) (f ∷ fired c v rest) (fired c v rest)
+fired c v (_ ∷ rest) = fired c v rest
+
+-- ---- Comparisons
+
+-- `left < right`, `left >= right`, `left > right` on words.
+pub data Compare : Type 0 where
+  less_than : Operand → Operand → Compare
+  at_least : Operand → Operand → Compare
+  more_than : Operand → Operand → Compare
+
+abbrev pub compare_of : Rvalue → Option Compare
+compare_of (binary lt usize a b) = some (less_than a b)
+compare_of (binary ge usize a b) = some (at_least a b)
+compare_of (binary gt usize a b) = some (more_than a b)
+compare_of _ = none
+
+abbrev pub rvalue_of : Compare → Rvalue
+rvalue_of (less_than a b) = binary lt usize a b
+rvalue_of (at_least a b) = binary ge usize a b
+rvalue_of (more_than a b) = binary gt usize a b
+
+-- `usize::MAX - 1` on a 64-bit target.
+abbrev pub max_less_one : ℕ
+max_less_one = 18446744073709551614
+
+-- The comparison of two locals, if one is known to be less.
+abbrev pub by_order : Facts → Local → Local → (if_less : Bool) → Option Bool
+by_order facts x y if_less =
+    cond (any (is_ordered x y) facts) (some if_less)
+      (cond (any (is_ordered y x) facts) (some (not if_less)) none)
+
+abbrev pub decide_on : Facts → Compare → Option Bool
+decide_on facts (less_than (copy x) (copy y)) = by_order facts x y true
+decide_on facts (less_than (copy y) (constant usize k)) =
+    cond (eqb k 1 && any (is_positive y) facts) (some false) none
+decide_on facts (at_least (copy x) (copy y)) = by_order facts x y false
+decide_on facts (more_than (copy x) (constant usize k)) =
+    cond (eqb k max_less_one && any (is_bounded facts x) facts) (some false) none
+decide_on _ _ = none
+
+abbrev pub decided_of : Local → Option Bool → Facts
+decided_of c (some v) = [ holds c v ]
+decided_of _ none = []
+
+abbrev pub decided_on : Facts → Local → Option Compare → Facts
+decided_on facts c (some k) = decided_of c (decide_on facts k)
+decided_on _ _ none = []
+
+-- The left operand of a comparison on words is a word that fits.
+abbrev pub left_small : Local → Operand → Facts
+left_small c (copy x) = cond (off c x) [ small x ] []
+left_small _ _ = []
+
+-- If `c` is `v`, the left operand is less than `y`.
+abbrev pub less_if : Local → Bool → Operand → Local → Facts
+less_if c v (copy x) y =
+    cond (off c x && off c y) [ given c v (ordered x y), given c v (positive y) ] []
+less_if c v _ y = cond (off c y) [ given c v (positive y) ] []
+
+abbrev pub learned_on : Local → Compare → Facts
+learned_on c (less_than a (copy y)) = left_small c a ++ less_if c true a y
+learned_on c (less_than a _) = left_small c a
+learned_on c (at_least a (copy y)) = left_small c a ++ less_if c false a y
+learned_on c (at_least a _) = left_small c a
+learned_on c (more_than a _) = left_small c a
+
+abbrev pub learned_from : Local → Option Compare → Facts
+learned_from c (some k) = learned_on c k
+learned_from _ none = []
+
+-- ---- The pass
+
+mod _ (types : List Ty) where
+  abbrev pub is_word : Option Ty → Bool
+  is_word (some usize) = true
+  is_word _ = false
+
+  -- After a local is written.
+  abbrev pub written : Local → Facts → Facts
+  written x facts = cond (is_word (get_elem? types x)) [ small x ] [] ++ kill x facts
+
+  abbrev pub assigned : Facts → Local → Rvalue → Facts
+  assigned facts c e =
+      decided_on facts c (compare_of e) ++ (learned_from c (compare_of e) ++ written c facts)
+
+  -- In a branch, where the condition is `v`.
+  abbrev pub inside : Operand → Bool → Facts → Facts
+  inside (copy c) v facts = fired c v facts ++ (holds c v ∷ facts)
+  inside _ _ facts = facts
+
+  abbrev pub known : Facts → Operand → Option Bool
+  known facts (copy c) =
+      cond (any (is_holding c true) facts) (some true)
+        (cond (any (is_holding c false) facts) (some false) none)
+  known _ _ = none
+
+  -- Where control joins after two branches.
+  abbrev pub join : Option Facts → Option Facts → Facts → Option Facts
+  join none other _ = other
+  join (some first) none _ = some first
+  join (some _) (some _) both = some both
+
+  -- A body, and the facts after it if it can go on.
+  abbrev pub Checked : Type 0
+  Checked = Body × Option Facts
+
+  abbrev mutual
+    pub check_body : Facts → Body → Checked
+    check_body facts skip = (skip, some facts)
+    check_body facts (first ⨾ rest) =
+        let done = check_statement facts first in
+        elim done.1 [
+          | none ↦ (append done.0 rest, none)
+          | some after ↦ let next = check_body after rest in (append done.0 next.0, next.1)
+        ]
+
+    pub check_statement : Facts → Statement → Checked
+    check_statement facts (assign x e) = (assign x e ⨾ skip, some (assigned facts x e))
+    check_statement facts (bulk x operation sources) =
+        (bulk x operation sources ⨾ skip, some (written x facts))
+    check_statement facts (call x f arguments) = (call x f arguments ⨾ skip, some (written x facts))
+    check_statement facts (read_constant x witness trait index) =
+        (read_constant x witness trait index ⨾ skip, some (written x facts))
+    check_statement facts (with_storage x ty body) =
+        let inner = check_body (kill x facts) body in (with_storage x ty inner.0 ⨾ skip, inner.1)
+    check_statement facts (Statement.cond a on_true on_false) = elim (known facts a) [
+      | some v ↦ elim v [
+        | true ↦ check_body facts on_true
+        | false ↦ check_body facts on_false
+      ]
+      | none ↦
+          let both = keep (Statement.cond a on_true on_false ⨾ skip) facts in
+          let t = check_body (inside a true facts) on_true in
+          let f = check_body (inside a false facts) on_false in
+          (Statement.cond a t.0 f.0 ⨾ skip, join t.1 f.1 both)
+    ]
+    check_statement facts (switch a arms) =
+        (switch a (check_arms facts arms) ⨾ skip, some (keep (switch a arms ⨾ skip) facts))
+    check_statement facts (block body) =
+        (block (check_body facts body).0 ⨾ skip, some (keep body facts))
+    check_statement facts (loop body) = (loop (check_body (keep body facts) body).0 ⨾ skip, none)
+    check_statement _ (exit depth) = (exit depth ⨾ skip, none)
+    check_statement _ (return a) = (return a ⨾ skip, none)
+    check_statement _ (abort kind) = (abort kind ⨾ skip, none)
+    check_statement _ unreachable = (unreachable ⨾ skip, none)
+    check_statement facts other = (other ⨾ skip, some facts)
+
+    pub check_arms : Facts → Arms → Arms
+    check_arms facts (arm keys body rest) = arm keys (check_body facts body).0 (check_arms facts rest)
+    check_arms facts (otherwise body) = otherwise (check_body facts body).0
+
+abbrev pub checked_with : Function → Bool → Function
+checked_with f true = record f { body = (check_body (local_types f) [] f.body).0 }
+checked_with f false = f
+
+abbrev pub check_function : Function → Function
+check_function f = checked_with f (plain f.body)
+
+-- ---- Over the crates and their indices
+
+abbrev pub checked_index : Index Function → Index Function
+checked_index empty = empty
+checked_index (node lower id value higher) =
+    node (checked_index lower) id (λ u. check_function (value u)) (checked_index higher)
+
+abbrev pub checked_indices : Indices → Indices
+checked_indices it = record it { functions = checked_index it.functions }
+
+abbrev pub checked_functions : List (ℕ × Function) → List (ℕ × Function)
+checked_functions [] = []
+checked_functions (first ∷ rest) = (first.0, check_function first.1) ∷ checked_functions rest
+
+abbrev pub checked_crates : List CrateCode → List CrateCode
+checked_crates [] = []
+checked_crates (one ∷ rest) =
+    record one { functions = checked_functions one.functions } ∷ checked_crates rest

@@ -1,0 +1,158 @@
+-- Functions for what WebAssembly 1.0 has no instruction for: the high half of a 64-bit product,
+-- 128-bit division, and comparing two runs of bytes. They are the module's functions 6, 7 and 8,
+-- right after the host's. Their meaning is that of `RattleMiniProof.Machine.Meaning`'s
+-- `multiply_high`, `long_quotient`, `long_remainder` and `compare_bytes`, as `WasmBackend.Proof.Helping`,
+-- `Dividing` and `Comparing` prove.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, FunctionType, Instr, done, i64_of, int, ◌then◌, ◌⨾◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub multiply_high_function : ℕ
+multiply_high_function = 6
+
+abbrev pub long_division_function : ℕ
+long_division_function = 7
+
+abbrev pub compare_bytes_function : ℕ
+compare_bytes_function = 8
+
+abbrev get : ℕ → Instr
+get i = W.local_get i
+
+abbrev put : ℕ → Instr
+put i = W.local_set i
+
+abbrev k : ℕ → Instr
+k n = W.const (i64_of n)
+
+abbrev op : W.BinaryOp → Instr
+op o = W.binary W.i64 o
+
+abbrev shr : Instr
+shr = W.binary W.i64 (W.shr W.unsigned)
+
+abbrev word : W.ValueTy
+word = int W.i64
+
+abbrev low_32 : ℕ
+low_32 = 2 ^ 32 - 1
+
+abbrev gives_word : FunctionType
+gives_word = record { parameters = []; results = [ word ] }
+
+-- (a b) → a * b / 2^64, from the four products of the 32-bit halves. Locals: 2 a0, 3 a1, 4 b0, 5 b1,
+-- 6 a0 b1, 7 a1 b0, 8 the middle sum, which is below 3 * 2^32.
+abbrev pub multiply_high_helper : W.Function
+multiply_high_helper = record {
+  type = record { parameters = [ word, word ]; results = [ word ] };
+  locals = [ word, word, word, word, word, word, word ];
+  body =
+    get 0 ⨾ k low_32 ⨾ op W.and ⨾ put 2
+    ⨾ get 0 ⨾ k 32 ⨾ shr ⨾ put 3
+    ⨾ get 1 ⨾ k low_32 ⨾ op W.and ⨾ put 4
+    ⨾ get 1 ⨾ k 32 ⨾ shr ⨾ put 5
+    ⨾ get 2 ⨾ get 5 ⨾ op W.mul ⨾ put 6
+    ⨾ get 3 ⨾ get 4 ⨾ op W.mul ⨾ put 7
+    ⨾ get 2 ⨾ get 4 ⨾ op W.mul ⨾ k 32 ⨾ shr
+    ⨾ get 6 ⨾ k low_32 ⨾ op W.and ⨾ op W.add
+    ⨾ get 7 ⨾ k low_32 ⨾ op W.and ⨾ op W.add ⨾ put 8
+    ⨾ get 3 ⨾ get 5 ⨾ op W.mul
+    ⨾ get 6 ⨾ k 32 ⨾ shr ⨾ op W.add
+    ⨾ get 7 ⨾ k 32 ⨾ shr ⨾ op W.add
+    ⨾ get 8 ⨾ k 32 ⨾ shr ⨾ op W.add ⨾ done;
+}
+
+-- One round of the division's loop, after its test.
+abbrev pub division_round : Code
+division_round =
+    get 5 ⨾ k 1 ⨾ op W.sub ⨾ put 5
+    -- R and N shift left as one.
+    ⨾ get 7 ⨾ k 63 ⨾ shr ⨾ put 10
+    ⨾ get 7 ⨾ k 1 ⨾ op W.shl ⨾ get 6 ⨾ k 63 ⨾ shr ⨾ op W.add ⨾ put 7
+    ⨾ get 6 ⨾ k 1 ⨾ op W.shl ⨾ get 1 ⨾ k 63 ⨾ shr ⨾ op W.add ⨾ put 6
+    ⨾ get 1 ⨾ k 1 ⨾ op W.shl ⨾ get 0 ⨾ k 63 ⨾ shr ⨾ op W.add ⨾ put 1
+    ⨾ get 0 ⨾ k 1 ⨾ op W.shl ⨾ put 0
+    -- Whether R, with the bit that it shifted out, reaches D, and D is not 0, as a product of
+    -- flags: a `select` would leave the value unknown until its test is.
+    ⨾ get 10 ⨾ W.change W.wrap_i64
+    ⨾ get 7 ⨾ get 3 ⨾ W.compare W.i64 (W.gt W.unsigned) ⨾ W.binary W.i32 W.add
+    ⨾ get 7 ⨾ get 3 ⨾ W.compare W.i64 W.eq ⨾ get 6 ⨾ get 2 ⨾ W.compare W.i64 (W.ge W.unsigned)
+    ⨾ W.binary W.i32 W.mul ⨾ W.binary W.i32 W.add ⨾ W.eqz W.i32 ⨾ W.eqz W.i32
+    ⨾ get 2 ⨾ W.eqz W.i64 ⨾ get 3 ⨾ W.eqz W.i64 ⨾ W.binary W.i32 W.mul ⨾ W.eqz W.i32
+    ⨾ W.binary W.i32 W.mul ⨾ W.change (W.extend_i32 W.unsigned) ⨾ put 10
+    -- R takes off D that many times, the high half with the low half's borrow.
+    ⨾ get 7 ⨾ get 3 ⨾ get 10 ⨾ op W.mul ⨾ op W.sub
+    ⨾ get 6 ⨾ get 2 ⨾ get 10 ⨾ op W.mul ⨾ W.compare W.i64 (W.lt W.unsigned)
+    ⨾ W.change (W.extend_i32 W.unsigned) ⨾ op W.sub ⨾ put 7
+    ⨾ get 6 ⨾ get 2 ⨾ get 10 ⨾ op W.mul ⨾ op W.sub ⨾ put 6
+    -- Q shifts left and takes the bit.
+    ⨾ get 9 ⨾ k 1 ⨾ op W.shl ⨾ get 8 ⨾ k 63 ⨾ shr ⨾ op W.add ⨾ put 9
+    ⨾ get 8 ⨾ k 1 ⨾ op W.shl ⨾ get 10 ⨾ op W.add ⨾ put 8 ⨾ done
+
+-- The division's answer, from the kind.
+abbrev pub division_choice : Code
+division_choice =
+    get 7 ⨾ get 6 ⨾ get 4 ⨾ k 1 ⨾ op W.and ⨾ W.change W.wrap_i64 ⨾ W.select
+    ⨾ get 9 ⨾ get 8 ⨾ get 4 ⨾ k 1 ⨾ op W.and ⨾ W.change W.wrap_i64 ⨾ W.select
+    ⨾ get 4 ⨾ k 2 ⨾ W.compare W.i64 (W.ge W.unsigned) ⨾ W.select ⨾ done
+
+-- (a b c d kind) → with N = a + 2^64 b and D = c + 2^64 d: the low half of N / D for kind 0, its high
+-- half for 1, and the halves of N % D for 2 and 3. As in the meaning, N / 0 is 0 and N % 0 is N.
+-- Long division, one bit at a time, with no branch but the loop's, so that each round is arithmetic:
+-- the remainder R (locals 7 and 6) and N (locals 1 and 0) shift left together as one register; then,
+-- if R has reached D and D is not 0, D comes off R and the quotient Q (locals 9 and 8) takes a 1, else
+-- a 0. Local 5 counts the rounds left; local 10 holds the bit that R shifts out, and then the bit that
+-- Q takes. The bits that a shift brings in land on 0s, so `add` puts them in.
+abbrev pub long_division_helper : W.Function
+long_division_helper = record {
+  type = record { parameters = [ word, word, word, word, word ]; results = [ word ] };
+  locals = [ word, word, word, word, word, word ];
+  body =
+    k 128 ⨾ put 5
+    ⨾ W.block W.plain (W.loop W.plain (
+        get 5 ⨾ W.eqz W.i64 ⨾ W.br_if 1 ⨾ (division_round then W.br 0 ⨾ done)) ⨾ done)
+    -- The half that the kind asks for.
+    ⨾ division_choice;
+}
+
+-- One round of the comparison: the two bytes, into locals 3 and 4.
+abbrev pub compare_round : Code
+compare_round =
+    get 0 ⨾ W.change W.wrap_i64 ⨾ W.load W.i64 W.bits8 W.unsigned 0 ⨾ put 3
+    ⨾ get 1 ⨾ W.change W.wrap_i64 ⨾ W.load W.i64 W.bits8 W.unsigned 0 ⨾ put 4 ⨾ done
+
+-- On to the next two bytes.
+abbrev pub compare_next : Code
+compare_next =
+    get 0 ⨾ k 1 ⨾ op W.add ⨾ put 0
+    ⨾ get 1 ⨾ k 1 ⨾ op W.add ⨾ put 1
+    ⨾ get 2 ⨾ k 1 ⨾ op W.sub ⨾ put 2 ⨾ done
+
+-- The answer from the last two bytes: 1 if the left one is higher, 2^64 - 1 if lower, else 0.
+abbrev pub compare_answer : Code
+compare_answer =
+    get 4 ⨾ get 3 ⨾ W.compare W.i64 (W.lt W.unsigned) ⨾ W.change (W.extend_i32 W.unsigned)
+    ⨾ get 3 ⨾ get 4 ⨾ W.compare W.i64 (W.lt W.unsigned) ⨾ W.change (W.extend_i32 W.unsigned)
+    ⨾ op W.sub ⨾ done
+
+-- (left right count) → 2^64 - 1 if the first byte that differs is lower on the left, 1 if it is
+-- higher, and 0 if none differs. The loop leaves at the first difference, or when no bytes are left,
+-- with the last two bytes in locals 3 and 4 (or the 0s that they start with), and the answer comes
+-- from them.
+abbrev pub compare_bytes_helper : W.Function
+compare_bytes_helper = record {
+  type = record { parameters = [ word, word, word ]; results = [ word ] };
+  locals = [ word, word ];
+  body =
+    W.block W.plain (W.loop W.plain (
+        get 2 ⨾ W.eqz W.i64 ⨾ W.br_if 1
+        ⨾ (compare_round then get 3 ⨾ get 4 ⨾ W.compare W.i64 W.ne ⨾ W.br_if 1 ⨾ (compare_next then W.br 0 ⨾ done)))
+      ⨾ done)
+    ⨾ compare_answer;
+}
+
+-- In the order of their numbers.
+abbrev pub helpers : List W.Function
+helpers = [ multiply_high_helper, long_division_helper, compare_bytes_helper ]

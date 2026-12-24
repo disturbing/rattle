@@ -1,0 +1,85 @@
+-- The frame as others see it: a callee, and the caller once the function returns. Its bytes are the frame's, but in
+-- the promoted homes the memory's, since only the locals have those homes' own. The memory has bytes there
+-- (`WordCode.Small`), whatever they are.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use InFrame
+use RattleMachine.History
+from RattleMemory.Memory use Memory
+from Wasm.Step use State
+from WasmBackend.Proof.Areas use Ready, ready_private
+from WasmBackend.Proof.Assigning use stays_well_formed
+from WasmBackend.Proof.Convention use Shown
+from WasmBackend.Proof.Frame use Activation, Described, Scope, StandsP, frame_pointer, rights_in
+from WasmBackend.Proof.Homes use IsOwn, IsScratch, home_is_ours, in_frame_after, is_unreachable
+from WasmBackend.Proof.Promoting use clear_above, deep_in_frame
+from WasmBackend.Proof.WordCode use outside, small_in, view_in
+from WasmBackend.Words use Promoted, inside_frame
+from std.Bool use cond, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+mod _ (this : Activation) (promoted : List Promoted) (inside : inside_frame this.plan.homes_end promoted ≡ true)
+    {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory} {locals : Locals} {s : State}
+    (st : StandsP this promoted scope touched t memory locals s) where
+  abbrev pub bare_bytes : ℕ → ℕ
+  bare_bytes x = cond (outside promoted (frame_pointer this) x) (st.bytes x) (s.store.memory.bytes x)
+
+  pub bare_outside : (x : ℕ) → outside promoted (frame_pointer this) x ≡ true → bare_bytes x ≡ st.bytes x
+  bare_outside x out = rw out refl
+
+  pub bare_are : (x : ℕ) → bare_bytes x < 256
+  bare_are x =
+      by_test (outside promoted (frame_pointer this) x)
+        (λ out. rw out (st.well_formed.has_bytes x))
+        λ home. rw home (small_in promoted st.shows x home).0
+
+  pub bare_changes : (x : ℕ) → (bare_bytes x ≡ st.bytes x) ⊎ (IsOwn this x ⊎ IsScratch this scope x)
+  bare_changes x =
+      by_test (outside promoted (frame_pointer this) x)
+        (λ out. inl (rw out refl))
+        λ home. inr (home_is_ours this scope promoted inside x home)
+
+  pub bare_private : (x : ℕ) → (bare_bytes x ≡ st.bytes x) ⊎ (is_private this.setting memory x ≡ true)
+  bare_private x = elim (bare_changes x) [
+    | inl same ↦ inl same
+    | inr ours ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed x ours)
+  ]
+
+  pub bare_well_formed : IsWellFormed this.setting memory bare_bytes
+  bare_well_formed = stays_well_formed bare_bytes st.well_formed bare_are bare_private
+
+  pub bare_in_frame : InFrame this.start (Described this) scope.blocks memory bare_bytes
+  bare_in_frame = in_frame_after st.frame.is_laid_out st.well_formed bare_bytes bare_changes
+
+  shows_bare : (x : ℕ) → (rights_in this (record { memory = memory; touched = st.seen })).may_read x ≡ true
+      → s.store.memory.bytes x ≡ bare_bytes x
+  shows_bare x r =
+      by_test (outside promoted (frame_pointer this) x)
+        (λ out. rw out ((view_in promoted st.shows).has_bytes x (grind_qf only (out, r))))
+        λ home. rw home refl
+
+  pub bare_shown : Shown this.setting this.image this.places memory bare_bytes s.store
+  bare_shown = record {
+    small = (view_in promoted st.shows).small;
+    readable = λ x r. (view_in promoted st.shows).readable x (grind_qf only r);
+    has_bytes = λ x r. shows_bare x (grind_qf only r);
+    locals_shown = λ x area.
+        let may : (rights_in this (record { memory = memory; touched = st.seen })).may_read x ≡ true =
+          grind_qf only (this.has_tables.locals_in x area) in
+        ((view_in promoted st.shows).readable x may, shows_bare x may);
+  }
+
+  pub bare_ready : Ready this.setting this.image this.places memory bare_bytes
+  bare_ready = ready_private this.setting this.image this.places st.frame.is_laid_out.locals_ready bare_private
+
+  -- What is above the frame is as the frame has it.
+  pub bare_above : (x : ℕ) → frame_pointer this ≤ x → bare_bytes x ≡ st.bytes x
+  bare_above x above =
+      bare_outside x
+        (clear_above (frame_pointer this) x 1 promoted
+          (deep_in_frame this.plan.homes_end promoted inside) above x omega omega)

@@ -1,0 +1,91 @@
+-- One finite run of a MIR computation, with Rattle's own memory.
+--
+-- A function's tree lists everything that it may do. This follows one path of it: each choice is
+-- taken as the path says, and each memory operation is answered by Rattle's `perform_memory`.
+-- Calls, atomics and system calls have no rule, so such a computation reaches nothing here.
+
+from RattleDenotation.Operations use Call, Op, abort, on_memory
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Target use Target
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.Result use done, undefined
+from RattleTrees.Node use Arity, Choice, Node, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-bind, root_injective
+from RattleTrees.Tree use Tree, root, ◌>>=◌
+from std.Logic use inl
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub data End (A : Type 0) : Type 0 where
+  returned : A → End A
+  faulted : End A  -- undefined behavior, so what compiled code does is not our concern
+  aborted : AbortKind → End A
+
+pub data Reaches (target : Target) {A : Type 0} : Memory → Tree (Op ⊕ Call) A → Memory → End A → Type 0 where
+  ends : {m : Memory} {t : Tree (Op ⊕ Call) A} {a : A}
+      → root t ≡ ret a
+      → Reaches target m t m (returned a)
+  faults : {m : Memory} {t : Tree (Op ⊕ Call) A} → root t ≡ fault → Reaches target m t m faulted
+  aborts : {m : Memory} {t : Tree (Op ⊕ Call) A} {kind : AbortKind} {next : ⊥ → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (abort kind)) next
+      → Reaches target m t m (aborted kind)
+  chooses : {m m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {arity : Arity}
+      {next : Choice arity → Tree (Op ⊕ Call) A}
+      → root t ≡ choose arity next
+      → (choice : Choice arity)
+      → Reaches target m (next choice) m' end
+      → Reaches target m t m' end
+  remembers : {m middle m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o} {answer : MemoryAnswer o}
+      → root t ≡ op (inl (on_memory o)) next
+      → perform_memory target o choice m ≡ done (answer, middle)
+      → Reaches target middle (next answer) m' end
+      → Reaches target m t m' end
+  misuses : {m : Memory} {t : Tree (Op ⊕ Call) A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+      → root t ≡ op (inl (on_memory o)) next
+      → perform_memory target o choice m ≡ undefined
+      → Reaches target m t m faulted
+
+mod _ {target : Target} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+  abbrev grafted : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Node (Op ⊕ Call) B (Tree (Op ⊕ Call) B)
+  grafted n = graft (λ a. root (f a)) (λ u. u >>= f) n
+
+  begins : {t : Tree (Op ⊕ Call) A} {n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)}
+      → root t ≡ n
+      → root (t >>= f) ≡ grafted n
+  begins {t} is = root-bind t f ∙ ap grafted is
+
+  pub reaches-bind : {m middle m' : Memory} {t : Tree (Op ⊕ Call) A} {a : A} {end : End B}
+      → Reaches target m t middle (returned a)
+      → Reaches target middle (f a) m' end
+      → Reaches target m (t >>= f) m' end
+  reaches-bind {m = m} {m' = m'} {end = end} (ends is) next =
+      subst (λ u. Reaches target m u m' end) (sym (root_injective (begins is))) next
+  reaches-bind (chooses {next = after} is choice rest) next =
+      chooses {next = λ c. after c >>= f} (begins is) choice (reaches-bind rest next)
+  reaches-bind (remembers {o = o} {next = after} {choice = choice} is does rest) next =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (reaches-bind rest next)
+
+  pub faults-bind : {m m' : Memory} {t : Tree (Op ⊕ Call) A}
+      → Reaches target m t m' faulted
+      → Reaches target m (t >>= f) m' faulted
+  faults-bind (faults is) = faults (begins is)
+  faults-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (faults-bind rest)
+  faults-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (faults-bind rest)
+  faults-bind (misuses {o = o} {next = after} {choice = choice} is does) =
+      misuses {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+
+  pub aborts-bind : {m m' : Memory} {t : Tree (Op ⊕ Call) A} {kind : AbortKind}
+      → Reaches target m t m' (aborted kind)
+      → Reaches target m (t >>= f) m' (aborted kind)
+  aborts-bind (aborts {next = after} is) = aborts {next = λ c. after c >>= f} (begins is)
+  aborts-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (aborts-bind rest)
+  aborts-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (aborts-bind rest)

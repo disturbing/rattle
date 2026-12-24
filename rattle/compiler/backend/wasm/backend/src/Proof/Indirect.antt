@@ -1,0 +1,591 @@
+-- The calls that are not direct: through a method of a known witness, a method table's row, or a
+-- function pointer.
+--
+-- A method of a known witness has a function item, so its call is `call (first_own + index)` as a
+-- direct call's is. Any other method, and a pointer, lead to a descriptor: the word for the callee
+-- loads the word just below the pointer, which is the function's number (`Image.HasTables`), and the
+-- call is `call_indirect` through the module's table. What the link step puts in the table, that
+-- the entry at a function's number is its code (`Tabled`), is stated here, and proved for the
+-- module that `Program.module_of` builds (`tabled_here`).
+--
+-- Adapted from Rattle's bootstrap proof, `bootstrap/proof/src/Operands/Callees.antt` (Copyright
+-- 2026 Anthropic PBC, Apache-2.0): `has_method`, `never_holds`, `known_is_shallow`, `loads_word`,
+-- `reads_behind` and the descriptor step of `code_by_pointer`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+use Rattle.assembler.specs.Machine as Machine
+from Rattle.x64_refinement.specs.Lemmas.Values use low_part_of_bytes, word_bytes-load
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, holds_of, method_of, read_callee, read_known,
+    read_pointee
+from RattleDenotation.Operations use Invocation
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, TraitId, from_table, function, indirect, indirect_c, known, method,
+    table_part
+from RattleLanguage.Types use Concrete, Declarations, from_args, instantiate, lookup, witness_of
+from RattleLanguage.Value use Callee, Value
+from RattleMemory.Memory use Memory
+from RattleMini.Item use function_item
+from RattleMini.Operands use callee_code, callee_pointer, code_behind, item_address
+from RattleMini.Words use Word, address_of, load
+from RattleMiniProof.Host use HasWord
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use CanCompute, value
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Machine.Words use read_is_word
+use RattleMachine.History
+from Wasm.Interpreter use Host, after_call, compute, finished, perform, run
+from Wasm.Step use Stack, State, entry_in, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, FunctionType, Module, done, function_in, i32_of, i64_of, own, ◌then◌, ◌⨾◌
+from WasmBackend.Bodies use call_target, first_own, function_type
+from WasmBackend.Proof.Assigning use Poised, scene_at
+from WasmBackend.Proof.CallSite use append_nil, reverse_reverse_aux, split_pushed
+from WasmBackend.Proof.Callees use pointer_found, table_found, table_in, tables
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use as_witness, read_generic
+from RattleFunction.Agreement use is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Syntax use Operand
+from RattleMini.Item use table_item
+from RattleMini.Objects use plus
+from RattleMini.Operands use read_word, table, word_at
+from RattleMini.Words use
+    above, below, binary, choose, compare_bytes, long_quotient, long_remainder, number, subtract, thread_pointer, unary
+from RattleMiniProof.Objects.Addresses use plus_is
+from WasmBackend.Proof.Framed use word_framed
+from WasmBackend.Proof.Homes use home_is_ours, is_unreachable
+from WasmBackend.Proof.Promoting use PushesPlaced, words_run_placed
+from WasmBackend.Proof.WordCode use Clear, PlacedWord, code_frame_in, framed_placed, held_in, outside, view_in
+from WasmBackend.Words use Promoted, inside_frame
+from native.Bool use leb
+from WasmBackend.Proof.Calls use CallsBy, Through, enters, short
+from WasmBackend.Proof.Direct use Linked, Others
+from WasmBackend.Proof.Frame use Activation, Scope, StandsP, frame_pointer, rights_in, the_frame
+from WasmBackend.Proof.Reaches use Platform, Answers
+from WasmBackend.Proof.Runs use begins
+from WasmBackend.Proof.Statements use from_some
+from WasmBackend.Proof.WordCode use Helps, code_frame
+from WasmBackend.Words use one, word_code
+from WasmCompiler.Correct use then-then
+from WasmBackend.Proof.Kept use Goes
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], reverse, reverse_aux, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleLanguage.Options use only_if
+from native.Bool use ltb
+from RattleMini.Linker.Directory use hash
+from RattleMini.Source use Source
+from WasmBackend.Program use Layout, Tree, data_bytes, find, image, laid, leaf, main_is_first, module_of, numbered, places_in, table_of
+from WasmBackend.Proof.Linking use Listed, laid_keeps, numbered_places
+
+-- ---- MIR's methods of a known witness
+
+has_method :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more : List Concrete) (callee : Callee)
+    → method_of declarations witness trait index more ≡ some callee
+    → is_some (method_of declarations witness trait index []) ≡ true
+has_method declarations (witness_of id arguments) trait index more callee found =
+    let (impl, has_impl, first) = bind_found (declarations.impls id) _ found in
+    let (terms, has_terms, second) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ first in
+    let (entry, has_entry, third) = bind_found (get_elem? impl.methods index) _ second in
+    let (own', has_own, fourth) = bind_found (traverse (lookup terms) entry.1) _ third in
+    let (test, _) = only_if_found (eqb impl.trait trait) _ fourth in
+    rw (has_impl, has_terms, has_entry, has_own, test)
+has_method _ _ _ _ _ callee found = absurd (none-ne-some callee found)
+
+never_holds : {A : Type 0} (option : Option A) (test : A → Bool)
+    → ((a : A) → option ≡ some a → test a ≡ false)
+    → holds_of option test ≡ false
+never_holds none _ _ = refl
+never_holds (some a) _ fails = fails a refl
+
+same_known : (context : Context) (locals : Locals) (arguments : List GenericArg)
+    → traverse (read_known context locals) arguments
+      ≡ traverse (read_known context λ _. none) arguments
+same_known _ _ [] = refl
+same_known context locals (known index ∷ rest) =
+    ap (λ later. bind (lookup context.environment index) λ b. bind later λ it. some (b ∷ it))
+      (same_known context locals rest)
+same_known _ _ (_ ∷ _) = refl
+
+mod _ (context : Context) (locals : Locals) where
+  same_method : (witness trait index : ℕ) (more : List GenericArg)
+      → read_callee context locals (method (known witness) trait index more)
+        ≡ read_callee context (λ _. none) (method (known witness) trait index more)
+  same_method witness trait index more =
+      ap
+        (λ found.
+          bind (lookup context.environment witness)
+            λ own'. bind found (method_of context.declarations own' trait index))
+        (same_known context locals more)
+
+  known_is_shallow : (witness trait index : ℕ) (more : List GenericArg) (callee : Callee)
+      → read_callee context (λ _. none) (method (known witness) trait index more) ≡ some callee
+      → callee_too_deep context locals (method (known witness) trait index more) ≡ false
+  known_is_shallow witness trait index more callee found =
+      let (own', has_own, rest) = bind_found (lookup context.environment witness) _ found in
+      let (values, _, is_method) =
+        bind_found (traverse (read_known context λ _. none) more) _ rest in
+      never_holds (lookup context.environment witness) _ λ other is_other.
+        let same : own' ≡ other = some-injective _ _ (sym has_own ∙ is_other) in
+        rw (← same, has_method context.declarations own' trait index values callee is_method)
+
+-- ---- The word below a pointer
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap}
+    {bytes : ℕ → ℕ} (now : Poised this scope locals h bytes) where
+  image_byte : (address n : ℕ)
+      → this.setting.image.bytes address ≡ some n
+      → ((rights_in this h).may_read address ≡ true) × (bytes address ≡ n) × address < 2 ^ 47
+  image_byte address n found =
+      let has : is_some (this.setting.image.bytes address) ≡ true = ap is_some found in
+      (grind_qf only has, now.well_formed.has_image address n found,
+        omega only (now.well_formed.is_mapped address (grind_qf only has)))
+
+  loads_word : (word : Word) (address n : ℕ)
+      → Is (scene_at now) word address
+      → HasWord this.setting.image address n
+      → Is (scene_at now) (load Bits64 word) n
+  unfolding CanCompute value
+  loads_word word address n it has =
+      let low : Machine.load 8 address bytes % 256 ^ 8 ≡ n % 256 ^ 8 =
+        low_part_of_bytes 8 _ n λ i inside.
+          word_bytes-load 8 address i bytes inside
+          ∙ ap (λ b. b % 256) (image_byte (address + i) _ (has.each i inside)).1
+          ∙ omega in
+      record {
+        can_compute = (it.can_compute,
+            λ a above below.
+              let within : (address ≤ a) × (a < address + 8) =
+                omega only (above, below, it.has_value) in
+              let is_at : address + (a - address) ≡ a = omega only within in
+              subst (λ b. (rights_in this h).may_read b ≡ true) is_at
+                (image_byte _ _ (has.each (a - address) (omega only within))).0);
+        has_value =
+            ap (λ a. Machine.load 8 a bytes) it.has_value
+            ∙ omega only (low, has.is_word, read_is_word Bits64 address bytes);
+      }
+
+  pub reads_behind : (word : Word) (address n : ℕ)
+      → Is (scene_at now) word (address + 8)
+      → HasWord this.setting.image address n
+      → Is (scene_at now) (code_behind word) n
+  unfolding CanCompute value
+  reads_behind word address n it has =
+      loads_word _ address n
+        (record {
+          can_compute = (it.can_compute, tt, tt);
+          has_value = omega only (it.has_value, (image_byte _ _ (has.each 0 omega)).2);
+        })
+        has
+
+  -- A pointer to a callee: the word below it is the callee's number, where its function is placed.
+  pub number_behind : (word : Word) (callee : Callee)
+      → (origin : ℕ) × RattleMiniProof.Host.Describes this.image this.places
+          (RattleLanguage.Value.to_function origin callee)
+        × Is (scene_at now) word origin
+      → (index : ℕ) × (this.places (function_item callee) ≡ some index)
+        × Is (scene_at now) (code_behind word) index
+  number_behind word callee (_, (address, is_at, same), is_word) =
+      let (index, placed, has) = (tables now).descriptor callee address is_at in
+      (index, placed, reads_behind word address index (subst (Is (scene_at now) word) same is_word) has)
+
+-- ---- With promoted homes
+
+-- A callee's word is read from the image, which has none of the promoted homes' bytes, and from operands, whose
+-- homes may be promoted.
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) (promoted : List Promoted)
+    (inside : inside_frame this.plan.homes_end promoted ≡ true) where
+  abbrev IsPlaced : Word → Type 0
+  IsPlaced = PlacedWord promoted (the_frame this) bytes
+
+  image_clear : (address n : ℕ) → HasWord this.setting.image address n → Clear promoted (frame_pointer this) address 8
+  image_clear address n has x low high =
+      by_test (outside promoted (frame_pointer this) x) (λ out. out)
+        λ home.
+          let at : address + (x - address) ≡ x = omega only low in
+          let found : is_some (this.setting.image.bytes x) ≡ true =
+            subst (λ a. is_some (this.setting.image.bytes a) ≡ true) at
+              (ap is_some (has.each (x - address) (omega only (low, high)))) in
+          let hidden : is_private this.setting h.memory x ≡ true =
+            is_unreachable now.frame.is_laid_out now.well_formed x (home_is_ours this scope promoted inside x home) in
+          let apart = now.well_formed.image_is_apart x (grind_qf only found) in
+          absurd (grind_qf only (apart, hidden))
+
+  -- A word loaded from the image.
+  load_placed : (a : Word) (address n : ℕ) → IsPlaced a → value (the_frame this) bytes a ≡ address
+      → HasWord this.setting.image address n → IsPlaced (load Bits64 a)
+  load_placed a address n placed same has =
+      (placed, λ _. subst (λ x. Clear promoted (frame_pointer this) x 8) (sym same) (image_clear address n has))
+
+  plus_placed : (a : Word) (offset : ℕ) → IsPlaced a → IsPlaced (plus a offset)
+  unfolding plus
+  plus_placed _ zero is = is
+  plus_placed (below depth) (suc n) _ = by_test (leb (suc n) depth) (λ yes. rw yes tt) λ no. rw no (tt, tt)
+  plus_placed (load _ _) (suc _) is = (is, tt)
+  plus_placed (unary _ _) (suc _) is = (is, tt)
+  plus_placed (binary _ _ _) (suc _) is = (is, tt)
+  plus_placed (choose _ _ _) (suc _) is = (is, tt)
+  plus_placed (long_quotient _ _ _ _ _) (suc _) is = (is, tt)
+  plus_placed (long_remainder _ _ _ _ _) (suc _) is = (is, tt)
+  plus_placed (compare_bytes _ _ _) (suc _) is = (is, tt)
+  plus_placed (number _) (suc _) is = (is, tt)
+  plus_placed (above height) (suc n) _ = by_test (ltb (height + suc n) (2 ^ 31)) (λ yes. rw yes tt) λ no. rw no (tt, tt)
+  plus_placed (address_of _) (suc _) is = (is, tt)
+  plus_placed thread_pointer (suc _) is = (is, tt)
+
+  -- The word at an offset from a pointer into the image.
+  at_placed : (whole : Word) (address offset n : ℕ) → IsPlaced whole → Is (scene_at now) whole address
+      → HasWord this.setting.image (address + offset) n → IsPlaced (word_at whole offset)
+  at_placed whole address offset n placed it has =
+      let small : address + offset < 2 ^ 64 = omega only (image_byte now _ _ (has.each 0 omega)).2 in
+      load_placed (plus whole offset) (address + offset) n (plus_placed whole offset placed)
+        (plus_is (scene_at now) whole address offset small it).has_value has
+
+  read_placed : (pointer : Operand) (word : Word) → read_word this.context this.plan this.places pointer ≡ some word
+      → IsPlaced word
+  read_placed pointer word found =
+      framed_placed promoted (the_frame this) bytes word
+        (word_framed this.context this.plan this.places pointer word found)
+
+  item_placed : (item : _) (word : Word) → item_address this.context this.plan this.places item ≡ some word → IsPlaced word
+  unfolding item_address
+  item_placed item word found =
+      let (_, _, same) = bind_found (this.places item) _ found in subst IsPlaced (some-injective _ _ same) tt
+
+  table_placed : (source : GenericArg) (word : Word) (witness : Concrete)
+      → table this.context this.plan this.places source ≡ some word
+      → read_generic this.context locals source ≡ some witness
+      → IsPlaced word
+  unfolding table
+  table_placed (known index) word _ found _ =
+      let (own', _, is_address) = bind_found (lookup this.context.environment index) _ found in
+      item_placed (table_item own') word is_address
+  table_placed (from_table pointer) word _ found _ = read_placed pointer word found
+  table_placed (table_part pointer index) word witness found is_read =
+      let (whole, has_whole, last) = bind_found (read_word this.context this.plan this.places pointer) _ found in
+      let (owner, is_given, is_part) = bind_found (bind (Mir.read this.context locals pointer) as_witness) _ is_read in
+      let (address, is_at, is_word, _) = table_in now pointer whole owner has_whole is_given in
+      let (own', _, has) = (tables now).part owner address index witness is_at is_part in
+      subst IsPlaced (some-injective _ _ last)
+        (at_placed whole address (16 * index + 8) own' (read_placed pointer whole has_whole) is_word
+          (subst (λ a. HasWord this.setting.image a own') omega has))
+
+  method_placed : (source : GenericArg) (trait index : ℕ) (word : Word) (callee : Callee)
+      → bind (table this.context this.plan this.places source) (λ it. some (word_at it (16 * index))) ≡ some word
+      → read_callee this.context locals (method source trait index []) ≡ some callee
+      → IsPlaced word
+  method_placed source trait index word callee found is_read =
+      let (whole, has_whole, last) = bind_found (table this.context this.plan this.places source) _ found in
+      let (witness, is_witness, is_method) = bind_found (read_generic this.context locals source) _ is_read in
+      let (address, is_at, is_word, _) = (table_found now source whole has_whole).1 witness is_witness in
+      let (origin, _, has) = (tables now).method witness address trait index callee is_at is_method in
+      subst IsPlaced (some-injective _ _ last)
+        (at_placed whole address (16 * index) origin (table_placed source whole witness has_whole is_witness) is_word has)
+
+  -- The number of the callee behind a pointer.
+  behind_placed : (word : Word) (callee : Callee)
+      → (origin : ℕ) × RattleMiniProof.Host.Describes this.image this.places
+          (RattleLanguage.Value.to_function origin callee)
+        × Is (scene_at now) word origin
+      → IsPlaced word → IsPlaced (code_behind word)
+  unfolding CanCompute value
+  behind_placed word callee (_, (address, is_at, same), it) placed =
+      let (index, _, has) = (tables now).descriptor callee address is_at in
+      let at : value (the_frame this) bytes word ≡ (address + 8) % 2 ^ 64 =
+        (subst (Is (scene_at now) word) same it).has_value ∙ omega only (image_byte now _ _ (has.each 0 omega)).2 in
+      load_placed (binary subtract word (number 8)) address index (placed, tt)
+        (omega only (at, (image_byte now _ _ (has.each 0 omega)).2)) has
+
+-- ---- The calls
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers)
+    (this : Activation) (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Scope this → Memory → Value → State → Stack → Type 0) (limit : ℕ) (stack_limit : ℕ)
+    (result : Concrete) (IsFor : ℕ → W.Function → Invocation → Type 0) where
+  abbrev cf : WasmBackend.Words.Frame
+  cf = code_frame (the_frame this)
+
+  -- What the link step gives for the table: the entry at a function's number is its code, which
+  -- has the type that every call through the table names.
+  abbrev pub Tabled : Type 0
+  Tabled =
+      (callee : Callee) (index : ℕ) → cf.places (function_item callee) ≡ some index
+      → (entry_in wasm index ≡ some (first_own + index))
+        × ((f : W.Function) → function_in wasm (first_own + index) ≡ some (own f)
+            → f.type ≡ function_type 0)
+
+  -- The six words, pushed in order, are the callee's parameters.
+  takes_params : (params vs : Stack) → length params ≡ 6
+      → split 6 (reverse_aux params vs) ≡ some (reverse_aux params [], vs)
+  takes_params params vs len =
+      subst (λ n. split n (reverse_aux params vs) ≡ some (reverse_aux params [], vs))
+        {y = 6} (omega only len) (split_pushed params [] vs)
+
+  back_again : (params : Stack) → reverse (reverse_aux params []) ≡ params
+  back_again params = reverse_reverse_aux params [] [] ∙ append_nil params
+
+  -- ---- A function item: `call`
+
+  by_call : (s : State) (memory : Memory) (i : Invocation) (x : ℕ) (f : W.Function)
+      → function_in wasm x ≡ some (own f)
+      → length f.type.parameters ≡ 6 → length f.type.results ≡ 2
+      → IsFor x f i
+      → (params : Stack) → length params ≡ 6 → (vs : Stack) (rest : Code) (fuel : ℕ)
+      → Through h wasm answers IsFor memory s i params vs rest fuel
+          (run h wasm fuel s (reverse_aux params vs) (one (W.call x) then rest))
+  unfolding run perform after_call
+  by_call _ _ _ _ _ _ _ _ _ _ _ _ _ zero = short refl
+  by_call _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) = short refl
+  by_call s _ _ x f is_own takes gives is_for params len vs rest (suc (suc g)) =
+      rw (begins h wasm (suc g) s (reverse_aux params vs) (W.call x) rest, is_own, takes,
+          takes_params params vs len, gives, back_again params)
+        (enters {g = g} {g' = suc g} x f is_for (omega only) (omega only))
+
+  -- A method of a known witness is called by its function item.
+  known_method : Linked h wasm platform answers this touched t helps Gives limit stack_limit result IsFor
+      → {promoted : List Promoted} {scope : Scope this} {memory : Memory} {locals : Locals} {s : State}
+        (st : StandsP this promoted scope touched t memory locals s) (witness trait index : ℕ)
+        (more : List GenericArg) (word : Word)
+      → callee_code this.context this.plan this.places (method (known witness) trait index more)
+        ≡ some word
+      → CallsBy h wasm platform answers this touched t helps Gives limit stack_limit result IsFor st
+          (method (known witness) trait index more) word
+  unfolding callee_code item_address call_target
+  known_method linked {promoted} {scope} {memory} {locals} {s} st witness trait index more word is_word =
+      let (c, is_known, is_address) =
+        bind_found (read_callee this.context (λ _. none) (method (known witness) trait index more))
+          (λ it. item_address this.context this.plan this.places (function_item it)) is_word in
+      record {
+        shallow = known_is_shallow this.context locals witness trait index more c is_known;
+        through = λ callee is_callee values result' how params is_how len vs rest fuel.
+          let same : c ≡ callee =
+            some-injective _ _
+              (sym is_known ∙ sym (same_method this.context locals witness trait index more)
+                ∙ is_callee) in
+          let (_, _, is_word') =
+            bind_found (this.places (function_item c)) (λ _. some (address_of (function_item c)))
+              is_address in
+          let word_is : word ≡ address_of (function_item callee) =
+            sym (some-injective _ _ is_word') ∙ ap (λ it. address_of (function_item it)) same in
+          let (place, placed, is_call) = bind_found _ _ (rw word_is at is_how) in
+          let how_is : how ≡ one (W.call (first_own + place)) = sym (some-injective _ _ is_call) in
+          let (f, is_own, takes, gives, is_for) = linked callee place placed in
+          subst (λ code. Through h wasm answers IsFor memory s (Invocation.call callee values result')
+              params vs rest fuel (run h wasm fuel s (reverse_aux params vs) (code then rest)))
+            (sym how_is)
+            (by_call s memory (Invocation.call callee values result') (first_own + place) f is_own
+              takes gives (is_for values result') params len vs rest fuel)
+      }
+
+  -- ---- A descriptor: `call_indirect`
+
+  -- WebAssembly keeps the low 32 bits of the number.
+  wraps : (k index : ℕ) (s : State) (vs : Stack) → index < 2 ^ 32
+      → perform h wasm (suc k) s (i64_of index ∷ vs) (W.change W.wrap_i64)
+        ≡ finished s (i32_of index ∷ vs)
+  unfolding perform compute
+  wraps k index s vs small = ap (λ a. finished s (i32_of a ∷ vs)) (omega only small)
+
+  by_table : (s : State) (memory : Memory) (i : Invocation) (index : ℕ) (f : W.Function)
+      (type : FunctionType)
+      → index < 2 ^ 32
+      → entry_in wasm index ≡ some (first_own + index)
+      → function_in wasm (first_own + index) ≡ some (own f)
+      → Wasm.Step.same_type f.type type ≡ true
+      → length f.type.parameters ≡ 6 → length f.type.results ≡ 2
+      → IsFor (first_own + index) f i
+      → (params : Stack) → length params ≡ 6 → (vs : Stack) (rest : Code) (fuel more : ℕ)
+      → more ≤ fuel
+      → Through h wasm answers IsFor memory s i params vs rest fuel
+          (run h wasm more s (i64_of index ∷ reverse_aux params vs)
+            (W.change W.wrap_i64 ⨾ W.call_indirect type ⨾ rest))
+  unfolding run perform after_call
+  by_table _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ = short refl
+  by_table _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) _ = short refl
+  by_table s _ _ index _ type small _ _ _ _ _ _ params _ vs rest _ (suc (suc zero)) _ =
+      rw (begins h wasm (suc zero) s (i64_of index ∷ reverse_aux params vs) (W.change W.wrap_i64)
+            (W.call_indirect type ⨾ rest),
+          wraps zero index s (reverse_aux params vs) small)
+        (short refl)
+  by_table s _ _ index f type small is_entry is_own typed _ _ _ params _ vs rest _
+        (suc (suc (suc zero))) _ =
+      rw (begins h wasm (suc (suc zero)) s (i64_of index ∷ reverse_aux params vs)
+            (W.change W.wrap_i64) (W.call_indirect type ⨾ rest),
+          wraps (suc zero) index s (reverse_aux params vs) small,
+          begins h wasm (suc zero) s (i32_of index ∷ reverse_aux params vs) (W.call_indirect type) rest,
+          is_entry, is_own, typed)
+        (short refl)
+  by_table s _ _ index f type small is_entry is_own typed takes gives is_for params len vs rest
+        fuel (suc (suc (suc (suc g)))) within =
+      rw (begins h wasm (suc (suc (suc g))) s (i64_of index ∷ reverse_aux params vs)
+            (W.change W.wrap_i64) (W.call_indirect type ⨾ rest),
+          wraps (suc (suc g)) index s (reverse_aux params vs) small,
+          begins h wasm (suc (suc g)) s (i32_of index ∷ reverse_aux params vs) (W.call_indirect type)
+            rest,
+          is_entry, is_own, typed, takes, takes_params params vs len, gives, back_again params)
+        (enters {g = g} {g' = suc (suc g)} (first_own + index) f is_for (omega only within)
+          (omega only within))
+
+  -- Every call through the table names the type of every function.
+  same_types : (count : ℕ) → Wasm.Step.same_type (function_type 0) (function_type count) ≡ true
+  unfolding native.List.replicate
+  same_types _ = refl
+
+  -- A callee behind a pointer is called through the table.
+  by_pointer : Linked h wasm platform answers this touched t helps Gives limit stack_limit result IsFor
+      → Tabled
+      → {promoted : List Promoted} → inside_frame this.plan.homes_end promoted ≡ true
+      → {scope : Scope this} {memory : Memory} {locals : Locals} {s : State}
+        (st : StandsP this promoted scope touched t memory locals s) (name : FunctionRef) (word : Word)
+      → ((p : Word) (callee : Callee) → callee_pointer this.context this.plan this.places name ≡ some p
+          → read_callee this.context locals name ≡ some callee → PlacedWord promoted (the_frame this) st.bytes p)
+      → read_pointee this.context locals name ≡ read_callee this.context locals name
+      → bind (callee_pointer this.context this.plan this.places name) (λ it. some (code_behind it))
+        ≡ some word
+      → CallsBy h wasm platform answers this touched t helps Gives limit stack_limit result IsFor st
+          name word
+  unfolding call_target
+  by_pointer linked tabled {promoted} inside {scope} {memory} {locals} {s} st name word placed_ same is_word =
+      let hp : Heap = record { memory = memory; touched = st.seen } in
+      let now : Poised this scope locals hp st.bytes =
+        record { frame = st.frame; well_formed = st.well_formed } in
+      let (p, has_pointer, is_behind) =
+        bind_found (callee_pointer this.context this.plan this.places name) _ is_word in
+      let word_is : code_behind p ≡ word = some-injective _ _ is_behind in
+      let (shallow, located) = pointer_found now name p has_pointer in
+      record {
+        shallow = shallow;
+        through = λ callee is_callee values result' how params is_how len vs rest fuel.
+          let there = located callee (same ∙ is_callee) in
+          let (index, placed, is_index) = number_behind now p callee (there.0, there.1, there.2) in
+          let (code, is_code, is_how') =
+            bind_found (word_code (code_frame_in promoted (the_frame this)) (code_behind p)) _ (rw (← word_is) at is_how) in
+          let tail : Code = W.change W.wrap_i64 ⨾ W.call_indirect (function_type (length values)) ⨾ done in
+          let how_is : how ≡ code then tail = sym (some-injective _ _ is_how') in
+          let pushes : PushesPlaced h wasm (the_frame this) this.fits (rights_in this hp) helps promoted (code_behind p) code =
+            from_some {P = PushesPlaced h wasm (the_frame this) this.fits (rights_in this hp) helps promoted (code_behind p)}
+              (word_code (code_frame_in promoted (the_frame this)) (code_behind p)) is_code
+              (words_run_placed h wasm (the_frame this) this.fits (rights_in this hp) helps promoted (code_behind p)) in
+          let leads = pushes st.bytes st.well_formed.has_bytes s (view_in promoted st.shows) (held_in promoted st.shows)
+            is_index.can_compute
+            (behind_placed now promoted inside p callee (there.0, there.1, there.2) (placed_ p callee has_pointer is_callee))
+            (reverse_aux params vs) in
+          let (f, is_own, takes, gives, is_for) = linked callee index placed in
+          let (is_entry, typed) = tabled callee index placed in
+          let small : index < 2 ^ 32 = omega only (this.places_low (function_item callee) index placed) in
+          let type_ok : Wasm.Step.same_type f.type (function_type (length values)) ≡ true =
+            rw (typed f is_own) (same_types (length values)) in
+          let i = Invocation.call callee values result' in
+          let goes : Goes h wasm fuel
+              (run h wasm fuel s (reverse_aux params vs) (code then (tail then rest)))
+              s (i64_of (value (the_frame this) st.bytes (code_behind p)) ∷ reverse_aux params vs)
+              (tail then rest) =
+            leads.goes (tail then rest) fuel in
+          subst (λ c. Through h wasm answers IsFor memory s i params vs rest fuel
+              (run h wasm fuel s (reverse_aux params vs) (c then rest)))
+            (sym how_is)
+            (subst (λ c. Through h wasm answers IsFor memory s i params vs rest fuel
+                (run h wasm fuel s (reverse_aux params vs) c))
+              (sym (then-then code tail rest))
+              (elim goes [
+                | inl ran_out ↦ subst (Through h wasm answers IsFor memory s i params vs rest fuel)
+                    (sym ran_out.1) (short ran_out.2)
+                | inr (more, within, is) ↦
+                    subst (Through h wasm answers IsFor memory s i params vs rest fuel) (sym is)
+                      (subst (λ n. Through h wasm answers IsFor memory s i params vs rest fuel
+                          (run h wasm more s (i64_of n ∷ reverse_aux params vs) (tail then rest)))
+                        (sym is_index.has_value)
+                        (by_table s memory i index f (function_type (length values)) small is_entry
+                          is_own type_ok takes gives (is_for values result') params len vs rest fuel
+                          more within))
+              ]))
+      }
+
+  -- The calls that are not direct, given the link step's table.
+  pub others_hold : Linked h wasm platform answers this touched t helps Gives limit stack_limit result IsFor
+      → Tabled
+      → {promoted : List Promoted} → inside_frame this.plan.homes_end promoted ≡ true
+      → Others h wasm platform answers this touched t helps Gives limit stack_limit result IsFor promoted
+  unfolding callee_code callee_pointer
+  others_hold _ _ _ _ _ _ _ _ (function _ _) _ _ not_direct = absurd (cc only not_direct)
+  others_hold linked _ _ scope memory locals s st (method (known witness) trait index more) word is_word _ =
+      known_method linked st witness trait index more word is_word
+  others_hold linked tabled {promoted} inside scope memory locals s st (method (from_table a) trait index []) word is_word _ =
+      by_pointer linked tabled inside st (method (from_table a) trait index []) word
+        (λ p callee is_p is_read. method_placed {h = record { memory = memory; touched = st.seen }}
+          (record { frame = st.frame; well_formed = st.well_formed }) promoted inside (from_table a) trait index p callee is_p is_read)
+        refl is_word
+  others_hold linked tabled {promoted} inside scope memory locals s st (method (table_part a b) trait index []) word is_word _ =
+      by_pointer linked tabled inside st (method (table_part a b) trait index []) word
+        (λ p callee is_p is_read. method_placed {h = record { memory = memory; touched = st.seen }}
+          (record { frame = st.frame; well_formed = st.well_formed }) promoted inside (table_part a b) trait index p callee is_p is_read)
+        refl is_word
+  others_hold _ _ _ _ _ _ _ _ (method (from_table _) _ _ (_ ∷ _)) word is_word _ = absurd (none-ne-some word is_word)
+  others_hold _ _ _ _ _ _ _ _ (method (table_part _ _) _ _ (_ ∷ _)) word is_word _ = absurd (none-ne-some word is_word)
+  others_hold linked tabled {promoted} inside scope memory locals s st (indirect a) word is_word _ =
+      by_pointer linked tabled inside st (indirect a) word
+        (λ p _ is_p _. read_placed {h = record { memory = memory; touched = st.seen }}
+          (record { frame = st.frame; well_formed = st.well_formed }) promoted inside a p is_p)
+        refl is_word
+  others_hold _ _ _ _ _ _ _ _ (indirect_c _) word is_word _ = absurd (none-ne-some word is_word)
+
+-- ---- The table that the module has
+
+-- The callees are numbered from 0, and the table's entry at each number is its code.
+table_at : (start : ℕ) (callees : List Callee) (j : ℕ) (c : Callee)
+    → get_elem? callees j ≡ some c
+    → get_elem? (table_of start (length callees)) j ≡ some (some (first_own + (start + j)))
+unfolding table_of
+table_at _ [] _ _ never = absurd (none-ne-some _ never)
+table_at start (_ ∷ _) zero _ _ = ap (λ n. some (some (first_own + n))) (omega only)
+table_at start (_ ∷ rest) (suc j) c is =
+    table_at (suc start) rest j c is ∙ ap (λ n. some (some (first_own + n))) (omega only)
+
+from_numbered : (callees : List Callee) (c : Callee) (index : ℕ)
+    → find (numbered 0 callees leaf) (hash (function_item c)) (function_item c) ≡ some index
+    → (j : ℕ) × (index ≡ j) × (get_elem? callees j ≡ some c)
+unfolding find
+from_numbered callees c index found = elim (numbered_places 0 callees leaf c index found) [
+  | inl (j, at, is_j) ↦ (j, at ∙ omega only, is_j)
+  | inr never ↦ absurd (none-ne-some index never)
+]
+
+-- What the link step gives for the table: the entry at the number of each placed callee is its code.
+pub tabled_here : (source : Source) (layout : Layout) (m : Module) → module_of source layout ≡ some m
+    → (tree : Tree) × (end : ℕ)
+      × (laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf) ≡ some (tree, end))
+      × ((c : Callee) (index : ℕ) → places_in tree (function_item c) ≡ some index
+          → entry_in m index ≡ some (first_own + index))
+unfolding module_of
+tabled_here source layout m is_module =
+    let (found, is_laid, r1) =
+      bind_found (laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf)) _ is_module in
+    let (_, _, r1) =
+      bind_found (only_if (ltb (image + found.1 + length layout.callees + 8) (2 ^ 31)) tt) _ r1 in
+    let (_, _, r1) = bind_found (only_if (main_is_first source layout.callees) tt) _ r1 in
+    let (_, _, r1) = bind_found (only_if (Listed source layout found.0) tt) _ r1 in
+    let (bytes, _, r2) =
+      bind_found (data_bytes source layout.statics (places_in found.0) 0 layout.datums) _ r1 in
+    let (_, _, r2) = bind_found (only_if (ltb (image + length bytes + 8) (2 ^ 31)) tt) _ r2 in
+    let is_m = some-injective _ _ r2 in
+    (found.0, found.1, is_laid, λ c index at.
+      let (j, is_index, is_j) = from_numbered layout.callees c index
+        (laid_keeps source layout.statics 0 layout.datums _ found.0 found.1 is_laid c index at) in
+      let entry : get_elem? (table_of 0 (length layout.callees)) index ≡ some (some (first_own + index)) =
+        subst (λ k. get_elem? (table_of 0 (length layout.callees)) k ≡ some (some (first_own + k)))
+          (sym is_index)
+          (table_at 0 layout.callees j c is_j ∙ ap (λ n. some (some (first_own + n))) (omega only)) in
+      subst (λ mm. entry_in mm index ≡ some (first_own + index)) is_m (rw entry refl))

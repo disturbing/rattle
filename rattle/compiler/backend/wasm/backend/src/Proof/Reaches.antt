@@ -1,0 +1,564 @@
+-- One finite run of a MIR computation, or the part of one so far (`paused`), with Rattle's own
+-- memory.
+--
+-- After the first-stage compiler's `WasmCompiler.Reaches` (this repository), with the rules that the
+-- backend needs besides: a reservation goes on, or aborts as Rattle's machine says
+-- (`RattleMachine.Machine.runs_out`, Apache-2.0, Anthropic PBC). A call runs as `answers` says: the
+-- proof of calls ties `answers` to the callee's own tree, one level of calls deeper each time.
+--
+-- The other requests are answered as Rattle's machine (`RattleMachine.Machine`, `RattleMachine.World`,
+-- Apache-2.0, Anthropic PBC) answers them when the program has one thread: `Alone.antt` says what
+-- each does to memory. An atomic is a load and maybe a store; a fence does nothing to memory; a
+-- wait reads its word and may return at once (the machine may wake a sleeper for no reason,
+-- `Step.wakes_up`); a wake finds no one; a thread may always fail to start (`StepBy.spawn_fails`);
+-- a thread local is found or made (`ThreadLocals.own_copy`) or runs out of stack
+-- (`Machine.runs_out`); pages move where the machine chooses.
+--
+-- A run keeps MIR's memory and its trace (`Now`), as the machine's `World` does: a refused mapping or
+-- spawn adds its event. `Platform` is what the machine takes from the program: its target and its
+-- system calls.
+
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Invocation, Op, Room, abort, atomic, end_of_scope, fence,
+    find_thread_local, for_frame, for_scope, for_tables, on_memory, on_world, remap_pages, reserve,
+    spawn, wait, wake
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemCall, SystemRequest, replied, requested, spawn_refused
+from RattleMachine.World use refusals
+from RattleDenotation.Operations use system_call
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Value use fits
+from Prim.Native.String use String
+from std.List use List, [], ◌++◌, ◌∷◌
+from RattleLanguage.Syntax use AbortKind, Ordering, StaticId, stack_overflow, table_overflow
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.ThreadLocals use own_copy
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from WasmBackend.Proof.Alone use
+    atomic_alone, exchange_of, fill_alone, futex_word, main_thread, remap_alone, start_call_alone
+from RattleMemory.Result use done, undefined
+from RattleTrees.Node use Arity, Choice, Node, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-bind, root_injective
+from RattleTrees.Tree use Tree, root, ◌>>=◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+pub data End (A : Type 0) : Type 0 where
+  returned : A → End A
+  faulted : End A  -- undefined behavior, so what compiled code does is not our concern
+  aborted : AbortKind → End A
+  -- A system call that exits ended the program (`RattleMachine.Machine.stopped`); its status is the
+  -- call's argument, in the trace.
+  stopped : End A
+  -- The run so far: it may go on from here. A run that never ends is paused at each point.
+  paused : End A
+
+-- What a reservation that fails aborts with, as Rattle's machine has it.
+abbrev pub shortage : Room → Option AbortKind
+shortage for_frame = some stack_overflow
+shortage (for_scope _) = some stack_overflow
+shortage for_tables = some table_overflow
+shortage end_of_scope = none
+
+-- What the machine takes from the program: its target, and how its platform answers system calls
+-- (`RattleDenotation.Program.Program`).
+pub record Platform : Type 0 where
+  pub target : Target
+  pub system_calls : (name : String) → Option SystemCall
+
+-- Where a run is: MIR's memory, and the trace so far (`RattleMachine.World` with one thread, without
+-- its history of accesses or its sleepers).
+pub record Now : Type 0 where
+  pub memory : Memory
+  pub trace : List Event
+
+-- A trace of the platform's events (`RattleDenotation.Platform.Event`).
+abbrev pub Trace : Type 0
+Trace = List Event
+
+abbrev pub now_of : Memory → List Event → Now
+now_of memory trace = record { memory = memory; trace = trace }
+
+-- How a call may end, from where it starts.
+abbrev pub Answers : Type 1
+Answers = Now → Invocation → Now → End Value → Type 0
+
+pub data Reaches (platform : Platform) (answers : Answers) {A : Type 0}
+    : Now → Tree (Op ⊕ Call) A → Now → End A → Type 0 where
+  ends : {m : Now} {t : Tree (Op ⊕ Call) A} {a : A}
+      → root t ≡ ret a
+      → Reaches platform answers m t m (returned a)
+  faults : {m : Now} {t : Tree (Op ⊕ Call) A} → root t ≡ fault → Reaches platform answers m t m faulted
+  -- A run may stop being watched anywhere: what it has done so far is a run that pauses.
+  pauses : {m : Now} {t : Tree (Op ⊕ Call) A} → Reaches platform answers m t m paused
+  aborts : {m : Now} {t : Tree (Op ⊕ Call) A} {kind : AbortKind} {next : ⊥ → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (abort kind)) next
+      → Reaches platform answers m t m (aborted kind)
+  chooses : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {arity : Arity}
+      {next : Choice arity → Tree (Op ⊕ Call) A}
+      → root t ≡ choose arity next
+      → (choice : Choice arity)
+      → Reaches platform answers m (next choice) m' end
+      → Reaches platform answers m t m' end
+  remembers : {m m' : Now} {middle : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o} {answer : MemoryAnswer o}
+      → root t ≡ op (inl (on_memory o)) next
+      → perform_memory platform.target o choice m.memory ≡ done (answer, middle)
+      → Reaches platform answers (record m { memory = middle; trace = refusals o answer m.trace }) (next answer) m' end
+      → Reaches platform answers m t m' end
+  misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+      → root t ≡ op (inl (on_memory o)) next
+      → perform_memory platform.target o choice m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+  reserves : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {room : Room}
+      {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (reserve room)) next
+      → Reaches platform answers m (next tt) m' end
+      → Reaches platform answers m t m' end
+  runs_out : {m : Now} {t : Tree (Op ⊕ Call) A} {room : Room} {kind : AbortKind}
+      {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (reserve room)) next
+      → shortage room ≡ some kind
+      → Reaches platform answers m t m (aborted kind)
+  calls : {m middle m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {i : Invocation}
+      {next : Value → Tree (Op ⊕ Call) A} {v : Value}
+      → root t ≡ op (inr i) next
+      → answers m i middle (returned v)
+      → Reaches platform answers middle (next v) m' end
+      → Reaches platform answers m t m' end
+  call_faults : {m m' : Now} {t : Tree (Op ⊕ Call) A} {i : Invocation} {next : Value → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inr i) next
+      → answers m i m' faulted
+      → Reaches platform answers m t m' faulted
+  call_aborts : {m m' : Now} {t : Tree (Op ⊕ Call) A} {i : Invocation} {kind : AbortKind}
+      {next : Value → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inr i) next
+      → answers m i m' (aborted kind)
+      → Reaches platform answers m t m' (aborted kind)
+  call_stops : {m m' : Now} {t : Tree (Op ⊕ Call) A} {i : Invocation} {next : Value → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inr i) next
+      → answers m i m' stopped
+      → Reaches platform answers m t m' stopped
+  call_pauses : {m m' : Now} {t : Tree (Op ⊕ Call) A} {i : Invocation} {next : Value → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inr i) next
+      → answers m i m' paused
+      → Reaches platform answers m t m' paused
+  -- ---- Requests to the world, with one thread (`Alone.antt`)
+  atomics : {m m' : Now} {middle : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {order : Ordering}
+      {o : AtomicOp} {pointer : Pointer} {size : ℕ} {next : AtomicAnswer o → Tree (Op ⊕ Call) A}
+      {answer : AtomicAnswer o}
+      → root t ≡ op (inl (on_world (atomic order o pointer size))) next
+      → atomic_alone platform.target o pointer size m.memory ≡ done (answer, middle)
+      → Reaches platform answers (record m { memory = middle }) (next answer) m' end
+      → Reaches platform answers m t m' end
+  atomic_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {order : Ordering} {o : AtomicOp}
+      {pointer : Pointer} {size : ℕ} {next : AtomicAnswer o → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (atomic order o pointer size))) next
+      → atomic_alone platform.target o pointer size m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+  fences : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A}
+      {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world fence)) next
+      → Reaches platform answers m (next tt) m' end
+      → Reaches platform answers m t m' end
+  -- The thread may sleep, but nothing keeps the machine from waking it at once.
+  waits : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {pointer : Pointer}
+      {expected : ℕ} {has_timeout : Bool} {next : Unit {0} → Tree (Op ⊕ Call) A} {held : ℕ}
+      → root t ≡ op (inl (on_world (wait pointer expected has_timeout))) next
+      → futex_word platform.target pointer m.memory ≡ done held
+      → Reaches platform answers m (next tt) m' end
+      → Reaches platform answers m t m' end
+  wait_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {pointer : Pointer} {expected : ℕ}
+      {has_timeout : Bool} {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (wait pointer expected has_timeout))) next
+      → futex_word platform.target pointer m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+  -- No other thread sleeps.
+  wakes : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {address : ℕ}
+      {count : Option ℕ} {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (wake address count))) next
+      → Reaches platform answers m (next tt) m' end
+      → Reaches platform answers m t m' end
+  spawn_fails : {m m' : Now} {t : Tree (Op ⊕ Call) A} {end : End A} {i : Invocation}
+      {stack_size : ℕ} {next : Bool → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (spawn i stack_size)) next
+      → Reaches platform answers (record m { trace = m.trace ++ [ spawn_refused stack_size ] }) (next false) m' end
+      → Reaches platform answers m t m' end
+  -- The machine picks the address of a new copy.
+  finds_local : {m m' : Now} {middle : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {id : StaticId}
+      {size align address : ℕ} {next : Pointer → Tree (Op ⊕ Call) A} {found : Pointer}
+      → root t ≡ op (inl (on_world (find_thread_local id size align))) next
+      → own_copy platform.target main_thread id size align address m.memory ≡ done (found, middle)
+      → Reaches platform answers (record m { memory = middle }) (next found) m' end
+      → Reaches platform answers m t m' end
+  local_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {id : StaticId} {size align address : ℕ}
+      {next : Pointer → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (find_thread_local id size align))) next
+      → own_copy platform.target main_thread id size align address m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+  local_runs_out : {m : Now} {t : Tree (Op ⊕ Call) A} {id : StaticId} {size align : ℕ}
+      {next : Pointer → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (find_thread_local id size align))) next
+      → Reaches platform answers m t m (aborted stack_overflow)
+  -- The machine picks the new address, or refuses.
+  remaps : {m m' : Now} {middle : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {pointer : Pointer}
+      {size new_size : ℕ} {choice : Option ℕ} {next : Option Pointer → Tree (Op ⊕ Call) A}
+      {answer : Option Pointer}
+      → root t ≡ op (inl (on_world (remap_pages pointer size new_size))) next
+      → remap_alone platform.target pointer size new_size choice m.memory ≡ done (answer, middle)
+      → Reaches platform answers (record m { memory = middle }) (next answer) m' end
+      → Reaches platform answers m t m' end
+  remap_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {pointer : Pointer} {size new_size : ℕ}
+      {choice : Option ℕ} {next : Option Pointer → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (remap_pages pointer size new_size))) next
+      → remap_alone platform.target pointer size new_size choice m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+
+  -- ---- System calls (`RattleMachine.Machine`'s `calls_platform` and `await_reply`, thread 0)
+  -- The platform replies as the call's row allows, after the request is in the trace.
+  replies : {m m' : Now} {middle : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {name : String}
+      {operands : List Value} {next : ℤ → Tree (Op ⊕ Call) A} {row : SystemCall} {opened : OpenCall}
+      {junk : ℕ → ℕ} {received : List (List ℕ)} {result : ℤ}
+      → root t ≡ op (inl (system_call name operands)) next
+      → platform.system_calls name ≡ some row
+      → start_call_alone platform.target (some row) name operands junk m.memory ≡ done opened
+      → row.exits ≡ false
+      → fill_alone platform.target opened.filled received m.memory ≡ done middle
+      → fits (signed_word platform.target) result ≡ true
+      → row.allows (m.trace ++ [ requested main_thread opened.request ]) (exchange_of opened received result)
+        ≡ true
+      → Reaches platform answers
+          (now_of middle
+            (m.trace ++ [ requested main_thread opened.request,
+              replied main_thread (exchange_of opened received result) ]))
+          (next result) m' end
+      → Reaches platform answers m t m' end
+  -- A call that exits ends the program once it is asked.
+  exits_program : {m : Now} {t : Tree (Op ⊕ Call) A} {name : String} {operands : List Value}
+      {next : ℤ → Tree (Op ⊕ Call) A} {row : SystemCall} {opened : OpenCall} {junk : ℕ → ℕ}
+      → root t ≡ op (inl (system_call name operands)) next
+      → platform.system_calls name ≡ some row
+      → start_call_alone platform.target (some row) name operands junk m.memory ≡ done opened
+      → row.exits ≡ true
+      → Reaches platform answers m t (now_of m.memory (m.trace ++ [ requested main_thread opened.request ]))
+          stopped
+  call_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {name : String} {operands : List Value}
+      {next : ℤ → Tree (Op ⊕ Call) A} {junk : ℕ → ℕ}
+      → root t ≡ op (inl (system_call name operands)) next
+      → start_call_alone platform.target (platform.system_calls name) name operands junk m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+  -- A reply that MIR can't write.
+  fill_misuses : {m : Now} {t : Tree (Op ⊕ Call) A} {name : String} {operands : List Value}
+      {next : ℤ → Tree (Op ⊕ Call) A} {row : SystemCall} {opened : OpenCall} {junk : ℕ → ℕ}
+      {received : List (List ℕ)}
+      → root t ≡ op (inl (system_call name operands)) next
+      → platform.system_calls name ≡ some row
+      → start_call_alone platform.target (some row) name operands junk m.memory ≡ done opened
+      → row.exits ≡ false
+      → fill_alone platform.target opened.filled received m.memory ≡ undefined
+      → Reaches platform answers m t m faulted
+
+mod _ {platform : Platform} {answers : Answers} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+  abbrev grafted : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Node (Op ⊕ Call) B (Tree (Op ⊕ Call) B)
+  grafted n = graft (λ a. root (f a)) (λ u. u >>= f) n
+
+  begins : {t : Tree (Op ⊕ Call) A} {n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)}
+      → root t ≡ n
+      → root (t >>= f) ≡ grafted n
+  begins {t} is = root-bind t f ∙ ap grafted is
+
+  pub reaches-bind : {m middle m' : Now} {t : Tree (Op ⊕ Call) A} {a : A} {end : End B}
+      → Reaches platform answers m t middle (returned a)
+      → Reaches platform answers middle (f a) m' end
+      → Reaches platform answers m (t >>= f) m' end
+  reaches-bind {m = m} {m' = m'} {end = end} (ends is) next =
+      subst (λ u. Reaches platform answers m u m' end) (sym (root_injective (begins is))) next
+  reaches-bind (chooses {next = after} is choice rest) next =
+      chooses {next = λ c. after c >>= f} (begins is) choice (reaches-bind rest next)
+  reaches-bind (remembers {o = o} {next = after} {choice = choice} is does rest) next =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (reaches-bind rest next)
+  reaches-bind (reserves {room = room} {next = after} is rest) next =
+      reserves {room = room} {next = λ c. after c >>= f} (begins is) (reaches-bind rest next)
+  reaches-bind (calls {next = after} is answer rest) next =
+      calls {next = λ c. after c >>= f} (begins is) answer (reaches-bind rest next)
+  reaches-bind (atomics {next = after} is does rest) next =
+      atomics {next = λ c. after c >>= f} (begins is) does (reaches-bind rest next)
+  reaches-bind (fences {next = after} is rest) next =
+      fences {next = λ c. after c >>= f} (begins is) (reaches-bind rest next)
+  reaches-bind (waits {next = after} is held rest) next =
+      waits {next = λ c. after c >>= f} (begins is) held (reaches-bind rest next)
+  reaches-bind (wakes {next = after} is rest) next =
+      wakes {next = λ c. after c >>= f} (begins is) (reaches-bind rest next)
+  reaches-bind (spawn_fails {next = after} is rest) next =
+      spawn_fails {next = λ c. after c >>= f} (begins is) (reaches-bind rest next)
+  reaches-bind (finds_local {address = address} {next = after} is does rest) next =
+      finds_local {address = address} {next = λ c. after c >>= f} (begins is) does (reaches-bind rest next)
+  reaches-bind (remaps {choice = choice} {next = after} is does rest) next =
+      remaps {choice = choice} {next = λ c. after c >>= f} (begins is) does (reaches-bind rest next)
+  reaches-bind
+      (replies {next = after} {junk = junk} {received = received} is row started goes filled fit allowed rest)
+      next =
+      replies {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        filled fit allowed (reaches-bind rest next)
+
+  pub faults-bind : {m m' : Now} {t : Tree (Op ⊕ Call) A}
+      → Reaches platform answers m t m' faulted
+      → Reaches platform answers m (t >>= f) m' faulted
+  faults-bind (faults is) = faults (begins is)
+  faults-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (faults-bind rest)
+  faults-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (faults-bind rest)
+  faults-bind (misuses {o = o} {next = after} {choice = choice} is does) =
+      misuses {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+  faults-bind (reserves {room = room} {next = after} is rest) =
+      reserves {room = room} {next = λ c. after c >>= f} (begins is) (faults-bind rest)
+  faults-bind (calls {next = after} is answer rest) =
+      calls {next = λ c. after c >>= f} (begins is) answer (faults-bind rest)
+  faults-bind (call_faults {next = after} is answer) = call_faults {next = λ c. after c >>= f} (begins is) answer
+  faults-bind (atomics {next = after} is does rest) =
+      atomics {next = λ c. after c >>= f} (begins is) does (faults-bind rest)
+  faults-bind (atomic_misuses {next = after} is does) =
+      atomic_misuses {next = λ c. after c >>= f} (begins is) does
+  faults-bind (fences {next = after} is rest) = fences {next = λ c. after c >>= f} (begins is) (faults-bind rest)
+  faults-bind (waits {next = after} is held rest) =
+      waits {next = λ c. after c >>= f} (begins is) held (faults-bind rest)
+  faults-bind (wait_misuses {next = after} is does) = wait_misuses {next = λ c. after c >>= f} (begins is) does
+  faults-bind (wakes {next = after} is rest) = wakes {next = λ c. after c >>= f} (begins is) (faults-bind rest)
+  faults-bind (spawn_fails {next = after} is rest) =
+      spawn_fails {next = λ c. after c >>= f} (begins is) (faults-bind rest)
+  faults-bind (finds_local {address = address} {next = after} is does rest) =
+      finds_local {address = address} {next = λ c. after c >>= f} (begins is) does (faults-bind rest)
+  faults-bind (local_misuses {address = address} {next = after} is does) =
+      local_misuses {address = address} {next = λ c. after c >>= f} (begins is) does
+  faults-bind (remaps {choice = choice} {next = after} is does rest) =
+      remaps {choice = choice} {next = λ c. after c >>= f} (begins is) does (faults-bind rest)
+  faults-bind (remap_misuses {choice = choice} {next = after} is does) =
+      remap_misuses {choice = choice} {next = λ c. after c >>= f} (begins is) does
+  faults-bind
+      (replies {next = after} {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+      replies {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        filled fit allowed (faults-bind rest)
+  faults-bind (call_misuses {next = after} {junk = junk} is does) =
+      call_misuses {next = λ c. after c >>= f} {junk = junk} (begins is) does
+  faults-bind (fill_misuses {next = after} {junk = junk} {received = received} is row started goes does) =
+      fill_misuses {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        does
+
+  pub aborts-bind : {m m' : Now} {t : Tree (Op ⊕ Call) A} {kind : AbortKind}
+      → Reaches platform answers m t m' (aborted kind)
+      → Reaches platform answers m (t >>= f) m' (aborted kind)
+  aborts-bind (aborts {next = after} is) = aborts {next = λ c. after c >>= f} (begins is)
+  aborts-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (aborts-bind rest)
+  aborts-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does
+        (aborts-bind rest)
+  aborts-bind (reserves {room = room} {next = after} is rest) =
+      reserves {room = room} {next = λ c. after c >>= f} (begins is) (aborts-bind rest)
+  aborts-bind (calls {next = after} is answer rest) =
+      calls {next = λ c. after c >>= f} (begins is) answer (aborts-bind rest)
+  aborts-bind (call_aborts {next = after} is answer) = call_aborts {next = λ c. after c >>= f} (begins is) answer
+  aborts-bind (runs_out {room = room} {next = after} is short) =
+      runs_out {room = room} {next = λ c. after c >>= f} (begins is) short
+  aborts-bind (atomics {next = after} is does rest) =
+      atomics {next = λ c. after c >>= f} (begins is) does (aborts-bind rest)
+  aborts-bind (fences {next = after} is rest) = fences {next = λ c. after c >>= f} (begins is) (aborts-bind rest)
+  aborts-bind (waits {next = after} is held rest) =
+      waits {next = λ c. after c >>= f} (begins is) held (aborts-bind rest)
+  aborts-bind (wakes {next = after} is rest) = wakes {next = λ c. after c >>= f} (begins is) (aborts-bind rest)
+  aborts-bind (spawn_fails {next = after} is rest) =
+      spawn_fails {next = λ c. after c >>= f} (begins is) (aborts-bind rest)
+  aborts-bind (finds_local {address = address} {next = after} is does rest) =
+      finds_local {address = address} {next = λ c. after c >>= f} (begins is) does (aborts-bind rest)
+  aborts-bind (local_runs_out {next = after} is) = local_runs_out {next = λ c. after c >>= f} (begins is)
+  aborts-bind (remaps {choice = choice} {next = after} is does rest) =
+      remaps {choice = choice} {next = λ c. after c >>= f} (begins is) does (aborts-bind rest)
+  aborts-bind
+      (replies {next = after} {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+      replies {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        filled fit allowed (aborts-bind rest)
+
+  pub stops-bind : {m m' : Now} {t : Tree (Op ⊕ Call) A}
+      → Reaches platform answers m t m' stopped
+      → Reaches platform answers m (t >>= f) m' stopped
+  stops-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (stops-bind rest)
+  stops-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does (stops-bind rest)
+  stops-bind (reserves {room = room} {next = after} is rest) =
+      reserves {room = room} {next = λ c. after c >>= f} (begins is) (stops-bind rest)
+  stops-bind (calls {next = after} is answer rest) =
+      calls {next = λ c. after c >>= f} (begins is) answer (stops-bind rest)
+  stops-bind (call_stops {next = after} is answer) = call_stops {next = λ c. after c >>= f} (begins is) answer
+  stops-bind (atomics {next = after} is does rest) =
+      atomics {next = λ c. after c >>= f} (begins is) does (stops-bind rest)
+  stops-bind (fences {next = after} is rest) = fences {next = λ c. after c >>= f} (begins is) (stops-bind rest)
+  stops-bind (waits {next = after} is held rest) =
+      waits {next = λ c. after c >>= f} (begins is) held (stops-bind rest)
+  stops-bind (wakes {next = after} is rest) = wakes {next = λ c. after c >>= f} (begins is) (stops-bind rest)
+  stops-bind (spawn_fails {next = after} is rest) =
+      spawn_fails {next = λ c. after c >>= f} (begins is) (stops-bind rest)
+  stops-bind (finds_local {address = address} {next = after} is does rest) =
+      finds_local {address = address} {next = λ c. after c >>= f} (begins is) does (stops-bind rest)
+  stops-bind (remaps {choice = choice} {next = after} is does rest) =
+      remaps {choice = choice} {next = λ c. after c >>= f} (begins is) does (stops-bind rest)
+  stops-bind
+      (replies {next = after} {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+      replies {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        filled fit allowed (stops-bind rest)
+  stops-bind (exits_program {next = after} {junk = junk} is row started exits) =
+      exits_program {next = λ c. after c >>= f} {junk = junk} (begins is) row started exits
+
+  pub pauses-bind : {m m' : Now} {t : Tree (Op ⊕ Call) A}
+      → Reaches platform answers m t m' paused
+      → Reaches platform answers m (t >>= f) m' paused
+  pauses-bind pauses = pauses
+  pauses-bind (chooses {next = after} is choice rest) =
+      chooses {next = λ c. after c >>= f} (begins is) choice (pauses-bind rest)
+  pauses-bind (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      remembers {o = o} {next = λ c. after c >>= f} {choice = choice} (begins is) does (pauses-bind rest)
+  pauses-bind (reserves {room = room} {next = after} is rest) =
+      reserves {room = room} {next = λ c. after c >>= f} (begins is) (pauses-bind rest)
+  pauses-bind (calls {next = after} is answer rest) =
+      calls {next = λ c. after c >>= f} (begins is) answer (pauses-bind rest)
+  pauses-bind (call_pauses {next = after} is answer) = call_pauses {next = λ c. after c >>= f} (begins is) answer
+  pauses-bind (atomics {next = after} is does rest) =
+      atomics {next = λ c. after c >>= f} (begins is) does (pauses-bind rest)
+  pauses-bind (fences {next = after} is rest) = fences {next = λ c. after c >>= f} (begins is) (pauses-bind rest)
+  pauses-bind (waits {next = after} is held rest) =
+      waits {next = λ c. after c >>= f} (begins is) held (pauses-bind rest)
+  pauses-bind (wakes {next = after} is rest) = wakes {next = λ c. after c >>= f} (begins is) (pauses-bind rest)
+  pauses-bind (spawn_fails {next = after} is rest) =
+      spawn_fails {next = λ c. after c >>= f} (begins is) (pauses-bind rest)
+  pauses-bind (finds_local {address = address} {next = after} is does rest) =
+      finds_local {address = address} {next = λ c. after c >>= f} (begins is) does (pauses-bind rest)
+  pauses-bind (remaps {choice = choice} {next = after} is does rest) =
+      remaps {choice = choice} {next = λ c. after c >>= f} (begins is) does (pauses-bind rest)
+  pauses-bind
+      (replies {next = after} {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+      replies {next = λ c. after c >>= f} {junk = junk} {received = received} (begins is) row started goes
+        filled fit allowed (pauses-bind rest)
+
+-- A run that returns has been, so far, a run that pauses where it returns.
+pub returned_pauses : {platform : Platform} {answers : Answers} {A : Type 0} {m m' : Now}
+    {t : Tree (Op ⊕ Call) A} {a : A}
+    → Reaches platform answers m t m' (returned a) → Reaches platform answers m t m' paused
+returned_pauses (ends _) = pauses
+returned_pauses (chooses is choice rest) = chooses is choice (returned_pauses rest)
+returned_pauses (remembers {choice = choice} is does rest) =
+    remembers {choice = choice} is does (returned_pauses rest)
+returned_pauses (reserves is rest) = reserves is (returned_pauses rest)
+returned_pauses (calls is answer rest) = calls is answer (returned_pauses rest)
+returned_pauses (atomics is does rest) = atomics is does (returned_pauses rest)
+returned_pauses (fences is rest) = fences is (returned_pauses rest)
+returned_pauses (waits is held rest) = waits is held (returned_pauses rest)
+returned_pauses (wakes is rest) = wakes is (returned_pauses rest)
+returned_pauses (spawn_fails is rest) = spawn_fails is (returned_pauses rest)
+returned_pauses (finds_local {address = address} is does rest) =
+    finds_local {address = address} is does (returned_pauses rest)
+returned_pauses (remaps {choice = choice} is does rest) =
+    remaps {choice = choice} is does (returned_pauses rest)
+returned_pauses (replies {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+    replies {junk = junk} {received = received} is row started goes filled fit allowed (returned_pauses rest)
+
+-- A request to the world that goes on, as one of the rules above has it: every run from `t` that
+-- takes it goes on from `t'`.
+pub data WorldStep (target : Target) {A : Type 0}
+    : Memory → Tree (Op ⊕ Call) A → Memory → Tree (Op ⊕ Call) A → Type 0 where
+  atomic_step : {m middle : Memory} {t : Tree (Op ⊕ Call) A} {order : Ordering} {o : AtomicOp}
+      {pointer : Pointer} {size : ℕ} {next : AtomicAnswer o → Tree (Op ⊕ Call) A}
+      {answer : AtomicAnswer o}
+      → root t ≡ op (inl (on_world (atomic order o pointer size))) next
+      → atomic_alone target o pointer size m ≡ done (answer, middle)
+      → WorldStep target m t middle (next answer)
+  fence_step : {m : Memory} {t : Tree (Op ⊕ Call) A} {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world fence)) next
+      → WorldStep target m t m (next tt)
+  wait_step : {m : Memory} {t : Tree (Op ⊕ Call) A} {pointer : Pointer} {expected : ℕ}
+      {has_timeout : Bool} {next : Unit {0} → Tree (Op ⊕ Call) A} {held : ℕ}
+      → root t ≡ op (inl (on_world (wait pointer expected has_timeout))) next
+      → futex_word target pointer m ≡ done held
+      → WorldStep target m t m (next tt)
+  wake_step : {m : Memory} {t : Tree (Op ⊕ Call) A} {address : ℕ} {count : Option ℕ}
+      {next : Unit {0} → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (on_world (wake address count))) next
+      → WorldStep target m t m (next tt)
+  spawn_step : {m : Memory} {t : Tree (Op ⊕ Call) A} {i : Invocation} {stack_size : ℕ}
+      {next : Bool → Tree (Op ⊕ Call) A}
+      → root t ≡ op (inl (spawn i stack_size)) next
+      → WorldStep target m t m (next false)
+  local_step : {m middle : Memory} {t : Tree (Op ⊕ Call) A} {id : StaticId} {size align address : ℕ}
+      {next : Pointer → Tree (Op ⊕ Call) A} {found : Pointer}
+      → root t ≡ op (inl (on_world (find_thread_local id size align))) next
+      → own_copy target main_thread id size align address m ≡ done (found, middle)
+      → WorldStep target m t middle (next found)
+
+-- What a step adds to the trace: a refused spawn's event.
+unfoldable pub step_trace : {target : Target} {A : Type 0} {m middle : Memory} {t t' : Tree (Op ⊕ Call) A}
+    → WorldStep target m t middle t' → List Event → List Event
+step_trace (spawn_step {stack_size = stack_size} _) trace = trace ++ [ spawn_refused stack_size ]
+step_trace _ trace = trace
+
+pub world-step : {platform : Platform} {answers : Answers} {A : Type 0} {m middle : Memory}
+    {trace : List Event} {m' : Now} {t t' : Tree (Op ⊕ Call) A} {end : End A}
+    → (step : WorldStep platform.target m t middle t')
+    → Reaches platform answers (record { memory = middle; trace = step_trace step trace }) t' m' end
+    → Reaches platform answers (record { memory = m; trace = trace }) t m' end
+unfolding step_trace
+world-step (atomic_step is does) rest = atomics is does rest
+world-step (fence_step is) rest = fences is rest
+world-step (wait_step is held) rest = waits is held rest
+world-step (wake_step is) rest = wakes is rest
+world-step (spawn_step is) rest = spawn_fails is rest
+world-step (local_step {address = address} is does) rest = finds_local {address = address} is does rest
+
+-- Code that calls nothing: no call has an answer.
+abbrev pub nowhere : Answers
+nowhere _ _ _ _ = ⊥
+
+-- What a run that makes no calls reaches, it reaches whatever the calls would answer.
+pub widen : {platform : Platform} {answers : Answers} {A : Type 0} {m m' : Now} {t : Tree (Op ⊕ Call) A}
+    {end : End A}
+    → Reaches platform nowhere m t m' end → Reaches platform answers m t m' end
+widen (ends is) = ends is
+widen (faults is) = faults is
+widen (aborts is) = aborts is
+widen (chooses is choice rest) = chooses is choice (widen rest)
+widen (remembers {choice = choice} is does rest) = remembers {choice = choice} is does (widen rest)
+widen (misuses {choice = choice} is does) = misuses {choice = choice} is does
+widen (reserves is rest) = reserves is (widen rest)
+widen (runs_out is short) = runs_out is short
+widen (calls _ never _) = elim never [ ]
+widen (call_faults _ never) = elim never [ ]
+widen (call_aborts _ never) = elim never [ ]
+widen (call_stops _ never) = elim never [ ]
+widen (call_pauses _ never) = elim never [ ]
+widen pauses = pauses
+widen (atomics is does rest) = atomics is does (widen rest)
+widen (atomic_misuses is does) = atomic_misuses is does
+widen (fences is rest) = fences is (widen rest)
+widen (waits is held rest) = waits is held (widen rest)
+widen (wait_misuses is does) = wait_misuses is does
+widen (wakes is rest) = wakes is (widen rest)
+widen (spawn_fails is rest) = spawn_fails is (widen rest)
+widen (finds_local {address = address} is does rest) = finds_local {address = address} is does (widen rest)
+widen (local_misuses {address = address} is does) = local_misuses {address = address} is does
+widen (local_runs_out is) = local_runs_out is
+widen (remaps {choice = choice} is does rest) = remaps {choice = choice} is does (widen rest)
+widen (remap_misuses {choice = choice} is does) = remap_misuses {choice = choice} is does
+widen (replies {junk = junk} {received = received} is row started goes filled fit allowed rest) =
+    replies {junk = junk} {received = received} is row started goes filled fit allowed (widen rest)
+widen (exits_program {junk = junk} is row started exits) = exits_program {junk = junk} is row started exits
+widen (call_misuses {junk = junk} is does) = call_misuses {junk = junk} is does
+widen (fill_misuses {junk = junk} {received = received} is row started goes does) =
+    fill_misuses {junk = junk} {received = received} is row started goes does

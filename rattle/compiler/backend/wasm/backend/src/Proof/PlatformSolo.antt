@@ -1,0 +1,565 @@
+-- MIR's run, one thread, is a run of Rattle's machine with the same trace.
+--
+-- `Reaches` (with calls answered by `answers_at`) says how MIR's program may end when it has one
+-- thread and every thread that it starts fails to start. Rattle's machine (`RattleMachine.Machine`,
+-- Apache-2.0, Anthropic PBC) runs the program from `initial_memory`, with `main` called in thread 0.
+-- `solo_ends`: if MIR's call of `main`, started from that memory, ends by `answers_at`, then the
+-- machine has a run (`Steps`) from its first state that ends the same way with the same trace (a
+-- value that `main` returns, an abort, or a system call that exits), or one that faults (undefined
+-- behaviour, after which a trace may be anything).
+-- A run that is paused, the part of a run so far, is a run of the machine to a state with the
+-- same trace (`MayHaveTrace`).
+--
+-- The run is the tree's own: each rule of `Reaches` is a step of thread 0, or a few (a call, and the
+-- return after it; a system call's request, and then its reply; a wait, and the wakeup that the
+-- machine may always give). The world's history stays `Good` (`PlatformWorld.antt`), so each request
+-- is answered as MIR answers it (`PlatformRequests.antt`). Rattle's x86 proof relates its trees to
+-- runs through its processor model (`RattleThreads.Runs.FollowsSource`); here the machine runs MIR's
+-- own trees, so `Follows` is simpler: the thread's node, its callers, and the world.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Room, abort, atomic, await_reply, fence, find_thread_local, for_frame,
+    for_scope, for_tables, end_of_scope, on_world, plain, remap_pages, reserve, spawn, system_call,
+    wait, wake
+from RattleDenotation.Platform use Event, OpenCall, SystemCall, replied, requested, spawn_refused
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Syntax use AbortKind, stack_overflow
+from RattleLanguage.Value use Value
+use RattleMachine.Machine as M
+from RattleMachine.Machine use Starts, State, Step, StepBy, Steps, first_step, no_steps
+from RattleMachine.History use History, after_fence, after_wake, empty_history
+from RattleMachine.Statics use Placement, initial_memory
+use RattleMachine.Thread as T
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, new_thread
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use Memory
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, done, undefined
+from RattleTrees.Node use Node, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use Tree, pure, root
+from RattleTrees.Proofs.Tree use root-node
+from WasmBackend.Proof.Alone use exchange_of, start_call_alone
+from WasmBackend.Proof.Answering use answers_at
+from WasmBackend.Proof.Reaches use
+    Answers, End, Now, Platform, Reaches, aborted, faulted, now_of, returned, shortage, stopped,
+    ends, faults, aborts, chooses, remembers, misuses, reserves, runs_out, calls, call_faults,
+    call_aborts, call_stops, call_pauses, pauses, paused, atomics, atomic_misuses, fences, waits,
+    wait_misuses, wakes, spawn_fails,
+    finds_local, local_misuses, local_runs_out, remaps, remap_misuses, replies, exits_program,
+    call_misuses, fill_misuses
+from WasmBackend.Proof.PlatformWorld use Good, empty_good, plain_done, plain_undefined, viewed_good, world_of
+from WasmBackend.Proof.PlatformRequests use
+    Agrees, Filled, Fixed, Waits, atomic_agrees, fill_filled, local_agrees, remap_agrees, sleepers_after,
+    start_fixed, wait_agrees
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Runs
+
+pub steps_then : {program : Program} {a b c : State} → Steps program a b → Steps program b c → Steps program a c
+steps_then (no_steps _) rest = rest
+steps_then (first_step step more) rest = first_step step (steps_then more rest)
+
+pub one_step : {program : Program} {a b : State} → Step program a b → Steps program a b
+one_step {b = b} step = first_step step (no_steps b)
+
+snoc_twice : {A : Type 0} (list : List A) (a b : A) → (list ++ [ a ]) ++ [ b ] ≡ list ++ [ a, b ]
+snoc_twice [] _ _ = refl
+snoc_twice (first ∷ rest) a b = ap (λ l. first ∷ l) (snoc_twice rest a b)
+
+-- What a request's reservation of room aborts with.
+runs_out_is : (room : Room) (next : Unit {0} → Computation) (callers : List Caller)
+    → M.runs_out (at_node (op (inl (reserve room)) next) callers) ≡ shortage room
+runs_out_is for_frame _ _ = refl
+runs_out_is (for_scope _) _ _ = refl
+runs_out_is for_tables _ _ = refl
+runs_out_is end_of_scope _ _ = refl
+
+-- The call that a system call's request opens has its row.
+row_opened : (target : RattleLanguage.Target.Target) (row : SystemCall) (name : String)
+    (operands : List Value) (junk : ℕ → ℕ) (memory : Memory)
+    → IfDone (start_call_alone target (some row) name operands junk memory) λ opened. opened.row ≡ row
+row_opened _ _ _ _ _ _ = grind_qf
+
+pub opened_row : (target : RattleLanguage.Target.Target) (row : SystemCall) (name : String)
+    (operands : List Value) (junk : ℕ → ℕ) (memory : Memory) (opened : OpenCall)
+    → start_call_alone target (some row) name operands junk memory ≡ done opened → opened.row ≡ row
+opened_row target row name operands junk memory _ went =
+    subst (λ r. IfDone r λ o. o.row ≡ row) went (row_opened target row name operands junk memory)
+
+mod _ (program : Program) where
+  -- What the machine takes from the program.
+  abbrev pub platform_for : Platform
+  platform_for = record { target = program.declarations.target; system_calls = program.system_calls }
+
+  -- Thread 0 at `node`, with `callers`, in MIR's memory and trace, with a history.
+  abbrev pub runs_from : Node (Op ⊕ Call) Value Computation → List Caller → Now → History → State
+  runs_from node callers now history =
+      M.running [ at_node node callers ] (world_of now.memory history now.trace)
+
+  -- From `node`, the machine may end as MIR's run does.
+  abbrev pub Follows :
+      Node (Op ⊕ Call) Value Computation → List Caller → Now → History → End Value → Now → Type 0
+  Follows node callers now history (returned value) later =
+      (history' : History) × Good later.memory history'
+      × Steps program (runs_from node callers now history) (runs_from (ret value) callers later history')
+  Follows node callers now history faulted _ =
+      (trace : List Event) × Steps program (runs_from node callers now history) (M.halted M.faulted trace)
+  Follows node callers now history (aborted kind) later =
+      Steps program (runs_from node callers now history) (M.halted (M.aborted kind) later.trace)
+  Follows node callers now history stopped later =
+      Steps program (runs_from node callers now history) (M.halted M.stopped later.trace)
+  Follows node callers now history paused later =
+      (last : State) × Steps program (runs_from node callers now history) last × (M.trace_of last ≡ later.trace)
+
+  pub then_follows : {node node' : Node (Op ⊕ Call) Value Computation} {callers : List Caller}
+      {now now' later : Now} {history history' : History} (end : End Value)
+      → Steps program (runs_from node callers now history) (runs_from node' callers now' history')
+      → Follows node' callers now' history' end later
+      → Follows node callers now history end later
+  then_follows (returned _) first (after, good, rest) = (after, good, steps_then first rest)
+  then_follows faulted first (trace, rest) = (trace, steps_then first rest)
+  then_follows (aborted _) first rest = steps_then first rest
+  then_follows stopped first rest = steps_then first rest
+  then_follows paused first (last, rest, is) = (last, steps_then first rest, is)
+
+  pub at_root : {t : Computation} {node : Node (Op ⊕ Call) Value Computation} {callers : List Caller}
+      {now later : Now} {history : History} {end : End Value}
+      → root t ≡ node → Follows node callers now history end later → Follows (root t) callers now history end later
+  at_root {callers = callers} {now} {later} {history} {end} is it =
+      subst (λ n. Follows n callers now history end later) (sym is) it
+
+  -- A step of thread 0, the only thread, which never sleeps before it acts.
+  pub alone : {thread : Thread} {world : World} {after : State}
+      → world.sleepers ≡ [] → StepBy program [ thread ] world 0 thread after
+      → Step program (M.running [ thread ] world) after
+  alone {thread} {world} none_asleep by =
+      M.schedules [ thread ] world 0 thread refl (rw (none_asleep) refl) by
+
+  pub step_of : {node node' : Node (Op ⊕ Call) Value Computation} {callers callers' : List Caller}
+      {now now' : Now} {history history' : History}
+      → StepBy program [ at_node node callers ] (world_of now.memory history now.trace) 0
+          (at_node node callers) (runs_from node' callers' now' history')
+      → Steps program (runs_from node callers now history) (runs_from node' callers' now' history')
+  step_of by = one_step (alone refl by)
+
+  pub ending_step : {node : Node (Op ⊕ Call) Value Computation} {callers : List Caller} {now : Now}
+      {history : History} {after : State}
+      → StepBy program [ at_node node callers ] (world_of now.memory history now.trace) 0
+          (at_node node callers) after
+      → Steps program (runs_from node callers now history) after
+  ending_step by = one_step (alone refl by)
+
+  -- How the calls of a run end on the machine.
+  abbrev pub Handles : Answers → Type 0
+  Handles answers =
+      (now later : Now) (i : Invocation) (end : End Value) (callers : List Caller) (history : History)
+      → Good now.memory history
+      → answers now i later end
+      → Follows (root (enter program i)) callers now history end later
+
+  -- A wait that left thread 0 asleep: the machine may wake it at once.
+  settles : (b : Bool) {thread : Thread} {memory : Memory} {history : History} {trace : List Event}
+      (address : ℕ) (has_timeout : Bool)
+      → Steps program
+          (M.running [ thread ]
+            (record (world_of memory history trace) {
+              sleepers = cond b [ record { thread = 0; address = address; has_timeout = has_timeout } ] [];
+            }))
+          (M.running [ thread ] (world_of memory history trace))
+  settles true {thread} _ _ = one_step (M.wakes_up [ thread ] _ 0 refl)
+  settles false _ _ = no_steps _
+
+  -- No one sleeps, so a wake wakes no one.
+  wake_world : {memory : Memory} {history : History} {trace : List Event} (address : ℕ) (count : Option ℕ)
+      → perform program.declarations.target 0 (wake address count) (λ _. 0) (world_of memory history trace)
+        ≡ done (tt, world_of memory (after_wake 0 address history) trace)
+  wake_world _ none = refl
+  wake_world _ (some zero) = refl
+  wake_world _ (some (suc _)) = refl
+
+  -- A system call's request: the call opens, and the program stops if it exits.
+  opens : {now : Now} {history : History} {name : String} {operands : List Value}
+      {next : ℤ → Computation} (callers : List Caller) {row : SystemCall} {opened : OpenCall}
+      {junk : ℕ → ℕ}
+      → Good now.memory history
+      → program.system_calls name ≡ some row
+      → start_call_alone program.declarations.target (some row) name operands junk now.memory ≡ done opened
+      → (later : History) × Good now.memory later
+        × Step program (runs_from (op (inl (system_call name operands)) next) callers now history)
+            (cond opened.row.exits (M.halted M.stopped (now.trace ++ [ requested 0 opened.request ]))
+              (M.running [ at_node (op (inl (on_world (await_reply opened))) next) callers ]
+                (world_of now.memory later (now.trace ++ [ requested 0 opened.request ]))))
+  opens {now} {history} {name} {operands} {next} callers {row} {opened} {junk} good is_row started =
+      let target = program.declarations.target in
+      let world = world_of now.memory history now.trace in
+      let fixed =
+        subst
+          (λ found. Fixed (λ (o : OpenCall). o) now.memory (λ o. now.trace ++ [ requested 0 o.request ])
+            (start_call_alone target found name operands junk now.memory)
+            (start_call target 0 found name operands junk world))
+          is_row (start_fixed target (program.system_calls name) name operands junk now.trace good) in
+      let (later, good', is_started) =
+        subst
+          (λ r. Fixed (λ (o : OpenCall). o) now.memory (λ o. now.trace ++ [ requested 0 o.request ]) r
+            (start_call target 0 (some row) name operands junk world))
+          started fixed in
+      (later, good',
+        alone refl
+          (M.calls_platform name operands next callers junk opened
+              (world_of now.memory later (now.trace ++ [ requested 0 opened.request ]))
+            (subst (λ found. start_call target 0 found name operands junk world
+              ≡ done (opened, world_of now.memory later (now.trace ++ [ requested 0 opened.request ]))) (sym is_row) is_started)))
+
+  -- The run of MIR's tree, with calls that end as `handles` says, is the machine's.
+  pub follows : (answers : Answers) → Handles answers
+      → {now later : Now} {t : Computation} {end : End Value}
+      → Reaches platform_for answers now t later end
+      → (callers : List Caller) (history : History) → Good now.memory history
+      → Follows (root t) callers now history end later
+  follows _ _ (ends is) _ history good = rw (is) (history, good, no_steps _)
+  follows _ _ (faults {m = now} is) callers _ _ =
+      rw (is) (now.trace, ending_step (M.halts (at_node fault callers) M.faulted refl))
+  follows _ _ (aborts {kind = kind} {next = next} is) callers _ _ =
+      rw (is) (ending_step (M.halts (at_node (op (inl (abort kind)) next) callers) (M.aborted kind) refl))
+  follows answers handles (chooses {end = end} {next = next} is choice rest) callers history good =
+      rw (is)
+        (then_follows end (step_of (M.moves (T.chooses _ next callers choice)))
+          (follows answers handles rest callers history good))
+  follows answers handles
+      (remembers {m = now} {end = end} {o = o} {next = next} {choice = choice} {answer = answer} is does rest)
+      callers history good =
+      let (later, good', is_done) = plain_done program.declarations.target o choice now.trace good does in
+      rw (is)
+        (then_follows end (step_of (M.performs (plain o) next callers choice answer _ is_done))
+          (follows answers handles rest callers later good'))
+  follows _ _ (misuses {m = now} {o = o} {next = next} {choice = choice} is does) callers history _ =
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.violates (plain o) next callers choice
+              (plain_undefined program.declarations.target o choice history now.trace does)))
+  follows answers handles (reserves {end = end} {room = room} {next = next} is rest) callers history good =
+      rw (is)
+        (then_follows end (step_of (M.moves (T.reserves room next callers)))
+          (follows answers handles rest callers history good))
+  follows _ _ (runs_out {room = room} {next = next} is short) callers _ _ =
+      rw (is)
+        (ending_step (M.exhausts (at_node (op (inl (reserve room)) next) callers) (runs_out_is room next callers ∙ short)))
+  follows answers handles (calls {m = now} {middle = middle} {end = end} {i = i} {next = next} {v = v} is answer rest)
+      callers history good =
+      let (later, good', inner) = handles now middle i (returned v) (next ∷ callers) history good answer in
+      rw (is)
+        (then_follows end
+          (steps_then (step_of (M.moves (T.calls i next callers)))
+            (steps_then inner (step_of (M.moves (T.returns v next callers)))))
+          (follows answers handles rest callers later good'))
+  follows _ handles (call_faults {m = now} {m' = later} {i = i} {next = next} is answer) callers history good =
+      let (trace, inner) = handles now later i faulted (next ∷ callers) history good answer in
+      rw (is) (trace, steps_then (step_of (M.moves (T.calls i next callers))) inner)
+  follows _ handles (call_aborts {m = now} {m' = later} {i = i} {kind = kind} {next = next} is answer)
+      callers history good =
+      rw (is)
+        (steps_then (step_of (M.moves (T.calls i next callers)))
+          (handles now later i (aborted kind) (next ∷ callers) history good answer))
+  follows _ handles (call_stops {m = now} {m' = later} {i = i} {next = next} is answer) callers history good =
+      rw (is)
+        (steps_then (step_of (M.moves (T.calls i next callers)))
+          (handles now later i stopped (next ∷ callers) history good answer))
+  follows _ handles (call_pauses {m = now} {m' = later} {i = i} {next = next} is answer) callers history good =
+      let (last, rest, at) = handles now later i paused (next ∷ callers) history good answer in
+      rw (is) (last, steps_then (step_of (M.moves (T.calls i next callers))) rest, at)
+  follows _ _ (pauses {m = now} {t = t}) callers history _ = (runs_from (root t) callers now history, no_steps _, refl)
+  follows answers handles
+      (atomics {m = now} {end = end} {order = order} {o = o} {pointer = pointer} {size = size} {next = next}
+        {answer = answer} is does rest)
+      callers history good =
+      let target = program.declarations.target in
+      let (later, good', is_done) =
+        subst
+          (λ r. Agrees (λ _. now.trace) r
+            (perform target 0 (atomic order o pointer size) 0 (world_of now.memory history now.trace)))
+          does (atomic_agrees target o pointer size now.trace order good) in
+      rw (is)
+        (then_follows end (step_of (M.performs (atomic order o pointer size) next callers 0 answer _ is_done))
+          (follows answers handles rest callers later good'))
+  follows _ _
+      (atomic_misuses {m = now} {order = order} {o = o} {pointer = pointer} {size = size} {next = next} is does)
+      callers history good =
+      let target = program.declarations.target in
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.violates (atomic order o pointer size) next callers 0
+              (subst
+                (λ r. Agrees (λ _. now.trace) r
+                  (perform target 0 (atomic order o pointer size) 0 (world_of now.memory history now.trace)))
+                does (atomic_agrees target o pointer size now.trace order good))))
+  follows answers handles (fences {m = now} {end = end} {next = next} is rest) callers history good =
+      rw (is)
+        (then_follows end
+          (step_of
+            (M.performs fence next callers tt tt (world_of now.memory (after_fence 0 history) now.trace) refl))
+          (follows answers handles rest callers (after_fence 0 history)
+            (viewed_good _ good (λ _ seen. grind_qf only seen) refl refl)))
+  follows answers handles
+      (waits {m = now} {end = end} {pointer = pointer} {expected = expected} {has_timeout = has_timeout}
+        {next = next} {held = held} is is_held rest)
+      callers history good =
+      let target = program.declarations.target in
+      let (later, good', is_done) =
+        subst
+          (λ r. Waits now.memory now.trace expected pointer has_timeout r
+            (perform target 0 (wait pointer expected has_timeout) 0 (world_of now.memory history now.trace)))
+          is_held (wait_agrees target pointer expected has_timeout now.trace good) in
+      rw (is)
+        (then_follows end
+          (first_step (alone refl (M.performs (wait pointer expected has_timeout) next callers 0 tt _ is_done))
+            (settles (eqb held expected) pointer.address has_timeout))
+          (follows answers handles rest callers later good'))
+  follows _ _
+      (wait_misuses {m = now} {pointer = pointer} {expected = expected} {has_timeout = has_timeout}
+        {next = next} is does)
+      callers history good =
+      let target = program.declarations.target in
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.violates (wait pointer expected has_timeout) next callers 0
+              (subst
+                (λ r. Waits now.memory now.trace expected pointer has_timeout r
+                  (perform target 0 (wait pointer expected has_timeout) 0 (world_of now.memory history now.trace)))
+                does (wait_agrees target pointer expected has_timeout now.trace good))))
+  follows answers handles (wakes {m = now} {end = end} {address = address} {count = count} {next = next} is rest)
+      callers history good =
+      rw (is)
+        (then_follows end
+          (step_of (M.performs (wake address count) next callers (λ _. 0) tt _ (wake_world address count)))
+          (follows answers handles rest callers (after_wake 0 address history)
+            (viewed_good _ good (λ _ seen. seen) refl refl)))
+  follows answers handles (spawn_fails {end = end} {i = i} {stack_size = stack_size} {next = next} is rest)
+      callers history good =
+      rw (is)
+        (then_follows end (step_of (M.spawn_fails {stack_size = stack_size} i next callers))
+          (follows answers handles rest callers history good))
+  follows answers handles
+      (finds_local {m = now} {end = end} {id = id} {size = size} {align = align} {address = address}
+        {next = next} {found = found} is does rest)
+      callers history good =
+      let target = program.declarations.target in
+      let (later, good', is_done) =
+        subst
+          (λ r. Agrees (λ _. now.trace) r
+            (perform target 0 (find_thread_local id size align) address (world_of now.memory history now.trace)))
+          does (local_agrees target id size align address now.trace good) in
+      rw (is)
+        (then_follows end
+          (step_of (M.performs (find_thread_local id size align) next callers address found _ is_done))
+          (follows answers handles rest callers later good'))
+  follows _ _
+      (local_misuses {m = now} {id = id} {size = size} {align = align} {address = address} {next = next} is does)
+      callers history good =
+      let target = program.declarations.target in
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.violates (find_thread_local id size align) next callers address
+              (subst
+                (λ r. Agrees (λ _. now.trace) r
+                  (perform target 0 (find_thread_local id size align) address
+                    (world_of now.memory history now.trace)))
+                does (local_agrees target id size align address now.trace good))))
+  follows _ _ (local_runs_out {id = id} {size = size} {align = align} {next = next} is) callers _ _ =
+      rw (is)
+        (ending_step (M.exhausts (at_node (op (inl (on_world (find_thread_local id size align))) next) callers) refl))
+  follows answers handles
+      (remaps {m = now} {end = end} {pointer = pointer} {size = size} {new_size = new_size} {choice = choice}
+        {next = next} {answer = answer} is does rest)
+      callers history good =
+      let target = program.declarations.target in
+      let (later, good', is_done) =
+        subst
+          (λ r. Agrees (λ _. now.trace) r
+            (perform target 0 (remap_pages pointer size new_size) choice (world_of now.memory history now.trace)))
+          does (remap_agrees target pointer size new_size choice now.trace good) in
+      rw (is)
+        (then_follows end
+          (step_of (M.performs (remap_pages pointer size new_size) next callers choice answer _ is_done))
+          (follows answers handles rest callers later good'))
+  follows _ _
+      (remap_misuses {m = now} {pointer = pointer} {size = size} {new_size = new_size} {choice = choice}
+        {next = next} is does)
+      callers history good =
+      let target = program.declarations.target in
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.violates (remap_pages pointer size new_size) next callers choice
+              (subst
+                (λ r. Agrees (λ _. now.trace) r
+                  (perform target 0 (remap_pages pointer size new_size) choice
+                    (world_of now.memory history now.trace)))
+                does (remap_agrees target pointer size new_size choice now.trace good))))
+  follows answers handles
+      (replies {m = now} {m' = final} {middle = middle} {end = end} {name = name} {operands = operands} {next = next}
+        {row = row} {opened = opened} {junk = junk} {received = received} {result = result}
+        is is_row started goes filled fits allowed rest)
+      callers history good =
+      let target = program.declarations.target in
+      let asked = now.trace ++ [ requested 0 opened.request ] in
+      let exchange = exchange_of opened received result in
+      let (later, good', step) = opens {next = next} callers {junk = junk} good is_row started in
+      let same_row : opened.row ≡ row = opened_row program.declarations.target row name operands junk now.memory opened started in
+      let first =
+        subst
+          (λ b. Steps program (runs_from (op (inl (system_call name operands)) next) callers now history)
+            (cond b (M.halted M.stopped asked)
+              (M.running [ at_node (op (inl (on_world (await_reply opened))) next) callers ]
+                (world_of now.memory later asked))))
+          (ap (λ r. r.exits) same_row ∙ goes) (one_step step) in
+      let (later', good'', is_filled) =
+        subst
+          (λ r. Filled asked r (RattleMachine.World.fill_buffers target 0 opened.filled received (world_of now.memory later asked)))
+          filled (fill_filled target opened.filled received asked good') in
+      let allows : opened.row.allows asked exchange ≡ true =
+        subst (λ r. r.allows asked exchange ≡ true) (sym same_row) allowed in
+      let replied_step : perform target 0 (await_reply opened) (received, result) (world_of now.memory later asked)
+          ≡ done (result, world_of middle later' (asked ++ [ replied 0 exchange ])) =
+        rw (is_filled, fits, allows) refl in
+      let after =
+        subst (λ trace. Follows (root (next result)) callers (now_of middle trace) later' end final)
+          (sym (snoc_twice now.trace (requested 0 opened.request) (replied 0 exchange)))
+          (follows answers handles rest callers later' good'') in
+      rw (is)
+        (then_follows end
+          (steps_then first
+            (one_step (alone refl (M.performs (await_reply opened) next callers (received, result) result _ replied_step))))
+          after)
+  follows _ _
+      (exits_program {m = now} {name = name} {operands = operands} {next = next} {row = row} {opened = opened}
+        {junk = junk} is is_row started exits)
+      callers history good =
+      let asked = now.trace ++ [ requested 0 opened.request ] in
+      let (later, _, step) = opens {next = next} callers {junk = junk} good is_row started in
+      rw (is)
+        (subst
+          (λ b. Steps program (runs_from (op (inl (system_call name operands)) next) callers now history)
+            (cond b (M.halted M.stopped asked)
+              (M.running [ at_node (op (inl (on_world (await_reply opened))) next) callers ]
+                (world_of now.memory later asked))))
+          (ap (λ r. r.exits) (opened_row program.declarations.target row name operands junk now.memory opened started) ∙ exits) (one_step step))
+  follows _ _ (call_misuses {m = now} {name = name} {operands = operands} {next = next} {junk = junk} is does)
+      callers history good =
+      let target = program.declarations.target in
+      let world = world_of now.memory history now.trace in
+      rw (is)
+        (now.trace,
+          ending_step
+            (M.misuses_platform name operands next callers junk
+              (subst
+                (λ r. Fixed (λ (o : OpenCall). o) now.memory (λ o. now.trace ++ [ requested 0 o.request ]) r
+                  (start_call target 0 (program.system_calls name) name operands junk world))
+                does (start_fixed target (program.system_calls name) name operands junk now.trace good))))
+  follows _ _
+      (fill_misuses {m = now} {name = name} {operands = operands} {next = next} {row = row} {opened = opened}
+        {junk = junk} {received = received} is is_row started goes does)
+      callers history good =
+      let target = program.declarations.target in
+      let asked = now.trace ++ [ requested 0 opened.request ] in
+      let (later, good', step) = opens {next = next} callers {junk = junk} good is_row started in
+      let first =
+        subst
+          (λ b. Steps program (runs_from (op (inl (system_call name operands)) next) callers now history)
+            (cond b (M.halted M.stopped asked)
+              (M.running [ at_node (op (inl (on_world (await_reply opened))) next) callers ]
+                (world_of now.memory later asked))))
+          (ap (λ r. r.exits) (opened_row program.declarations.target row name operands junk now.memory opened started) ∙ goes) (one_step step) in
+      let unfilled =
+        subst
+          (λ r. Filled asked r (RattleMachine.World.fill_buffers target 0 opened.filled received (world_of now.memory later asked)))
+          does (fill_filled target opened.filled received asked good') in
+      let refused : perform target 0 (await_reply opened) (received, pos 0) (world_of now.memory later asked)
+          ≡ undefined =
+        rw (unfilled) refl in
+      rw (is)
+        (asked,
+          steps_then first
+            (one_step (alone refl (M.violates (await_reply opened) next callers (received, pos 0) refused))))
+
+  -- Calls at most `depth` deep end on the machine as MIR's do.
+  pub handles_at : (depth : ℕ) → Handles (answers_at platform_for (enter program) depth)
+  unfolding answers_at
+  handles_at zero _ _ _ _ _ _ _ never = absurd never
+  handles_at (suc depth) _ _ _ _ callers history good reached =
+      follows (answers_at platform_for (enter program) depth) (handles_at depth) reached callers history good
+
+  -- `main` returns to the thread's start.
+  main_returns : (value : Value) (now : Now) (history : History)
+      → Steps program (runs_from (ret value) [ pure ] now history) (runs_from (ret value) [] now history)
+  main_returns value now history =
+      subst (λ n. Steps program (runs_from (ret value) [ pure ] now history) (runs_from n [] now history))
+        (root-node (ret value)) (step_of {now = now} (M.moves (T.returns value pure [])))
+
+  -- How the machine may end when MIR's call of `main` ends.
+  abbrev pub MachineEnds : Invocation → End Value → Now → Type 0
+  MachineEnds main (returned value) later = M.MayEnd program main (M.returned value) later.trace
+  MachineEnds main faulted _ = (trace : List Event) × M.MayEnd program main M.faulted trace
+  MachineEnds main (aborted kind) later = M.MayEnd program main (M.aborted kind) later.trace
+  MachineEnds main stopped later = M.MayEnd program main M.stopped later.trace
+  MachineEnds main paused later = M.MayHaveTrace program main later.trace
+
+  -- MIR's call of `main`, started from the machine's first memory, with its calls at most `depth`
+  -- deep, ends on the machine with the same trace: one thread, which spawns none.
+  pub solo_ends : (placement : Placement program.declarations.target) {memory : Memory}
+      → initial_memory program placement ≡ done memory
+      → (depth : ℕ) (main : Invocation) {later : Now} {end : End Value}
+      → answers_at platform_for (enter program) (suc depth) (now_of memory []) main later end
+      → MachineEnds main end later
+  solo_ends placement {memory} is_first depth main {later} {end} reached =
+      finish end (handles_at (suc depth) (now_of memory []) later main end [ pure ] empty_history (empty_good memory) reached)
+    where
+      first : State
+      first = M.running [ new_thread main ] (world_of memory empty_history [])
+
+      starts : Starts program main first
+      starts = (placement, rw (is_first) refl)
+
+      enters : Steps program first (runs_from (root (enter program main)) [ pure ] (now_of memory []) empty_history)
+      enters = step_of {now = now_of memory []} (M.moves (T.calls main pure []))
+
+      finish : (end : End Value)
+          → Follows (root (enter program main)) [ pure ] (now_of memory []) empty_history end later
+          → MachineEnds main end later
+      finish (returned value) (history, _, run) =
+          (first, starts,
+            steps_then enters
+              (steps_then run
+                (steps_then (main_returns value later history)
+                  (ending_step {now = later} {history = history}
+                    (M.halts (at_node (ret value) []) (M.returned value) refl)))))
+      finish faulted (trace, run) = (trace, (first, starts, steps_then enters run))
+      finish (aborted _) run = (first, starts, steps_then enters run)
+      finish stopped run = (first, starts, steps_then enters run)
+      finish paused (last, run, at) = (first, last, starts, steps_then enters run, at)
+
+  -- The same, for a platform named by its target (as `Whole` names x86-64's).
+  pub solo_ends_on : (target : RattleLanguage.Target.Target) → program.declarations.target ≡ target
+      → (placement : Placement program.declarations.target) {memory : Memory}
+      → initial_memory program placement ≡ done memory
+      → (depth : ℕ) (main : Invocation) {later : Now} {end : End Value}
+      → answers_at (record { target = target; system_calls = program.system_calls }) (enter program) (suc depth)
+          (now_of memory []) main later end
+      → MachineEnds main end later
+  solo_ends_on _ is_target placement {memory} is_first depth main {later} {end} reached =
+      solo_ends placement is_first depth main
+        (subst
+          (λ target. answers_at (record { target = target; system_calls = program.system_calls }) (enter program)
+            (suc depth) (now_of memory []) main later end)
+          (sym is_target) reached)

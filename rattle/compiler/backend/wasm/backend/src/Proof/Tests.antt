@@ -1,0 +1,93 @@
+-- The words that a `switch` tests: the bits of the operand that it reads.
+--
+-- Copied from Rattle's bootstrap proof, `RattleMiniProof.Control.Tests` (Copyright 2026 Anthropic
+-- PBC, Apache-2.0), from `same_number` to the end, with `bits_found` over this backend's view of
+-- the frame. `HasBits` and `tests_keys` are used from there as they are.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use as_bits
+use RattleDenotation.Expressions as Mir
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Operand, Ty, u128, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, eqb_IntTy, fits, int, is_signed, to_bits, width
+from RattleMini.Control use bits_of, integer_type, without_sign
+from RattleMini.Numbers use Number
+from RattleMiniProof.Arithmetic.Operands use unsigned_is
+from RattleMiniProof.Arithmetic.Terms use long_also, long_of_denotes
+from RattleMiniProof.Control.Tests use HasBits
+from RattleMiniProof.Machine.Scene use Denotes, Scene
+from RattleMiniProof.Objects.Claims use IsOf
+from WasmBackend.Proof.Assigning use View, scene_in
+from WasmBackend.Proof.Frame use Activation
+from WasmBackend.Proof.Reading use reads
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.Option use some, some-injective
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ {scene : Scene} where
+  same_number : (ty : IntTy) (n : ℤ)
+      → is_signed ty ≡ false
+      → fits ty n ≡ true
+      → modulo n (2 ^ 128) ≡ to_bits ty n
+  same_number u8 (pos _) _ small = grind_qf only small
+  same_number u16 (pos _) _ small = grind_qf only small
+  same_number u32 (pos _) _ small = grind_qf only small
+  same_number u64 (pos _) _ small = grind_qf only small
+  same_number u128 (pos _) _ small = grind_qf only small
+  same_number _ (pos _) never _ = absurd (cc only never)
+  same_number _ (negsuc _) unsigned small = absurd (grind_qf only (unsigned, small))
+
+  has_range : (ty : IntTy) (n : ℤ)
+      → (ltb 64 (width ty) ≡ false → to_bits ty n < 2 ^ 64) × to_bits ty n < 2 ^ 128
+  has_range u8 n = (λ _. omega only (to_bits-lt u8 n), omega only (to_bits-lt u8 n))
+  has_range ty n = grind_qf only (to_bits-lt ty n)
+
+  own_bits : (ty : IntTy) {it : Number} (n : ℤ)
+      → fits ty n ≡ true
+      → Denotes scene it n
+      → HasBits scene (ltb 64 (width ty)) (without_sign ty it) (to_bits ty n)
+  unfolding without_sign
+  own_bits ty n small denotes = record {
+    words =
+        by_test (is_signed ty) (λ signed. rw signed (unsigned_is ty n (long_of_denotes denotes)))
+          λ unsigned.
+            rw unsigned (long_also (same_number ty n unsigned small) (long_of_denotes denotes));
+    is_short = (has_range ty n).0;
+    is_small = (has_range ty n).1;
+  }
+
+same_type : (declarations : Declarations) (own ty : IntTy) (n : ℤ) (whole : Concrete)
+    → integer_type whole ≡ some ty
+    → IsOf declarations (int own n) whole
+    → own ≡ ty
+same_type _ own ty n (scalar (Ty.int other)) is_integer is_of =
+    eq_of_eqb_IntTy own other (
+      by_test (eqb_IntTy own other) (λ same. same)
+        λ differs. absurd (cc only (rw differs at is_of)))
+    ∙ some-injective other ty is_integer
+same_type _ _ _ _ _ is_integer _ = absurd (cc only is_integer)
+
+pub bits_found :
+    {this : Activation} (view : View this) (result : Concrete) (a : Operand)
+    (found : Bool × Number) (it : Value) (n : ℕ)
+    → bits_of this.places this.context this.plan result a ≡ some found
+    → Mir.read this.context view.locals a ≡ some it
+    → as_bits it ≡ some n
+    → HasBits (scene_in view) found.0 found.1 n
+unfolding bits_of
+bits_found {this} view result a _ (int own x) n is_found is_read is_bits =
+    let (ty, has_type, rest) = bind_found _ _ is_found in
+    let (whole, is_whole, is_integer) = bind_found _ integer_type has_type in
+    let (own_number, is_number, same) = bind_found _ _ rest in
+    let is_own =
+      same_type this.context.declarations own ty x whole is_integer
+        ((reads view).type a whole (int own x) is_whole is_read) in
+    let (denotes, small) = (reads view).number a own_number (int own x) x is_number is_read refl in
+    rw (← some-injective _ _ same, ← some-injective _ _ is_bits, ← is_own)
+      (own_bits own x small denotes)
+bits_found _ _ _ _ _ _ _ _ is_bits = absurd (cc only is_bits)

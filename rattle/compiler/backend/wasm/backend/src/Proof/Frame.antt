@@ -1,0 +1,220 @@
+-- One call of a function, and what holds between its statements: the WebAssembly frame.
+--
+-- After the bootstrap's `RattleMiniProof.Invariant` (Apache-2.0, Anthropic PBC), which does this for
+-- x86-64. The frame's bytes are as there: each local has its home below the frame pointer, and the
+-- frame keeps the image's address and the result's. What goes is the processor: no registers, no
+-- return address and no saved frame pointer. The frame pointer is WebAssembly's local 0, and what
+-- the entry's registers gave there is a field here. Temporaries are WebAssembly locals, so no bytes of
+-- the frame are scratch.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌, ◌+◌, ◌^◌, ◌%◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, type_size
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleLanguage.Types use Concrete
+from RattleMini.Objects use size
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed
+use RattleFunction.Frames as Stack
+from RattleFunction.Agreement use has_byte, is_private
+from RattleLanguage.Options use any, is_some
+from RattleFunction.Processor use Encoding, Setting
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Syntax use Function, Local, Ty, local_types
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Provenance, Value
+from RattleMemory.Memory use Block, Memory
+from RattleMini.Frames use Home, Plan, image_depth, result_depth
+from RattleMini.Item use Item, Places
+from RattleMiniProof.Host use Describes
+from RattleMiniProof.Invariant use Heap, IsPlanFor
+from RattleMiniProof.Machine.Meaning use Frame, Rights
+from RattleMiniProof.Machine.Scene use Fits, Scene
+use RattleMachine.History
+from Wasm.Step use State
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Areas use Ready
+from WasmBackend.Proof.Commands use Room
+from WasmBackend.Proof.WordCode use Shows, ShowsIn
+from WasmBackend.Words use Promoted, inside_frame, valid
+from WasmBackend.Bodies use fits_two_words
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- With one thread, MIR's bytes can be read and written whatever it has touched before: no other
+-- thread can change them, and MIR's own rules say which accesses are allowed.
+abbrev pub is_readable_in : Setting → Memory → (address : ℕ) → Bool
+is_readable_in setting memory address =
+    is_private setting memory address || any (has_byte address) memory
+    || is_some (setting.image.bytes address)
+
+abbrev pub is_writable_in : Setting → Memory → (address : ℕ) → Bool
+is_writable_in setting memory address =
+    is_private setting memory address
+    || any (λ (block : Block). has_byte address block && block.writable) memory
+
+pub record Activation : Type 1 where
+  pub setting : Setting
+  pub image : ℕ  -- the address of the image's first byte
+  pub places : Places
+  pub f : Function
+  pub context : Context
+  pub plan : Plan
+  pub start : Start setting
+  pub pointer : ℕ  -- the frame pointer, WebAssembly's local 0
+  pub thread : ℕ  -- the thread pointer
+  pub result : ℕ  -- where the result goes, if it does not come back in the function's two words
+  pub same_declarations : context.declarations ≡ setting.program.declarations
+  -- The backend keeps the bootstrap's layout, which is x86-64's.
+  pub is_for_x86 : setting.program.declarations.target ≡ x86_64
+  pub has_started : can_start context f ≡ true
+  pub is_planned : IsPlanFor context (local_types f) plan
+  pub fits : Fits (record { pointer = pointer; image = image; thread = thread; places = places })
+  -- The frame is below the caller's, and above the stack's start.
+  pub has_room : setting.stack.start + plan.size + 80 ≤ pointer
+  pub is_below : pointer + 16 ≤ start.top
+  -- Frames are 16-byte aligned, as on x86-64.
+  pub is_aligned : pointer % 16 ≡ 0
+  pub is_inside : start.top ≤ end_of setting.stack
+  -- WebAssembly's memory is under 4 GiB, and the stack is in it.
+  pub stack_low : end_of setting.stack < 2 ^ 32
+  -- No datum is at address 0, which MIR keeps for null.
+  pub image_not_null : 0 < image
+  -- Every datum's address, and the word after it, fit in the memory.
+  -- The type tables that the image holds for MIR: descriptors, methods, layouts.
+  pub has_tables : WasmBackend.Proof.Image.HasTables setting.program.declarations setting.image image places
+  -- Each static is where the image says.
+  pub static_address : (id : RattleLanguage.Syntax.StaticId) (address : ℕ)
+      → RattleMiniProof.Host.IsAt image places (RattleMini.Item.static_item id) address
+      → setting.image.static_address id ≡ address
+  pub places_low : (item : Item) (offset : ℕ) → places item ≡ some offset → image + offset + 8 < 2 ^ 32
+  -- The function's result type, and the caller's place for a result of more than 16 bytes, which the
+  -- caller lends it.
+  pub result_type : Concrete
+  pub has_result_type : concrete context f.result ≡ some result_type
+  pub result_is_lent : fits_two_words (type_size setting.program.declarations result_type) ≡ false
+      → (start.top ≤ result)
+        × ((n a : ℕ) → size setting.program.declarations result_type ≡ some n
+            → result ≤ a → a < result + n
+            → (is_private setting start.memory a ≡ true) × (start.is_lent a ≡ true))
+  -- Every exposed block of MIR's memory at the start is reachable.
+  pub start_real : ExposedAreReal start.memory
+  -- What holds of the thread locals' areas at the start (`Areas.Ready`). The thread pointer is 0,
+  -- as the module has it, so the areas are the thread locals' places in the image.
+  pub start_ready : Ready setting image places start.memory start.bytes
+  pub no_thread : thread ≡ 0
+  -- The homes that the body's code keeps in WebAssembly locals (`Words.Frame.promoted`).
+  pub promoted : List Promoted
+  pub promoted_valid : valid promoted ≡ true
+  pub promoted_inside : inside_frame plan.homes_end promoted ≡ true
+
+mod _ (this : Activation) where
+  abbrev pub frame_pointer : ℕ
+  frame_pointer = this.pointer
+
+  abbrev pub the_frame : Frame
+  the_frame = record {
+    pointer = this.pointer;
+    image = this.image;
+    thread = this.thread;
+    places = this.places;
+  }
+
+  abbrev pub Described : Provenance → Type 0
+  Described = Describes this.image this.places
+
+  abbrev pub PublicIn : Memory → Provenance → Type 0
+  PublicIn = IsPublic Described
+
+  abbrev pub encoding_in : Memory → Encoding
+  encoding_in = Encodes Described
+
+  abbrev pub HoldsAt : Memory → (bytes : ℕ → ℕ) (address : ℕ) → Value → Type 0
+  HoldsAt memory bytes address value =
+      Holds this.context.declarations (encoding_in memory) value (bytes_from address bytes)
+
+  -- What a command may touch: what MIR may, and the thread locals' areas, which MIR may as soon as
+  -- it has made a copy (`Areas`), but not where the frame keeps the image's address.
+  abbrev pub rights_in : Heap → Rights
+  rights_in h = record {
+    may_read = λ address.
+        is_readable_in this.setting h.memory address || this.has_tables.in_locals address;
+    may_write = λ address.
+        (is_writable_in this.setting h.memory address || this.has_tables.in_locals address)
+        && not (in_range (range (frame_pointer - image_depth) 8) address);
+  }
+
+  -- What the enclosing statements have taken: MIR's blocks, between the homes and `top`.
+  pub record Scope : Type 0 where
+    pub top : ℕ
+    pub blocks : Slots
+    pub frames : List Stack.Frame
+    pub has_top : (this.plan.homes_end ≤ top) × (top ≤ this.plan.limit)
+    pub has_blocks : (id : BlockId) (part : Block)
+        → blocks id ≡ some part
+        → (frame_pointer ≤ part.addresses.start + top)
+          × (end_of part.addresses + this.plan.homes_end ≤ frame_pointer)
+
+  -- All but the values of the locals.
+  pub record IsLaidOut (scope : Scope) (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+    pub in_frame : InFrame this.start Described scope.blocks memory bytes
+    pub has_result_address : load 8 (frame_pointer - result_depth) bytes ≡ this.result
+    pub exposed_are_real : ExposedAreReal memory
+    pub locals_ready : Ready this.setting this.image this.places memory bytes
+
+  pub record HasValue (memory : Memory) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub type : Ty
+    pub home : Home
+    pub has_type_listed : get_elem? (local_types this.f) local ≡ some type
+    pub is_home : this.plan.home local ≡ some home
+    pub is_typed : has_type this.context value type ≡ true
+    pub holds : HoldsAt memory bytes (frame_pointer - home.depth) value
+
+  pub record IsFrame (scope : Scope) (locals : Locals) (memory : Memory) (bytes : ℕ → ℕ)
+      : Type 0 where
+    pub is_laid_out : IsLaidOut scope memory bytes
+    pub has_values : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → HasValue memory bytes local value
+
+  -- What a command sees, from the frame's bytes.
+  abbrev pub scene_of : Heap → (bytes : ℕ → ℕ) → ((address : ℕ) → bytes address < 256) → Scene
+  scene_of h bytes are = record {
+    frame = the_frame;
+    fits = this.fits;
+    rights = rights_in h;
+    bytes = bytes;
+    are_bytes = are;
+  }
+
+  -- A WebAssembly state stands for MIR's memory and locals: some bytes hold the frame, and the state
+  -- shows them, with room for the temporaries from `t` on. Its memory and bytes are well formed, as
+  -- Rattle's machine has it. `seen` is MIR's history of accesses since it last synchronized, which
+  -- each load and store adds to. (The parameter `touched` is where a body started; it says nothing
+  -- of the state.)
+  pub record StandsP (promoted : List Promoted) (scope : Scope) (touched : List History.Access) (t : ℕ)
+      (memory : Memory) (locals : Locals) (s : State) : Type 0 where
+    pub bytes : ℕ → ℕ
+    pub well_formed : IsWellFormed this.setting memory bytes
+    pub frame : IsFrame scope locals memory bytes
+    pub seen : List History.Access
+    -- The state's memory shows the bytes but for the promoted homes, which its locals hold.
+    pub shows :
+        ShowsIn promoted (scene_of (record { memory = memory; touched = seen }) bytes well_formed.has_bytes) s
+    pub room : Room t s
+
+  -- With no promoted home: the memory shows every byte.
+  abbrev pub Stands : (scope : Scope) (touched : List History.Access) (t : ℕ) (memory : Memory) (locals : Locals)
+      (s : State) → Type 0
+  Stands = StandsP []
+
+  -- With the activation's promoted homes.
+  abbrev pub StandsIn : (scope : Scope) (touched : List History.Access) (t : ℕ) (memory : Memory) (locals : Locals)
+      (s : State) → Type 0
+  StandsIn = StandsP this.promoted

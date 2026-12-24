@@ -1,0 +1,570 @@
+-- A sunk body refines the body it was sunk from (`WasmBackend.Sinking`).
+--
+-- The two bodies' locals agree but at the dead ones (`Agree`). A statement that reads none of them
+-- simulates itself (Rattle's `Proofs.Locals.Simulation` and `Proofs.Locals.Alike`, Apache-2.0,
+-- Anthropic PBC, whose operand relations this uses with `Kept`). Where a dead local `x` is built,
+-- the old body alone builds it (`by_old_assign`), and the two go on agreeing but at the dead ones,
+-- knowing that the new body would build the same value (`Built`): the assignments between don't
+-- change its fields. In the branch that reads `x` the new body builds it (`by_new_assign`), so the
+-- two agree but at the other dead ones, which that branch doesn't read.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, concrete, gives
+from RattleDenotation.Denotation use normally, run_body
+from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, update
+from RattleLanguage.Options use bind, find, is_some, traverse
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty, abort,
+    address_of, align_from, align_of, arm, assign, binary, bit_cast, block, bulk, c_function_pointer,
+    call, cast, choose_bits, const_value, constant, construct, copy, deref, element_of, exit,
+    extract, field_of, from_table, function, function_pointer, further, indirect, indirect_c,
+    intrinsic, is_same, known, label, load, loop, method, mul_add, operand, otherwise,
+    read_constant, return, rounding_cast, saturating_cast, size_from, size_of, skip, static_pointer,
+    store, switch, table_part, table_pointer, thread_local_pointer, truncating_cast, unaligned,
+    unary, unreachable, variant_at, variant_of, vector, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Value use Value, aggregate, has_nan, to_bits, to_values
+from RattleMirOptimizer.Operands use
+    ArgumentBy, CalleeBy, EachBy, PlaceBy, RvalueBy, arm_for, both_empty, both_next, in_address_of,
+    in_align_from, in_align_of, in_assign, in_binary, in_bit_cast, in_bulk, in_c_function_pointer,
+    in_call, in_cast, in_choose_bits, in_const_value, in_construct, in_deref, in_element,
+    in_extract, in_field, in_function, in_function_pointer, in_further, in_indirect, in_indirect_c,
+    in_intrinsic, in_is_same, in_known, in_load, in_method, in_mul_add, in_operand, in_part,
+    in_read_constant, in_rounding_cast, in_saturating_cast, in_size_from, in_size_of,
+    in_static_pointer, in_table, in_table_pointer, in_thread_local_pointer, in_truncating_cast,
+    in_unaligned, in_unary, in_variant_at, in_variant_of, written_cond, written_switch
+from RattleMirOptimizer.Proofs.Locals.Alike use
+    ReadAlike, WriteAlike, by_cond, by_definition, by_return, by_storage, by_store, by_switch
+from RattleMirOptimizer.Proofs.Locals.Operands use place_at_most
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_equal
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    Fits, Gives, GivesAtMost, Reads, Relation, Sides, Simulates, by_abort, by_append, by_block, by_skip,
+    by_exit, by_exits, by_fault, by_loop, by_new_assign, by_old_assign, by_statement, by_weakening,
+    push
+from RattleMirOptimizer.Proofs.Refinement use refines_pure
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from WasmBackend.Sinking use
+    Dead, argument_ok, arguments_ok, built_first, callee_ok, first_of, minus, operand_ok,
+    operands_ok, place_ok, prefixed, rvalue_ok, sink_arms, sink_body, sink_statement, window,
+    window_of
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Facts about options and booleans
+
+both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ p = (refl, p)
+both_true false _ p = absurd (false≢true p)
+
+and_true : (a : Bool) → a && true ≡ a
+and_true true = refl
+and_true false = refl
+
+not_true : (a : Bool) → not a ≡ true → a ≡ false
+not_true false _ = refl
+not_true true p = absurd (false≢true p)
+
+mod _ {A : Type 0} where
+  when_some : (test : Bool) {it : Option A} {a : A} → cond test it none ≡ some a
+      → (test ≡ true) × (it ≡ some a)
+  when_some true p = (refl, p)
+  when_some false {a = a} p = absurd (none-ne-some a p)
+
+  when_one : (test : Bool) {it a : A} → cond test (some it) none ≡ some a
+      → (test ≡ true) × (it ≡ a)
+  when_one test {it} {a} p =
+      let (holds, same) = when_some test p in (holds, some-injective it a same)
+
+  either : (first other : Option A) {a : A} → first_of first other ≡ some a
+      → (first ≡ some a) ⊎ ((first ≡ none) × (other ≡ some a))
+  either (some _) _ p = inl p
+  either none _ p = inr (refl, p)
+
+mod _ {A B : Type 0} where
+  inverted : (it : Option A) (f : A → Option B) {b : B} → bind it f ≡ some b
+      → (a : A) × (it ≡ some a) × (f a ≡ some b)
+  inverted (some a) _ p = (a, refl, p)
+  inverted none _ {b} p = absurd (none-ne-some b p)
+
+-- ---- Locals that agree but at the dead ones
+
+mod _ (dead : Dead) where
+  abbrev pub Agree : Relation
+  Agree l m = (z : Local) → dead z ≡ false → l z ≡ m z
+
+  -- The same operand, which reads no dead local.
+  abbrev pub Kept : Operand → Operand → Type 0
+  Kept a b = (a ≡ b) × (operand_ok dead a ≡ true)
+
+  pub kept_reads : (context : Context) (l m : Locals) → Agree l m
+      → (a : Operand) → operand_ok dead a ≡ true → read context l a ≡ read context m a
+  kept_reads _ _ _ agree (copy z) ok = agree z (not_true (dead z) ok)
+  kept_reads _ _ _ _ (constant _ _) _ = refl
+
+  pub same_fields : (context : Context) (l m : Locals) → Agree l m
+      → (fields : List Operand) → operands_ok dead fields ≡ true
+      → traverse (read context l) fields ≡ traverse (read context m) fields
+  same_fields _ _ _ _ [] _ = refl
+  same_fields context l m agree (a ∷ rest) ok =
+      let (first, others) = both_true _ _ ok in
+      let one = kept_reads context l m agree a first in
+      let more = same_fields context l m agree rest others in
+      λ i. bind (one i) λ b. bind (more i) λ bs. some (b ∷ bs)
+
+  pub reads_alike : (context : Context) {P : Relation}
+      → ((l m : Locals) → P l m → Agree l m)
+      → ReadAlike context P Kept
+  reads_alike context agree = record {
+    at_most = λ l m h a b kept.
+        subst (λ c. AtMost (read context m a) (read context l c)) kept.0
+          (at_most_equal (sym (kept_reads context l m (agree l m h) a kept.1)));
+    same_nans = λ l m h a b kept.
+        ap (λ r. holds_of r has_nan)
+          (sym (kept_reads context l m (agree l m h) a kept.1) ∙ ap (read context l) kept.0);
+  }
+
+  -- Writing a local keeps them agreeing.
+  pub agree_update : (l m : Locals) → Agree l m → (x : Local) (value : Value)
+      → Agree (update l x value) (update m x value)
+  agree_update _ _ agree x value z off =
+      ap (λ (it : Option Value). cond (eqb z x) (some value) it) (agree z off)
+
+  -- ---- What reads no dead local
+
+  pub kept_each : (list : List Operand) → operands_ok dead list ≡ true → EachBy Kept list list
+  kept_each [] _ = both_empty
+  kept_each (a ∷ rest) ok =
+      let (first, others) = both_true _ _ ok in both_next (refl, first) (kept_each rest others)
+
+  pub kept_place : (p : Place) → place_ok dead p ≡ true → PlaceBy Kept p p
+  kept_place (deref _ ty) ok = in_deref ty (refl, ok)
+  kept_place (field_of p variant index) ok = in_field variant index (kept_place p ok)
+  kept_place (element_of p _) ok =
+      let (first, other) = both_true _ _ ok in in_element (kept_place p first) (refl, other)
+  kept_place (further p _) ok =
+      let (first, other) = both_true _ _ ok in in_further (kept_place p first) (refl, other)
+  kept_place (unaligned p) ok = in_unaligned (kept_place p ok)
+
+  pub kept_argument : (g : GenericArg) → argument_ok dead g ≡ true → ArgumentBy Kept g g
+  kept_argument (known index) _ = in_known index
+  kept_argument (from_table _) ok = in_table (refl, ok)
+  kept_argument (table_part _ index) ok = in_part index (refl, ok)
+
+  pub kept_arguments : (list : List GenericArg) → arguments_ok dead list ≡ true
+      → EachBy (ArgumentBy Kept) list list
+  kept_arguments [] _ = both_empty
+  kept_arguments (g ∷ rest) ok =
+      let (first, others) = both_true _ _ ok in
+      both_next (kept_argument g first) (kept_arguments rest others)
+
+  pub kept_callee : (f : FunctionRef) → callee_ok dead f ≡ true → CalleeBy Kept f f
+  kept_callee (function id arguments) ok = in_function id (kept_arguments arguments ok)
+  kept_callee (method witness trait index arguments) ok =
+      let (first, others) = both_true _ _ ok in
+      in_method trait index (kept_argument witness first) (kept_arguments arguments others)
+  kept_callee (indirect _) ok = in_indirect (refl, ok)
+  kept_callee (indirect_c _) ok = in_indirect_c (refl, ok)
+
+  pub kept_rvalue : (e : Rvalue) → rvalue_ok dead e ≡ true → RvalueBy Kept e e
+  kept_rvalue (operand _) ok = in_operand (refl, ok)
+  kept_rvalue (unary operator ty _) ok = in_unary operator ty (refl, ok)
+  kept_rvalue (binary operator ty _ _) ok =
+      let (first, second) = both_true _ _ ok in in_binary operator ty (refl, first) (refl, second)
+  kept_rvalue (mul_add mode ty _ _ _) ok =
+      let (first, others) = both_true _ _ ok in
+      let (second, third) = both_true _ _ others in
+      in_mul_add mode ty (refl, first) (refl, second) (refl, third)
+  kept_rvalue (cast from to _) ok = in_cast from to (refl, ok)
+  kept_rvalue (truncating_cast from to _) ok = in_truncating_cast from to (refl, ok)
+  kept_rvalue (saturating_cast from to _) ok = in_saturating_cast from to (refl, ok)
+  kept_rvalue (bit_cast from to _) ok = in_bit_cast from to (refl, ok)
+  kept_rvalue (rounding_cast mode from to _) ok = in_rounding_cast mode from to (refl, ok)
+  kept_rvalue (choose_bits format _) ok = in_choose_bits format (refl, ok)
+  kept_rvalue (construct ty variant fields) ok = in_construct ty variant (kept_each fields ok)
+  kept_rvalue (extract _ variant index) ok = in_extract variant index (refl, ok)
+  kept_rvalue (variant_of _) ok = in_variant_of (refl, ok)
+  kept_rvalue (load p) ok = in_load (kept_place p ok)
+  kept_rvalue (address_of p) ok = in_address_of (kept_place p ok)
+  kept_rvalue (variant_at p) ok = in_variant_at (kept_place p ok)
+  kept_rvalue (size_of ty) _ = in_size_of ty
+  kept_rvalue (align_of ty) _ = in_align_of ty
+  kept_rvalue (size_from g) ok = in_size_from (kept_argument g ok)
+  kept_rvalue (align_from g) ok = in_align_from (kept_argument g ok)
+  kept_rvalue (const_value index) _ = in_const_value index
+  kept_rvalue (is_same g h) ok =
+      let (first, second) = both_true _ _ ok in
+      in_is_same (kept_argument g first) (kept_argument h second)
+  kept_rvalue (function_pointer f) ok = in_function_pointer (kept_callee f ok)
+  kept_rvalue (c_function_pointer id) _ = in_c_function_pointer id
+  kept_rvalue (table_pointer index) _ = in_table_pointer index
+  kept_rvalue (static_pointer id) _ = in_static_pointer id
+  kept_rvalue (thread_local_pointer id) _ = in_thread_local_pointer id
+  kept_rvalue (intrinsic name sources) ok = in_intrinsic name (kept_each sources ok)
+
+-- Agreeing but at fewer dead locals is agreeing.
+pub widen : (dead : Dead) (x : Local) (l m : Locals) → Agree (minus dead x) l m → Agree dead l m
+widen dead x _ _ agree z off = agree z (ap (λ b. b && not (eqb z x)) off)
+
+-- A dead local isn't a live one.
+pub apart : (dead : Dead) (x z : Local) → dead x ≡ true → dead z ≡ false → eqb z x ≡ false
+apart dead x z is_dead is_live = by_cases (eqb z x) refl
+  where
+    by_cases : (b : Bool) → eqb z x ≡ b → b ≡ false
+    by_cases false _ = refl
+    by_cases true same =
+        let is_same : z ≡ x = (eqb-eq-true_iff z x).0 same in
+        absurd (false≢true (sym is_live ∙ ap dead is_same ∙ is_dead))
+
+pub apart_too : (dead : Dead) (x z : Local) → dead x ≡ true → dead z ≡ false → eqb x z ≡ false
+apart_too dead x z is_dead is_live = by_cases (eqb x z) refl
+  where
+    by_cases : (b : Bool) → eqb x z ≡ b → b ≡ false
+    by_cases false _ = refl
+    by_cases true same =
+        let is_same : x ≡ z = (eqb-eq-true_iff x z).0 same in
+        absurd (false≢true (sym is_live ∙ sym (ap dead is_same) ∙ is_dead))
+
+pub eqb_self : (x : Local) → eqb x x ≡ true
+eqb_self x = (eqb-eq-true_iff x x).1 refl
+
+-- ---- The simulation
+
+mod _ (setting : Setting) (context : Context) (types : List Ty) where
+  abbrev pub sides : Sides
+  sides = record { setting = setting; context = context; old_types = types; new_types = types }
+
+  abbrev pub Exits : Dead → ℕ → Relation
+  Exits dead _ = Agree dead
+
+  -- The new body simulates the old one, and they agree but at the dead locals.
+  abbrev pub Sim : Dead → Body → Body → Type 1
+  Sim dead old new = Simulates sides (Exits dead) (Agree dead) old new (Agree dead)
+
+  -- Leaving a block or a loop keeps them agreeing.
+  pushed : (dead : Dead) (depth : ℕ) (l m : Locals)
+      → Exits dead depth l m → push (Agree dead) (Exits dead) depth l m
+  pushed _ zero _ _ h = h
+  pushed _ (suc _) _ _ h = h
+
+  pub writes : (dead : Dead) (x : Local) → WriteAlike sides (Agree dead) x x (Agree dead)
+  writes dead x l m agree value fit = (fit, agree_update dead l m agree x value)
+
+  reads : (dead : Dead) → ReadAlike context (Agree dead) (Kept dead)
+  reads dead = reads_alike dead context λ _ _ h. h
+
+  -- A statement whose operands read no dead local.
+  defined : (dead : Dead) (x : Local) {old : Local → Statement}
+      → RattleMirOptimizer.Operands.DefinitionBy (Kept dead) old old
+      → Sim dead (old x ⨾ skip) (old x ⨾ skip)
+  defined dead x definition =
+      by_definition (Kept dead) (reads dead) x x definition (λ _ p. p) (writes dead x)
+
+  either_way : {exits : ℕ → Relation} {P Q after : Relation} {t t' f f' : Body}
+      → ((l m : Locals) → Q l m → P l m)
+      → Simulates sides exits P t t' after → Simulates sides exits P f f' after
+      → (b : Bool)
+      → Simulates sides exits Q (cond b t f) (cond b t' f') after
+  either_way weaker on_true _ true = by_weakening weaker (λ _ _ h. h) on_true
+  either_way weaker _ on_false false = by_weakening weaker (λ _ _ h. h) on_false
+
+  window_found : (dead : Dead) (first : Statement)
+      (next : Local → Ty → ℕ → List Operand → Option Body) {new : Body}
+      → window_of dead first next ≡ some new
+      → (x : Local) × (ty : Ty) × (variant : ℕ) × (fields : List Operand)
+        × (first ≡ assign x (construct ty variant fields)) × (dead x ≡ true)
+        × (operands_ok dead fields ≡ true) × (next x ty variant fields ≡ some new)
+  window_found dead (assign x (construct ty variant fields)) next p =
+      let (holds, found) = when_some _ p in
+      let (is_dead, ok) = both_true _ _ holds in
+      (x, ty, variant, fields, refl, is_dead, ok, found)
+  window_found _ _ _ {new} p = absurd (none-ne-some new p)
+
+  -- ---- Where a dead local is built
+
+  mod _ (dead : Dead) (x : Local) (ty : Ty) (variant : ℕ) (fields : List Operand)
+      (is_dead : dead x ≡ true) where
+    abbrev pub built : Rvalue
+    built = construct ty variant fields
+
+    -- What it builds from these locals, if anything.
+    abbrev pub found : Locals → Option Value
+    found m =
+        bind (concrete context ty) λ own.
+          bind (traverse (read context m) fields) λ values. some (aggregate own variant (to_values values))
+
+    -- The old body has built it, and the new one would build the same.
+    abbrev pub Built : Relation
+    Built l m =
+        Agree dead l m
+        × ((value : Value) × (m x ≡ some value) × Gives context l built value
+            × Fits context types x value)
+
+    assoc : (c : Option RattleLanguage.Types.Concrete) (t : Option (List Value))
+        → bind c (λ own. bind t λ values. gives (aggregate own variant (to_values values)))
+          ≡ bind (bind c λ own. bind t λ values. some (aggregate own variant (to_values values)))
+              gives
+    assoc none _ = refl
+    assoc (some _) none = refl
+    assoc (some _) (some _) = refl
+
+    pub evaluated : (m : Locals) → evaluate context m built ≡ bind (found m) gives
+    evaluated m = assoc (concrete context ty) (traverse (read context m) fields)
+
+    -- The old body alone builds it.
+    pub old_built : operands_ok dead fields ≡ true
+        → Simulates sides (Exits dead) (Agree dead) (assign x built ⨾ skip) skip Built
+    old_built ok =
+        by_old_assign x built λ l m agree.
+          (found m, record { keeps = λ action p. sym (evaluated m) ∙ p },
+            λ value is_found fit.
+              let after : Agree dead l (update m x value) = λ z off.
+                agree z off
+                ∙ sym (ap (λ b. cond b (some value) (m z)) (apart dead x z is_dead off)) in
+              let here : update m x value x ≡ some value =
+                ap (λ b. cond b (some value) (m x)) (eqb_self x) in
+              let same : found l ≡ found m =
+                ap
+                  (λ (t : Option (List Value)).
+                    bind (concrete context ty) λ own.
+                      bind t λ values. some (aggregate own variant (to_values values)))
+                  (same_fields dead context l m agree fields ok) in
+              (after, (value, here,
+                record { is_given = evaluated l ∙ ap (λ it. bind it gives) (same ∙ is_found) },
+                fit)))
+
+    -- An assignment between keeps it, if it is to a live local that the fields don't read.
+    pub middle : (y : Local) (e : Rvalue)
+        → not (dead y) && (rvalue_ok dead e && operands_ok (λ z. eqb z y) fields) ≡ true
+        → Simulates sides (Exits dead) Built (assign y e ⨾ skip) (assign y e ⨾ skip) Built
+    middle y e ok =
+        let (is_live, others) = both_true _ _ ok in
+        let (e_ok, unread) = both_true _ _ others in
+        by_definition (Kept dead) (reads_alike dead context λ _ _ h. h.0) y y
+          (in_assign (kept_rvalue dead e e_ok)) (λ _ p. p)
+          λ l m h w fit.
+            let (agree, (value, is_value, gives_value, fits)) = h in
+            let live = not_true (dead y) is_live in
+            let still : update m y w x ≡ some value =
+              ap (λ b. cond b (some w) (m x)) (apart_too dead x y is_dead live) ∙ is_value in
+            let unchanged : Agree (λ z. eqb z y) (update l y w) l = λ z off.
+              ap (λ b. cond b (some w) (l z)) off in
+            let same =
+              same_fields (λ z. eqb z y) context (update l y w) l unchanged fields unread in
+            (fit, (agree_update dead l m agree y w, (value, still,
+              record {
+                is_given =
+                  ap
+                    (λ (t : Option (List Value)).
+                      bind (concrete context ty) λ own.
+                        bind t λ values. gives (aggregate own variant (to_values values)))
+                    same
+                  ∙ gives_value.is_given;
+              },
+              fits)))
+
+    -- Where the new body builds it, it has the old body's value.
+    arrived : (l m : Locals) → Agree dead l m → (value : Value) → m x ≡ some value
+        → (z : Local) (b : Bool) → eqb z x ≡ b → minus dead x z ≡ false
+        → update l x value z ≡ m z
+    arrived l m _ value is_value z true is_x _ =
+        ap (λ c. cond c (some value) (l z)) is_x
+        ∙ sym is_value
+        ∙ ap m (sym ((eqb-eq-true_iff z x).0 is_x))
+    arrived l m agree value _ z false is_x off =
+        let live : dead z ≡ false =
+          sym (and_true (dead z)) ∙ ap (λ c. dead z && not c) (sym is_x) ∙ off in
+        ap (λ c. cond c (some value) (l z)) is_x ∙ agree z live
+
+    -- In the branch that reads it, the new body builds it too.
+    pub new_built : {P : Relation}
+        → ((l m : Locals) → P l m → Built l m)
+        → Simulates sides (Exits dead) P skip (built_first x ty variant fields skip)
+            (Agree (minus dead x))
+    new_built from = by_new_assign x built λ l m h.
+        let (agree, (value, is_value, gives_value, fits)) = from l m h in
+        (value, gives_value, fits,
+          λ z off. arrived l m agree value is_value z (eqb z x) refl off)
+
+    -- A branch, as it was or with the value built first.
+    pub arm_sim : {P : Relation}
+        → ((l m : Locals) → P l m → Built l m)
+        → (old : Body) {new : Body}
+        → ((new' : Body) → sink_body dead old ≡ some new' → Sim dead old new')
+        → ((new' : Body) → sink_body (minus dead x) old ≡ some new' → Sim (minus dead x) old new')
+        → prefixed x ty variant fields (sink_body dead old) (sink_body (minus dead x) old) ≡ some new
+        → Simulates sides (Exits dead) P old new (Agree dead)
+    arm_sim {P} from old {new} plain moved p =
+        elim (either (sink_body dead old) _ p) [
+          | inl is_plain ↦
+              by_weakening (λ l m h. (from l m h).0) (λ _ _ h. h) (plain new is_plain)
+          | inr (_, is_moved) ↦
+              let (inner, found, same) = inverted (sink_body (minus dead x) old) _ is_moved in
+              subst (λ n. Simulates sides (Exits dead) P old n (Agree dead))
+                (some-injective _ _ same)
+                (by_weakening (λ _ _ h. h) (widen dead x)
+                  (by_append (new_built from)
+                    (by_exits (λ _ l m h. widen dead x l m h) (moved inner found))))
+        ]
+
+  -- ---- Bodies
+
+  mutual
+    pub sim_body : (dead : Dead) (old new : Body) → sink_body dead old ≡ some new → Sim dead old new
+    sim_body dead skip new p =
+        subst (Sim dead skip) (some-injective _ _ p) (by_skip λ _ _ h. h)
+    sim_body dead (first ⨾ rest) new p =
+        elim
+          (either
+            (window_of dead first λ x ty variant fields. window dead x ty variant fields rest) _ p) [
+          | inl windowed ↦
+              let (x, ty, variant, fields, is_first, is_dead, ok, found) =
+                window_found dead first _ windowed in
+              subst (λ s. Sim dead (s ⨾ rest) new) (sym is_first)
+                (by_append (old_built dead x ty variant fields is_dead ok)
+                  (sim_window dead x ty variant fields is_dead rest new found))
+          | inr (_, plain) ↦
+              let (first', is_first, more) = inverted (sink_statement dead first) _ plain in
+              let (rest', is_rest, same) = inverted (sink_body dead rest) _ more in
+              subst (Sim dead (first ⨾ rest)) (some-injective _ _ same)
+                (by_append (sim_statement dead first first' is_first)
+                  (sim_body dead rest rest' is_rest))
+        ]
+
+    pub sim_window : (dead : Dead) (x : Local) (ty : Ty) (variant : ℕ) (fields : List Operand)
+        (is_dead : dead x ≡ true) (rest new : Body)
+        → window dead x ty variant fields rest ≡ some new
+        → Simulates sides (Exits dead) (Built dead x ty variant fields is_dead) rest new (Agree dead)
+    sim_window dead x ty variant fields is_dead (assign y e ⨾ rest) new p =
+        let (ok, q) = when_some _ p in
+        let (rest', is_rest, same) = inverted (window dead x ty variant fields rest) _ q in
+        subst
+          (λ n. Simulates sides (Exits dead) (Built dead x ty variant fields is_dead) (assign y e ⨾ rest)
+            n (Agree dead))
+          (some-injective _ _ same)
+          (by_append (middle dead x ty variant fields is_dead y e ok)
+            (sim_window dead x ty variant fields is_dead rest rest' is_rest))
+    sim_window dead x ty variant fields is_dead (Statement.cond a on_true on_false ⨾ rest) new p =
+        let (ok, q) = when_some _ p in
+        let (on_true', is_true, q1) =
+          inverted
+            (prefixed x ty variant fields (sink_body dead on_true)
+              (sink_body (minus dead x) on_true))
+            _ q in
+        let (on_false', is_false, q2) =
+          inverted
+            (prefixed x ty variant fields (sink_body dead on_false)
+              (sink_body (minus dead x) on_false))
+            _ q1 in
+        let (rest', is_rest, same) = inverted (sink_body dead rest) _ q2 in
+        let from = λ (l m : Locals) (h : Built dead x ty variant fields is_dead l m). h in
+        subst
+          (λ n. Simulates sides (Exits dead) (Built dead x ty variant fields is_dead)
+            (Statement.cond a on_true on_false ⨾ rest) n (Agree dead))
+          (some-injective _ _ same)
+          (by_append
+            (by_cond (Kept dead) (reads_alike dead context λ _ _ h. h.0)
+              {on_true = on_true} {on_true' = on_true'} {on_false = on_false}
+              {on_false' = on_false'} (refl, ok) written_cond
+              λ b. either_way {P = Built dead x ty variant fields is_dead}
+                (λ _ _ h. h.0)
+                (arm_sim dead x ty variant fields is_dead from on_true
+                  (λ n found. sim_body dead on_true n found)
+                  (λ n found. sim_body (minus dead x) on_true n found) is_true)
+                (arm_sim dead x ty variant fields is_dead from on_false
+                  (λ n found. sim_body dead on_false n found)
+                  (λ n found. sim_body (minus dead x) on_false n found) is_false) b)
+            (sim_body dead rest rest' is_rest))
+    sim_window _ _ _ _ _ _ _ new p = absurd (none-ne-some new p)
+
+    pub sim_statement : (dead : Dead) (old new : Statement)
+        → sink_statement dead old ≡ some new → Sim dead (old ⨾ skip) (new ⨾ skip)
+    sim_statement dead (assign x e) new p =
+        let (ok, same) = when_one _ p in
+        subst (λ s. Sim dead (assign x e ⨾ skip) (s ⨾ skip)) same
+          (defined dead x (in_assign (kept_rvalue dead e ok)))
+    sim_statement dead (store place a) new p =
+        let (ok, same) = when_one _ p in
+        let (place_kept, a_kept) = both_true _ _ ok in
+        subst (λ s. Sim dead (store place a ⨾ skip) (s ⨾ skip)) same
+          (by_store (Kept dead) (reads dead) place place (refl, a_kept) λ l m h.
+            (record {
+              leads = λ next.
+                  place_at_most context m l ((reads dead).at_most l m h)
+                    (kept_place dead place place_kept) next;
+              align = refl;
+            }, h))
+    sim_statement _ (vector _ _) new p = absurd (none-ne-some new p)
+    sim_statement dead (bulk x operation sources) new p =
+        let (ok, same) = when_one _ p in
+        subst (λ s. Sim dead (bulk x operation sources ⨾ skip) (s ⨾ skip)) same
+          (defined dead x (in_bulk operation (kept_each dead sources ok)))
+    sim_statement dead (call x f arguments) new p =
+        let (ok, same) = when_one _ p in
+        let (f_kept, arguments_kept) = both_true _ _ ok in
+        subst (λ s. Sim dead (call x f arguments ⨾ skip) (s ⨾ skip)) same
+          (defined dead x
+            (in_call (kept_callee dead f f_kept) (kept_each dead arguments arguments_kept)))
+    sim_statement dead (read_constant x witness trait index) new p =
+        let (ok, same) = when_one _ p in
+        subst (λ s. Sim dead (read_constant x witness trait index ⨾ skip) (s ⨾ skip)) same
+          (defined dead x (in_read_constant trait index (kept_argument dead witness ok)))
+    sim_statement dead (with_storage x ty body) new p =
+        let (body', is_body, same) = inverted (sink_body dead body) _ p in
+        subst (λ s. Sim dead (with_storage x ty body ⨾ skip) (s ⨾ skip)) (some-injective _ _ same)
+          (by_storage x ty (writes dead x) (sim_body dead body body' is_body))
+    sim_statement _ (with_witness _ _ _ _ _) new p = absurd (none-ne-some new p)
+    sim_statement dead (Statement.cond a on_true on_false) new p =
+        let (ok, q) = when_some _ p in
+        let (on_true', is_true, q1) = inverted (sink_body dead on_true) _ q in
+        let (on_false', is_false, same) = inverted (sink_body dead on_false) _ q1 in
+        subst (λ s. Sim dead (Statement.cond a on_true on_false ⨾ skip) (s ⨾ skip))
+          (some-injective _ _ same)
+          (by_cond (Kept dead) (reads dead) {on_true = on_true} {on_true' = on_true'}
+            {on_false = on_false} {on_false' = on_false'} (refl, ok) written_cond
+            λ b. either_way {P = Agree dead} (λ _ _ h. h.0) (sim_body dead on_true on_true' is_true)
+              (sim_body dead on_false on_false' is_false) b)
+    sim_statement dead (switch a arms) new p =
+        let (ok, q) = when_some _ p in
+        let (arms', is_arms, same) = inverted (sink_arms dead arms) _ q in
+        subst (λ s. Sim dead (switch a arms ⨾ skip) (s ⨾ skip)) (some-injective _ _ same)
+          (by_switch (Kept dead) (reads dead) (refl, ok) written_switch λ ty n.
+            by_weakening (λ _ _ h. h.0) (λ _ _ h. h)
+              (sim_arms dead arms arms' is_arms (to_bits ty n)))
+    sim_statement dead (block body) new p =
+        let (body', is_body, same) = inverted (sink_body dead body) _ p in
+        subst (λ s. Sim dead (block body ⨾ skip) (s ⨾ skip)) (some-injective _ _ same)
+          (by_block (by_exits (pushed dead) (sim_body dead body body' is_body)))
+    sim_statement dead (loop body) new p =
+        let (body', is_body, same) = inverted (sink_body dead body) _ p in
+        subst (λ s. Sim dead (loop body ⨾ skip) (s ⨾ skip)) (some-injective _ _ same)
+          (by_loop (by_exits (pushed dead) (sim_body dead body body' is_body)))
+    sim_statement dead (exit depth) new p =
+        subst (λ s. Sim dead (exit depth ⨾ skip) (s ⨾ skip)) (some-injective _ _ p)
+          (by_exit depth λ _ _ h. h)
+    sim_statement dead (return a) new p =
+        let (ok, same) = when_one _ p in
+        subst (λ s. Sim dead (return a ⨾ skip) (s ⨾ skip)) same
+          (by_return (Kept dead) (reads dead) (refl, ok))
+    sim_statement dead (label number) new p =
+        subst (λ s. Sim dead (label number ⨾ skip) (s ⨾ skip)) (some-injective _ _ p)
+          (by_statement _ _ refl λ l m h. refines_pure (normally l) (normally m) h)
+    sim_statement dead (abort kind) new p =
+        subst (λ s. Sim dead (abort kind ⨾ skip) (s ⨾ skip)) (some-injective _ _ p) (by_abort kind)
+    sim_statement dead unreachable new p = by_fault unreachable λ _ _ _. refl
+
+    pub sim_arms : (dead : Dead) (arms arms' : Arms) → sink_arms dead arms ≡ some arms'
+        → (bits : ℕ) → Sim dead (arm_for arms bits) (arm_for arms' bits)
+    sim_arms dead (arm keys body rest) arms' p bits =
+        let (body', is_body, q) = inverted (sink_body dead body) _ p in
+        let (rest', is_rest, same) = inverted (sink_arms dead rest) _ q in
+        subst (λ a. Sim dead (arm_for (arm keys body rest) bits) (arm_for a bits))
+          (some-injective _ _ same)
+          (either_way (λ _ _ h. h) (sim_body dead body body' is_body)
+            (sim_arms dead rest rest' is_rest bits) (is_some (find (eqb bits) keys)))
+    sim_arms dead (otherwise body) arms' p bits =
+        let (body', is_body, same) = inverted (sink_body dead body) _ p in
+        subst (λ a. Sim dead body (arm_for a bits)) (some-injective _ _ same)
+          (sim_body dead body body' is_body)

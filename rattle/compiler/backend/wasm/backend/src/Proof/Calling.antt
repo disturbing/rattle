@@ -1,0 +1,61 @@
+-- Calling one of the module's own functions: the call leads where its body ends.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Wasm.Interpreter use Spent, Trapped, Host, Outcome, after_call, finished, out_of_fuel, perform, run
+from Wasm.Step use Stack, State, Store, entered, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, function_in, own, ◌then◌, ◌⨾◌
+from WasmBackend.Proof.Runs use Leads, after_it, begins
+from WasmBackend.Proof.Kept use Goes, Spends
+from native.List use length
+from std.List use [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (h : Host) (m : Module) where
+  -- What the caller makes of the body's outcome: it goes on with `results` and the callee's store.
+  abbrev pub Ending : (count : ℕ) → Outcome → Store → Stack → Type 0
+  Ending count o store results =
+      (caller : State) (outer : Stack)
+      → after_call count caller outer o ≡ finished (record caller { store = store }) (results ++ outer)
+
+  -- From `s`, the body ends so, unless the fuel runs out first.
+  pub record Returns (s : State) (body : Code) (count : ℕ) (store : Store) (results : Stack) : Type 0 where
+    pub goes : (fuel : ℕ)
+        → Spends s (run h m fuel s [] body) ⊎ Ending count (run h m fuel s [] body) store results
+    -- The body calls no import.
+    pub keeps : store.history ≡ s.store.history
+
+  pub leads_call : {s : State} {vs args : Stack} {x : ℕ} {f : W.Function} {store : Store}
+      {results : Stack}
+      → function_in m x ≡ some (own f)
+      → split (length f.type.parameters) (args ++ vs) ≡ some (args, vs)
+      → Returns (record { store = s.store; locals = entered f args }) f.body (length f.type.results)
+          store results
+      → Leads h m s (args ++ vs) (W.call x ⨾ done) (record s { store = store }) (results ++ vs)
+  unfolding run perform after_call
+  leads_call {s} {vs} {args} {x} {f} {store} {results} is_own is_split body = record { goes = goes; keeps = body.keeps }
+    where
+      inside : State
+      inside = record { store = s.store; locals = entered f args }
+
+      performs : (fuel : ℕ)
+          → perform h m (suc fuel) s (args ++ vs) (W.call x)
+            ≡ after_call (length f.type.results) s vs (run h m fuel inside [] f.body)
+      performs fuel = rw (is_own, is_split) refl
+
+      ends : (fuel : ℕ) (rest : Code)
+          → Goes h m (suc (suc fuel)) (after_it h m (suc fuel) rest (perform h m (suc fuel) s (args ++ vs) (W.call x)))
+              (record s { store = store }) (results ++ vs) rest
+      ends fuel rest = rw (performs fuel) (elim (body.goes fuel) [
+        | inl ran_out ↦ inl (ran_out.0, rw ran_out.1 refl, ran_out.2 ∙ sym body.keeps)
+        | inr ending ↦ inr (suc fuel, omega, rw (ending s vs) refl)
+      ])
+
+      goes : (rest : Code) (fuel : ℕ)
+          → Goes h m fuel (run h m fuel s (args ++ vs) ((W.call x ⨾ done) then rest))
+              (record s { store = store }) (results ++ vs) rest
+      goes rest zero = inl (_, refl, sym body.keeps)
+      goes rest (suc zero) = inl (_, refl, sym body.keeps)
+      goes rest (suc (suc fuel)) = rw (begins h m (suc fuel) s (args ++ vs) (W.call x) rest) (ends fuel rest)

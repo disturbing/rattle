@@ -1,0 +1,148 @@
+-- Does the interface that Rattle's proof of one function rests on, `RattleFunction.Processor`, take
+-- WebAssembly? It was written for machines with registers and a program counter. This gives it the
+-- steps of the model instead. Nothing is proved here but that everything has the right type.
+--
+-- `Permits`, `no_tables` and the shape of the instance follow Rattle's own toy processor,
+-- `compiler/backend/refinement/function/tests/src/Toy.antt`, copyright 2026 Anthropic PBC, Apache-2.0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Access, Cpu, Encoding, Image, Processor, Rights, Setting, atomic, plain, reads, updates, writes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use Pointer, Value, bool, byte, int, ptr, unit
+from Wasm.Memory use page_size, size_of
+from Wasm.Step use Event, Next, Stack, State, Step, exhausted, going, trapped
+from Wasm.Syntax use
+    Code, Module, call, done, frame, i32_of, i64_of, label, load, store, ◌⨾◌
+use Wasm.Syntax as W
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- There are no registers to share between functions: the whole state of a thread but its memory.
+pub record Registers : Type 0 where
+  pub called : ℕ  -- the function that is being called, which is all a program counter is used for
+  pub pages : ℕ
+  pub history : List Event
+  pub globals : List W.Value  -- the first is the pointer to the stack in linear memory
+  pub locals : List W.Value
+  pub stack : Stack
+  pub code : Code
+
+abbrev state_of : Cpu Registers → State
+state_of cpu = record {
+  store = record {
+    memory = record { bytes = cpu.bytes; pages = cpu.registers.pages };
+    globals = cpu.registers.globals;
+    history = cpu.registers.history;
+  };
+  locals = cpu.registers.locals;
+}
+
+abbrev bits : W.Value → ℕ
+bits (i32_of n) = n
+bits (i64_of n) = n
+bits (W.float_of _ n) = n
+
+-- What the next instruction, inside its labels and frames, accesses.
+abbrev access_of : Stack → Code → Option Access
+access_of _ (label _ _ inner code ⨾ _) = access_of inner code
+access_of _ (frame _ _ inner code ⨾ _) = access_of inner code
+access_of (address ∷ _) (load _ w _ offset ⨾ _) = some (reads (range (bits address + offset) (size_of w)))
+access_of (_ ∷ address ∷ _) (store _ w offset ⨾ _) =
+    some (writes (range (bits address + offset) (size_of w)))
+access_of _ _ = none
+
+abbrev Permits : Rights → Option Access → Type 0
+Permits (plain _ _) none = Unit
+Permits (plain readable _) (some (reads part)) = (i : ℕ) → i < part.size → readable (part.start + i) ≡ true
+Permits (plain _ writable) (some (writes part)) = (i : ℕ) → i < part.size → writable (part.start + i) ≡ true
+Permits (plain _ _) (some (updates _)) = ⊥
+Permits (atomic expected) actual = actual ≡ some expected
+
+-- What an engine does when its own stack is full is not up to the code: as if it had called the
+-- routine that ends the process.
+pub data Goes (image : Image) (before after : Cpu Registers) : Next → Type 0 where
+  to : {s : State} {vs : Stack} {es : Code}
+      → state_of after ≡ s
+      → after.registers.stack ≡ vs
+      → after.registers.code ≡ es
+      → Goes image before after (going s vs es)
+  gives_up : {overflow : ℕ}
+      → image.entry RattleFunction.Processor.overflow ≡ some overflow
+      → after ≡ (record before {
+        registers.called = overflow;
+        registers.code = call overflow ⨾ done;
+      })
+      → Goes image before after exhausted
+
+-- A MIR value in one WebAssembly value. Pointers are 64 bits wide, as in `compiler`.
+pub data Represents (encoding : Encoding) : Value → W.Value → Type 0 where
+  nothing : {word : W.Value} → Represents encoding unit word
+  flag : (b : Bool) → Represents encoding (bool b) (i64_of (cond b 1 0))
+  natural : {ty : IntTy} (n : ℕ) → Represents encoding (int ty (pos n)) (i64_of n)
+  reference : (pointer : Pointer)
+      → encoding (byte 0 pointer.provenance) 0
+      → Represents encoding (ptr pointer) (i64_of pointer.address)
+
+-- The last argument is on top.
+pub data Pushed (encoding : Encoding) : List Value → (below : Stack) → Stack → Type 0 where
+  none_left : {below : Stack} → Pushed encoding [] below below
+  pushes : {v : Value} {rest : List Value} {w : W.Value} {below top : Stack}
+      → Represents encoding v w
+      → Pushed encoding rest (w ∷ below) top
+      → Pushed encoding (v ∷ rest) below top
+
+abbrev no_tables : (image : Image) → Cache (Unit {0})
+no_tables image = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  -- A function's address would be its place in the table.
+  Describes = λ _ _. ⊥;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+abbrev stack_pointer : Cpu Registers → ℕ
+stack_pointer cpu = bits (get_or cpu.registers.globals 0 (i64_of 0))
+
+abbrev pub wasm : (m : Module) → Processor
+wasm m = record {
+  Registers = Registers;
+  program_counter = λ registers. registers.called;
+  MayRun = λ _ rights cpu.
+      Permits rights (access_of cpu.registers.stack cpu.registers.code)
+      × ¬ Step m (state_of cpu) cpu.registers.stack cpu.registers.code trapped;
+  Step = λ image _ before after.
+      (next : Next)
+      × Step m (state_of before) before.registers.stack before.registers.code next
+      × Goes image before after next;
+  Tables = Unit;
+  cache = λ _. no_tables;
+  Passes = λ setting _ encoding _ routine arguments cpu.
+      (below : Stack) × (rest : Code)
+      × (setting.image.entry routine ≡ some cpu.registers.called)
+      × (cpu.registers.code ≡ call cpu.registers.called ⨾ rest)
+      × Pushed encoding arguments below cpu.registers.stack
+      × (setting.stack.start < stack_pointer cpu);
+  -- The caller's locals, globals and the rest of its stack are untouched, and it goes on after the
+  -- call. No convention about registers is needed for it.
+  Returns = λ setting encoding routine arguments start result cpu.
+      (below : Stack) × (rest : Code) × (word : W.Value)
+      × (start.registers.code ≡ call start.registers.called ⨾ rest)
+      × Pushed encoding arguments below start.registers.stack
+      × Represents encoding result word
+      × (cpu.registers.code ≡ rest)
+      × (cpu.registers.stack ≡ word ∷ below)
+      × (cpu.registers.locals ≡ start.registers.locals)
+      × (cpu.registers.globals ≡ start.registers.globals);
+  frame_top = λ _ _ _. stack_pointer;
+  is_lent = λ _ _ _ _ _. false;
+}

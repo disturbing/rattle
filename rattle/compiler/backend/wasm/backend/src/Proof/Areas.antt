@@ -1,0 +1,297 @@
+-- Where each thread local's copy goes, and what holds of those places at all times.
+--
+-- MIR makes a thread's copy of a thread local the first time the thread asks for it
+-- (`RattleMemory.ThreadLocals.own_copy`, Apache-2.0, Anthropic PBC), at an address the machine
+-- chooses: any that is aligned, not null and clear of the live blocks. The module has one thread,
+-- whose copies are in the image, each at its thread local's place (`Program.datum_of`), and the
+-- code finds one at the thread pointer, 0, plus that place. So each thread local has an area there,
+-- as long as MIR's layout of it (`Area`), and `Ready` says what holds of the areas: they are apart
+-- from the stack, the image's constants and each other; a copy is at its area; no other block has an
+-- address in one; and an area with no copy yet holds zeros, as a new copy does. The areas are
+-- always the code's to read and write (`Frame.rights_in`), so making a copy changes no rights.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌, ◌%◌
+from RattleBehavior.Locals use layout_of_local
+from RattleFunction.Agreement use has_byte, is_outside_mir, is_private
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use Changes, by_equality, by_test, unknown_block
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block, BlockKind, Memory, find_block, has_address, thread_local
+from RattleMemory.ThreadLocals use is_copy_of
+from RattleMini.Item use Places, local_item
+from WasmBackend.Proof.Alone use main_thread
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) (image : ℕ) (places : Places) where
+  -- A thread local's area: its place in the image, and MIR's layout of it.
+  pub record Area (id : StaticId) : Type 0 where
+    pub offset : ℕ
+    pub layout : Layout
+    pub is_placed : places (local_item id) ≡ some offset
+    pub has_layout : layout_of_local declarations id ≡ some layout
+
+  abbrev pub Within : {id : StaticId} → Area id → (address : ℕ) → Type 0
+  Within area a = (image + area.offset ≤ a) × (a < image + area.offset + area.layout.size)
+
+  -- An address in some thread local's area.
+  pub record InArea (address : ℕ) : Type 0 where
+    pub id : StaticId
+    pub area : Area id
+    pub inside : Within area address
+
+  -- A thread local has one area.
+  pub same_area : {id : StaticId} (x y : Area id) → (x.offset ≡ y.offset) × (x.layout ≡ y.layout)
+  same_area x y =
+      (some-injective _ _ (sym x.is_placed ∙ y.is_placed),
+        some-injective _ _ (sym x.has_layout ∙ y.has_layout))
+
+-- ## Copies
+
+-- A block that is a copy of `id` for `me` is of that kind.
+pub copy_kind : (id : StaticId) (me : ℕ) (block : Block) → is_copy_of id me block ≡ true
+    → block.kind ≡ thread_local id me
+copy_kind id me block passes = by_kind block.kind refl
+  where
+    by_kind : (kind : BlockKind) → block.kind ≡ kind → block.kind ≡ thread_local id me
+    by_kind (thread_local own owner) is =
+        let test : (eqb own id && eqb owner me) ≡ true = rw is at passes in
+        let facts : (own ≡ id) × (owner ≡ me) = grind_qf only test in
+        is ∙ (λ i. thread_local (facts.0 i) (facts.1 i))
+    by_kind BlockKind.stack is = absurd (cc only (rw is at passes))
+    by_kind BlockKind.pages is = absurd (cc only (rw is at passes))
+    by_kind (BlockKind.static _) is = absurd (cc only (rw is at passes))
+
+-- A block of that kind is a copy.
+pub kind_copy : (id : StaticId) (me : ℕ) (block : Block) → block.kind ≡ thread_local id me
+    → is_copy_of id me block ≡ true
+kind_copy id me block is = rw is grind_qf
+
+-- What `find_block` finds, it finds in memory.
+pub found_in : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
+    → find_block test first memory ≡ some (id, it)
+    → (index : ℕ) × (id ≡ first + index) × (get_elem? memory index ≡ some it) × (test it ≡ true)
+found_in _ _ [] _ _ found = absurd (cc only found)
+found_in test first (head ∷ rest) id it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ found in
+    by_test (test head)
+      (λ passes.
+        let same : ◌≡◌ {A = BlockId × Block} (first, head) (id, it) =
+          cc only (by_head true passes) in
+        let is_head = ap (λ (pair : BlockId × Block). pair.1) same in
+        (0, omega only (ap (λ (pair : BlockId × Block). pair.0) same), ap some is_head,
+          ap test (sym is_head) ∙ passes))
+      λ fails.
+        let (index, is_id, has_block, passes) =
+          found_in test (first + 1) rest id it (by_head false fails) in
+        (suc index, omega only is_id, has_block, passes)
+
+-- What `find_block` doesn't find, no block passes.
+pub none_found : (test : Block → Bool) (first : ℕ) (memory : Memory)
+    → find_block test first memory ≡ none
+    → (index : ℕ) (it : Block) → get_elem? memory index ≡ some it → test it ≡ false
+none_found _ _ [] _ index it never = absurd (none-ne-some it never)
+none_found test first (head ∷ rest) none_there zero it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ none_there in
+    by_test (test head)
+      (λ passes. absurd (cc only (by_head true passes)))
+      λ fails. subst (λ b. test b ≡ false) (some-injective _ _ found) fails
+none_found test first (head ∷ rest) none_there (suc k) it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ none_there in
+    by_test (test head)
+      (λ passes. absurd (cc only (by_head true passes)))
+      λ fails. none_found test (first + 1) rest (by_head false fails) k it found
+
+-- ## What holds of the areas
+
+mod _ (setting : Setting) (image : ℕ) (places : Places) where
+  abbrev declarations : Declarations
+  declarations = setting.program.declarations
+
+  abbrev pub HasNoCopy : Memory → StaticId → Type 0
+  HasNoCopy memory id =
+      (k : BlockId) (block : Block) → get_elem? memory k ≡ some block
+      → is_copy_of id main_thread block ≡ false
+
+  pub record Ready (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+    -- Each area is aligned, past the first page, and in WebAssembly's memory.
+    pub fits : (id : StaticId) (area : Area declarations image places id)
+        → (x86_64.page_size ≤ image + area.offset)
+          × (image + area.offset + area.layout.size < 2 ^ 32)
+          × ((image + area.offset) % area.layout.align ≡ 0)
+    -- The areas are apart from the stack, the image's constants and each other.
+    pub off_stack : (a : ℕ) → InArea declarations image places a → in_range setting.stack a ≡ false
+    pub not_outside : (a : ℕ) → InArea declarations image places a → is_outside_mir setting a ≡ false
+    pub apart : (a : ℕ) (x y : InArea declarations image places a) → x.id ≡ y.id
+    -- Each copy is at its thread local's area.
+    pub copy_at : (k : BlockId) (block : Block) (id : StaticId) (owner : ℕ)
+        → get_elem? memory k ≡ some block
+        → block.kind ≡ thread_local id owner
+        → (area : Area declarations image places id)
+          × (block.addresses ≡ range (image + area.offset) area.layout.size)
+    -- Only a copy of its thread local has an address in an area.
+    pub only_copy : (k : BlockId) (block : Block) (a : ℕ) (it : InArea declarations image places a)
+        → get_elem? memory k ≡ some block
+        → has_address block a ≡ true
+        → block.kind ≡ thread_local it.id main_thread
+    -- An area with no copy holds zeros, as a new copy does.
+    pub zeros : (a : ℕ) (it : InArea declarations image places a)
+        → HasNoCopy memory it.id
+        → bytes a ≡ 0
+
+  -- Other bytes than the areas' may change.
+  pub ready_bytes : {memory : Memory} {bytes new : ℕ → ℕ}
+      → Ready memory bytes
+      → ((a : ℕ) → InArea declarations image places a → new a ≡ bytes a)
+      → Ready memory new
+  ready_bytes ready same = record {
+    fits = ready.fits;
+    off_stack = ready.off_stack;
+    not_outside = ready.not_outside;
+    apart = ready.apart;
+    copy_at = ready.copy_at;
+    only_copy = ready.only_copy;
+    zeros = λ a it none. same a it ∙ ready.zeros a it none;
+  }
+
+  -- So may the stack's, and the frame's private bytes, which are on it.
+  pub ready_private : {memory : Memory} {bytes new : ℕ → ℕ}
+      → Ready memory bytes
+      → ((a : ℕ) → (new a ≡ bytes a) ⊎ (is_private setting memory a ≡ true))
+      → Ready memory new
+  ready_private {memory} ready changes =
+      ready_bytes ready λ a it. elim (changes a) [
+        | inl same ↦ same
+        | inr private ↦ absurd (grind_qf only (private, ready.off_stack a it))
+      ]
+
+  -- A block changed in place: the same kind and addresses, and no address it didn't have. Only
+  -- its bytes may change.
+  pub ready_set : {memory : Memory} {bytes new : ℕ → ℕ} (id : BlockId) (old block : Block)
+      → Ready memory bytes
+      → get_elem? memory id ≡ some old
+      → block.kind ≡ old.kind
+      → block.addresses ≡ old.addresses
+      → ((a : ℕ) → has_address block a ≡ true → has_address old a ≡ true)
+      → ((a : ℕ) → (new a ≡ bytes a) ⊎ (has_address old a ≡ true))
+      → Ready (set memory id block) new
+  ready_set {memory} {bytes} {new} id old block ready found same_kind same_addresses fewer changes =
+      let after = set memory id block in
+      let changed : Changes memory id block after =
+        RattleFunction.Proofs.Blocks.set_changes memory id old block found in
+      let at : (k : BlockId) (b : Block) → get_elem? after k ≡ some b
+            → ((k ≡ id) × (b ≡ block)) ⊎ (get_elem? memory k ≡ some b) ⊎ (b ≡ unknown_block) =
+        λ k b get.
+          by_equality k id
+            (λ same.
+              inl (same, some-injective _ _ (sym get ∙ ap (get_elem? after) same ∙ changed.here)))
+            λ differs. elim (changed.elsewhere k differs) [
+              | inl kept ↦ inr (inl (sym kept ∙ get))
+              | inr (_, unknown) ↦ inr (inr (some-injective _ _ (sym get ∙ unknown)))
+            ] in
+      let still : (k : BlockId) (b : Block) → ¬ (k ≡ id) → get_elem? memory k ≡ some b
+            → get_elem? after k ≡ some b =
+        λ k b differs was. elim (changed.elsewhere k differs) [
+          | inl kept ↦ kept ∙ was
+          | inr (never, _) ↦ absurd (none-ne-some b (sym never ∙ was))
+        ] in
+      -- With no copy after, there was none before.
+      let none_before : (it : StaticId) → HasNoCopy after it → HasNoCopy memory it =
+        λ it none k b get.
+          by_equality k id
+            (λ same.
+              let was : old ≡ b = some-injective _ _ (sym found ∙ ap (get_elem? memory) (sym same) ∙ get) in
+              by_test (is_copy_of it main_thread b) (λ is_copy.
+                let kind : block.kind ≡ thread_local it main_thread =
+                  same_kind ∙ ap (λ (x : Block). x.kind) was ∙ copy_kind it main_thread b is_copy in
+                absurd (cc only (sym (kind_copy it main_thread block kind) ∙ none id block changed.here)))
+                λ not_copy. not_copy)
+            λ differs. none k b (still k b differs get) in
+      record {
+        fits = ready.fits;
+        off_stack = ready.off_stack;
+        not_outside = ready.not_outside;
+        apart = ready.apart;
+        copy_at = λ k b own owner get kind. elim (at k b get) [
+          | inl (_, is_block) ↦
+              let (area, addresses) =
+                ready.copy_at id old own owner found
+                  (sym same_kind ∙ ap (λ (x : Block). x.kind) (sym is_block) ∙ kind) in
+              (area, ap (λ (x : Block). x.addresses) is_block ∙ same_addresses ∙ addresses)
+          | inr (inl was) ↦ ready.copy_at k b own owner was kind
+          | inr (inr unknown) ↦ absurd (cc only (ap (λ (x : Block). x.kind) (sym unknown) ∙ kind))
+        ];
+        only_copy = λ k b a it get has. elim (at k b get) [
+          | inl (_, is_block) ↦
+              ap (λ (x : Block). x.kind) is_block ∙ same_kind
+              ∙ ready.only_copy id old a it found
+                  (fewer a (subst (λ (x : Block). has_address x a ≡ true) is_block has))
+          | inr (inl was) ↦ ready.only_copy k b a it was has
+          | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+        ];
+        zeros = λ a it none. elim (changes a) [
+          | inl same ↦ same ∙ ready.zeros a it (none_before it.id none)
+          | inr had ↦
+              let kind = ready.only_copy id old a it found had in
+              let is_copy : is_copy_of it.id main_thread block ≡ true =
+                kind_copy it.id main_thread block (same_kind ∙ kind) in
+              absurd (cc only (sym is_copy ∙ none id block changed.here))
+        ];
+      }
+
+  -- A new block that is not a copy, with no address in an area.
+  pub ready_added : {memory after : Memory} {id : BlockId} {new : Block} {bytes : ℕ → ℕ}
+      → Ready memory bytes
+      → Changes memory id new after
+      → get_elem? memory id ≡ none
+      → ((own owner : ℕ) → ¬ (new.kind ≡ thread_local own owner))
+      → ((a : ℕ) → InArea declarations image places a → has_address new a ≡ false)
+      → Ready after bytes
+  ready_added {memory} {after} {id} {new} ready changes is_fresh not_copy clear =
+      let at : (k : BlockId) (b : Block) → get_elem? after k ≡ some b
+            → ((k ≡ id) × (b ≡ new)) ⊎ (get_elem? memory k ≡ some b) ⊎ (b ≡ unknown_block) =
+        λ k b get.
+          by_equality k id
+            (λ same. inl (same, some-injective _ _ (sym get ∙ ap (get_elem? after) same ∙ changes.here)))
+            λ differs. elim (changes.elsewhere k differs) [
+              | inl kept ↦ inr (inl (sym kept ∙ get))
+              | inr (_, unknown) ↦ inr (inr (some-injective _ _ (sym get ∙ unknown)))
+            ] in
+      let still : (k : BlockId) (b : Block) → get_elem? memory k ≡ some b → get_elem? after k ≡ some b =
+        λ k b found.
+          by_equality k id
+            (λ same. absurd (none-ne-some b (sym is_fresh ∙ ap (get_elem? memory) (sym same) ∙ found)))
+            λ differs. elim (changes.elsewhere k differs) [
+              | inl kept ↦ kept ∙ found
+              | inr (never, _) ↦ absurd (none-ne-some b (sym never ∙ found))
+            ] in
+      record {
+        fits = ready.fits;
+        off_stack = ready.off_stack;
+        not_outside = ready.not_outside;
+        apart = ready.apart;
+        copy_at = λ k b own owner get kind. elim (at k b get) [
+          | inl (_, is_new) ↦ absurd (not_copy own owner (ap (λ (x : Block). x.kind) (sym is_new) ∙ kind))
+          | inr (inl was) ↦ ready.copy_at k b own owner was kind
+          | inr (inr unknown) ↦ absurd (cc only (ap (λ (x : Block). x.kind) (sym unknown) ∙ kind))
+        ];
+        only_copy = λ k b a it get has. elim (at k b get) [
+          | inl (_, is_new) ↦ absurd (cc only (sym (clear a it) ∙ ap (λ x. has_address x a) (sym is_new) ∙ has))
+          | inr (inl was) ↦ ready.only_copy k b a it was has
+          | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+        ];
+        zeros = λ a it none. ready.zeros a it λ k b found. none k b (still k b found);
+      }

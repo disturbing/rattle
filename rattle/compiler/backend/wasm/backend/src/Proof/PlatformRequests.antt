@@ -1,0 +1,605 @@
+-- Each request of one thread, answered by Rattle's machine as `Alone.antt` answers it on memory.
+--
+-- From a world whose history is `Good` (`PlatformWorld.antt`), `RattleMachine.World.perform`
+-- (Apache-2.0, Anthropic PBC) gives the answer and memory that `Alone.antt` and `perform_memory` give,
+-- or is undefined when they are, and the history stays good. An atomic or a wait reads the latest
+-- message (age 0).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Event, OpenCall, SystemCall, requested
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
+from RattleLanguage.Options use all
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, byte, no_provenance, to_block, to_c_function, to_function,
+    to_table
+from RattleMemory.Memory use block_id, pointer_into
+from RattleMachine.History use Location, Message, messages_at
+from WasmBackend.Proof.PlatformWorld use
+    Keeps, Where, bind_done, bytes_ext, change_keeps, changes, cleared, done_injective, load_at, load_found,
+    recorded, recorded_good, records, shape, unchanged, viewed_good, learned_good
+from WasmBackend.Proof.Alone use atomic_alone, futex_word, remap_alone
+from RattleMachine.World use Sleeper, perform
+from RattleMachine.Proofs.Progress use nothing_newer
+from RattleMachine.History use Access
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic, find_thread_local, remap_pages, wait
+from RattleLanguage.Bytes use read_number
+from std.Bool use cond
+from RattleMachine.History use View, learn, same_location, set_messages
+from RattleLanguage.Bytes use from_offset, in_range, is_inside, overlap
+from RattleLanguage.Options use any
+from std.Bool use not, ◌||◌
+from RattleLanguage.Syntax use Ordering, StaticId, acquire_release, seq_cst
+from RattleMachine.World use after_seq_cst
+from RattleMachine.History use publish, view_if
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMemory.Memory use find_block, new_block, thread_local
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from WasmBackend.Proof.PlatformWorld use Change, added, allocated, kept_good
+from RattleMachine.World use atomic_answer, may_write, needs_a_number, perform_atomic, reads, written
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use uninit
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMemory.Memory use store_bytes
+from RattleMachine.World use plain_access
+from RattleFunction.Proofs.Blocks use by_equality
+from WasmBackend.Proof.Accesses use set_same, store_is_writable
+from WasmBackend.Proof.PlatformWorld use length_set
+from native.List use get_elem?
+from Prim.Native.Nat use ◌-◌, ◌%◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some-injective
+from std.Path use ap
+from RattleMachine.History use History
+from RattleMachine.World use World, fill_buffers, perform_plain, refusals, send_buffers, start_call
+from RattleMemory.Memory use Memory, MemoryChoice, load_bytes, perform_memory
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from WasmBackend.Proof.Alone use fill_alone, send_alone, start_call_alone
+from WasmBackend.Proof.PlatformWorld use Good, plain_done, plain_undefined, world_of
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- How our answers and the machine's agree
+
+pub by_result : {A Goal : Type 0} (r : Result A)
+    → ((a : A) → r ≡ done a → Goal) → (r ≡ undefined → Goal) → (r ≡ impossible → Goal) → Goal
+by_result (done a) is_done _ _ = is_done a refl
+by_result undefined _ is_undefined _ = is_undefined refl
+by_result impossible _ _ is_impossible = is_impossible refl
+
+pub by_option : {A Goal : Type 0} (found : Option A)
+    → ((a : A) → found ≡ some a → Goal) → (found ≡ none → Goal) → Goal
+by_option (some a) present _ = present a refl
+by_option none _ missing = missing refl
+
+-- Our answer, and the machine's, as `f` has it, from a world over the same memory `memory`.
+abbrev pub Fixed :
+    {A B : Type 0} → (A → B) → Memory → (B → List Event) → Result A → Result (B × World) → Type 0
+Fixed f memory trace (done a) machine =
+    (later : History) × Good memory later × (machine ≡ done (f a, world_of memory later (trace (f a))))
+Fixed _ _ _ undefined machine = machine ≡ undefined
+Fixed _ _ _ impossible _ = Unit {0}
+
+pub fixed_bind : {A B C D : Type 0} {f : A → B} {g : C → D} {memory : Memory}
+    {trace : B → List Event} {trace' : D → List Event}
+    (ours : Result A) (machine : Result (B × World)) (k : A → Result C) (k' : B × World → Result (D × World))
+    → Fixed f memory trace ours machine
+    → ((a : A) (later : History) → Good memory later
+        → Fixed g memory trace' (k a) (k' (f a, world_of memory later (trace (f a)))))
+    → Fixed g memory trace' (ours >>= k) (machine >>= k')
+fixed_bind (done a) _ k k' (later, good, is) rest = rw (is) (rest a later good)
+fixed_bind undefined _ k k' is _ = rw (is) refl
+fixed_bind impossible _ _ _ _ _ = tt
+
+-- Our answer and memory, and the machine's, from a good world.
+abbrev pub Agrees :
+    {A : Type 0} → (A → List Event) → Result (A × Memory) → Result (A × World) → Type 0
+Agrees trace (done r) machine =
+    (later : History) × Good r.1 later × (machine ≡ done (r.0, world_of r.1 later (trace r.0)))
+Agrees _ undefined machine = machine ≡ undefined
+Agrees _ impossible _ = Unit {0}
+
+pub agrees_bind : {A B : Type 0} {trace : A → List Event} {trace' : B → List Event}
+    (ours : Result (A × Memory)) (machine : Result (A × World)) (k : A × Memory → Result (B × Memory))
+    (k' : A × World → Result (B × World))
+    → Agrees trace ours machine
+    → ((a : A) (memory : Memory) (later : History) → Good memory later
+        → Agrees trace' (k (a, memory)) (k' (a, world_of memory later (trace a))))
+    → Agrees trace' (ours >>= k) (machine >>= k')
+agrees_bind (done r) _ k k' (later, good, is) rest = rw (is) (rest r.0 r.1 later good)
+agrees_bind undefined _ k k' is _ = rw (is) refl
+agrees_bind impossible _ _ _ _ _ = tt
+
+-- ---- Plain accesses
+
+pub plain_agrees : (target : Target) (o : MemoryOp) (choice : MemoryChoice o) {memory : Memory}
+    {history : History} (trace : List Event)
+    → Good memory history
+    → Agrees (λ answer. refusals o answer trace) (perform_memory target o choice memory)
+        (perform_plain target 0 o choice (world_of memory history trace))
+plain_agrees target o choice {memory} {history} trace good =
+    by_result (perform_memory target o choice memory)
+      (λ r went. subst (λ x. Agrees (λ answer. refusals o answer trace) x machine) (sym went)
+        (plain_done target o choice {after = r.1} trace {answer = r.0} good went))
+      (λ went. subst (λ x. Agrees (λ answer. refusals o answer trace) x machine) (sym went)
+        (plain_undefined target o choice history trace went))
+      (λ went. subst (λ x. Agrees (λ answer. refusals o answer trace) x machine) (sym went) tt)
+  where
+    machine : Result (MemoryAnswer o × World)
+    machine = perform_plain target 0 o choice (world_of memory history trace)
+
+-- A load keeps memory as it was.
+pub load_fixed : (target : Target) (pointer : Pointer) (size align : ℕ) {memory : Memory}
+    {history : History} (trace : List Event)
+    → Good memory history
+    → Fixed (λ (r : Bytes × Memory). r.0) memory (λ _. trace)
+        (perform_memory target (load pointer size align) tt memory)
+        (perform_plain target 0 (load pointer size align) tt (world_of memory history trace))
+load_fixed target pointer size align {memory} {history} trace good =
+    by_result (load_bytes memory pointer size align)
+      (λ bytes went.
+        let does : perform_memory target (load pointer size align) tt memory ≡ done (bytes, memory) =
+          rw (went) refl in
+        subst
+          (λ x. Fixed (λ (r : Bytes × Memory). r.0) memory (λ _. trace) x
+            (perform_plain target 0 (load pointer size align) tt (world_of memory history trace)))
+          (sym does) (plain_done target (load pointer size align) tt trace good does))
+      (λ went. rw (went) refl)
+      (λ went. rw (went) tt)
+
+-- ---- System calls
+
+pub send_fixed : (target : Target) (junk : ℕ → ℕ) (buffers : List Buffer) {memory : Memory}
+    {history : History} (trace : List Event)
+    → Good memory history
+    → Fixed (λ (sent : List (List ℕ)). sent) memory (λ _. trace) (send_alone target junk buffers memory)
+        (send_buffers target 0 junk buffers (world_of memory history trace))
+send_fixed _ _ [] {history = history} _ good = (history, good, refl)
+send_fixed target junk (buffer ∷ rest) {memory} trace good =
+    fixed_bind _ _ _ _ (load_fixed target buffer.start buffer.size 1 trace good) λ loaded later good'.
+      fixed_bind _ _ _ _ (send_fixed target junk rest trace good') λ others later' good''.
+        (later', good'', refl)
+
+pub start_fixed : (target : Target) (found : Option SystemCall) (name : String) (operands : List Value)
+    (junk : ℕ → ℕ) {memory : Memory} {history : History} (trace : List Event)
+    → Good memory history
+    → Fixed (λ (opened : OpenCall). opened) memory
+        (λ opened. trace ++ [ requested 0 opened.request ])
+        (start_call_alone target found name operands junk memory)
+        (start_call target 0 found name operands junk (world_of memory history trace))
+start_fixed target none name operands junk trace good = refl
+start_fixed target (some row) name operands junk {memory} trace good =
+    fixed_bind _ _ _ _ (load_fixed target (row.header operands).start (row.header operands).size 1 trace good)
+      λ header later good'.
+        fixed_bind _ _ _ _
+          (load_fixed target (row.list header.0 operands).start (row.list header.0 operands).size 1 trace
+            good')
+          λ list later' good''.
+            by_option (row.footprint header.0 list.0 operands)
+              (λ footprint is.
+                rw (is)
+                  (fixed_bind _ _ _ _ (send_fixed target junk footprint.sent trace good'')
+                    λ sent later'' good'''.
+                      by_test (row.accepts sent)
+                        (λ accepts. rw (accepts) (later'', good''', refl))
+                        (λ refuses. rw (refuses) refl)))
+              (λ is. rw (is) refl)
+
+-- What a reply writes.
+abbrev pub Filled : List Event → Result Memory → Result World → Type 0
+Filled trace (done after) machine =
+    (later : History) × Good after later × (machine ≡ done (world_of after later trace))
+Filled _ undefined machine = machine ≡ undefined
+Filled _ impossible _ = Unit {0}
+
+pub filled_step : {trace : List Event} (ours : Result (Unit {0} × Memory))
+    (machine : Result (Unit {0} × World)) (k : Memory → Result Memory) (k' : World → Result World)
+    → Agrees (λ _. trace) ours machine
+    → ((memory : Memory) (later : History) → Good memory later
+        → Filled trace (k memory) (k' (world_of memory later trace)))
+    → Filled trace (ours >>= λ s. k s.1) (machine >>= λ s. k' s.1)
+filled_step (done r) _ k k' (later, good, is) rest = rw (is) (rest r.1 later good)
+filled_step undefined _ k k' is _ = rw (is) refl
+filled_step impossible _ _ _ _ _ = tt
+
+pub fill_filled : (target : Target) (buffers : List Buffer) (received : List (List ℕ)) {memory : Memory}
+    {history : History} (trace : List Event)
+    → Good memory history
+    → Filled trace (fill_alone target buffers received memory)
+        (fill_buffers target 0 buffers received (world_of memory history trace))
+fill_filled _ [] received {history = history} _ good =
+    by_test (eqb (length received) 0)
+      (λ none_left. rw (none_left) (history, good, refl))
+      (λ some_left. rw (some_left) tt)
+fill_filled target (buffer ∷ rest) received {memory} {history} trace good =
+    let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+    by_test (leb (length new) buffer.size && all is_byte new)
+      (λ fits.
+        rw (fits)
+          (by_result (load_bytes memory buffer.start buffer.size 1)
+            (λ old loaded.
+              let bytes = overwrite (range 0 (length new)) (from_list new) old in
+              rw (loaded)
+                (filled_step (perform_memory target (store buffer.start buffer.size 1 bytes) tt memory)
+                  (perform_plain target 0 (store buffer.start buffer.size 1 bytes) tt
+                    (world_of memory history trace))
+                  (λ m. fill_alone target rest (drop 1 received) m)
+                  (λ w. fill_buffers target 0 rest (drop 1 received) w)
+                  (plain_agrees target (store buffer.start buffer.size 1 bytes) tt trace good)
+                  λ _ later good'. fill_filled target rest (drop 1 received) trace good'))
+            (λ loaded. rw (loaded) refl)
+            (λ loaded. rw (loaded) tt)))
+      (λ too_long. rw (too_long) tt)
+
+-- ---- Atomics and waits: the latest message holds what memory has
+
+pub pointer_is : (pointer : Pointer) (id : BlockId)
+    → block_id pointer ≡ some id → pointer ≡ pointer_into id pointer.address
+pointer_is pointer id is = by_provenance pointer.provenance is
+  where
+    by_provenance : (provenance : Provenance)
+        → block_id (record { address = pointer.address; provenance = provenance }) ≡ some id
+        → record { address = pointer.address; provenance = provenance } ≡ pointer_into id pointer.address
+    by_provenance (to_block other) found =
+        ap (λ x. pointer_into x pointer.address) (some-injective other id found)
+    by_provenance no_provenance found = absurd (none-ne-some id found)
+    by_provenance (to_function _ _) found = absurd (none-ne-some id found)
+    by_provenance (to_c_function _ _) found = absurd (none-ne-some id found)
+    by_provenance (to_table _ _) found = absurd (none-ne-some id found)
+
+-- Where an atomic of `size` bytes at the pointer is, once its block is known.
+abbrev pub place_of : BlockId → Pointer → ℕ → Location
+place_of id pointer size = record { block = id; addresses = range pointer.address size }
+
+pub latest_message : {memory : Memory} {history : History} {pointer : Pointer} {size : ℕ}
+    {current : Bytes} {id : BlockId}
+    → Good memory history
+    → load_bytes memory pointer size size ≡ done current
+    → block_id pointer ≡ some id
+    → (found : Message) × (rest : List Message)
+      × (messages_at (place_of id pointer size) current history ≡ found ∷ rest)
+      × (found.bytes ≡ current)
+latest_message {memory} {history} {pointer} {size} {current} {id} good loaded is_id =
+    by_list (history.messages (place_of id pointer size)) refl
+  where
+    by_list : (list : List Message) → history.messages (place_of id pointer size) ≡ list
+        → (found : Message) × (rest : List Message)
+          × (messages_at (place_of id pointer size) current history ≡ found ∷ rest)
+          × (found.bytes ≡ current)
+    by_list [] is =
+        (record { access = 0; bytes = current; view = λ _. false; is_update = false }, [], rw (is) refl, refl)
+    by_list (first ∷ rest) is =
+        let at : load_at memory (place_of id pointer size) ≡ done current =
+          subst (λ p. load_bytes memory p size size ≡ done current) (pointer_is pointer id is_id) loaded in
+        (first, rest, rw (is) refl, (good.latest (place_of id pointer size) first rest is).1 current at)
+
+-- A wait: the sleeper that it may leave.
+abbrev pub sleepers_after : (held expected : ℕ) → Pointer → Bool → List Sleeper
+sleepers_after held expected pointer has_timeout =
+    cond (eqb held expected)
+      [ record { thread = 0; address = pointer.address; has_timeout = has_timeout } ] []
+
+abbrev pub Waits : Memory → List Event → (expected : ℕ) → Pointer → Bool → Result ℕ
+    → Result (Unit {0} × World) → Type 0
+Waits memory trace expected pointer has_timeout (done held) machine =
+    (later : History) × Good memory later
+    × (machine
+      ≡ done (tt,
+          record (world_of memory later trace) {
+            sleepers = sleepers_after held expected pointer has_timeout;
+          }))
+Waits _ _ _ _ _ undefined machine = machine ≡ undefined
+Waits _ _ _ _ _ impossible _ = Unit {0}
+
+pub wait_agrees : (target : Target) (pointer : Pointer) (expected : ℕ) (has_timeout : Bool)
+    {memory : Memory} {history : History} (trace : List Event)
+    → Good memory history
+    → Waits memory trace expected pointer has_timeout (futex_word target pointer memory)
+        (perform target 0 (wait pointer expected has_timeout) 0 (world_of memory history trace))
+wait_agrees target pointer expected has_timeout {memory} {history} trace good =
+    rw (nothing_newer (world_of memory history trace) pointer 4)
+      (by_result (load_bytes memory pointer 4 4)
+        (λ current loaded. rw (loaded) (by_option (block_id pointer)
+          (λ id is_id.
+            let (found, rest, messages_are, bytes_are) = latest_message {pointer = pointer} {size = 4} good loaded is_id in
+            let access : Access = record { location = place_of id pointer 4; writes = false; is_atomic = true } in
+            rw (is_id, messages_are, bytes_are)
+              (by_option (read_number target.endianness 4 current)
+                (λ held is_held.
+                  rw (is_held, records access good)
+                    (recorded access history, recorded_good access good (change_keeps unchanged), refl))
+                (λ missing. rw (missing) refl)))
+          (λ no_id. rw (no_id) refl)))
+        (λ loaded. rw (loaded) refl)
+        (λ loaded. rw (loaded) tt))
+
+-- An atomic acquires what the message it reads had seen, or nothing.
+cond_good : {memory : Memory} {history : History} (b : Bool) (view : View)
+    → Good memory history → Good memory (cond b (learn 0 view history) history)
+cond_good true view good = learned_good view good
+cond_good false _ good = good
+
+pub located : (place other : Location) → same_location place other ≡ true → place ≡ other
+located place other same =
+    let block : place.block ≡ other.block = grind_qf only same in
+    let start : place.addresses.start ≡ other.addresses.start = grind_qf only same in
+    let size : place.addresses.size ≡ other.addresses.size = grind_qf only same in
+    λ i. record { block = block i; addresses = record { start = start i; size = size i } }
+
+-- What a store of `size` bytes leaves there.
+pub stored_reads : (size start : ℕ) (bytes contents : Bytes)
+    → overwrite (range 0 size) (from_offset start (overwrite (range start size) bytes contents)) (λ _. uninit)
+      ≡ overwrite (range 0 size) bytes (λ _. uninit)
+stored_reads size start bytes contents = bytes_ext λ i.
+    by_test (in_range (range 0 size) i)
+      (λ inside.
+        let there : in_range (range start size) (start + (i - 0)) ≡ true = grind_qf only inside in
+        let back : start + (i - 0) - start ≡ i - 0 = omega in
+        rw (inside, there) (ap bytes back))
+      (λ outside. rw (outside) refl)
+
+-- After an atomic store, memory holds its bytes.
+fresh : {memory after : Memory} (pointer : Pointer) (size : ℕ) (bytes : Bytes) (id : BlockId)
+    → block_id pointer ≡ some id
+    → store_bytes memory pointer size size bytes ≡ done after
+    → Where after (place_of id pointer size)
+      × ((loaded : Bytes) → load_at after (place_of id pointer size) ≡ done loaded
+        → overwrite (range 0 size) bytes (λ _. uninit) ≡ loaded)
+fresh {memory} {after} pointer size bytes id is_id stored =
+    by_equality size 0
+      (λ empty.
+        let is_empty : eqb size 0 ≡ true = grind_qf only empty in
+        (inr empty, λ loaded at.
+          let (_, _, last) =
+            bind_done (require (eqb (pointer.address % size) 0)) (λ _. done (λ _. uninit))
+              (rw (is_empty) at at) in
+          bytes_ext (λ i.
+            let outside : in_range (range 0 size) i ≡ false = grind_qf only empty in
+            rw (outside) refl)
+          ∙ done_injective last))
+      (λ full.
+        let (id', block, points, _, is_set) =
+          store_is_writable memory pointer size size bytes after (omega only full) stored in
+        let same_id : id' ≡ id = some-injective id' id (sym points.0 ∙ is_id) in
+        let new = record block { contents = overwrite (range pointer.address size) bytes block.contents } in
+        let below : id' < length memory = index_in_bounds memory id' block points.1 in
+        let found : get_elem? after id' ≡ some new =
+          rw (sym is_set) (set_same memory id' block new points.1) in
+        let longer : length memory ≤ length after = rw (sym is_set) (omega only (length_set memory id' new)) in
+        subst
+          (λ x. Where after (place_of x pointer size)
+            × ((loaded : Bytes) → load_at after (place_of x pointer size) ≡ done loaded
+              → overwrite (range 0 size) bytes (λ _. uninit) ≡ loaded))
+          same_id
+          (inl (omega only (below, longer)), λ loaded at.
+            let facts =
+              shape (eqb (pointer.address % size) 0) (eqb size 0)
+                (new.live && is_inside (range pointer.address size) new.addresses)
+                (not (any (overlap (range pointer.address size)) new.holes)) (λ _. uninit)
+                (overwrite (range 0 size) (from_offset pointer.address new.contents) λ _. uninit) loaded
+                (sym (load_found after (place_of id' pointer size) new found) ∙ at) in
+            elim facts.1 [
+              | inl (is_empty, _) ↦ absurd (full (grind_qf only is_empty))
+              | inr (_, _, _, same) ↦ sym (stored_reads size pointer.address bytes block.contents) ∙ same
+            ]))
+
+-- The history after an atomic store, as the machine keeps it.
+abbrev pub after_write : BlockId → Pointer → ℕ → Message → List Message → History → History
+after_write id pointer size new messages history =
+    set_messages (place_of id pointer size) (new ∷ messages)
+      (recorded (record { location = place_of id pointer size; writes = true; is_atomic = true }) history)
+
+pub written_good : {memory after : Memory} {history : History} (target : Target) (pointer : Pointer)
+    (size : ℕ) (id : BlockId) (bytes : Bytes) (new : Message) (messages : List Message)
+    → Good memory history
+    → block_id pointer ≡ some id
+    → store_bytes memory pointer size size bytes ≡ done after
+    → new.bytes ≡ overwrite (range 0 size) bytes (λ _. uninit)
+    → Good after (after_write id pointer size new messages history)
+written_good {memory} {after} {history} target pointer size id bytes new messages good is_id stored is_new =
+    record {
+      seen = later.seen;
+      latest = λ place first rest found.
+          by_test (same_location place (place_of id pointer size))
+            (λ same.
+              let path = located place (place_of id pointer size) same in
+              let heads : new ≡ first =
+                ap (λ l. elim l [ [] ↦ new | x ∷ _ ↦ x ]) (rw (same) at found) in
+              let (at, agrees) = fresh pointer size bytes id is_id stored in
+              (subst (Where after) (sym path) at, λ loaded is_loaded.
+                sym (ap (λ m. m.bytes) heads) ∙ is_new ∙ agrees loaded (sym (ap (load_at after) path) ∙ is_loaded)))
+            (λ other. later.latest place first rest (rw (other) at found));
+    }
+  where
+    access : Access
+    access = record { location = place_of id pointer size; writes = true; is_atomic = true }
+
+    does : perform_memory target (store pointer size size bytes) tt memory ≡ done (tt, after)
+    does = rw (stored) refl
+
+    same_clear : cleared (plain_access (store pointer size size bytes) tt) ≡ cleared (some access)
+    same_clear = rw (is_id) refl
+
+    later : Good after (recorded access history)
+    later =
+        recorded_good access good
+          (subst (Keeps memory after) same_clear
+            (change_keeps (changes target (store pointer size size bytes) tt memory after tt does)))
+
+-- ---- An atomic
+
+mod _ (target : Target) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (trace : List Event) where
+  -- The machine's atomic reads bytes whose answer is ours.
+  abbrev pub AtomicAgrees : Result (AtomicAnswer o × Memory) → Result (Bytes × World) → Type 0
+  AtomicAgrees (done r) machine =
+      (bytes : Bytes) × (later : History) × Good r.1 later × (r.0 ≡ atomic_answer o bytes)
+      × (machine ≡ done (bytes, world_of r.1 later trace))
+  AtomicAgrees undefined machine = machine ≡ undefined
+  AtomicAgrees impossible _ = Unit {0}
+
+  pub atomic_core : {memory : Memory} {history : History}
+      → Good memory history
+      → AtomicAgrees (atomic_alone target o pointer size memory)
+          (perform_atomic target 0 o pointer size 0 (world_of memory history trace))
+  atomic_core {memory} {history} good =
+      by_result (load_bytes memory pointer size size)
+        (λ current loaded. rw (loaded) (by_option (block_id pointer)
+          (λ id is_id.
+            let (found, rest, messages_are, bytes_are) =
+              latest_message {pointer = pointer} {size = size} good loaded is_id in
+            let acquired = cond (reads o) (learn 0 found.view history) history in
+            let acquired_good : Good memory acquired = cond_good (reads o) found.view good in
+            let reading : Access =
+              record { location = place_of id pointer size; writes = false; is_atomic = true } in
+            let writing : Access =
+              record { location = place_of id pointer size; writes = true; is_atomic = true } in
+            rw (is_id, messages_are, bytes_are)
+              (by_test (not (needs_a_number o) || is_some (read_number target.endianness size current))
+                (λ fine. rw (fine)
+                  (by_test (may_write o)
+                    (λ checks. rw (checks)
+                      (by_result (store_bytes memory pointer size size current)
+                        (λ _ may. rw (rw (is_id) at may)
+                          (by_option (written target.endianness o size current)
+                            (λ bytes writes.
+                              rw (writes, records writing acquired_good)
+                                (by_result (store_bytes memory pointer size size bytes)
+                                  (λ after stored.
+                                    rw (rw (is_id) at stored)
+                                      (current, _,
+                                        written_good target pointer size id bytes
+                                          (record {
+                                            access = length history.accesses;
+                                            bytes = overwrite (range 0 size) bytes λ _. uninit;
+                                            view = (recorded writing acquired).views 0;
+                                            is_update = reads o;
+                                          })
+                                          (record { access = found.access; bytes = current; view = found.view; is_update = found.is_update } ∷ rest)
+                                          acquired_good is_id stored refl,
+                                        refl, refl))
+                                  (λ stored. rw (rw (is_id) at stored) refl)
+                                  (λ stored. rw (rw (is_id) at stored) tt)))
+                            (λ keeps.
+                              rw (keeps, records reading acquired_good)
+                                (current, recorded reading acquired,
+                                  recorded_good reading acquired_good (change_keeps unchanged), refl, refl))))
+                        (λ may. rw (rw (is_id) at may) refl)
+                        (λ may. rw (rw (is_id) at may) tt)))
+                    (λ reads_only. rw (reads_only)
+                      (by_option (written target.endianness o size current)
+                        (λ bytes writes.
+                          rw (writes, records writing acquired_good)
+                            (by_result (store_bytes memory pointer size size bytes)
+                              (λ after stored.
+                                rw (rw (is_id) at stored)
+                                  (current, _,
+                                    written_good target pointer size id bytes
+                                          (record {
+                                            access = length history.accesses;
+                                            bytes = overwrite (range 0 size) bytes λ _. uninit;
+                                            view = (recorded writing acquired).views 0;
+                                            is_update = reads o;
+                                          })
+                                          (record { access = found.access; bytes = current; view = found.view; is_update = found.is_update } ∷ rest)
+                                      acquired_good is_id stored refl,
+                                    refl, refl))
+                              (λ stored. rw (rw (is_id) at stored) refl)
+                              (λ stored. rw (rw (is_id) at stored) tt)))
+                        (λ keeps.
+                          rw (keeps, records reading acquired_good)
+                            (current, recorded reading acquired,
+                              recorded_good reading acquired_good (change_keeps unchanged), refl, refl))))))
+                (λ wrong. rw (wrong) refl)))
+          (λ no_id. rw (no_id) refl)))
+        (λ loaded. rw (loaded) refl)
+        (λ loaded. rw (loaded) tt)
+
+  -- What the machine does around the atomic keeps the history good.
+  wrap : (ours : Result (AtomicAnswer o × Memory)) (machine : Result (Bytes × World))
+      (finish : Bytes → World → World)
+      → ((bytes : Bytes) (memory : Memory) (history : History) → Good memory history
+          → (later : History) × Good memory later
+            × (finish bytes (world_of memory history trace) ≡ world_of memory later trace))
+      → AtomicAgrees ours machine
+      → Agrees (λ _. trace) ours (machine >>= λ result. done (atomic_answer o result.0, finish result.0 result.1))
+  wrap (done r) _ finish keeps (bytes, later, good, answer, is) =
+      let (after, good', finished) = keeps bytes r.1 later good in
+      (after, good',
+        rw (is)
+          (ap (λ w. done (atomic_answer o bytes, w)) finished
+            ∙ ap (λ a. done (a, world_of r.1 after trace)) (sym answer)))
+  wrap undefined _ _ _ is = rw (is) refl
+  wrap impossible _ _ _ _ = tt
+
+  pub atomic_agrees : (order : Ordering) {memory : Memory} {history : History}
+      → Good memory history
+      → Agrees (λ _. trace) (atomic_alone target o pointer size memory)
+          (perform target 0 (atomic order o pointer size) 0 (world_of memory history trace))
+  atomic_agrees acquire_release good =
+      wrap _ _ (λ _ w. w) (λ _ _ history good'. (history, good', refl)) (atomic_core good)
+  atomic_agrees seq_cst {memory} {history} good =
+      rw (nothing_newer (world_of memory history trace) pointer size)
+        (wrap _ _ (λ bytes w. after_seq_cst target 0 (is_some (written target.endianness o size bytes)) w)
+          (λ bytes _ later good'.
+            (publish (view_if (is_some (written target.endianness o size bytes)) (later.views 0)) later,
+              viewed_good _ good' (λ _ seen. seen) refl refl, refl))
+          (atomic_core (learned_good (view_if (reads o) history.fenced) good)))
+
+-- ---- Thread locals and remapping
+
+copy_change : (target : Target) (id : StaticId) (size align address : ℕ) (memory : Memory)
+    (r : Pointer × Memory)
+    → own_copy target 0 id size align address memory ≡ done r
+    → Change memory (cleared none) r.1
+copy_change target id size align address memory r copied =
+    by_option (find_block (is_copy_of id 0) 0 memory)
+      (λ found is.
+        subst (Change memory (cleared none)) (ap (λ x. x.1) (done_injective (rw (is) at copied))) unchanged)
+      (λ is.
+        subst (Change memory (cleared none))
+          (ap (λ x. x.1)
+            (sym (allocated {target = target}
+              {new = new_block (thread_local id 0) (range address size) λ _. byte 0 no_provenance}
+              {align = align} (rw (is) at copied))))
+          (added _))
+
+pub local_agrees : (target : Target) (id : StaticId) (size align address : ℕ) {memory : Memory}
+    {history : History} (trace : List Event)
+    → Good memory history
+    → Agrees (λ _. trace) (own_copy target 0 id size align address memory)
+        (perform target 0 (find_thread_local id size align) address (world_of memory history trace))
+local_agrees target id size align address {memory} {history} trace good =
+    by_result (own_copy target 0 id size align address memory)
+      (λ r copied.
+        rw (copied)
+          (history,
+            kept_good good (change_keeps (copy_change target id size align address memory r copied)),
+            refl))
+      (λ copied. rw (copied) refl)
+      (λ copied. rw (copied) tt)
+
+pub remap_agrees : (target : Target) (pointer : Pointer) (size new_size : ℕ) (choice : Option ℕ)
+    {memory : Memory} {history : History} (trace : List Event)
+    → Good memory history
+    → Agrees (λ _. trace) (remap_alone target pointer size new_size choice memory)
+        (perform target 0 (remap_pages pointer size new_size) choice (world_of memory history trace))
+remap_agrees _ _ _ _ none {history = history} _ good = (history, good, refl)
+remap_agrees target pointer size new_size (some address) trace good =
+    agrees_bind _ _ _ _ (plain_agrees target (load pointer size 1) tt trace good) λ loaded _ _ good'.
+      agrees_bind _ _ _ _ (plain_agrees target (unmap_pages pointer size) tt trace good') λ _ _ _ good''.
+        agrees_bind _ _ _ _ (plain_agrees target (map_pages new_size) (some address) trace good'')
+          λ mapped _ _ good'''.
+            by_option mapped
+              (λ moved is.
+                rw (is)
+                  (agrees_bind _ _ _ _ (plain_agrees target (store moved new_size 1 loaded) tt trace good''')
+                    λ _ _ later good''''. (later, good'''', refl)))
+              (λ is. rw (is) tt)

@@ -1,0 +1,436 @@
+-- Atomics, fences, waits, wakes and spawns, with one thread.
+--
+-- After the bootstrap's `Control/Atomics.antt` (Copyright 2026 Anthropic PBC, Apache-2.0), which
+-- proves the same intrinsics for x86-64's locked instructions. Here there is one thread, so MIR's
+-- requests are answered as `Reaches` has them for one thread (`Alone.antt`): an atomic is a load and
+-- maybe a store, which the backend's command makes too; a fence does nothing to memory.
+
+from WasmBackend.Proof.Promoting use valid_empty
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.x64_refinement.specs.Convention use Holds, padded, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, holds_unit, value_size, word_bytes-stored
+from RattleDenotation.Context use as_number, has_type, performs
+from RattleDenotation.Intrinsics use as_callee, intrinsic_action
+use RattleDenotation.Operations as Ops
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, write
+use RattleDenotation.Denotation as Den
+from RattleDenotation.Expressions use Locals, update
+use RattleDenotation.Expressions as Meaning
+from RattleFunction.Agreement use is_private
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use Operand, local_types
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Value, bool, ptr, unit
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMini.Frames use Home
+from RattleMini.Words use skip
+from RattleMiniProof.Control.Passing use stored_elsewhere
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn, CanRun, after
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+use RattleMachine.History
+from RattleTrees.Proofs.Tree use bind-pure, node-bind, pure-bind, root-node
+from RattleTrees.Tree use pure, ◌>>=◌
+from Wasm.Interpreter use Host, Outcome, run
+from Wasm.Step use Stack, State
+from Wasm.Syntax use Code, Module, i64_of, ◌then◌
+use WasmBackend.Bodies as B
+from WasmBackend.Bodies use keep
+from WasmBackend.Words use command_code, number_code
+from WasmBackend.Proof.Assigning use IsDoneBy, Poised, WritesHome, is_owed, same_rights, scene_at, stays_well_formed
+from WasmBackend.Proof.Commands use room_kept, set_temporary, writes_stored
+from WasmBackend.Proof.HostHistory use heard_after, seen_after
+from WasmBackend.Proof.Control use After, Follows, goes_on, returns, spent
+from WasmBackend.Proof.Frame use
+    Activation, Described, HasValue, Scope, Stands, encoding_in, rights_in, scene_of, the_frame
+from WasmBackend.Proof.Homes use
+    IsScratch, frame_is_writable, home_address, home_facts, is_ordered, is_unreachable, with_value
+from WasmBackend.Proof.Moves use
+    At, Computation, along, arrives, faulting, wait_misuses, if_found, if_passes, no_action, reached, regrouped, stepping, unless_fault
+from WasmBackend.Proof.Alone use futex_word
+from WasmBackend.Proof.Reaches use Now, Platform, Trace, now_of, Answers, fence_step, spawn_step, wait_step, wake_step, pauses
+from WasmBackend.Proof.Reading use is_for_x86
+from WasmBackend.Proof.Returned use keeps_word, stored_has_bytes, stored_in, stored_same
+from WasmBackend.Proof.Runs use Leads, leads_straight, leads_then
+from WasmBackend.Proof.Statements use done_by, done_when_placed
+from WasmBackend.Proof.WordCode use Helps, Shows, code_frame
+from native.List use get_elem?, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- A command that does nothing leaves a `()` in any home.
+  writes_unit : {locals : _} {hp : Heap} {bytes : ℕ → ℕ} (now : Poised this scope locals hp bytes)
+      (home : Home)
+      → WritesHome now skip home unit
+  unfolding CanRun after
+  writes_unit {hp = hp} now _ _ = record {
+    changes = record { can_run = tt; only = λ _ _. refl; are_bytes = (scene_at now).are_bytes };
+    holds = holds_unit this.context.declarations (is_for_x86 {this = this}) (Described this) hp.memory _;
+  }
+
+  -- A fence: MIR's request does nothing to memory, and `()` goes to the target.
+  pub fence_done : (to : Syn.Local)
+      → IsDoneBy target this scope
+          (λ locals.
+            Den.run_statement this.context (local_types this.f)
+              (Syn.assign to (Syn.intrinsic Syn.fence [])) locals)
+          skip
+  fence_done to Goal locals hp bytes rest now next =
+      let k = λ (v : Value). finish_with this.context (local_types this.f) locals to v >>= rest in
+      regrouped target _ _ rest (
+        along target (node-bind _ k) (
+          stepping (fence_step (root-node _)) (
+            along target (pure-bind unit k) (
+              unless_fault target _ λ flow found.
+                let (changed, written, same) =
+                  bind_found (write this.context (local_types this.f) locals to unit) _ found in
+                let (ty, listed, _) = bind_found (get_elem? (local_types this.f) to) _ written in
+                let (home, is_home) = this.is_planned.has_home to ty listed in
+                along target (ap rest (sym (some-injective _ _ same)))
+                  (next changed hp (same_rights this hp)
+                    (is_owed now to home skip unit changed is_home written (writes_unit now home)))))))
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation)
+    (scope : Scope this) (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ) (stack_limit : ℕ) where
+  abbrev target : Target
+  target = platform.target
+
+  abbrev cf : WasmBackend.Words.Frame
+  cf = code_frame (the_frame this)
+
+  abbrev Then : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then = After h wasm platform answers (Stands this scope touched t) Gives limit
+
+  fence_code : (to : ℕ) (operands : List Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.fence operands) ≡ some code
+      → (operands ≡ []) × (command_code cf t skip ≡ some code)
+  unfolding WasmBackend.Bodies.atomic
+  fence_code _ [] _ found = (refl, found)
+  fence_code _ (_ ∷ _) _ found = absurd (cc only found)
+
+  pub follows_fence : (labels : ℕ → ℕ) (to : ℕ) (operands : List Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.fence operands) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f)
+              (Syn.assign to (Syn.intrinsic Syn.fence operands)) locals)
+          code
+  follows_fence labels to operands code found =
+      let (empty, compiled) = fence_code to operands code found in
+      subst
+        (λ os. Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals.
+            Den.run_statement this.context (local_types this.f)
+              (Syn.assign to (Syn.intrinsic Syn.fence os)) locals)
+          code)
+        (sym empty)
+        (done_by h wasm platform answers this scope touched t helps Gives limit [] valid_empty {labels = labels}
+          (done_when_placed {promoted = []} (λ _. tt) (fence_done target this scope to)) compiled)
+
+  -- ---- Keeping a word that holds MIR's value: what `wait`, `wake` and `spawn` compile to
+  --
+  -- After `Returned.after_return`, for a word that the code makes itself.
+
+  pub keeps_value : {memory : Memory} {locals : Locals} {s : State}
+      (st : Stands this scope touched t memory locals s)
+      (to : Syn.Local) (home : Home) (is_home : this.plan.home to ≡ some home)
+      (ty : Syn.Ty) (listed : get_elem? (local_types this.f) to ≡ some ty)
+      (value : Value) (typed : has_type this.context value ty ≡ true)
+      (word : ℕ)
+      (holds : Holds this.context.declarations (encoding_in this memory) value (word_bytes word))
+      (small : value_size this.context.declarations value ≤ 8)
+      (vs : Stack)
+      → (s' : State) × Leads h wasm s (i64_of word ∷ vs) (keep cf stack_limit t home) s' vs
+        × Stands this scope touched t memory (update locals to value) s'
+  unfolding Wasm.Interpreter.compute
+  keeps_value {memory} {locals} {s} st to home is_home ty listed value typed word holds small vs =
+      let facts = home_facts this to home is_home in
+      let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home to home is_home in
+      let is_typed =
+        is_of_type this.context value ty home.type
+          (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+      by_size home.size refl
+        (size_of_value this.context.declarations value _ _ is_typed facts.has_size)
+    where
+      by_size : (n : ℕ) → home.size ≡ n
+          → value_size this.context.declarations value ≡ home.size
+          → (s' : State) × Leads h wasm s (i64_of word ∷ vs) (keep cf stack_limit t home) s' vs
+            × Stands this scope touched t memory (update locals to value) s'
+      by_size zero is_size sized =
+          let has : HasValue this memory st.bytes to value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside. absurd (omega only (inside, sized, is_size));
+          } in
+          (s, rw is_size (leads_straight h wasm _ refl),
+            record {
+              bytes = st.bytes;
+              well_formed = st.well_formed;
+              frame = with_value st.frame st.well_formed to value st.bytes has λ _. inl refl;
+              seen = st.seen;
+              shows = st.shows;
+              room = st.room;
+            })
+      by_size (suc n) is_size sized =
+          let facts = home_facts this to home is_home in
+          let order = is_ordered this in
+          let hp : Heap = record { memory = memory; touched = st.seen } in
+          let rights = rights_in this hp in
+          let address = home_address this home in
+          let writable : AllIn rights.may_write address 8 =
+            frame_is_writable st.frame.is_laid_out st.well_formed hp refl address 8
+              (inl (omega only (is_size, facts.is_inside, order.has_plan, order.has_frame)))
+              λ a low high. inl (inl (omega only (is_size, facts.is_inside, low, high))) in
+          let leads =
+            keeps_word h wasm this helps stack_limit {hp = hp} {bytes = st.bytes}
+              {are = st.well_formed.has_bytes} s t home n word vs is_size st.shows st.room facts
+              writable in
+          let s1 = record s { locals = set s.locals t (i64_of word) } in
+          let shows1 : Shows (scene_of this hp st.bytes st.well_formed.has_bytes) s1 =
+            set_temporary h wasm (the_frame this) this.fits rights helps s t t (i64_of word) st.room
+              omega omega st.shows in
+          let room1 = room_kept h wasm (the_frame this) this.fits rights helps s t t (i64_of word) st.room in
+          let new = stored 8 address word st.bytes in
+          let are_new = stored_has_bytes 8 address word st.bytes st.well_formed.has_bytes in
+          let has : HasValue this memory new to value = record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = typed;
+            holds = holds_moves _ holds λ i inside.
+                word_bytes-stored 8 address word i st.bytes (omega only (inside, sized, small));
+          } in
+          let changes : (a : ℕ) → (new a ≡ st.bytes a)
+              ⊎ (((address ≤ a) × (a < address + padded home.size)) ⊎ IsScratch this scope a) =
+            λ a.
+              let cases : ((a < address) ⊎ (address + 8 ≤ a))
+                  ⊎ ((address ≤ a) × (a < address + padded home.size)) =
+                omega only is_size in
+              elim cases [
+                | inl apart ↦ inl (stored_elsewhere 8 address word st.bytes a apart)
+                | inr inside ↦ inr (inl inside)
+              ] in
+          let private_changes : (a : ℕ) → (new a ≡ st.bytes a) ⊎ (is_private this.setting memory a ≡ true) =
+            λ a. elim (changes a) [
+              | inl same ↦ inl same
+              | inr (inl inside) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a
+                  (inl (inl (omega only (inside, facts.is_inside)))))
+              | inr (inr scratch) ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a (inr scratch))
+            ] in
+          (stored_in s1 address 8 word,
+            leads,
+            record {
+              bytes = new;
+              well_formed = stays_well_formed new st.well_formed are_new private_changes;
+              frame = with_value st.frame st.well_formed to value new has changes;
+              seen = st.seen;
+              shows = record {
+                pointer = shows1.pointer;
+                small = shows1.small;
+                readable = shows1.readable;
+                writable = shows1.writable;
+                has_bytes = λ a readable.
+                    writes_stored 8 address word s1.store.memory.bytes a
+                    ∙ stored_same 8 address word _ _ a (shows1.has_bytes a readable);
+              };
+              room = record { apart = room1.apart; fits = room1.fits };
+            })
+
+  -- Where MIR's moves end: its memory as it was, and `to` given `value`.
+  abbrev pub KeepGoal : Memory → Locals → Syn.Local → Value → Memory → Computation → Type 0
+  KeepGoal before locals to value m' t' =
+      (m' ≡ before) × (changed : Locals) × (t' ≡ pure (normally changed))
+      × (ty : Syn.Ty) × (get_elem? (local_types this.f) to ≡ some ty)
+      × (has_type this.context value ty ≡ true) × (update locals to value ≡ changed)
+
+  pub finishing : (before : Memory) (locals : Locals) (to : Syn.Local) (value : Value)
+      → At target (KeepGoal before locals to value) before
+          (finish_with this.context (local_types this.f) locals to value >>= λ flow. pure flow)
+  finishing before locals to value = unless_fault target _ λ flow found.
+      let (changed, written, same) =
+        bind_found (write this.context (local_types this.f) locals to value) _ found in
+      let (ty, listed, kept) = bind_found (get_elem? (local_types this.f) to) _ written in
+      let (typed, same2) = only_if_found (has_type this.context value ty) (update locals to value) kept in
+      arrives (refl, changed, ap pure (sym (some-injective _ _ same)), ty, listed, typed, same2)
+
+  -- The code pushes `word` and keeps it in `to`'s home, once MIR has given `to` the value that the
+  -- word holds, with its memory as it was.
+  pub keeps_follows : (labels : ℕ → ℕ) (tree : Locals → Computation) (to : Syn.Local) (home : Home)
+      (value : Value) (word : ℕ)
+      → this.plan.home to ≡ some home
+      → ((memory : Memory)
+          → Holds this.context.declarations (encoding_in this memory) value (word_bytes (word % 2 ^ 64)))
+      → value_size this.context.declarations value ≤ 8
+      → ((locals : Locals) (before : Memory)
+          → At target (KeepGoal before locals to value) before (tree locals >>= λ flow. pure flow))
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels tree
+          (number_code word then keep cf stack_limit t home)
+  unfolding Wasm.Interpreter.compute
+  keeps_follows labels tree to home value word is_home holds small moves rest fuel here locals s vs st
+        heard within =
+      let before = here.memory in
+      subst (λ tr. Then labels here tr vs rest (run h wasm fuel s vs ((number_code word then keep cf stack_limit t home) then rest)))
+        (bind-pure (tree locals))
+        (reached h wasm platform answers (Stands this scope touched t) Gives limit (moves locals before)
+          λ m' t' goal trace' same_calls.
+            let (same_m, changed, same_t, ty, listed, typed, same_u) = goal in
+            let (s', kept, st') =
+              keeps_value st to home is_home ty listed value typed (word % 2 ^ 64) (holds before) small vs in
+            let leads : Leads h wasm s vs (number_code word then keep cf stack_limit t home) s' vs =
+              leads_then h wasm (leads_straight h wasm (number_code word) refl) kept in
+            subst (λ m. Then labels (now_of m trace') t' vs rest (run h wasm fuel s vs ((number_code word then keep cf stack_limit t home) then rest))) (sym same_m)
+              (subst (λ tr. Then labels (now_of before trace') tr vs rest (run h wasm fuel s vs ((number_code word then keep cf stack_limit t home) then rest))) (sym same_t)
+                (elim (leads.goes rest fuel) [
+                  | inl ran_out ↦
+                      spent pauses
+                        (seen_after {trace = here.trace} {trace' = trace'} {s = s} {t = ran_out.0}
+                          (ran_out.2 ∙ leads.keeps) same_calls heard)
+                        ran_out.1
+                  | inr (more, more_le, is) ↦
+                      goes_on {fuel = more}
+                        (returns h wasm platform answers (Stands this scope touched t) Gives limit
+                          (normally changed))
+                        (subst (λ it. Stands this scope touched t before it s') same_u st')
+                        (heard_after {trace = here.trace} {trace' = trace'} {s = s} {s' = s'} leads.keeps same_calls heard)
+                        (omega only (more_le, within))
+                        is
+                ])))
+
+  -- ---- Wait, wake and spawn: the code gives 0 at once
+
+  abbrev k_of : Locals → Syn.Local → Value → Computation
+  k_of locals to v = finish_with this.context (local_types this.f) locals to v >>= λ flow. pure flow
+
+  -- The futex word is read, and the thread may wake at once; or the read faults.
+  waiting_at : (before : Memory) (locals : Locals) (to : Syn.Local) (pointer : Pointer) (x : ℕ)
+      (ht : Bool) (r : Result ℕ)
+      → futex_word target pointer before ≡ r
+      → At target (KeepGoal before locals to unit) before
+          (run_action (performs (Ops.on_world (Ops.wait pointer x ht)) λ _. some unit)
+            >>= k_of locals to)
+  waiting_at before locals to pointer x ht (done held) is =
+      along target (node-bind _ (k_of locals to)) (
+        stepping (wait_step (root-node _) is) (
+          along target (pure-bind unit (k_of locals to)) (finishing before locals to unit)))
+  waiting_at _ locals to _ _ _ undefined is =
+      along target (node-bind _ (k_of locals to)) (faulting (wait_misuses (root-node _) is))
+  waiting_at _ _ _ _ _ _ impossible never = absurd (grind_qf only never)
+
+  waits_at : (before : Memory) (locals : Locals) (to : Syn.Local) (values : List Value)
+      → At target (KeepGoal before locals to unit) before
+          (run_action (intrinsic_action this.context Syn.wait values) >>= k_of locals to)
+  waits_at before locals to [ ptr pointer, e ] =
+      if_found target (k_of locals to) (as_number Syn.u32 e) _ λ x _.
+        waiting_at before locals to pointer x false (futex_word target pointer before) refl
+  waits_at before locals to [ ptr pointer, e, ns ] =
+      if_found target (k_of locals to) (as_number Syn.u64 ns) _ λ _ _.
+        if_found target (k_of locals to) (as_number Syn.u32 e) _ λ x _.
+          waiting_at before locals to pointer x true (futex_word target pointer before) refl
+  waits_at _ locals to _ = no_action target (k_of locals to)
+
+  wakes_at : (before : Memory) (locals : Locals) (to : Syn.Local) (values : List Value)
+      → At target (KeepGoal before locals to unit) before
+          (run_action (intrinsic_action this.context Syn.wake values) >>= k_of locals to)
+  wakes_at before locals to [ ptr pointer ] =
+      along target (node-bind _ (k_of locals to)) (
+        stepping (wake_step (root-node _)) (
+          along target (pure-bind unit (k_of locals to)) (finishing before locals to unit)))
+  wakes_at before locals to [ ptr pointer, n ] =
+      if_found target (k_of locals to) (as_number Syn.u32 n) _ λ count _.
+        along target (node-bind _ (k_of locals to)) (
+          stepping (wake_step (root-node _)) (
+            along target (pure-bind unit (k_of locals to)) (finishing before locals to unit)))
+  wakes_at _ locals to _ = no_action target (k_of locals to)
+
+  spawns_at : (before : Memory) (locals : Locals) (to : Syn.Local) (values : List Value)
+      → At target (KeepGoal before locals to (bool false)) before
+          (run_action (intrinsic_action this.context Syn.spawn values) >>= k_of locals to)
+  spawns_at before locals to [ entry, ptr argument, size ] =
+      if_found target (k_of locals to) (as_callee entry) _ λ callee _.
+        if_found target (k_of locals to) (as_number Syn.u64 size) _ λ n _.
+          along target (node-bind _ (k_of locals to)) (
+            stepping (spawn_step (root-node _)) (
+              along target (pure-bind (bool false) (k_of locals to))
+                (finishing before locals to (bool false))))
+  spawns_at _ locals to _ = no_action target (k_of locals to)
+
+  -- What `special` gives for these three: 0, kept in the target's home.
+  gives_zero : (name : Syn.Intrinsic) (to : ℕ) (operands : List Operand) (code : Code)
+      → bind (this.plan.home to) (λ home. some (number_code 0 then keep cf stack_limit t home)) ≡ some code
+      → (home : Home) × (this.plan.home to ≡ some home)
+        × ((number_code 0 then keep cf stack_limit t home) ≡ code)
+  gives_zero _ to _ _ found =
+      let (home, is_home, same) = bind_found (this.plan.home to) _ found in
+      (home, is_home, some-injective _ _ same)
+
+  abbrev Statement_of : Syn.Local → Syn.Rvalue → Locals → Computation
+  Statement_of to rvalue locals =
+      Den.run_statement this.context (local_types this.f) (Syn.assign to rvalue) locals
+
+  pub follows_wait : (labels : ℕ → ℕ) (to : ℕ) (operands : List Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.wait operands) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.wait operands)) code
+  follows_wait labels to operands code found =
+      let (home, is_home, same) = gives_zero Syn.wait to operands code found in
+      subst (Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.wait operands)))
+        same
+        (keeps_follows labels (Statement_of to (Syn.intrinsic Syn.wait operands)) to home unit 0 is_home
+          (λ m. holds_unit this.context.declarations (is_for_x86 {this = this}) (Described this) m _)
+          omega
+          λ locals before.
+            regrouped target _ _ (λ flow. pure flow) (
+              if_passes target (k_of locals to) this.context.declarations.target.has_threads _ λ _.
+              if_found target (k_of locals to) (traverse (Meaning.read this.context locals) operands) _ λ values _. waits_at before locals to values))
+
+  pub follows_wake : (labels : ℕ → ℕ) (to : ℕ) (operands : List Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.wake operands) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.wake operands)) code
+  follows_wake labels to operands code found =
+      let (home, is_home, same) = gives_zero Syn.wake to operands code found in
+      subst (Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.wake operands)))
+        same
+        (keeps_follows labels (Statement_of to (Syn.intrinsic Syn.wake operands)) to home unit 0 is_home
+          (λ m. holds_unit this.context.declarations (is_for_x86 {this = this}) (Described this) m _)
+          omega
+          λ locals before.
+            regrouped target _ _ (λ flow. pure flow) (
+              if_passes target (k_of locals to) this.context.declarations.target.has_threads _ λ _.
+              if_found target (k_of locals to) (traverse (Meaning.read this.context locals) operands) _ λ values _. wakes_at before locals to values))
+
+  -- A thread that can't start: `false`, whose word is 0.
+  pub follows_spawn : (labels : ℕ → ℕ) (to : ℕ) (operands : List Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.spawn operands) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.spawn operands)) code
+  follows_spawn labels to operands code found =
+      let (home, is_home, same) = gives_zero Syn.spawn to operands code found in
+      subst (Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.spawn operands)))
+        same
+        (keeps_follows labels (Statement_of to (Syn.intrinsic Syn.spawn operands)) to home (bool false) 0
+          is_home
+          (λ m. holds_of_represents this.context.declarations (is_for_x86 {this = this}) (Described this) m 0
+            (bool false) refl)
+          omega
+          λ locals before.
+            regrouped target _ _ (λ flow. pure flow) (
+              if_passes target (k_of locals to) this.context.declarations.target.has_threads _ λ _.
+              if_found target (k_of locals to) (traverse (Meaning.read this.context locals) operands) _ λ values _. spawns_at before locals to values))

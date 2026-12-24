@@ -1,0 +1,47 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Fib ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.fib.crate.needs use fib-overflow_add-result-goal, fib-returns-goal
+from Rattle.fib.specs use go, fib
+from native.Bool use ltb, of_all_below, ltb-eq-true_iff
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The recurrence that the code follows, from the linear-time definition.
+step : (n a b : ℕ) → go (suc (suc n)) a b ≡ go (suc n) a b + go n a b
+unfolding go
+step zero a b = omega
+step (suc n) a b = step n b (a + b)
+
+recurrence : (n : ℕ) → 2 ≤ n → fib n ≡ fib (n - 1) + fib (n - 2)
+recurrence n h =
+    let e0 : n ≡ suc (suc (n - 2)) = omega in
+    let e1 : n - 1 ≡ suc (n - 2) = omega in
+    ap fib e0 ∙ step (n - 2) 0 1 ∙ (λ i. fib (sym e1 i) + fib (n - 2))
+
+-- Computed: the first 91 Fibonacci numbers fit in a u64.
+small : (k : ℕ) → k < 91 → fib k < 2 ^ 64
+unfolding go
+small k h = (ltb-eq-true_iff _ _).0 (of_all_below 91 (λ i. ltb (fib i) (2 ^ 64)) refl k h)
+
+low : (n : ℕ) → n < 2 → n ≡ fib n
+unfolding go
+low zero _ = refl
+low (suc zero) _ = refl
+low (suc (suc _)) h = absurd (omega only h)
+
+pub fib-overflow_add-result {𝓁} : fib-overflow_add-result-goal {𝓁}
+fib-overflow_add-result known =
+    let n = known.args.n in
+    let r = recurrence n known.if-n-lt2.is in
+    let b = small n (omega only known.requires) in
+    grind_qf only (known.fib.ensures.value, known.fib-else-n-lt2.ensures.value, r, b)
+
+pub fib-returns {𝓁} : fib-returns-goal {𝓁}
+fib-returns known = elim known.if-n-lt2.branch [
+    inl way ↦ grind_qf only (way.value-is, low known.args.n way.if-n-lt2.is)
+  | inr way ↦
+      grind_qf only (way.value-is, way.fib.ensures.value, way.fib-else-n-lt2.ensures.value,
+        recurrence known.args.n way.if-n-lt2.is)
+  ]

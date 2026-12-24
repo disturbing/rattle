@@ -1,0 +1,263 @@
+-- What a function's frame still assumes, and the rest of `Functions.Rest` from the proved pieces.
+--
+-- `Rest` asks for every rvalue that `B.special` compiles and for the statements `Simple.Apart`
+-- leaves out. The float operations (`FloatOps`), the fence, waits, wakes and spawns (`Atomics`), and
+-- the vector statements (`Vectors`), thread locals (`Copies`) and the atomic loads, stores, swaps,
+-- compare-exchanges and fetches (`AtomicOps`) are proved, and so are the host's page mapping (`Maps`,
+-- `Remaps`) and system calls (`SystemCalls`), under the host's contract.
+
+
+from WasmBackend.Proof.Promoting use placed_command_empty, valid_empty
+from WasmBackend.Words use Promoted, valid
+from WasmBackend.Proof.Storage use storage_ok
+from WasmBackend.Proof.Simple use Apart, simple_is_done
+from WasmBackend.Proof.Copies use evaluates_thread_local_pointer
+from WasmBackend.Proof.Maps use follows_map, follows_unmap
+from WasmBackend.Proof.SystemCalls use follows_system_call
+from WasmBackend.Proof.Remaps use follows_remap
+from WasmBackend.Proof.Host use HostContract
+from WasmBackend.Bodies use host_types
+from RattleFunction.Processor use in_cache
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use Call, Invocation, Op, for_frame, for_tables, reserve
+from RattleDenotation.Denotation use
+    aborting, can_start, check_result, context_of, goes_on, or_fault, reserving, returned_value, run_body,
+    run_function
+from RattleDenotation.Context use have_types
+from RattleDenotation.Denotation use Flow
+from native.List use get_elem?, length
+from RattleLanguage.Syntax use local_types
+from WasmBackend.Proof.Reaches use aborts-bind, faults-bind
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Syntax use type_overflow
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Proof.Reaches use reaches-bind
+from std.Bool use Bool, cond, false, true
+from RattleDenotation.Program use enter
+from RattleFunction.Processor use Setting
+from RattleLanguage.Syntax use AbortKind, stack_overflow
+from RattleLanguage.Target use Target
+from RattleMemory.Memory use Memory
+from RattleMini.Item use Places
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use Tree, root
+from Wasm.Interpreter use Spent, Trapped, Host, Outcome, out_of_fuel, run, trapping
+from Wasm.Numbers use zero_of
+from Wasm.Step use Stack, State, Store
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, ◌then◌
+from WasmBackend.Bodies use overflows
+from WasmBackend.Bodies use stops as stopping_code
+from WasmBackend.Proof.Answering use Answered, Ends, answers_at
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Syntax use Body, Rvalue, Statement, Ty, with_storage, assign
+from RattleLanguage.Types use Concrete
+from RattleMini.Simple use simple
+from RattleMini.Words use Command
+from RattleLanguage.Syntax use Intrinsic, Operand, binary, intrinsic, map_pages, remap_pages, rounding_cast, system_call, thread_local_pointer, unmap_pages
+from Prim.Native.String use String
+use RattleMachine.History
+use RattleDenotation.Denotation as Den
+use WasmBackend.Bodies as B
+from WasmBackend.Proof.Assigning use IsDoneBy
+from WasmBackend.Proof.Direct use Linked, calling_by
+from WasmBackend.Proof.Indirect use Tabled, others_hold
+from Wasm.Step use entry_in
+from RattleMini.Item use function_item
+from Wasm.Syntax use function_in, own
+from WasmBackend.Bodies use first_own
+from WasmBackend.Proof.Control use Follows
+from WasmBackend.Proof.Frame use Activation, Scope, Stands, StandsP, the_frame
+from WasmBackend.Proof.Returning use Gives
+from WasmBackend.Proof.Structure use Proves, ProvesBody
+from WasmBackend.Proof.WordCode use Helps, code_frame, code_frame_in
+from WasmBackend.Words use Frame as CodeFrame
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow
+from RattleFunction.Agreement use MayBecome
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use frame_at_exit
+from RattleLanguage.Options use all, bind, is_some, only_if
+from WasmBackend.Proof.Calls use Callees
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Function
+from RattleMini.Control use plan_for
+from RattleMini.Objects use size
+from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start
+from WasmBackend.Bodies use first_temporary
+from WasmBackend.Proof.Calls use calls_ok
+from WasmBackend.Proof.Control use After
+from WasmBackend.Proof.Convention use Exit
+from WasmBackend.Proof.Entering use Planned, activation_of, outermost
+from WasmBackend.Proof.Prologue use Entered, prologue_runs
+from WasmBackend.Proof.Reaches use End, faulted, returned
+from RattleLanguage.Types use instantiate
+from Wasm.Step use State
+from WasmBackend.Proof.Returning use Returned, returns_ok
+from WasmBackend.Proof.Structure use Leaves, body_ok
+from WasmBackend.Words use one
+from Wasm.Interpreter use Outcome
+use WasmBackend.Proof.Answering as A
+from WasmBackend.Proof.Convention use Entry
+from WasmBackend.Proof.Entering use Stops
+from WasmBackend.Proof.Reaches use Reaches, aborted
+from WasmCompiler.Correct use then-done
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from WasmBackend.Proof.Claims use Evaluates, IsSimple
+from WasmBackend.Proof.Atomics use follows_fence, follows_spawn, follows_wait, follows_wake
+from WasmBackend.Proof.AtomicOps use atomic_done
+from WasmBackend.Proof.Statements use done_by, done_unplaced, done_when_placed
+from WasmBackend.Proof.FloatOps use follows_binary, follows_binary_in, follows_rounding_cast, follows_rounding_cast_in
+from WasmBackend.Proof.Vectors use simple_vector
+use WasmBackend.Proof.Functions as F
+from WasmBackend.Words use command_code
+from RattleMini.Words use Command
+from RattleLanguage.Syntax use Intrinsic, Operand, binary, intrinsic, map_pages, remap_pages, rounding_cast, system_call, thread_local_pointer, unmap_pages
+
+-- An `elim` over an option that is `some`.
+pub elim_some : {A B : Type 0} (x : Option A) (f : A → Option B) (b : B)
+    → elim x [ some c ↦ f c | none ↦ none ] ≡ some b → (c : A) × (x ≡ some c) × (f c ≡ some b)
+elim_some (some c) _ _ is = (c, refl, is)
+elim_some none _ _ never = absurd (cc only never)
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (target : Target)
+    (setting : Setting) (image : ℕ) (places : Places) (thread : ℕ)
+    (stack_limit : ℕ) (low_limit : setting.stack.start ≤ stack_limit) (small_limit : stack_limit < 2 ^ 32)
+    (small_thread : thread < 2 ^ 64) (no_thread : thread ≡ 0)
+    (stack_low : RattleLanguage.Bytes.end_of setting.stack < 2 ^ 32)
+    (image_not_null : 0 < image) (static_address : (id : RattleLanguage.Syntax.StaticId) (address : ℕ) → RattleMiniProof.Host.IsAt image places (RattleMini.Item.static_item id) address → setting.image.static_address id ≡ address)
+    (has_tables : WasmBackend.Proof.Image.HasTables setting.program.declarations setting.image image places)
+    (places_fit : (item : RattleMini.Item.Item) (offset : ℕ) → places item ≡ some offset
+        → offset < 2 ^ 31 × image + offset + 8 < 2 ^ 32)
+    (is_for_x86 : setting.program.declarations.target ≡ RattleLanguage.Target.x86_64)
+    (target_is : target ≡ RattleLanguage.Target.x86_64)
+    (touched : List History.Access) where
+  abbrev platform : WasmBackend.Proof.Reaches.Platform
+  platform = F.platform_of target setting
+
+  abbrev answers : ℕ → WasmBackend.Proof.Reaches.Answers
+  answers =
+      F.answers h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+        small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is touched
+
+  abbrev pub Rest : Activation → ℕ → ℕ → Concrete → Type 1
+  Rest =
+      F.Rest h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+        small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is touched
+
+  -- The code for `to = rvalue` does what MIR's assignment does.
+  abbrev pub Assigns : (this : Activation) (t depth : ℕ) (result : Concrete) (scope : Scope this)
+      (labels : ℕ → ℕ) (to : ℕ) (rvalue : Rvalue) (code : Code) → Type 0
+  Assigns this t depth result scope labels to rvalue code =
+      Follows h wasm platform (answers (suc depth)) (Stands this scope touched t) (Gives this result scope)
+        (suc depth) labels
+        (λ locals. Den.run_statement this.context (local_types this.f) (assign to rvalue) locals) code
+
+  mod _ (this : Activation) (t depth : ℕ) (result : Concrete) where
+    -- An atomic load, store, swap, compare-exchange or fetch, as one thread does it
+    -- (`AtomicOps.atomic_done`).
+    pub atomics : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (name : Intrinsic)
+        (operands : List Operand) (command : Command) (code : Code)
+        → B.atomic (code_frame (the_frame this)) stack_limit this.context this.plan t name operands to
+          ≡ some command
+        → command_code (code_frame (the_frame this)) t command ≡ some code
+        → Assigns this t depth result scope labels to (intrinsic name operands) code
+    atomics scope labels to name operands command code is_command coded =
+        done_by h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) [] valid_empty {labels = labels}
+          (done_when_placed {promoted = []} (λ bytes. placed_command_empty (the_frame this) bytes command)
+            (done_unplaced (atomic_done target this scope stack_limit t target_is to name operands command is_command)))
+          coded
+
+  -- The host keeps its contract; the module imports the host's functions, and its memory may grow
+  -- to 2^16 pages; the setting has no cache words. The activation is of this setting.
+  mod _ (contract : HostContract h setting) (no_cache : (a : ℕ) → in_cache setting.image a ≡ false)
+      (imports : wasm.imports ≡ host_types) (max_pages : wasm.max_pages ≡ 65536)
+      (this : Activation) (same : this.setting ≡ setting)
+      (t depth : ℕ) (result : Concrete) where
+    abbrev cf : WasmBackend.Words.Frame
+    cf = code_frame (the_frame this)
+
+    contract_here : HostContract h this.setting
+    contract_here = subst (HostContract h) (sym same) contract
+
+    no_cache_here : (a : ℕ) → in_cache this.setting.image a ≡ false
+    no_cache_here = subst (λ (st : Setting). (a : ℕ) → in_cache st.image a ≡ false) (sym same) no_cache
+
+    same_calls : platform.system_calls ≡ this.setting.program.system_calls
+    same_calls = ap (λ (st : Setting). st.program.system_calls) (sym same)
+
+    -- Each rvalue that `B.special` compiles, by its clauses.
+    specials : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (rvalue : Rvalue) (code : Code)
+        → B.special cf stack_limit this.context this.plan t to rvalue ≡ some code
+        → Assigns this t depth result scope labels to rvalue code
+    specials scope labels to (intrinsic map_pages [ a ]) code found =
+        follows_map h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit target_is contract_here imports max_pages no_cache_here labels to a code found
+    specials scope labels to (intrinsic unmap_pages [ a, b ]) code found =
+        follows_unmap h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit target_is contract_here imports max_pages no_cache_here labels to a b code found
+    specials scope labels to (intrinsic remap_pages [ a, b, c ]) code found =
+        follows_remap h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit target_is contract_here no_cache_here imports max_pages labels to a b c code found
+    specials scope labels to (intrinsic (system_call name) operands) code found =
+        follows_system_call h wasm platform (answers (suc depth)) this scope touched t helps
+          (Gives this result scope) (suc depth) stack_limit target_is same_calls contract_here imports max_pages
+          labels to name operands code found
+    specials scope labels to (intrinsic Intrinsic.wait operands) code found =
+        follows_wait h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit labels to operands code found
+    specials scope labels to (intrinsic Intrinsic.wake operands) code found =
+        follows_wake h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit labels to operands code found
+    specials scope labels to (intrinsic Intrinsic.spawn operands) code found =
+        follows_spawn h wasm platform (answers (suc depth)) this scope touched t helps (Gives this result scope)
+          (suc depth) stack_limit labels to operands code found
+    specials scope labels to (intrinsic name operands) code found =
+        let (command, is_command, coded) = elim_some (B.atomic cf stack_limit this.context this.plan t name operands to)
+          (command_code cf t) code found in
+        atomics this t depth result scope labels to name operands command code is_command coded
+    specials scope labels to (binary bop ty a b) code found =
+        follows_binary h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result scope labels to bop ty a b code found
+    specials scope labels to (rounding_cast mode old new a) code found =
+        follows_rounding_cast h wasm helps stops target setting image places thread stack_limit low_limit
+          small_limit small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86
+          target_is touched this t depth result scope labels to mode old new a code found
+    specials _ _ _ _ _ never = absurd (cc only never)
+
+    -- Each rvalue that `B.float_code` compiles, with any promoted homes.
+    floats : (promoted : List Promoted) → valid promoted ≡ true
+        → (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (rvalue : Rvalue) (code : Code)
+        → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to rvalue
+          ≡ some code
+        → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
+            (Gives this result scope) (suc depth) labels
+            (λ locals. Den.run_statement this.context (local_types this.f) (assign to rvalue) locals) code
+    floats promoted ok scope labels to (binary bop ty a b) code found =
+        follows_binary_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result promoted ok scope labels to bop ty a b code found
+    floats promoted ok scope labels to (rounding_cast mode old new a) code found =
+        follows_rounding_cast_in h wasm helps stops target setting image places thread stack_limit low_limit
+          small_limit small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86
+          target_is touched this t depth result promoted ok scope labels to mode old new a code found
+    floats _ _ _ _ _ _ _ never = absurd (cc only never)
+
+    -- `Rest`, from what is proved.
+    pub rest_from : Rest this t depth result
+    rest_from = record {
+      apart = λ scope. record {
+        thread_local = evaluates_thread_local_pointer target this scope target_is;
+        vectors = simple_vector target this scope;
+      };
+      specials = specials;
+      floats = floats;
+    }

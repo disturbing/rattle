@@ -1,0 +1,48 @@
+-- A linear memory, after sections 4.2.8 and 4.4.7. Only what its pages hold means anything.
+
+from Wasm.Numbers use width_bits
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Wasm.Syntax use Width
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+
+pub record Memory : Type 0 where
+  pub pages : ℕ
+  pub bytes : (address : ℕ) → ℕ
+
+abbrev pub page_size : ℕ
+page_size = 65536
+
+abbrev pub size_of : Width → ℕ
+size_of w = width_bits w / 8
+
+-- The address is exact: a base and an offset never wrap round.
+abbrev pub is_inside : Memory → (address size : ℕ) → Bool
+is_inside memory address size = leb (address + size) (memory.pages * page_size)
+
+-- Little-endian.
+abbrev pub read_number : (bytes : ℕ → ℕ) (address size : ℕ) → ℕ
+read_number _ _ zero = 0
+read_number bytes address (suc size) =
+    bytes address + 256 * read_number bytes (address + 1) size
+
+abbrev pub write_number : (bytes : ℕ → ℕ) (address size number : ℕ) → ℕ → ℕ
+write_number bytes address size number other =
+    cond (leb address other && ltb other (address + size))
+      (number / 256 ^ (other - address) % 256) (bytes other)
+
+abbrev pub filled : (bytes : ℕ → ℕ) (address size byte : ℕ) → ℕ → ℕ
+filled bytes address size byte other =
+    cond (leb address other && ltb other (address + size)) byte (bytes other)
+
+-- As if the source were read first, so the two may overlap.
+abbrev pub copied : (bytes : ℕ → ℕ) (to from size : ℕ) → ℕ → ℕ
+copied bytes to from size other =
+    cond (leb to other && ltb other (to + size)) (bytes (from + (other - to))) (bytes other)
+
+-- New pages hold zeros.
+abbrev pub grown : Memory → (more : ℕ) → Memory
+grown memory more = record {
+  pages = memory.pages + more;
+  bytes = λ address. cond (ltb address (memory.pages * page_size)) (memory.bytes address) 0;
+}

@@ -1,0 +1,154 @@
+-- Direct calls: a function named in the code, with known generic arguments, is called by its place
+-- in the module.
+--
+-- The word for such a callee is its function item's address, and the call is
+-- `call (first_own + index)`, `index` being the item's place. What the link step puts at that index
+-- (`Linked`) is stated here, to be proved with the link step. Given it, the call runs that function
+-- with the six words on the stack as its parameters. Calls through a pointer, a table or a method
+-- stay a stated assumption (`Calling`'s other cases).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, read_callee, read_known
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionRef, GenericArg, function, known, from_table, table_part, method, indirect, indirect_c
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMemory.Memory use Memory
+from RattleMini.Item use function_item
+from RattleMini.Operands use callee_code
+from RattleMini.Words use Word, address_of
+use RattleMachine.History
+from RattleDenotation.Operations use Invocation
+from Wasm.Interpreter use Host, after_call, perform, run
+from Wasm.Step use Stack, State, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, function_in, own, ◌then◌
+from WasmBackend.Bodies use call_target, first_own
+from WasmBackend.Proof.CallSite use append_nil, reverse_reverse_aux, split_pushed
+from WasmBackend.Proof.Calls use Calling, CallsBy, Through, enters, short
+from std.Bool use Bool, false, true
+from WasmBackend.Proof.Frame use Activation, Scope, StandsP, the_frame
+from WasmBackend.Words use Promoted
+from WasmBackend.Proof.Reaches use Platform, Answers
+from WasmBackend.Proof.Runs use begins
+from WasmBackend.Proof.WordCode use Helps, code_frame
+from WasmBackend.Words use one
+from native.List use length
+from std.List use List, [], reverse, reverse_aux, ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A callee named with known generic arguments reads no local.
+mod _ (context : Context) (one_way other : Locals) where
+  same_known : (argument : GenericArg) → read_known context one_way argument ≡ read_known context other argument
+  same_known (known _) = refl
+  same_known (from_table _) = refl
+  same_known (table_part _ _) = refl
+
+  pub same_arguments : (arguments : List GenericArg)
+      → traverse (read_known context one_way) arguments ≡ traverse (read_known context other) arguments
+  same_arguments [] = refl
+  same_arguments (first ∷ rest) = rw (same_known first, same_arguments rest) refl
+
+  pub same_callee : (id : ℕ) (arguments : List GenericArg)
+      → read_callee context one_way (function id arguments) ≡ read_callee context other (function id arguments)
+  same_callee id arguments = rw (same_arguments arguments) refl
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers)
+    (this : Activation) (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Scope this → Memory → Value → State → Stack → Type 0) (limit : ℕ) (stack_limit : ℕ)
+    (result : Concrete) (IsFor : ℕ → W.Function → Invocation → Type 0) where
+  abbrev cf : WasmBackend.Words.Frame
+  cf = code_frame (the_frame this)
+
+  -- What the link step gives: at the place of each callee's item, a function that takes six words,
+  -- gives two, and is the code for that callee.
+  abbrev pub Linked : Type 0
+  Linked =
+      (callee : Callee) (index : ℕ) → cf.places (function_item callee) ≡ some index
+      → (f : W.Function) × (function_in wasm (first_own + index) ≡ some (own f))
+        × (length f.type.parameters ≡ 6) × (length f.type.results ≡ 2)
+        × ((values : List Value) (result' : Concrete)
+            → IsFor (first_own + index) f (Invocation.call callee values result'))
+
+  -- The six words, pushed in order, are the callee's parameters.
+  takes_params : (params vs : Stack) → length params ≡ 6
+      → split 6 (reverse_aux params vs) ≡ some (reverse_aux params [], vs)
+  takes_params params vs len =
+      subst (λ n. split n (reverse_aux params vs) ≡ some (reverse_aux params [], vs))
+        {y = 6} (omega only len) (split_pushed params [] vs)
+
+  back_again : (params : Stack) → reverse (reverse_aux params []) ≡ params
+  back_again params = reverse_reverse_aux params [] [] ∙ append_nil params
+
+  pub by_fuel : (s : State) (memory : Memory) (i : Invocation) (x : ℕ) (f : W.Function)
+      → function_in wasm x ≡ some (own f)
+      → length f.type.parameters ≡ 6 → length f.type.results ≡ 2
+      → IsFor x f i
+      → (params : Stack) → length params ≡ 6 → (vs : Stack) (rest : Code) (fuel : ℕ)
+      → Through h wasm answers IsFor memory s i params vs rest fuel
+          (run h wasm fuel s (reverse_aux params vs) (one (W.call x) then rest))
+  unfolding run perform after_call
+  by_fuel _ _ _ _ _ _ _ _ _ _ _ _ _ zero = short refl
+  by_fuel _ _ _ _ _ _ _ _ _ _ _ _ _ (suc zero) = short refl
+  by_fuel s _ _ x f is_own takes gives is_for params len vs rest (suc (suc g)) =
+      rw (begins h wasm (suc g) s (reverse_aux params vs) (W.call x) rest, is_own, takes,
+          takes_params params vs len, gives, back_again params)
+        (enters {g = g} {g' = suc g} x f is_for (omega only) (omega only))
+
+  pub direct : Linked
+      → {promoted : List Promoted} {scope : Scope this} {memory : Memory} {locals : Locals} {s : State}
+        (st : StandsP this promoted scope touched t memory locals s) (id : ℕ) (arguments : List GenericArg)
+        (word : Word)
+      → callee_code this.context this.plan this.places (function id arguments) ≡ some word
+      → CallsBy h wasm platform answers this touched t helps Gives limit stack_limit result IsFor st
+          (function id arguments) word
+  unfolding callee_code RattleMini.Operands.item_address call_target
+  direct linked {scope} {memory} {locals} {s} st id arguments word is_word = record {
+    shallow = refl;
+    through = λ callee is_callee values result' how params is_how len vs rest fuel.
+      let (c, is_known, is_address) =
+        bind_found (read_callee this.context (λ _. none) (function id arguments))
+          (λ it. RattleMini.Operands.item_address this.context this.plan this.places (function_item it)) is_word in
+      let same : c ≡ callee =
+        some-injective _ _ (sym is_known ∙ same_callee this.context (λ _. none) locals id arguments ∙ is_callee) in
+      let (_, _, is_word') =
+        bind_found (this.places (function_item c)) (λ _. some (address_of (function_item c))) is_address in
+      let word_is : word ≡ address_of (function_item callee) =
+        sym (some-injective _ _ is_word') ∙ ap (λ it. address_of (function_item it)) same in
+      let (index, placed, is_call) = bind_found _ _ (rw word_is at is_how) in
+      let how_is : how ≡ one (W.call (first_own + index)) = sym (some-injective _ _ is_call) in
+      let (f, is_own, takes, gives, is_for) = linked callee index placed in
+      subst (λ code. Through h wasm answers IsFor memory s (Invocation.call callee values result') params vs rest fuel
+          (run h wasm fuel s (reverse_aux params vs) (code then rest)))
+        (sym how_is)
+        (by_fuel s memory (Invocation.call callee values result') (first_own + index) f is_own takes gives
+          (is_for values result') params len vs rest fuel)
+  }
+
+  -- A call by a name other than a function's: through a method, a pointer or a table.
+  abbrev pub is_direct : FunctionRef → Bool
+  is_direct (function _ _) = true
+  is_direct _ = false
+
+  -- What is still assumed: the calls that are not direct.
+  abbrev pub Others : List Promoted → Type 0
+  Others promoted =
+      (scope : Scope this) (memory : Memory) (locals : Locals) (s : State)
+      (st : StandsP this promoted scope touched t memory locals s) (name : FunctionRef) (word : Word)
+      → callee_code this.context this.plan this.places name ≡ some word
+      → is_direct name ≡ false
+      → CallsBy h wasm platform answers this touched t helps Gives limit stack_limit result IsFor st name word
+
+  pub calling_by : {promoted : List Promoted} → Linked → Others promoted
+      → Calling h wasm platform answers this touched t helps Gives limit stack_limit result IsFor promoted
+  calling_by linked _ scope memory locals s st (function id arguments) word is_word =
+      direct linked st id arguments word is_word
+  calling_by _ others scope memory locals s st (method a b c d) word is_word =
+      others scope memory locals s st (method a b c d) word is_word refl
+  calling_by _ others scope memory locals s st (indirect a) word is_word =
+      others scope memory locals s st (indirect a) word is_word refl
+  calling_by _ others scope memory locals s st (indirect_c a) word is_word =
+      others scope memory locals s st (indirect_c a) word is_word refl

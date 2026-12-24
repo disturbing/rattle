@@ -1,0 +1,1331 @@
+-- A system call: the code passes the host its number and its first six words, widened with zeros
+-- as Rattle's x86-64 backend passes them, and keeps the host's answer. The host answers as its
+-- contract says (`Host.HostContract`): what MIR's request may get, and the bytes that its reply
+-- writes, which are the bytes that MIR's reply writes.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌/◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use a_bool, an_int
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int, own_layout, represents_of_holds
+from RattleFunction.Agreement use Encodes
+from RattleIntegers.Integer use modulo, pos, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Syntax use IntTy, Ty, non_null, raw_pointer
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Provenance, Value, aggregate, bool, int, ptr, to_bits, width
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use scalar_layout
+from Rattle.x64_refinement.specs.Lemmas.Values use on_x86
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use encoding_of
+use WasmBackend.Bodies as B
+from WasmBackend.Proof.Host use word_of
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from RattleLanguage.Bytes use Bytes, Range, from_list, from_offset, in_range, overlap, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, uninit
+from RattleLanguage.Options use all, any
+from RattleMemory.Memory use Block, access, has_address, load_bytes, store_bytes
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined
+from RattleDenotation.Platform use SystemCall
+from Prim.Native.String use String
+from WasmBackend.Proof.Alone use send_alone, start_call_alone
+from RattleMemory.Result use ◌>>=◌ as ◌>>=ʳ◌
+from RattleMemory.Result use ◌>>◌ as ◌>>ʳ◌
+from RattleMemory.Memory use perform_memory
+from RattleLanguage.MemoryOp use store
+from WasmBackend.Proof.Alone use fill_alone
+from native.Bool use eqb, leb
+from std.Path use fun_ext, subst⁻¹
+from RattleFunction.Proofs.Blocks use PointsInto
+from RattleDenotation.Platform use Buffer
+from WasmBackend.Proof.Host use HasBytesOf, HostContract, fits_in, written_in
+from RattleDenotation.Context use has_type
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Denotation use finish_with, normally, run_action, write
+use RattleDenotation.Denotation as Den
+from RattleDenotation.Expressions use update
+use RattleDenotation.Expressions as Meaning
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use local_types
+from RattleTrees.Proofs.Tree use bind-pure, node-bind, pure-bind, root-node
+from RattleTrees.Tree use pure, ◌>>=◌
+from RattleLanguage.Target use Target
+from Wasm.Interpreter use Reply
+from Wasm.Step use Store, answered, is_reply
+from WasmBackend.Bodies use all_passed, host_type, host_types, keep, calls_system
+from WasmBackend.Proof.Control use returns
+from WasmBackend.Proof.Moves use At, along, arrives, faulting, if_found, if_passes, no_action, reached, regrouped, unless_fault
+from WasmBackend.Proof.HostCalls use HostExit, host_returns_sized, leads_host
+from WasmBackend.Proof.Reaches use Trace, call_misuses, exits_program, fill_misuses
+from WasmBackend.Proof.Linking use host_function
+from WasmBackend.Proof.Control use Follows
+from RattleLanguage.Target use has_intrinsic
+from WasmBackend.Proof.CallSite use split_append
+from WasmBackend.Proof.Runs use leads_as
+use Wasm.Memory as WM
+from WasmBackend.Words use number_code
+from WasmBackend.Proof.Returning use shown_of
+from WasmBackend.Proof.Convention use Shown
+from WasmBackend.Proof.Frame use is_readable_in
+from Wasm.Memory use page_size
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from WasmBackend.Proof.Homes use home_facts
+from WasmCompiler.Correct use then-then
+use Wasm.Syntax as W
+from Wasm.Syntax use FunctionType, function_in, host, ◌then◌, ◌⨾◌
+from Wasm.Interpreter use Spent, Trapped, Outcome, after_host, out_of_fuel, perform, run, trapping
+from Wasm.Step use split
+from WasmBackend.Proof.Runs use after_it, begins
+use RattleDenotation.Operations as Ops
+from RattleDenotation.Platform use OpenCall, calls_in, replied, requested
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from WasmBackend.Proof.Alone use exchange_of, main_thread
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Value use fits
+from WasmBackend.Proof.Control use After, goes_on, halts, hands_back, leaves, may_fault, ran_out_seen, spent, stops, strays
+from WasmBackend.Proof.Moves use Computation
+from WasmBackend.Proof.Reaches use Answers, Now, Platform, now_of, pauses, replies
+from RattleLanguage.MemoryOp use load
+from native.Bool use ltb
+from native.List use drop, get_elem?, get_or, set
+from std.Option use none-ne-some
+from RattleFunction.Agreement use Agree, IsWellFormed, MayBecome, has_byte, is_private, is_real, own_part
+from RattleFunction.Proofs.Blocks use Changes, any_at, by_equality, by_test, set_changes
+from RattleFunction.Proofs.Frame use Grows, change_agrees, change_grows
+from WasmBackend.Proof.Exposed use ExposedAreReal, set_keeps_real
+from WasmBackend.Proof.Areas use Ready, ready_set
+from WasmBackend.Proof.Accesses use set_other, set_same, store_is_writable, stored_well_formed
+from std.List use List, [], map, reverse_aux, ◌++◌, ◌∷◌
+from native.List use length, length-append, length-map, length-replicate, length-take, replicate, take
+from RattleLanguage.Options use traverse
+from RattleMini.Statements.Calls use a_number
+from WasmBackend.Proof.Host use call_arguments
+from native.Nat use mod-le
+from RattleDenotation.Context use concrete
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, constant, copy
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use Passed, as_word
+use RattleMachine.History
+from Wasm.Interpreter use Host, compute
+from Wasm.Step use Stack, State
+from Wasm.Syntax use Code, Module, i64_of
+from WasmBackend.Words use Frame as CodeFrame
+from WasmBackend.Proof.Frame use Activation, Described, Scope, Stands, the_frame
+from WasmBackend.Proof.Homes use value_is_of
+from WasmBackend.Proof.Passing use constant_holds, context_is_for_x86, pushes_passed, word_for, word_found
+from WasmBackend.Proof.Returning use passed_is_small
+from WasmBackend.Proof.Runs use Leads, Passes, leads_done, leads_passes, leads_straight, leads_then
+from WasmBackend.Proof.Kept use Spends
+from WasmBackend.Proof.HostHistory use Seen, calls_pair, heard_after, seen_after
+from WasmBackend.Proof.WordCode use Helps, code_frame, not_zero
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The words
+
+-- What the code keeps of a word, by `call_modulus`.
+abbrev pub narrowed : Option ℕ → ℕ → ℕ
+narrowed none word = word
+narrowed (some modulus) word = word % modulus
+
+bit_is : (b : Bool) → bit b ≡ cond b 1 0
+bit_is true = refl
+bit_is false = refl
+
+-- An integer's word, kept as `call_modulus` keeps it, is its bits.
+int_word : (ty : IntTy) (n : ℤ) (modulus : Option ℕ) (word : ℕ)
+    → B.call_modulus (scalar (Ty.int ty)) ≡ some modulus
+    → word < 2 ^ 64
+    → word % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8)
+    → narrowed modulus word ≡ to_bits ty n
+int_word IntTy.u8 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 8) omega n))
+int_word IntTy.i8 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 8) omega n))
+int_word IntTy.u16 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 16) omega n))
+int_word IntTy.i16 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 16) omega n))
+int_word IntTy.u32 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 32) omega n))
+int_word IntTy.i32 n _ word found _ same =
+    rw (← some-injective _ _ found) (omega only (same, modulo-lt (2 ^ 32) omega n))
+int_word IntTy.u64 n _ word found small same =
+    rw (← some-injective _ _ found) (omega only (small, same, modulo-lt (2 ^ 64) omega n))
+int_word IntTy.i64 n _ word found small same =
+    rw (← some-injective _ _ found) (omega only (small, same, modulo-lt (2 ^ 64) omega n))
+int_word _ _ _ _ found _ _ = absurd (cc only found)
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  abbrev HoldsHere : Value → (ℕ → ℕ) → Type 0
+  HoldsHere = Holds declarations (Encodes Describes memory)
+
+  -- The layout that a held value's own type has.
+  layout_here : (ty : Ty) (v : Value) (word : ℕ)
+      → type_of v ≡ scalar ty
+      → (holds : HoldsHere v (word_bytes word))
+      → scalar_layout x86_64 ty ≡ some holds.layout
+  layout_here ty v word is holds =
+      sym (on_x86 declarations is_for_x86 Describes memory ty) ∙ ap (layout_of declarations) (sym is)
+      ∙ holds.has_layout
+
+  bool_word : (v : Value) (word : ℕ)
+      → type_of v ≡ scalar Ty.bool
+      → word < 2 ^ 64
+      → HoldsHere v (word_bytes word)
+      → word_of v ≡ some (word % 2 ^ 8)
+  bool_word (bool b) word _ small holds =
+      let same : word % 2 ^ 8 ≡ bit b =
+        represents_of_holds declarations is_for_x86 Describes memory word (bool b) a_bool refl small
+          holds in
+      ap some (sym (bit_is b) ∙ sym same)
+  bool_word (aggregate c variant fields) word is _ holds =
+      absurd (cc only (layout_here Ty.bool _ word is holds, holds.encodes))
+  bool_word _ _ never _ _ = absurd (cc only never)
+
+  int_value : (ty : IntTy) (v : Value) (modulus : Option ℕ) (word : ℕ)
+      → B.call_modulus (scalar (Ty.int ty)) ≡ some modulus
+      → type_of v ≡ scalar (Ty.int ty)
+      → word < 2 ^ 64
+      → HoldsHere v (word_bytes word)
+      → word_of v ≡ some (narrowed modulus word)
+  int_value ty (int other n) modulus word found is_int small holds =
+      let same : other ≡ ty = cc only is_int in
+      let held = subst (λ t. HoldsHere (int t n) (word_bytes word)) same holds in
+      let (_, low) = (holds_int declarations is_for_x86 Describes memory ty n word).0 held in
+      ap some (ap (λ t. to_bits t n) same ∙ sym (int_word ty n modulus word found small low))
+  int_value ty (aggregate c variant fields) _ word _ is _ holds =
+      absurd (cc only (layout_here (Ty.int ty) _ word is holds, holds.encodes))
+  int_value _ _ _ _ _ never _ _ = absurd (cc only never)
+
+  pointer_value : (v : Value) (word : ℕ)
+      → type_of v ≡ scalar raw_pointer
+      → word < 2 ^ 64
+      → HoldsHere v (word_bytes word)
+      → word_of v ≡ some word
+  pointer_value (ptr pointer) word _ small holds =
+      let (_, same, _) =
+        represents_of_holds declarations is_for_x86 Describes memory word (ptr pointer)
+          (an_int IntTy.u64) refl small holds in
+      ap some (omega only (same, small))
+  pointer_value (aggregate c variant fields) word is _ holds =
+      absurd (cc only (layout_here raw_pointer _ word is holds, holds.encodes))
+  pointer_value _ _ never _ _ = absurd (cc only never)
+
+  -- No value's own type is a pointer that isn't null.
+  never_non_null : (v : Value) (word : ℕ)
+      → type_of v ≡ scalar non_null
+      → HoldsHere v (word_bytes word)
+      → ⊥
+  never_non_null (aggregate c variant fields) word is holds =
+      absurd (cc only (layout_here non_null _ word is holds, holds.encodes))
+  never_non_null _ _ never _ = absurd (cc only never)
+
+  -- The word that the code keeps for an operand of type `own` is the operand's `word_of`.
+  pub kept_word : (own : Concrete) (v : Value) (modulus : Option ℕ) (word : ℕ)
+      → B.call_modulus own ≡ some modulus
+      → IsOf declarations v own
+      → word < 2 ^ 64
+      → HoldsHere v (word_bytes word)
+      → word_of v ≡ some (narrowed modulus word)
+  kept_word own v modulus word found is_typed small holds =
+      let (layout, bytes, has_layout, encodes) = encoding_of declarations v own is_typed in
+      let (_, _, _, _, kind) = own_layout declarations own layout 0 v bytes has_layout encodes in
+      by_type own found kind
+    where
+      by_type : (ty : Concrete) → B.call_modulus ty ≡ some modulus
+          → (type_of v ≡ ty) ⊎ ((type_of v ≡ scalar raw_pointer) × (ty ≡ scalar non_null))
+          → word_of v ≡ some (narrowed modulus word)
+      by_type (scalar Ty.bool) found (inl same) =
+          rw (← some-injective _ _ found) (bool_word v word same small holds)
+      by_type (scalar (Ty.int ty)) found (inl same) = int_value ty v modulus word found same small holds
+      by_type (scalar raw_pointer) found (inl same) =
+          rw (← some-injective _ _ found) (pointer_value v word same small holds)
+      by_type (scalar non_null) found (inr (same, _)) =
+          rw (← some-injective _ _ found) (pointer_value v word same small holds)
+      by_type (scalar non_null) _ (inl same) = absurd (never_non_null v word same holds)
+      by_type (scalar Ty.usize) _ (inl same) = absurd (cc only (layout_here Ty.usize v word same holds))
+      by_type (scalar Ty.isize) _ (inl same) = absurd (cc only (layout_here Ty.isize v word same holds))
+      by_type _ _ (inr (_, is_non_null)) = absurd (cc only is_non_null)
+      by_type _ never _ = absurd (cc only never)
+
+-- A modulus that `call_modulus` gives is a positive word.
+modulus_fits : (own : Concrete) (m : ℕ) → B.call_modulus own ≡ some (some m) → (0 < m) × (m < 2 ^ 64)
+modulus_fits (scalar Ty.bool) m found =
+    let same : 2 ^ 8 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.u8)) m found =
+    let same : 2 ^ 8 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.i8)) m found =
+    let same : 2 ^ 8 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.u16)) m found =
+    let same : 2 ^ 16 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.i16)) m found =
+    let same : 2 ^ 16 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.u32)) m found =
+    let same : 2 ^ 32 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits (scalar (Ty.int IntTy.i32)) m found =
+    let same : 2 ^ 32 ≡ m = some-injective _ _ (some-injective _ _ found) in omega only same
+modulus_fits _ _ found = absurd (cc only found)
+
+pub narrowed_small : (modulus : Option ℕ) (word : ℕ) → word < 2 ^ 64 → narrowed modulus word < 2 ^ 64
+narrowed_small none _ small = small
+narrowed_small (some m) word small = omega only (small, mod-le word m)
+
+mod _ (h : Host) (wasm : Module) (this : Activation) (helps : Helps h wasm) (stack_limit : ℕ) where
+  abbrev cf : CodeFrame
+  cf = code_frame (the_frame this)
+
+  -- The code that widens a word does as `narrowed` says.
+  widens : (own : Concrete) (modulus : Option ℕ) (s : State) (word : ℕ) (vs : Stack)
+      → B.call_modulus own ≡ some modulus
+      → Leads h wasm s (i64_of word ∷ vs) (B.widened modulus) s (i64_of (narrowed modulus word) ∷ vs)
+  unfolding compute
+  widens _ none _ _ _ _ = leads_done h wasm
+  widens own (some m) s word vs found =
+      let (positive, small) = modulus_fits own m found in
+      let low : m % 2 ^ 64 ≡ m = omega only small in
+      leads_straight h wasm _ (rw (low, not_zero h wasm s m positive) refl)
+
+  -- An operand's value has the type that the code gives its word.
+  operand_is_of : {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory}
+      {locals : Locals} {s : State}
+      (st : Stands this scope touched t memory locals s) (a : Operand) (own : Concrete) (passed : Passed)
+      (v : Value)
+      → B.operand_type cf stack_limit this.context this.plan t a ≡ some own
+      → as_word this.context this.plan a ≡ some passed
+      → read this.context locals a ≡ some v
+      → IsOf this.context.declarations v own
+  unfolding as_word
+  operand_is_of {t = t} st (copy local) own _ v is_own _ is_read =
+      let has = st.frame.has_values local v is_read in
+      let (home, is_home, same) = bind_found (this.plan.home local) _ is_own in
+      let same_home : has.home ≡ home = some-injective _ _ (sym has.is_home ∙ is_home) in
+      subst (λ c. IsOf this.context.declarations v c)
+        (ap (λ (it : Home). it.type) same_home ∙ some-injective _ _ same) (value_is_of this has)
+  operand_is_of {t = t} {memory = memory} st (constant ty bits) own passed v is_own is_passed is_read =
+      let (own', is_own', passes) = bind_found (concrete this.context ty) _ is_passed in
+      let same : own' ≡ own = some-injective _ _ (sym is_own' ∙ is_own) in
+      let (is, _) = only_if_found _ _ passes in
+      (constant_holds this.context (Described this) memory ty bits own v (context_is_for_x86 this)
+        is_own (rw (← same) is) is_read).0
+
+  -- The code for a system call's operand pushes the operand's `word_of`.
+  pub pushes_call_word : {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory}
+      {locals : Locals} {s : State}
+      (st : Stands this scope touched t memory locals s) (a : Operand) (code : Code) (v : Value)
+      → B.call_word cf stack_limit this.context this.plan t a ≡ some code
+      → read this.context locals a ≡ some v
+      → (vs : Stack)
+      → (word : ℕ) × (word_of v ≡ some word) × (word < 2 ^ 64)
+        × Leads h wasm s vs code s (i64_of word ∷ vs)
+  unfolding B.call_word
+  pushes_call_word {t = t} {memory = memory} {s = s} st a code v found is_read vs =
+      let (passed, is_passed, rest) = bind_found (as_word this.context this.plan a) _ found in
+      let (own, is_own, rest2) = bind_found (B.operand_type cf stack_limit this.context this.plan t a) _ rest in
+      let (modulus, is_modulus, same) = bind_found (B.call_modulus own) _ rest2 in
+      let (inside, holds, _) =
+        word_found this a passed v is_passed is_read st.frame st.well_formed.has_bytes in
+      let word = word_for this st.bytes passed in
+      let small : word < 2 ^ 64 = passed_is_small this st.bytes passed in
+      let typed = operand_is_of st a own passed v is_own is_passed is_read in
+      let kept =
+        kept_word this.context.declarations (context_is_for_x86 this) (Described this) memory own v
+          modulus word is_modulus typed small holds in
+      let pushed = pushes_passed h wasm this helps st stack_limit passed inside vs in
+      (narrowed modulus word, kept, narrowed_small modulus word small,
+        subst (λ c. Leads h wasm s vs c s (i64_of (narrowed modulus word) ∷ vs)) (some-injective _ _ same)
+          (leads_then h wasm pushed (widens own modulus s word vs is_modulus)))
+
+  -- The words of a system call's operands, pushed in order.
+  pub pushes_call_words : {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory}
+      {locals : Locals} {s : State}
+      (st : Stands this scope touched t memory locals s) (operands : List Operand) (codes : List Code)
+      (values : List Value)
+      → traverse (B.call_word cf stack_limit this.context this.plan t) operands ≡ some codes
+      → traverse (read this.context locals) operands ≡ some values
+      → (vs : Stack)
+      → (words : List ℕ) × (traverse word_of values ≡ some words) × (length words ≡ length operands)
+        × Leads h wasm s vs (B.all_codes codes) s (reverse_aux (map i64_of words) vs)
+  unfolding B.all_codes
+  pushes_call_words st [] codes values found are_read vs =
+      let same_codes : [] ≡ codes = some-injective _ _ found in
+      let same_values : [] ≡ values = some-injective _ _ are_read in
+      ([], rw (← same_values) refl, refl, rw (← same_codes) (leads_done h wasm))
+  pushes_call_words {t = t} {locals = locals} {s = s} st (a ∷ rest) codes values found are_read vs =
+      let (code, is_code, more) = bind_found (B.call_word cf stack_limit this.context this.plan t a) _ found in
+      let (others, are_others, same_codes) = bind_found (traverse (B.call_word cf stack_limit this.context this.plan t) rest) _ more in
+      let (v, is_v, more_values) = bind_found (read this.context locals a) _ are_read in
+      let (vs', are_vs', same_values) = bind_found (traverse (read this.context locals) rest) _ more_values in
+      let (word, kept, _, pushed) = pushes_call_word st a code v is_code is_v vs in
+      let (words, are_words, count, pushed_rest) =
+        pushes_call_words st rest others vs' are_others are_vs' (i64_of word ∷ vs) in
+      (word ∷ words,
+        rw (← some-injective _ _ same_values, kept, are_words) refl,
+        ap suc count,
+        rw (← some-injective _ _ same_codes) (leads_then h wasm pushed pushed_rest))
+
+  -- Zeros, pushed in order.
+  pub pushes_zeros : (s : State) (count : ℕ) (vs : Stack)
+      → Leads h wasm s vs (B.all_passed cf stack_limit (replicate count (a_number 0))) s
+          (reverse_aux (replicate count (i64_of 0)) vs)
+  unfolding B.all_passed replicate compute
+  pushes_zeros s zero vs = leads_done h wasm
+  pushes_zeros s (suc count) vs =
+      leads_then h wasm (leads_straight h wasm (B.passed_code cf stack_limit (a_number 0)) refl)
+        (pushes_zeros s count (i64_of 0 ∷ vs))
+
+-- ---- The stack at the call
+
+rev_app : (xs acc vs : Stack) → reverse_aux xs (acc ++ vs) ≡ reverse_aux xs acc ++ vs
+rev_app [] acc vs = refl
+rev_app (x ∷ xs) acc vs = rev_app xs (x ∷ acc) vs
+
+rev_join : (xs ys acc : Stack) → reverse_aux (xs ++ ys) acc ≡ reverse_aux ys (reverse_aux xs acc)
+rev_join [] ys acc = refl
+rev_join (x ∷ xs) ys acc = rev_join xs ys (x ∷ acc)
+
+rev_length : (xs acc : Stack) → length (reverse_aux xs acc) ≡ length xs + length acc
+rev_length [] acc = omega
+rev_length (x ∷ xs) acc = rev_length xs (x ∷ acc) ∙ omega
+
+map_join : (xs ys : List ℕ) → map i64_of (xs ++ ys) ≡ map i64_of xs ++ map i64_of ys
+map_join [] ys = refl
+map_join (x ∷ xs) ys = ap (λ l. i64_of x ∷ l) (map_join xs ys)
+
+map_zeros : (n : ℕ) → map i64_of (replicate {A = ℕ} n 0) ≡ replicate n (i64_of 0)
+unfolding replicate
+map_zeros zero = refl
+map_zeros (suc n) = ap (λ l. i64_of 0 ∷ l) (map_zeros n)
+
+take_zeros : (n m : ℕ) → n ≤ m → take {A = ℕ} n (replicate m 0) ≡ replicate n 0
+unfolding replicate
+take_zeros zero _ _ = refl
+take_zeros (suc n) zero never = absurd (omega only never)
+take_zeros (suc n) (suc m) less = ap (λ l. 0 ∷ l) (take_zeros n m (omega only less))
+
+padded : (n m : ℕ) (words : List ℕ) → length words ≤ n → n ≤ length words + m
+    → take n (words ++ replicate m 0) ≡ words ++ replicate (n - length words) 0
+padded n m [] _ fits =
+    let same : n ≡ n - length {A = ℕ} [] = omega in
+    subst (λ k. take n (replicate m 0) ≡ replicate k 0) same (take_zeros n m (omega only fits))
+padded zero _ (_ ∷ _) never _ = absurd (omega only never)
+padded (suc n) m (w ∷ words) short fits =
+    let same : n - length words ≡ suc n - length (w ∷ words) = omega in
+    subst (λ k. take (suc n) ((w ∷ words) ++ replicate m 0) ≡ (w ∷ words) ++ replicate k 0) same
+      (ap (λ l. w ∷ l) (padded n m words (omega only short) (omega only fits)))
+
+-- After the number, the words and the zeros, the stack has the host's arguments on top.
+pub at_call : (number : ℕ) (words : List ℕ) (vs : Stack)
+    → length words ≤ 6
+    → reverse_aux (replicate (6 - length words) (i64_of 0))
+        (reverse_aux (map i64_of words) (i64_of (number % 2 ^ 64) ∷ vs))
+      ≡ call_arguments number words ++ vs
+at_call number words vs short =
+    let nn = i64_of (number % 2 ^ 64) in
+    sym (rev_join (map i64_of words) (replicate (6 - length words) (i64_of 0)) (nn ∷ vs))
+    ∙ ap (λ l. reverse_aux l (nn ∷ vs))
+        (ap (λ l. map i64_of words ++ l) (sym (map_zeros (6 - length words)))
+          ∙ sym (map_join words (replicate (6 - length words) 0))
+          ∙ ap (map i64_of) (sym (padded 6 6 words short (omega only short))))
+    ∙ rev_app (map i64_of (take 6 (words ++ replicate 6 0))) [ nn ] vs
+
+pub arguments_count : (number : ℕ) (words : List ℕ) → length (call_arguments number words) ≡ 7
+arguments_count number words =
+    rev_length (map i64_of (take 6 (words ++ replicate 6 0))) [ i64_of (number % 2 ^ 64) ]
+    ∙ ap (λ n. n + 1) (length-map (take 6 (words ++ replicate 6 0)) i64_of
+        ∙ length-take 6 (words ++ replicate 6 0) ∙ ap (min 6) (length-append words (replicate 6 0)))
+    ∙ omega only (length-replicate {A = ℕ} 6 0)
+
+-- ## What a reply writes
+
+done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} same = ap (λ (r : Result _). elim r [ done x ↦ x | _ ↦ a ]) same
+
+done_bind : {A B : Type 0} (r : Result A) (f : A → Result B) {b : B}
+    → (r >>=ʳ f) ≡ done b → (a : A) × (r ≡ done a) × (f a ≡ done b)
+done_bind (done a) _ is = (a, refl, is)
+done_bind undefined _ never = absurd (cc only never)
+done_bind impossible _ never = absurd (cc only never)
+
+assumed_done : {B : Type 0} (test : Bool) (r : Result B) {b : B}
+    → (assume test >>ʳ r) ≡ done b → (test ≡ true) × (r ≡ done b)
+assumed_done true _ is = (refl, is)
+assumed_done false _ never = absurd (cc only never)
+--
+-- MIR's fill (`Alone.fill_alone`) stores each received list at the start of its buffer, in a block
+-- that it may write; the host writes the same bytes (`Host.written_in`). Only blocks' contents
+-- change, so MIR's memory keeps its shape, and its bytes change only where a buffer is.
+
+-- After `RattleFunction.Proofs.Moves.not_in_holes` (Copyright 2026 Anthropic PBC, Apache-2.0),
+-- which is private there.
+outside_holes : (part : Range) (holes : List Range) (address : ℕ)
+    → in_range part address ≡ true
+    → any (overlap part) holes ≡ false
+    → any (λ hole. in_range hole address) holes ≡ false
+outside_holes _ [] _ _ _ = refl
+outside_holes part (hole ∷ rest) address is_in apart =
+    grind_qf only (is_in, apart, outside_holes part rest address is_in (grind_qf only apart))
+
+-- As `Accesses.any_set`, which is private there.
+any_same : {A : Type 0} (test : A → Bool) (list : List A) (index : ℕ) (old new : A)
+    → get_elem? list index ≡ some old
+    → test new ≡ test old
+    → any test (set list index new) ≡ any test list
+any_same _ [] _ old _ found _ = absurd (none-ne-some old found)
+any_same test (first ∷ rest) zero old new found same =
+    ap (λ b. b || any test rest) (same ∙ sym (ap test (some-injective _ _ found)))
+any_same test (first ∷ rest) (suc index) old new found same =
+    ap (λ b. test first || b) (any_same test rest index old new found same)
+
+-- The bytes of a list of numbers.
+from_numbers : (new : List ℕ) (i : ℕ) → i < length new
+    → from_list (map (λ n. byte n no_provenance) new) i ≡ byte (get_or new i 0) no_provenance
+from_numbers [] _ never = absurd (omega only never)
+from_numbers (n ∷ _) zero _ = refl
+from_numbers (_ ∷ rest) (suc i) inside = from_numbers rest i (omega only inside)
+
+numbers_are_bytes : (new : List ℕ)
+    → all is_byte (map (λ n. byte n no_provenance) new) ≡ true
+    → (i : ℕ) → get_or new i 0 < 256
+numbers_are_bytes [] _ _ = omega
+numbers_are_bytes (n ∷ _) are zero = grind_qf only are
+numbers_are_bytes (_ ∷ rest) are (suc i) = numbers_are_bytes rest (grind_qf only are) i
+
+-- A pointer into a block is where an access finds it.
+found_at : (memory : Memory) (pointer : Pointer) (size : ℕ) (id : BlockId) (block : Block)
+    → PointsInto memory pointer size (id, block)
+    → access memory pointer size ≡ done (id, block)
+unfolding access
+found_at memory pointer size id block points = grind_qf only (points.0, points.1, points.2, points.3)
+
+-- What a load reads, from where it points.
+loaded_at : (memory : Memory) (pointer : Pointer) (size : ℕ) (id : BlockId) (block : Block)
+    (loaded : Bytes)
+    → 0 < size
+    → PointsInto memory pointer size (id, block)
+    → load_bytes memory pointer size 1 ≡ done loaded
+    → (i : ℕ) → i < size → loaded i ≡ block.contents (pointer.address + i)
+unfolding load_bytes
+loaded_at memory pointer size id block loaded positive points loads i inside =
+    let is_found = found_at memory pointer size id block points in
+    let same : overwrite (range 0 size) (from_offset pointer.address block.contents) (λ _. uninit) ≡ loaded =
+      grind_qf only (loads, is_found, positive) in
+    let at : overwrite (range 0 size) (from_offset pointer.address block.contents) (λ _. uninit) i
+          ≡ block.contents (pointer.address + i) =
+      grind_qf only inside in
+    sym (ap (λ (f : Bytes). f i) same) ∙ at
+
+-- The bytes once one list is written at `start`.
+abbrev pub put : (bytes : ℕ → ℕ) (start : ℕ) (new : List ℕ) → ℕ → ℕ
+put bytes start new a = cond (in_range (range start (length new)) a) (get_or new (a - start) 0) (bytes a)
+
+-- Bytes that agree at an address agree there once the same lists are written.
+pub written_same : (f g : ℕ → ℕ) (buffers : List Buffer) (received : List (List ℕ)) (a : ℕ)
+    → f a ≡ g a → written_in f buffers received a ≡ written_in g buffers received a
+written_same _ _ [] _ _ same = same
+written_same f g (buffer ∷ rest) received a same =
+    let new = get_or received 0 [] in
+    written_same (put f buffer.start.address new) (put g buffer.start.address new) rest (drop 1 received) a
+      (ap (λ x. cond (in_range (range buffer.start.address (length new)) a)
+          (get_or new (a - buffer.start.address) 0) x) same)
+
+mod _ (this : Activation) (before : Memory) (old : ℕ → ℕ) where
+  -- MIR's memory and bytes, as writing some buffers leaves them: what the host may make of MIR's
+  -- memory, with the same bytes of blocks, and all that a frame needs of memory.
+  pub record Filled (m : Memory) (b : ℕ → ℕ) : Type 0 where
+    pub becomes : MayBecome this.setting (λ _. true) before old m b
+    pub same_has : (a : ℕ) → any (has_byte a) m ≡ any (has_byte a) before
+    pub well_formed : IsWellFormed this.setting m b
+    pub agree : Agree (Described this) m b
+    pub exposed_are_real : ExposedAreReal m
+    pub locals_ready : Ready this.setting this.image this.places m b
+
+  mod _ {m : Memory} {b : ℕ → ℕ} (filled : Filled m b) (pointer : Pointer) (size : ℕ)
+      (new : List ℕ) (loaded : Bytes) (id : BlockId) (block : Block)
+      (positive : 0 < size)
+      (short : length new ≤ size)
+      (are_bytes : (i : ℕ) → get_or new i 0 < 256)
+      (loads : load_bytes m pointer size 1 ≡ done loaded)
+      (points : PointsInto m pointer size (id, block))
+      (writable : block.writable ≡ true) where
+    abbrev bytes_of : Bytes
+    bytes_of =
+        overwrite (range 0 (length (map (λ n. byte n no_provenance) new)))
+          (from_list (map (λ n. byte n no_provenance) new)) loaded
+
+    abbrev nb : Block
+    nb = record block { contents = overwrite (range pointer.address size) bytes_of block.contents }
+
+    abbrev b' : ℕ → ℕ
+    b' = put b pointer.address new
+
+    found : get_elem? m id ≡ some block
+    found = points.1
+
+    real : is_real block ≡ true
+    real = (filled.exposed_are_real id block found).1 (grind_qf only points.2)
+
+    has_in : (a : ℕ) → in_range (range pointer.address size) a ≡ true → has_byte a block ≡ true
+    has_in a inside =
+        grind_qf only (real, points.2, inside, outside_holes (range pointer.address size) block.holes a inside points.3)
+
+    differs : (a : ℕ) → (b' a ≡ b a) ⊎ (in_range (range pointer.address size) a ≡ true)
+    differs a =
+        by_test (in_range (range pointer.address (length new)) a)
+          (λ inside. inr (grind_qf only (inside, short)))
+          λ outside. inl (rw outside refl)
+
+    changes : Changes m id nb (set m id nb)
+    changes = set_changes m id block nb found
+
+    grows : Grows this.setting m (set m id nb)
+    grows = change_grows {setting = this.setting} changes λ it f.
+        let is : block ≡ it = some-injective _ _ (sym found ∙ f) in
+        (ap (λ (bl : Block). bl.kind) is, ap (λ (bl : Block). bl.addresses) is)
+
+    bytes_small : (a : ℕ) → b' a < 256
+    bytes_small a =
+        by_test (in_range (range pointer.address (length new)) a)
+          (λ inside. rw inside (are_bytes (a - pointer.address)))
+          λ outside. rw outside (filled.well_formed.has_bytes a)
+
+    same_has_here : (a : ℕ) → any (has_byte a) (set m id nb) ≡ any (has_byte a) m
+    same_has_here a = any_same (has_byte a) m id block nb found refl
+
+    well_formed : IsWellFormed this.setting (set m id nb) b'
+    well_formed =
+        stored_well_formed id block nb.contents b' found filled.well_formed bytes_small λ a.
+          elim (differs a) [
+            | inl same ↦ inl same
+            | inr inside ↦
+                inr (inl (any_at (λ (bl : Block). has_byte a bl && bl.writable) m id block found
+                  (grind_qf only (has_in a inside, writable))))
+          ]
+
+    exposed : ExposedAreReal (set m id nb)
+    exposed =
+        set_keeps_real m id block nb found (λ e. (filled.exposed_are_real id block found).0 e)
+          (λ l. (filled.exposed_are_real id block found).1 (grind_qf only l)) filled.exposed_are_real
+
+    ready : Ready this.setting this.image this.places (set m id nb) b'
+    ready =
+        ready_set this.setting this.image this.places id block nb filled.locals_ready found refl refl
+          (λ _ has. has) λ a. elim (differs a) [
+            | inl same ↦ inl same
+            | inr inside ↦ inr (grind_qf only (has_in a inside))
+          ]
+
+    -- The new contents of the block, inside the part that the fill stores.
+    contents_inside : (a : ℕ) → in_range (range pointer.address size) a ≡ true
+        → Encodes (Described this) m (nb.contents a) (b' a)
+    contents_inside a inside =
+        let i = a - pointer.address in
+        let at : nb.contents a ≡ bytes_of i = rw inside refl in
+        by_test (in_range (range pointer.address (length new)) a)
+          (λ written.
+            let is_new : bytes_of i ≡ byte (get_or new i 0) no_provenance =
+              grind_qf only (written, length-map new (λ n. byte n no_provenance))
+              ∙ from_numbers new i (grind_qf only written) in
+            rw (at, is_new, written) (refl, tt))
+          λ kept.
+            let to_loaded : bytes_of i ≡ loaded i =
+              grind_qf only (kept, inside, length-map new (λ n. byte n no_provenance)) in
+            let is_old : bytes_of i ≡ block.contents a =
+              to_loaded
+              ∙ loaded_at m pointer size id block loaded positive points loads i (grind_qf only inside)
+              ∙ ap block.contents (grind_qf only inside) in
+            rw (at, is_old, kept) (filled.agree id block a found (has_in a inside))
+
+    contents_at : (a : ℕ) → has_byte a nb ≡ true → Encodes (Described this) m (nb.contents a) (b' a)
+    contents_at a has =
+        by_test (in_range (range pointer.address size) a)
+          (λ inside. contents_inside a inside)
+          λ outside.
+            let same_bytes : b' a ≡ b a = grind_qf only (outside, short) in
+            rw (outside, same_bytes) (filled.agree id block a found has)
+
+    elsewhere : (other : BlockId) (it : Block) (a : ℕ)
+        → ¬ (other ≡ id)
+        → get_elem? m other ≡ some it
+        → has_byte a it ≡ true
+        → b a ≡ b' a
+    elsewhere other it a apart got has =
+        elim (differs a) [
+          | inl same ↦ sym same
+          | inr inside ↦
+              absurd (apart
+                (filled.well_formed.are_disjoint other id a
+                  (grind_qf only (got, has, found, has_in a inside))))
+        ]
+
+    agree : Agree (Described this) (set m id nb) b'
+    agree = change_agrees changes (Described this) b b' grows filled.agree contents_at elsewhere
+
+    same_kept : (other : BlockId) (it : Block) → get_elem? m other ≡ some it
+        → (now : Block) × (get_elem? (set m id nb) other ≡ some now)
+          × (now.kind ≡ it.kind) × (now.addresses ≡ it.addresses)
+    same_kept other it got =
+        by_equality other id
+          (λ same.
+            let is : block ≡ it = some-injective _ _ (sym found ∙ ap (get_elem? m) (sym same) ∙ got) in
+            (nb, ap (get_elem? (set m id nb)) same ∙ set_same m id block nb found,
+              ap (λ (bl : Block). bl.kind) is, ap (λ (bl : Block). bl.addresses) is))
+          λ apart. (it, set_other m id other nb apart ∙ got, refl, refl)
+
+    same_own : (other : BlockId) → own_part this.setting (set m id nb) other ≡ own_part this.setting m other
+    same_own other =
+        by_equality other id
+          (λ same. rw (same, set_same m id block nb found, found, real) refl)
+          λ apart. rw (set_other m id other nb apart) refl
+
+    becomes : MayBecome this.setting (λ _. true) before old (set m id nb) b'
+    becomes = record {
+      same_addresses = λ other it got visible.
+          let (mid, got_mid, kind, addresses) = filled.becomes.same_addresses other it got visible in
+          let (now, got_now, kind2, addresses2) = same_kept other mid got_mid in
+          (now, got_now, kind2 ∙ kind, addresses2 ∙ addresses);
+      same_stack_blocks = λ other. same_own other ∙ filled.becomes.same_stack_blocks other;
+      same_private_bytes = λ a kept private.
+          let private_m : is_private this.setting m a ≡ true = grind_qf only (private, filled.same_has a) in
+          elim (differs a) [
+            | inl same ↦ same ∙ filled.becomes.same_private_bytes a kept private
+            | inr inside ↦
+                absurd (grind_qf only (private_m, any_at (has_byte a) m id block found (has_in a inside)))
+          ];
+    }
+
+    pub filled_step : Filled (set m id nb) b'
+    filled_step = record {
+      becomes = becomes;
+      same_has = λ a. same_has_here a ∙ filled.same_has a;
+      well_formed = well_formed;
+      agree = agree;
+      exposed_are_real = exposed;
+      locals_ready = ready;
+    }
+
+  -- Every buffer, written in order.
+  pub fills : (buffers : List Buffer) (received : List (List ℕ)) {m m' : Memory} {b : ℕ → ℕ}
+      → Filled m b
+      → fill_alone x86_64 buffers received m ≡ done m'
+      → Filled m' (written_in b buffers received)
+  fills [] received {m} {m'} {b} filled is =
+      let (_, same) = assumed_done (eqb (length received) 0) (done m) is in
+      subst (λ it. Filled it b) (done_injective same) filled
+  fills (buffer ∷ rest) received {m} {m'} {b} filled is =
+      let new = get_or received 0 [] in
+      let bytes = map (λ n. byte n no_provenance) new in
+      let (passes, rest1) = assumed_done (leb (length bytes) buffer.size && all is_byte bytes) _ is in
+      let (loaded, loads, rest2) = done_bind (load_bytes m buffer.start buffer.size 1) _ rest1 in
+      let written = overwrite (range 0 (length bytes)) (from_list bytes) loaded in
+      let (stored, does, rest3) =
+        done_bind (perform_memory x86_64 (store buffer.start buffer.size 1 written) tt m) _ rest2 in
+      let (changed, stores, pair_is) = done_bind (store_bytes m buffer.start buffer.size 1 written) _ does in
+      let same_changed : changed ≡ stored.1 = ap (λ (p : Unit {0} × Memory). p.1) (done_injective pair_is) in
+      let short : length new ≤ buffer.size = grind_qf only (passes, length-map new (λ n. byte n no_provenance)) in
+      let next : (it : Memory) → Filled it (put b buffer.start.address new) → it ≡ changed
+            → Filled m' (written_in b (buffer ∷ rest) received) =
+        λ it filled' same. fills rest (drop 1 received) (subst (λ x. Filled x (put b buffer.start.address new)) (same ∙ same_changed) filled') rest3 in
+      by_test (eqb buffer.size 0)
+        (λ empty.
+          let aligned : buffer.start.address % 1 ≡ 0 = omega in
+          let kept : m ≡ changed = done_injective (rw (empty, aligned) at stores) in
+          let no_change : put b buffer.start.address new ≡ b =
+            fun_ext λ a. grind_qf only (empty, short) in
+          next m (subst (λ f. Filled m f) (sym no_change) filled) kept)
+        λ not_empty.
+          let (id, block, points, writable, is_set) =
+            store_is_writable m buffer.start buffer.size 1 written changed (grind_qf only not_empty) stores in
+          next (set m id _)
+            (filled_step filled buffer.start buffer.size new loaded id block (grind_qf only not_empty) short
+              (numbers_are_bytes new (grind_qf only passes)) loads points writable)
+            is_set
+
+-- ## Neither MIR's request nor its fill is impossible
+
+impossible_bind : {A B : Type 0} (r : Result A) (f : A → Result B)
+    → (r >>=ʳ f) ≡ impossible → (r ≡ impossible) ⊎ ((a : A) × (r ≡ done a) × (f a ≡ impossible))
+impossible_bind (done a) _ is = inr (a, refl, is)
+impossible_bind undefined _ never = absurd (cc only never)
+impossible_bind impossible _ _ = inl refl
+
+load_possible : (m : Memory) (pointer : Pointer) (size align : ℕ)
+    → ¬ (load_bytes m pointer size align ≡ impossible)
+unfolding load_bytes access
+load_possible m pointer size align never = grind_qf only never
+
+store_possible : (m : Memory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → ¬ (perform_memory x86_64 (store pointer size align bytes) tt m ≡ impossible)
+unfolding store_bytes access
+store_possible m pointer size align bytes never = grind_qf only never
+
+load_op_possible : (m : Memory) (pointer : Pointer) (size align : ℕ)
+    → ¬ (perform_memory x86_64 (load pointer size align) tt m ≡ impossible)
+load_op_possible m pointer size align never =
+    elim (impossible_bind (load_bytes m pointer size align) _ never) [
+      | inl is ↦ load_possible m pointer size align is
+      | inr (_, _, done_is) ↦ absurd (cc only done_is)
+    ]
+
+are_bytes_of : (new : List ℕ)
+    → all is_byte (map (λ n. byte n no_provenance) new) ≡ all (λ n. ltb n 256) new
+are_bytes_of [] = refl
+are_bytes_of (n ∷ rest) = ap (λ b. ltb n 256 && b) (are_bytes_of rest)
+
+pub fill_possible : (buffers : List Buffer) (received : List (List ℕ)) (m : Memory)
+    → fits_in buffers received ≡ true
+    → ¬ (fill_alone x86_64 buffers received m ≡ impossible)
+fill_possible [] received m fits never = cc only (rw fits at never)
+fill_possible (buffer ∷ rest) received m fits never =
+    let new = get_or received 0 [] in
+    let bytes = map (λ n. byte n no_provenance) new in
+    let passes : (leb (length bytes) buffer.size && all is_byte bytes) ≡ true =
+      grind_qf only (fits, length-map new (λ n. byte n no_provenance), are_bytes_of new) in
+    let after = rw passes at never in
+    elim (impossible_bind (load_bytes m buffer.start buffer.size 1) _ after) [
+      | inl is ↦ load_possible m buffer.start buffer.size 1 is
+      | inr (loaded, _, next) ↦
+          let written = overwrite (range 0 (length bytes)) (from_list bytes) loaded in
+          elim (impossible_bind (perform_memory x86_64 (store buffer.start buffer.size 1 written) tt m) _ next) [
+            | inl is ↦ store_possible m buffer.start buffer.size 1 written is
+            | inr (stored, _, last) ↦
+                fill_possible rest (drop 1 received) stored.1 (grind_qf only fits) last
+          ]
+    ]
+
+required_possible : {A : Type 0} (found : Option A) → ¬ (required found ≡ impossible)
+required_possible (some _) never = cc only never
+required_possible none never = cc only never
+
+require_possible : (test : Bool) → ¬ (require test ≡ impossible)
+require_possible true never = cc only never
+require_possible false never = cc only never
+
+send_possible : (junk : ℕ → ℕ) (buffers : List Buffer) (m : Memory)
+    → ¬ (send_alone x86_64 junk buffers m ≡ impossible)
+send_possible _ [] _ never = cc only never
+send_possible junk (buffer ∷ rest) m never =
+    elim (impossible_bind (perform_memory x86_64 (load buffer.start buffer.size 1) tt m) _ never) [
+      | inl is ↦ load_op_possible m buffer.start buffer.size 1 is
+      | inr (_, _, next) ↦ elim (impossible_bind (send_alone x86_64 junk rest m) _ next) [
+        | inl is ↦ send_possible junk rest m is
+        | inr (_, _, last) ↦ cc only last
+      ]
+    ]
+
+pub start_possible : (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+    (m : Memory)
+    → ¬ (start_call_alone x86_64 found name operands junk m ≡ impossible)
+start_possible found name operands junk m never =
+    elim (impossible_bind (required found) _ never) [
+      | inl is ↦ required_possible found is
+      | inr (row, _, n1) ↦
+          let header_load = load (row.header operands).start (row.header operands).size 1 in
+          elim (impossible_bind (perform_memory x86_64 header_load tt m) _ n1) [
+            | inl is ↦ load_op_possible m (row.header operands).start (row.header operands).size 1 is
+            | inr (header, _, n2) ↦
+                let list_load = load (row.list header.0 operands).start (row.list header.0 operands).size 1 in
+                elim (impossible_bind (perform_memory x86_64 list_load tt m) _ n2) [
+                  | inl is ↦
+                      load_op_possible m (row.list header.0 operands).start (row.list header.0 operands).size 1 is
+                  | inr (list, _, n3) ↦
+                      elim (impossible_bind (required (row.footprint header.0 list.0 operands)) _ n3) [
+                        | inl is ↦ required_possible _ is
+                        | inr (footprint, _, n4) ↦
+                            elim (impossible_bind (send_alone x86_64 junk footprint.sent m) _ n4) [
+                              | inl is ↦ send_possible junk footprint.sent m is
+                              | inr (sent, _, n5) ↦
+                                  elim (impossible_bind (require (row.accepts sent)) _ n5) [
+                                    | inl is ↦ require_possible _ is
+                                    | inr (_, _, n6) ↦ cc only n6
+                                  ]
+                            ]
+                      ]
+                ]
+          ]
+    ]
+
+-- ## Lists of operands
+
+traverse_take : {A B : Type 0} (f : A → Option B) (n : ℕ) (xs : List A) (ys : List B)
+    → traverse f xs ≡ some ys → traverse f (take n xs) ≡ some (take n ys)
+traverse_take f zero _ _ _ = refl
+traverse_take f (suc n) [] ys found = rw (← some-injective _ _ found) refl
+traverse_take f (suc n) (x ∷ xs) ys found =
+    let (y, is_y, more) = bind_found (f x) _ found in
+    let (others, are, same) = bind_found (traverse f xs) _ more in
+    rw (is_y, traverse_take f n xs others are, ← some-injective _ _ same) refl
+
+traverse_length : {A B : Type 0} (f : A → Option B) (xs : List A) (ys : List B)
+    → traverse f xs ≡ some ys → length ys ≡ length xs
+traverse_length f [] ys found = rw (← some-injective _ _ found) refl
+traverse_length f (x ∷ xs) ys found =
+    let (y, _, more) = bind_found (f x) _ found in
+    let (others, are, same) = bind_found (traverse f xs) _ more in
+    rw (← some-injective _ _ same) (ap suc (traverse_length f xs others are))
+
+take_short : {A : Type 0} (n : ℕ) (xs : List A) → length (take n xs) ≤ n
+take_short n xs = omega only (length-take n xs)
+
+-- ## The call to the host
+
+regroup : (n w z c rest : Code)
+    → ((n then (w then (z then c))) then rest) ≡ ((n then (w then z)) then (c then rest))
+regroup n w z c rest =
+    then-then n _ rest ∙ ap (λ x. n then x) (then-then w _ rest ∙ ap (λ x. w then x) (then-then z c rest))
+    ∙ sym (then-then n (w then z) (c then rest) ∙ ap (λ x. n then x) (then-then w z (c then rest)))
+
+mod _ (h : Host) (wasm : Module) where
+  performs_trap : {s : State} {vs : Stack} (fuel x : ℕ) (type : FunctionType) (arguments rest : Stack)
+      → function_in wasm x ≡ some (host type)
+      → split (length type.parameters) vs ≡ some (arguments, rest)
+      → h s.store.history x arguments s.store.memory ≡ none
+      → perform h wasm (suc fuel) s vs (W.call x) ≡ trapping s.store
+  unfolding perform after_host
+  performs_trap fuel x type arguments rest is_host is_split answers =
+      grind_qf only (is_host, is_split, answers)
+
+  -- A call to an imported function that the host doesn't answer traps.
+  pub host_traps : {s : State} {vs : Stack} (x : ℕ) (type : FunctionType) (arguments rest : Stack)
+      (more : Code) (fuel : ℕ)
+      → function_in wasm x ≡ some (host type)
+      → split (length type.parameters) vs ≡ some (arguments, rest)
+      → h s.store.history x arguments s.store.memory ≡ none
+      → Spends s (run h wasm fuel s vs (W.call x ⨾ more))
+        ⊎ (run h wasm fuel s vs (W.call x ⨾ more) ≡ trapping s.store)
+  unfolding run
+  host_traps x type arguments rest more zero _ _ _ = inl (_, refl, refl)
+  host_traps {s} {vs} x type arguments rest more (suc zero) _ _ _ =
+      inl (_, begins h wasm zero s vs (W.call x) more, refl)
+  host_traps {s} {vs} x type arguments rest more (suc (suc fuel)) is_host is_split answers =
+      inr (begins h wasm (suc fuel) s vs (W.call x) more
+        ∙ ap (after_it h wasm (suc fuel) more)
+            (performs_trap fuel x type arguments rest is_host is_split answers))
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers)
+    (Fits : Memory → Locals → State → Type 0) (Gives : Memory → Value → State → Stack → Type 0)
+    (limit : ℕ) where
+  abbrev Then : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then = After h wasm platform answers Fits Gives limit
+
+  -- What the code does once MIR has its reply, it does from where MIR asks.
+  pub after_reply : {labels : ℕ → ℕ} {m : Now} {middle : Memory} {t : Computation} {name : String}
+      {operands : List Value} {next : ℤ → Computation} {row : SystemCall} {opened : OpenCall}
+      {junk : ℕ → ℕ} {received : List (List ℕ)} {result : ℤ} {vs : Stack} {rest : Code} {out : Outcome}
+      → root t ≡ op (inl (Ops.system_call name operands)) next
+      → platform.system_calls name ≡ some row
+      → start_call_alone platform.target (some row) name operands junk m.memory ≡ done opened
+      → row.exits ≡ false
+      → fill_alone platform.target opened.filled received m.memory ≡ done middle
+      → fits (signed_word platform.target) result ≡ true
+      → row.allows (m.trace ++ [ requested main_thread opened.request ]) (exchange_of opened received result)
+        ≡ true
+      → Then labels
+          (now_of middle
+            (m.trace ++ [ requested main_thread opened.request,
+              replied main_thread (exchange_of opened received result) ]))
+          (next result) vs rest out
+      → Then labels m t vs rest out
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (spent it heard e) =
+      spent (replies {junk = junk} {received = received} is row started goes filled fit allowed it) heard e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (may_fault it) =
+      may_fault (replies {junk = junk} {received = received} is row started goes filled fit allowed it)
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (stops it heard asked e) =
+      stops (replies {junk = junk} {received = received} is row started goes filled fit allowed it) heard asked e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (halts it exited e) =
+      halts (replies {junk = junk} {received = received} is row started goes filled fit allowed it) exited e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed
+      (goes_on {fuel = fuel} it fitting heard w e) =
+      goes_on {fuel = fuel} (replies {junk = junk} {received = received} is row started goes filled fit allowed it)
+        fitting heard w e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed
+      (leaves {depth = depth} it fitting heard e) =
+      leaves {depth = depth} (replies {junk = junk} {received = received} is row started goes filled fit allowed it)
+        fitting heard e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (hands_back it gives heard e) =
+      hands_back (replies {junk = junk} {received = received} is row started goes filled fit allowed it) gives heard e
+  after_reply {junk = junk} {received = received} is row started goes filled fit allowed (strays it gives) =
+      strays (replies {junk = junk} {received = received} is row started goes filled fit allowed it) gives
+
+-- ## The system call
+
+params_count : length (host_type calls_system).parameters ≡ 7
+unfolding native.List.replicate
+params_count = refl
+
+by_result : {A G : Type 0} (r : Result A) {r' : Result A} → r ≡ r'
+    → (r ≡ undefined → G) → (r ≡ impossible → G) → ((a : A) → r ≡ done a → G) → G
+by_result (done a) is _ _ found = found a refl
+by_result undefined is fails _ _ = fails refl
+by_result impossible is _ never _ = never refl
+
+by_option : {A G : Type 0} (o : Option A) {o' : Option A} → o ≡ o'
+    → (o ≡ none → G) → ((a : A) → o ≡ some a → G) → G
+by_option none _ missing _ = missing refl
+by_option (some a) _ _ found = found a refl
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation)
+    (scope : Scope this) (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ) (stack_limit : ℕ)
+    (is_x86 : platform.target ≡ x86_64)
+    (same_calls : platform.system_calls ≡ this.setting.program.system_calls)
+    (contract : HostContract h this.setting)
+    (imports : wasm.imports ≡ host_types)
+    (max_pages : wasm.max_pages ≡ 65536) where
+  abbrev target : Target
+  target = platform.target
+
+  abbrev sf : CodeFrame
+  sf = code_frame (the_frame this)
+
+  abbrev Then_ : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then_ = After h wasm platform answers (Stands this scope touched t) Gives limit
+
+  abbrev Statement_of : Syn.Local → Syn.Rvalue → Locals → Computation
+  Statement_of to rvalue locals =
+      Den.run_statement this.context (local_types this.f) (Syn.assign to rvalue) locals
+
+  abbrev k_of : Locals → Syn.Local → Value → Computation
+  k_of locals to v = finish_with this.context (local_types this.f) locals to v >>= λ flow. pure flow
+
+  -- Where MIR's moves end: `P` of its memory, and `to` given `value`. (As `Maps.EndGoal`.)
+  abbrev EndGoal : (Memory → Type 0) → Locals → Syn.Local → Value → Memory → Computation → Type 0
+  EndGoal P locals to value m' t' =
+      P m' × (changed : Locals) × (t' ≡ pure (normally changed))
+      × (ty : Syn.Ty) × (get_elem? (local_types this.f) to ≡ some ty)
+      × (has_type this.context value ty ≡ true) × (update locals to value ≡ changed)
+
+  ending : {P : Memory → Type 0} (m : Memory) (locals : Locals) (to : Syn.Local) (value : Value)
+      → P m
+      → At target (EndGoal P locals to value) m (k_of locals to value)
+  ending m locals to value holds = unless_fault target _ λ flow found.
+      let (changed, written, same) =
+        bind_found (write this.context (local_types this.f) locals to value) _ found in
+      let (ty, listed, kept) = bind_found (get_elem? (local_types this.f) to) _ written in
+      let (typed, same2) = only_if_found (has_type this.context value ty) (update locals to value) kept in
+      arrives (holds, changed, ap pure (sym (some-injective _ _ same)), ty, listed, typed, same2)
+
+  -- The code ends where MIR's moves do. (As `Maps.landing`.)
+  landing : {m' : Memory} {trace' : Trace} {changed : Locals} {s s' : State} {vs0 vs : Stack}
+      {tree : Computation} (labels : ℕ → ℕ) (rest : Code) (fuel : ℕ) (within : fuel ≤ limit) (code : Code)
+      → tree ≡ pure (normally changed)
+      → Leads h wasm s vs0 code s' vs
+      → Stands this scope touched t m' changed s'
+      → Seen platform s'.store.history (calls_in trace')
+      → Then_ labels (now_of m' trace') tree vs rest (run h wasm fuel s vs0 (code then rest))
+  landing {m'} {trace'} {changed} {s} {s'} {vs0} {vs} labels rest fuel within code same_t leads st' heard' =
+      subst (λ tr. Then_ labels (now_of m' trace') tr vs rest (run h wasm fuel s vs0 (code then rest)))
+        (sym same_t)
+        (elim (leads.goes rest fuel) [
+          | inl ran_out ↦
+              spent pauses (seen_after {trace = trace'} {trace' = trace'} {s = s'} {t = ran_out.0} ran_out.2 refl heard')
+                ran_out.1
+          | inr (more, more_le, is) ↦
+              goes_on {fuel = more}
+                (returns h wasm platform answers (Stands this scope touched t) Gives limit
+                  (normally changed))
+                st' heard' (omega only (more_le, within)) is
+        ])
+
+  mod _ {before : Memory} {locals : Locals} {s : State} (st : Stands this scope touched t before locals s) where
+    abbrev shown : Shown this.setting this.image this.places before st.bytes s.store
+    shown = shown_of {this = this} {memory = before} {touched = st.seen} st.shows
+
+    -- The host has MIR's bytes.
+    has_bytes_of : HasBytesOf before s.store.memory
+    has_bytes_of id block a n p got has is =
+        let real = (st.frame.is_laid_out.exposed_are_real id block got).1 (grind_qf only has) in
+        let has_b : has_byte a block ≡ true = grind_qf only (real, has) in
+        let encodes = st.frame.is_laid_out.in_frame.agree id block a got has_b in
+        let encodes' : Encodes (Described this) before (byte n p) (st.bytes a) =
+          subst (λ c. Encodes (Described this) before c (st.bytes a)) is encodes in
+        shown.has_bytes a (grind_qf only (any_at (has_byte a) before id block got has_b)) ∙ encodes'.0
+
+    -- What the host gives back, once MIR has written the reply.
+    reply_exit : (filled : List Buffer) (received : List (List ℕ)) (middle : Memory) (result : ℤ)
+        (store' : Store)
+        → fill_alone x86_64 filled received before ≡ done middle
+        → store'.memory.pages ≡ s.store.memory.pages
+        → ((a : ℕ) → store'.memory.bytes a ≡ written_in s.store.memory.bytes filled received a)
+        → fits IntTy.i64 result ≡ true
+        → HostExit this before st.bytes middle store' (modulo result (2 ^ 64)) (int IntTy.i64 result)
+    reply_exit filled received middle result store' fill_is pages bytes_is fit =
+        let start : Filled this before st.bytes before st.bytes = record {
+          becomes = record {
+            same_addresses = λ id block got _. (block, got, refl, refl);
+            same_stack_blocks = λ _. refl;
+            same_private_bytes = λ _ _ _. refl;
+          };
+          same_has = λ _. refl;
+          well_formed = st.well_formed;
+          agree = st.frame.is_laid_out.in_frame.agree;
+          exposed_are_real = st.frame.is_laid_out.exposed_are_real;
+          locals_ready = st.frame.is_laid_out.locals_ready;
+        } in
+        let after = fills this before st.bytes filled received start fill_is in
+        let readable_same : (a : ℕ) → is_readable_in this.setting middle a ≡ is_readable_in this.setting before a =
+          λ a. grind_qf only (after.same_has a) in
+        let below : (a : ℕ) → a < s.store.memory.pages * page_size → a < store'.memory.pages * page_size =
+          λ a it. rw pages it in
+        let kept : (a : ℕ) → s.store.memory.bytes a ≡ st.bytes a
+              → store'.memory.bytes a ≡ written_in st.bytes filled received a =
+          λ a same. bytes_is a ∙ written_same _ _ filled received a same in
+        record {
+          bytes' = written_in st.bytes filled received;
+          becomes = after.becomes;
+          well_formed = after.well_formed;
+          agree = after.agree;
+          shown = record {
+            small = rw pages shown.small;
+            readable = λ a r. below a (shown.readable a (sym (readable_same a) ∙ r));
+            has_bytes = λ a r. kept a (shown.has_bytes a (sym (readable_same a) ∙ r));
+            locals_shown = λ a it.
+                let (low, same) = shown.locals_shown a it in (below a low, kept a same);
+          };
+          exposed_are_real = after.exposed_are_real;
+          locals_ready = after.locals_ready;
+          small = modulo-lt (2 ^ 64) omega result;
+          holds = (holds_int this.setting.program.declarations this.is_for_x86 (Described this) middle
+            IntTy.i64 result (modulo result (2 ^ 64))).1 (fit, refl);
+        }
+
+  -- The code for a system call: its number, its words and zeros, the host's call, and the result
+  -- kept in the target's home.
+  abbrev pub call_code : ℕ → List Code → Home → Code
+  call_code number passed home =
+      number_code number then B.all_codes passed
+        then all_passed sf stack_limit (replicate (6 - length passed) (a_number 0))
+        then W.call (B.host_index calls_system) ⨾ keep sf stack_limit t home
+
+  is_calls : function_in wasm (B.host_index calls_system) ≡ some (host (host_type calls_system))
+  is_calls = host_function wasm imports calls_system
+
+  accepts : (s : State) (w : ℕ) (bytes : ℕ → ℕ) → w < 2 ^ 64
+      → s.store.memory.pages * 65536 < 2 ^ 32
+      → is_reply wasm (host_type calls_system) s.store.memory [ i64_of w ]
+          (record { pages = s.store.memory.pages; bytes = bytes }) ≡ true
+  unfolding native.List.replicate
+  accepts s w bytes small fits = grind_qf only (max_pages, small, fits)
+
+  -- From where MIR asks the host, with its operands' values.
+  calling : {before : Memory} {locals : Locals} {s : State} (st : Stands this scope touched t before locals s)
+      (labels : ℕ → ℕ) (to : ℕ) (name : String) (operands : List Operand) (values : List Value)
+      (home : Home) (number : ℕ) (passed : List Code) (trace' : Trace) (t' : Computation) (vs : Stack)
+      (rest : Code) (fuel : ℕ) (within : fuel ≤ limit)
+      → this.plan.home to ≡ some home
+      → B.call_number name ≡ some number
+      → traverse (B.call_word sf stack_limit this.context this.plan t) (take 6 operands) ≡ some passed
+      → traverse (Meaning.read this.context locals) operands ≡ some values
+      → t' ≡ run_action (intrinsic_action this.context (Syn.system_call name) values) >>= k_of locals to
+      → Seen platform s.store.history (calls_in trace')
+      → Then_ labels (now_of before trace') t' vs rest (run h wasm fuel s vs (call_code number passed home then rest))
+  unfolding compute
+  calling {before} {locals} {s} st labels to name operands values home number passed trace' t' vs rest fuel
+      within is_home is_number is_passed read same_t heard =
+      let nn = i64_of (number % 2 ^ 64) in
+      let read6 = traverse_take (Meaning.read this.context locals) 6 operands values read in
+      let (words, words_are, count, pushed) =
+        pushes_call_words h wasm this helps stack_limit st (take 6 operands) passed (take 6 values)
+          is_passed read6 (nn ∷ vs) in
+      let len_passed : length passed ≡ length words =
+        traverse_length _ (take 6 operands) passed is_passed ∙ sym count in
+      let short : length words ≤ 6 = omega only (count, take_short 6 operands) in
+      let args = call_arguments number words in
+      let zeros = all_passed sf stack_limit (replicate (6 - length passed) (a_number 0)) in
+      let n_leads : Leads h wasm s vs (number_code number) s (nn ∷ vs) =
+        leads_straight h wasm (number_code number) refl in
+      let z_leads : Leads h wasm s (reverse_aux (map i64_of words) (nn ∷ vs)) zeros s (args ++ vs) =
+        leads_as h wasm refl (at_call number words vs short)
+          (subst (λ k. Leads h wasm s (reverse_aux (map i64_of words) (nn ∷ vs))
+              (all_passed sf stack_limit (replicate (6 - k) (a_number 0))) s
+              (reverse_aux (replicate (6 - length words) (i64_of 0)) (reverse_aux (map i64_of words) (nn ∷ vs))))
+            (sym len_passed)
+            (pushes_zeros h wasm this helps stack_limit s (6 - length words) _)) in
+      let pre : Leads h wasm s vs (number_code number then (B.all_codes passed then zeros)) s (args ++ vs) =
+        leads_then h wasm n_leads (leads_then h wasm pushed z_leads) in
+      let is_split : split (length (host_type calls_system).parameters) (args ++ vs) ≡ some (args, vs) =
+        subst (λ k. split k (args ++ vs) ≡ some (args, vs)) (arguments_count number words ∙ sym params_count)
+          (split_append args vs) in
+      let call = W.call (B.host_index calls_system) ⨾ keep sf stack_limit t home in
+      let regrouped_run : run h wasm fuel s vs (call_code number passed home then rest)
+            ≡ run h wasm fuel s vs ((number_code number then (B.all_codes passed then zeros)) then (call then rest)) =
+        ap (run h wasm fuel s vs) (regroup (number_code number) (B.all_codes passed) zeros call rest) in
+      let here = now_of before trace' in
+      let is_root = ap root (same_t ∙ node-bind _ (k_of locals to)) ∙ root-node _ in
+      let started_r = start_call_alone x86_64 (this.setting.program.system_calls name) name values s.store.memory.bytes before in
+      let to_platform : (r : Result OpenCall) → started_r ≡ r
+            → start_call_alone platform.target (platform.system_calls name) name values s.store.memory.bytes here.memory ≡ r =
+        λ r is. rw (is_x86, same_calls) is in
+      by_result started_r refl
+        (λ fails. may_fault (call_misuses {junk = s.store.memory.bytes} is_root (to_platform undefined fails)))
+        (λ never. absurd (start_possible (this.setting.program.system_calls name) name values s.store.memory.bytes before never))
+        λ opened started.
+          by_option (this.setting.program.system_calls name) refl
+            (λ none_is. absurd (cc only (rw none_is at started)))
+            λ row listed.
+              let started_row : start_call_alone x86_64 (some row) name values s.store.memory.bytes before ≡ done opened =
+                subst (λ o. start_call_alone x86_64 o name values s.store.memory.bytes before ≡ done opened)
+                  listed started in
+              let started_p : start_call_alone platform.target (some row) name values s.store.memory.bytes here.memory
+                    ≡ done opened =
+                subst⁻¹ (λ tg. start_call_alone tg (some row) name values s.store.memory.bytes before ≡ done opened)
+                  is_x86 started_row in
+              let row_p : platform.system_calls name ≡ some row = ap (λ f. f name) same_calls ∙ listed in
+              let (exits_none, replies_c) =
+                contract.calls_system s.store.history s.store.memory before name number values words row opened
+                  listed is_number words_are (has_bytes_of st) started_row in
+              by_test row.exits
+                (λ exits.
+                  elim (pre.goes (call then rest) fuel) [
+                    | inl ran_out ↦ spent pauses (ran_out_seen here s ran_out.0 ran_out.2 heard) (regrouped_run ∙ ran_out.1)
+                    | inr (more, _, is) ↦
+                        elim (host_traps h wasm {s = s} {vs = args ++ vs} (B.host_index calls_system)
+                            (host_type calls_system) args vs (keep sf stack_limit t home then rest) more
+                            is_calls is_split (exits_none exits)) [
+                          | inl ran_out ↦
+                              spent pauses (ran_out_seen here s ran_out.0 ran_out.2 heard) (regrouped_run ∙ is ∙ ran_out.1)
+                          | inr traps ↦
+                              halts {store = s.store} (exits_program {junk = s.store.memory.bytes} is_root row_p started_p exits)
+                                (record {
+                                  earlier = trace'; request = opened.request; is_trace = refl; heard = heard;
+                                  asked = record {
+                                    memory = before; name = name; number = number; operands = values;
+                                    words = words; row = row; opened = opened; listed = row_p;
+                                    numbered = is_number; has_words = words_are; has_bytes = has_bytes_of st;
+                                    opens = started_p; exits = exits; asked = exits_none exits;
+                                    is_request = refl;
+                                  };
+                                })
+                                (regrouped_run ∙ is ∙ traps)
+                        ]
+                  ])
+                λ goes.
+                  let (received, result, bytes, answer, fit, allowed, fits_buffers, bytes_are) = replies_c goes in
+                  by_result (fill_alone x86_64 opened.filled received before) refl
+                    (λ fails.
+                      may_fault (fill_misuses {junk = s.store.memory.bytes} {received = received} is_root row_p
+                        started_p goes (rw is_x86 fails)))
+                    (λ never. absurd (fill_possible opened.filled received before fits_buffers never))
+                    λ middle fill_is.
+                      let w = modulo result (2 ^ 64) in
+                      let value = int (signed_word this.context.declarations.target) result in
+                      let received_m : WM.Memory = record { pages = s.store.memory.pages; bytes = bytes } in
+                      let reply : Reply = record { results = [ i64_of w ]; received = received_m } in
+                      let s1 = answered s (B.host_index calls_system) args [ i64_of w ] received_m in
+                      let small_w : w < 2 ^ 64 = modulo-lt (2 ^ 64) omega result in
+                      let calls =
+                        leads_host h wasm (B.host_index calls_system) (host_type calls_system) args vs reply is_calls
+                          is_split answer (accepts s w bytes small_w st.shows.small) in
+                      let exit64 = reply_exit st opened.filled received middle result s1.store fill_is refl bytes_are fit in
+                      let exit : HostExit this before st.bytes middle s1.store w value =
+                        subst (λ tg. HostExit this before st.bytes middle s1.store w (int (signed_word tg) result))
+                          (sym (context_is_for_x86 this)) exit64 in
+                      let at : At target (EndGoal (λ m. m ≡ middle) locals to value) middle
+                            (pure value >>= k_of locals to) =
+                        along target (pure-bind value (k_of locals to)) (ending middle locals to value refl) in
+                      let replied_trace = trace' ++ [ requested main_thread opened.request,
+                            replied main_thread (exchange_of opened received result) ] in
+                      -- The host has seen the call once it has answered.
+                      let heard1 : Seen platform s1.store.history (calls_in replied_trace) =
+                        subst (Seen platform s1.store.history)
+                          (sym (calls_pair trace' (requested main_thread opened.request)
+                            (replied main_thread (exchange_of opened received result)) refl refl))
+                          (Seen.calls {exchange = exchange_of opened received result}
+                            (record {
+                              memory = before; name = name; number = number; operands = values;
+                              words = words; row = row; opened = opened; received = received;
+                              result = result; listed = row_p; numbered = is_number;
+                              has_words = words_are; has_bytes = has_bytes_of st; opens = started_p;
+                              function = refl; arguments = refl; results = refl;
+                              writes = bytes_are; is_exchange = refl;
+                            })
+                            heard) in
+                      let replying : (o : Outcome)
+                            → Then_ labels (now_of middle replied_trace) (pure value >>= k_of locals to) vs rest o
+                            → Then_ labels here t' vs rest o =
+                        λ _ inner. after_reply h wasm platform answers (Stands this scope touched t) Gives limit
+                          {junk = s.store.memory.bytes} {received = received} {result = result}
+                          is_root row_p started_p goes (rw is_x86 fill_is) (rw is_x86 fit)
+                          (allowed (trace' ++ [ requested main_thread opened.request ])) inner in
+                      let pre_code = number_code number then (B.all_codes passed then zeros) in
+                      let call_one = W.call (B.host_index calls_system) ⨾ W.done in
+                      let up_to_call : Passes h wasm s vs (pre_code then call_one) s1 (i64_of w ∷ vs) =
+                        leads_passes h wasm pre calls in
+                      let regrouped : run h wasm fuel s vs (call_code number passed home then rest)
+                            ≡ run h wasm fuel s vs ((pre_code then call_one) then (keep sf stack_limit t home then rest)) =
+                        regrouped_run
+                        ∙ ap (run h wasm fuel s vs) (sym (then-then pre_code call_one (keep sf stack_limit t home then rest))) in
+                      subst (Then_ labels here t' vs rest) (sym regrouped)
+                        (elim (up_to_call.goes (keep sf stack_limit t home then rest) fuel) [
+                          -- The fuel ran out before the host saw the call: MIR pauses before it too.
+                          | inl (t0, is0, inl same0) ↦ spent pauses (ran_out_seen here s t0 same0 heard) is0
+                          | inl (t0, is0, inr same0) ↦
+                              replying _ (spent pauses (ran_out_seen (now_of middle replied_trace) s1 t0 same0 heard1) is0)
+                          | inr (more, more_le, is) ↦
+                              subst (Then_ labels here t' vs rest) (sym is) (replying _
+                                (reached h wasm platform answers (Stands this scope touched t) Gives limit at
+                                  λ m'' t'' goal trace'' same_calls''.
+                                    let (is_mid, changed, same_t2, ty, listed_ty, typed, same_u) = goal in
+                                    let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home to home is_home in
+                                    let is_typed =
+                                      is_of_type this.context value ty home.type
+                                        (rw (some-injective _ _ (sym listed_ty ∙ is_own)) is_concrete) typed in
+                                    let sized = size_of_value this.context.declarations value _ _ is_typed
+                                      (home_facts this to home is_home).has_size in
+                                    let small : home.size ≤ 8 = grind_qf only (sized, context_is_for_x86 this) in
+                                    let (s', kept, st') =
+                                      host_returns_sized h wasm this scope touched t helps stack_limit st exit to home
+                                        is_home small ty listed_ty typed vs in
+                                    subst (λ m. Then_ labels (now_of m trace'') t'' vs rest
+                                        (run h wasm more s1 (i64_of w ∷ vs) (keep sf stack_limit t home then rest)))
+                                      (sym is_mid)
+                                      (landing labels rest more (omega only (more_le, within)) (keep sf stack_limit t home)
+                                        same_t2 kept
+                                        (subst (λ it. Stands this scope touched t middle it s') same_u st')
+                                        (heard_after {trace = replied_trace} {trace' = trace''} {s = s1} {s' = s'}
+                                          kept.keeps same_calls'' heard1))))
+                        ])
+
+  pub follows_system_call : (labels : ℕ → ℕ) (to : ℕ) (name : String) (operands : List Operand) (code : Code)
+      → B.special sf stack_limit this.context this.plan t to (Syn.intrinsic (Syn.system_call name) operands)
+        ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic (Syn.system_call name) operands)) code
+  follows_system_call labels to name operands code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, f1) = bind_found (this.plan.home to) _ found in
+      let (number, is_number, f2) = bind_found (B.call_number name) _ f1 in
+      let (passed, is_passed, f3) =
+        bind_found (traverse (B.call_word sf stack_limit this.context this.plan t) (take 6 operands)) _ f2 in
+      let main = call_code number passed home in
+      let same_code : main ≡ code = some-injective _ _ f3 in
+      let tree = Statement_of to (Syn.intrinsic (Syn.system_call name) operands) locals in
+      let Goal : Memory → Computation → Type 0 = λ m' t'.
+        (m' ≡ before) × (values : List Value)
+        × (traverse (Meaning.read this.context locals) operands ≡ some values)
+        × (t' ≡ run_action (intrinsic_action this.context (Syn.system_call name) values) >>= k_of locals to) in
+      let at : At target Goal before (tree >>= λ flow. pure flow) =
+        regrouped target _ _ (λ flow. pure flow) (
+          if_passes target (k_of locals to)
+            (has_intrinsic this.context.declarations.target (Syn.system_call name)) _ λ _.
+          if_found target (k_of locals to) (traverse (Meaning.read this.context locals) operands) _
+            λ values read. arrives (refl, values, read, refl)) in
+      subst (λ c. Then_ labels here tree vs rest (run h wasm fuel s vs (c then rest))) same_code
+        (subst (λ tr. Then_ labels here tr vs rest (run h wasm fuel s vs (main then rest))) (bind-pure tree)
+          (reached h wasm platform answers (Stands this scope touched t) Gives limit at
+            λ m' t' goal trace' same_calls.
+              let (is_m, values, read, same_t) = goal in
+              subst (λ m. Then_ labels (now_of m trace') t' vs rest (run h wasm fuel s vs (main then rest)))
+                (sym is_m)
+                (calling st labels to name operands values home number passed trace' t' vs rest fuel within
+                  is_home is_number is_passed read same_t
+                  (heard_after {trace = here.trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard))))

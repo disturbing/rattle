@@ -1,0 +1,334 @@
+-- Exposing a pointer's provenance, and finding an exposed one.
+--
+-- After the bootstrap's `evaluates_expose` and `evaluates_with_exposed` in `Simple/Memory.antt`
+-- (Copyright 2026 Anthropic PBC, Apache-2.0), for the WebAssembly frame, where MIR's memory is Rattle's
+-- own: both are plain memory operations, which `remembering` runs. The compiler moves the operand's
+-- number into the home (`RattleMini.Simple.run_intrinsic`), so the code is a plain move.
+--
+-- Finding an exposed pointer gives the provenance of the exposed block that holds the address, which
+-- the frame says other code can reach (`IsLaidOut.exposed_are_real`, `WasmBackend.Proof.Exposed`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use as_usize, usize_value
+from RattleDenotation.Denotation use or_fault, run_action
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleFunction.Agreement use IsPublic, IsWellFormed, block_is, has_byte, is_real
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Moves use public_is_shared
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use any, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use Operand, u64
+from RattleLanguage.Target use Target, unsigned_word
+from RattleLanguage.Value use BlockId, Pointer, Provenance, int, no_provenance, ptr, to_block
+from RattleMemory.Memory use
+    Block, Memory, block_id, cast_pointer, exposes, find_block, mark_exposed
+from RattleMini.Operands use read
+from RattleMini.Simple use evaluate, run_intrinsic
+from RattleMini.Statements.Scalars use computed
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Objects.Scalars use gives_of_denotes
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Proof.Assigning use Poised, SameRights, same_rights, scene_at, view_of
+from WasmBackend.Proof.Claims use Evaluates
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Frame use Activation, Described, Scope
+from WasmBackend.Proof.Homes use home_facts
+from WasmBackend.Proof.Located use number_value, on_x86
+from WasmBackend.Proof.Moves use At, along, if_found, no_action, remembering
+from WasmBackend.Proof.Reading use reads
+from WasmBackend.Proof.Steps use after_exposing, sets_home
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Exposing changes no block but for its flag
+
+abbrev exposing : Memory → BlockId → Option Block → Memory
+exposing memory id found = elim found [
+  | some it ↦ set memory id (record it { exposed = true })
+  | none ↦ memory
+]
+
+any_set : {A : Type 0} (test : A → Bool) (list : List A) (index : ℕ) (old new : A)
+    → get_elem? list index ≡ some old
+    → test new ≡ test old
+    → any test (set list index new) ≡ any test list
+any_set _ [] _ old _ found _ = absurd (none-ne-some old found)
+any_set test (first ∷ rest) zero old new found same =
+    ap (λ b. b || any test rest) (same ∙ sym (ap test (some-injective _ _ found)))
+any_set test (first ∷ rest) (suc index) old new found same =
+    ap (λ b. test first || b) (any_set test rest index old new found same)
+
+set_same : {A : Type 0} (list : List A) (index : ℕ) (old new : A)
+    → get_elem? list index ≡ some old
+    → get_elem? (set list index new) index ≡ some new
+set_same [] _ old _ found = absurd (none-ne-some old found)
+set_same (_ ∷ _) zero _ _ _ = refl
+set_same (_ ∷ rest) (suc index) old new found = set_same rest index old new found
+
+set_other : {A : Type 0} (list : List A) (index other : ℕ) (new : A)
+    → ¬ (other ≡ index)
+    → get_elem? (set list index new) other ≡ get_elem? list other
+set_other [] _ _ _ _ = refl
+set_other (_ ∷ _) zero zero _ differs = absurd (differs refl)
+set_other (_ ∷ _) zero (suc _) _ _ = refl
+set_other (_ ∷ _) (suc _) zero _ _ = refl
+set_other (_ ∷ rest) (suc index) (suc other) new differs =
+    set_other rest index other new λ same. differs (ap suc same)
+
+exposing_any : (test : Block → Bool)
+    → ((b : Block) → test (record b { exposed = true }) ≡ test b)
+    → (memory : Memory) (id : BlockId) (found : Option Block)
+    → get_elem? memory id ≡ found
+    → any test (exposing memory id found) ≡ any test memory
+exposing_any _ _ _ _ none _ = refl
+exposing_any test ignores memory id (some block) is_block =
+    any_set test memory id block (record block { exposed = true }) is_block (ignores block)
+
+exposed_any : (test : Block → Bool)
+    → ((b : Block) → test (record b { exposed = true }) ≡ test b)
+    → (found : Option BlockId) (memory : Memory)
+    → any test (mark_exposed found memory) ≡ any test memory
+exposed_any _ _ none _ = refl
+exposed_any test ignores (some id) memory =
+    exposing_any test ignores memory id (get_elem? memory id) refl
+
+-- The block that exposing changed, but for its flag.
+old_block : (memory : Memory) (id : BlockId) (block : Block)
+    → get_elem? memory id ≡ some block
+    → (other : BlockId) (it : Block)
+    → get_elem? (set memory id (record block { exposed = true })) other ≡ some it
+    → (old : Block) × (get_elem? memory other ≡ some old)
+      × (it ≡ record old { exposed = it.exposed })
+old_block memory id block found other it is_it =
+    let new = record block { exposed = true } in
+    by_equality other id
+      (λ same.
+        let is_new : new ≡ it =
+          some-injective _ _
+            (sym (set_same memory id block new found)
+              ∙ ap (get_elem? (set memory id new)) (sym same) ∙ is_it) in
+        (block, ap (get_elem? memory) same ∙ found, rw (← is_new) refl))
+      λ differs. (it, sym (set_other memory id other new differs) ∙ is_it, refl)
+
+block_is_set : (test : Block → Bool) (memory : Memory) (id : BlockId) (block : Block)
+    → get_elem? memory id ≡ some block
+    → ((it : Block) → test (record it { exposed = true }) ≡ test it)
+    → (other : BlockId)
+    → block_is test (set memory id (record block { exposed = true })) other
+      ≡ block_is test memory other
+block_is_set test memory id block found ignores other =
+    let new = record block { exposed = true } in
+    by_equality other id
+      (λ same. rw (same, set_same memory id block new found, found) (ignores block))
+      λ differs. rw (set_other memory id other new differs) refl
+
+exposing_well_formed :
+    {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} (id : BlockId) (block : Block)
+    → get_elem? memory id ≡ some block
+    → IsWellFormed setting memory bytes
+    → IsWellFormed setting (set memory id (record block { exposed = true })) bytes
+exposing_well_formed {setting} {memory} {bytes} id block found it =
+    let after = set memory id (record block { exposed = true }) in
+    let bytes_kept : (address : ℕ) → any (has_byte address) after ≡ any (has_byte address) memory =
+      λ address. any_set (has_byte address) memory id block _ found refl in
+    let writable_kept : (address : ℕ)
+          → any (λ (b : Block). has_byte address b && b.writable) after
+            ≡ any (λ (b : Block). has_byte address b && b.writable) memory =
+      λ address. any_set _ memory id block _ found refl in
+    record {
+      has_bytes = it.has_bytes;
+      has_image = it.has_image;
+      is_mapped = λ address inside. it.is_mapped address (rw (← bytes_kept address) inside);
+      image_is_apart = λ address outside.
+          rw (writable_kept address) (it.image_is_apart address outside);
+      cache_is_apart = λ address cached. rw (bytes_kept address) (it.cache_is_apart address cached);
+      has_statics = λ other it' item is_it holds.
+          let (old, has_old, same) = old_block memory id block found other it' is_it in
+          rw same (it.has_statics other old item has_old (rw same at holds));
+      are_disjoint = λ one other address both.
+          it.are_disjoint one other address
+            (rw (block_is_set (has_byte address) memory id block found (λ _. refl) one,
+                block_is_set (has_byte address) memory id block found (λ _. refl) other)
+              at both);
+      owns_stack = λ other it' address is_it has on_stack.
+          let (old, has_old, same) = old_block memory id block found other it' is_it in
+          rw same (it.owns_stack other old address has_old (rw same at has) on_stack);
+    }
+
+exposing_formed :
+    {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} (id : BlockId) (found : Option Block)
+    → get_elem? memory id ≡ found
+    → IsWellFormed setting memory bytes
+    → IsWellFormed setting (exposing memory id found) bytes
+exposing_formed _ none _ it = it
+exposing_formed id (some block) is_block it = exposing_well_formed id block is_block it
+
+pub exposed_well_formed :
+    {setting : Setting} {memory : Memory} {bytes : ℕ → ℕ} (found : Option BlockId)
+    → IsWellFormed setting memory bytes
+    → IsWellFormed setting (mark_exposed found memory) bytes
+exposed_well_formed none it = it
+exposed_well_formed {memory = memory} (some id) it = exposing_formed id (get_elem? memory id) refl it
+
+pub exposed_rights : (this : Activation) (h : Heap) (found : Option BlockId)
+    → SameRights this h (record { memory = mark_exposed found h.memory; touched = h.touched })
+exposed_rights this h found =
+    (λ a. rw (exposed_any (has_byte a) (λ _. refl) found h.memory) refl,
+      λ a.
+        rw (exposed_any (has_byte a) (λ _. refl) found h.memory,
+          exposed_any (λ (b : Block). has_byte a b && b.writable) (λ _. refl) found h.memory)
+          refl)
+
+-- ## Exposed blocks
+
+abbrev is_some_real : Option Block → Bool
+is_some_real found = elim found [ some it ↦ is_real it | none ↦ false ]
+
+found_block : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
+    → find_block test first memory ≡ some (id, it)
+    → (index : ℕ) × (id ≡ first + index) × (get_elem? memory index ≡ some it) × (test it ≡ true)
+found_block _ _ [] _ _ found = absurd (cc only found)
+found_block test first (head ∷ rest) id it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ found in
+    by_test (test head)
+      (λ passes.
+        let same : ◌≡◌ {A = BlockId × Block} (first, head) (id, it) =
+          cc only (by_head true passes) in
+        let is_head = ap (λ (pair : BlockId × Block). pair.1) same in
+        (0, omega only (ap (λ (pair : BlockId × Block). pair.0) same), ap some is_head,
+          ap test (sym is_head) ∙ passes))
+      λ fails.
+        let (index, is_id, has_block, passes) =
+          found_block test (first + 1) rest id it (by_head false fails) in
+        (suc index, omega only is_id, has_block, passes)
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (address : ℕ)
+    (real : ExposedAreReal memory) (P : Pointer → Type 0)
+    (rest : (provenance : Provenance)
+      → IsPublic Describes memory provenance
+      → P (record { address = address; provenance = provenance })) where
+  cast_found : (found : Option (BlockId × Block))
+      → find_block (exposes address) 0 memory ≡ found
+      → P (cast_pointer address found)
+  cast_found none _ = rest no_provenance tt
+  cast_found (some found) is_found =
+      let (index, is_id, has_block, passes) =
+        found_block (exposes address) 0 memory found.0 found.1 is_found in
+      let is_index : found.0 ≡ index = omega only is_id in
+      let is_exposed : found.1.exposed ≡ true = grind_qf only passes in
+      rest (to_block found.0)
+        (subst⁻¹ (λ i. block_is is_real memory i ≡ true) is_index
+          (ap is_some_real has_block ∙ (real index found.1 has_block).0 is_exposed))
+
+  -- The pointer that a cast from this address finds has a public provenance.
+  pub cast_is : P (cast_pointer address (find_block (exposes address) 0 memory))
+  cast_is = cast_found (find_block (exposes address) 0 memory) refl
+
+-- ## The two intrinsics
+
+mod _ (tg : Target) (this : Activation) (scope : Scope this) where
+  as_u64 : (n : ℕ) → usize_value this.context n ≡ int u64 (pos n)
+  as_u64 n = ap (λ chip. int (unsigned_word chip) (pos n)) (on_x86 this)
+
+  pub evaluates_expose : (operands : List Operand)
+      → Evaluates tg this scope (Syn.intrinsic Syn.expose_provenance operands)
+  unfolding evaluate run_intrinsic computed
+  evaluates_expose [ a ] target home command is_home found goal locals h bytes next now rest =
+      let (number, is_number, sets) =
+        bind_found (read this.context this.plan this.places a) _ found in
+      if_found tg next (traverse (Meaning.read this.context locals) [ a ]) _ λ values are_values.
+        let (value, is_value, same) =
+          bind_found (Meaning.read this.context locals a) _ are_values in
+        subst
+          (λ all.
+            At tg goal h.memory
+              (run_action (intrinsic_action this.context Syn.expose_provenance all) >>= next))
+          (some-injective [ value ] values same)
+          (elim value
+            as (λ it.
+              Meaning.read this.context locals a ≡ some it
+              → At tg goal h.memory
+                  (run_action (intrinsic_action this.context Syn.expose_provenance [ it ])
+                    >>= next)) [
+              | ptr pointer ↦ λ is_pointer.
+                  let answer = usize_value this.context pointer.address in
+                  let usable =
+                    ((reads (view_of now)).number a number (ptr pointer) _ is_number is_pointer
+                      refl).1 in
+                  let is_shared = public_is_shared (Described this) h.memory pointer usable.0 in
+                  let later : Heap =
+                    record { memory = mark_exposed (block_id pointer) h.memory; touched = h.touched } in
+                  let still : Poised this scope locals later bytes = record {
+                    frame = after_exposing {tg = tg} now.frame (block_id pointer) is_shared;
+                    well_formed = exposed_well_formed (block_id pointer) now.well_formed;
+                  } in
+                  let own = int u64 (pos pointer.address) in
+                  along tg (node-bind _ next) (
+                    remembering {choice = tt} {answer = tt} (root-node _) refl (
+                      along tg (pure-bind answer next ∙ ap next (as_u64 pointer.address)) (
+                        rest own later (exposed_rights this h (block_id pointer)) still (
+                          sets_home still home number command own _
+                            (home_facts this target home is_home) sets refl tt
+                            (gives_of_denotes (scene_at still) number own _ refl
+                              ((reads (view_of still)).number a number (ptr pointer) _ is_number
+                                is_pointer refl).0)))))
+              | _ ↦ λ _. no_action tg next
+            ]
+            is_value)
+  evaluates_expose [] _ _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+  evaluates_expose (_ ∷ _ ∷ _) _ _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+
+  -- Finding an exposed pointer, where every exposed block is reachable.
+  pub evaluates_with_exposed_if :
+      ((locals : Meaning.Locals) (h : Heap) (bytes : ℕ → ℕ)
+        → Poised this scope locals h bytes
+        → ExposedAreReal h.memory)
+      → (operands : List Operand)
+      → Evaluates tg this scope (Syn.intrinsic Syn.with_exposed_provenance operands)
+  unfolding evaluate run_intrinsic computed
+  evaluates_with_exposed_if real [ a ] target home command is_home found goal locals h bytes next
+        now rest =
+      let (number, is_number, sets) =
+        bind_found (read this.context this.plan this.places a) _ found in
+      if_found tg next (traverse (Meaning.read this.context locals) [ a ]) _ λ values are_values.
+        let (value, is_value, same) =
+          bind_found (Meaning.read this.context locals a) _ are_values in
+        subst
+          (λ all.
+            At tg goal h.memory
+              (run_action (intrinsic_action this.context Syn.with_exposed_provenance all)
+                >>= next))
+          (some-injective [ value ] values same)
+          (if_found tg next (as_usize this.context value) _ λ address is_address.
+            let is_int = is_value ∙ ap some (number_value _ value address is_address) in
+            along tg (node-bind _ next) (
+              remembering {choice = tt}
+                {answer = cast_pointer address (find_block (exposes address) 0 h.memory)}
+                (root-node _) refl (
+                  cast_is (Described this) h.memory address (real locals h bytes now)
+                    (λ pointer. At tg goal h.memory (or_fault (some (ptr pointer)) >>= next))
+                    λ provenance is_public.
+                      let answer = ptr (record { address = address; provenance = provenance }) in
+                      along tg (pure-bind answer next) (
+                        rest answer h (same_rights this h) now (
+                          sets_home now home number command answer _
+                            (home_facts this target home is_home) sets refl is_public
+                            (gives_of_denotes (scene_at now) number answer _ refl
+                              ((reads (view_of now)).number a number _ _ is_number is_int
+                                refl).0))))))
+  evaluates_with_exposed_if _ [] _ _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+  evaluates_with_exposed_if _ (_ ∷ _ ∷ _) _ _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+
+  pub evaluates_with_exposed : (operands : List Operand)
+      → Evaluates tg this scope (Syn.intrinsic Syn.with_exposed_provenance operands)
+  evaluates_with_exposed =
+      evaluates_with_exposed_if (λ _ _ _ now. now.frame.is_laid_out.exposed_are_real)

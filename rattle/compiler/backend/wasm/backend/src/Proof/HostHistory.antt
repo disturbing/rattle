@@ -1,0 +1,188 @@
+-- What the host has seen: its history of calls, read as the system calls that MIR made.
+--
+-- A claim (`RattleGuarantees.Guarantee.Claim`, Apache-2.0, Anthropic PBC) speaks of the requests and
+-- replies of the system calls (`RattleDenotation.Platform.Event`). The host of a module sees its
+-- calls of the module's imports (`Wasm.Step.Event`). Here:
+-- - `IsCallOf`: one call of the host's, `calls_system`, is the system call that MIR made, answered
+--   with an exchange: the request that MIR makes from the call's bytes (as `Host.HostContract` has
+--   it), and the reply that the host gave.
+-- - `Seen`: the host's history, its latest call first, shows these requests and replies, the oldest
+--   first. Its other calls (mappings) show nothing, as a claim sees only requests and replies
+--   (`calls_in`, which leaves out refusals).
+-- - `Heard`: where MIR is, the host has seen MIR's calls so far. The proof keeps it at every step.
+-- - `Exited`: a system call that exits ended the program. The host has seen the calls before it,
+--   and was asked for it, from the bytes that MIR made the request from, and gave no reply.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use
+    Event, Exchange, OpenCall, SystemCall, SystemRequest, calls_in, is_refusal, map_refused, replied, requested, spawn_refused
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, free_thread_local, load,
+    map_pages, store, unmap_pages
+from RattleMachine.World use refusals
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree
+from RattleDenotation.Operations use Call, Op
+from RattleIntegers.Integer use modulo, ℤ
+from RattleLanguage.Options use traverse
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleLanguage.Target use Target
+from RattleMemory.Result use done
+use Wasm.Step as WS
+from Wasm.Interpreter use Host
+use Wasm.Memory as WM
+from Wasm.Syntax use i64_of
+from WasmBackend.Bodies use call_number, calls_system, host_index
+from WasmBackend.Proof.Alone use exchange_of, main_thread, start_call_alone
+from WasmBackend.Proof.Host use HasBytesOf, call_arguments, word_of, written_in
+from WasmBackend.Proof.Reaches use Now, Platform, WorldStep, spawn_step, step_trace
+from std.Bool use Bool, cond, false, true
+from native.List use take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The host's record of a system call that MIR made: by its number and six words, from bytes that
+-- MIR's memory has, answered with `exchange`.
+pub record IsCallOf (platform : Platform) (event : WS.Event) (exchange : Exchange) : Type 0 where
+  pub memory : Memory
+  pub name : String
+  pub number : ℕ
+  pub operands : List Value
+  pub words : List ℕ
+  pub row : SystemCall
+  pub opened : OpenCall
+  pub received : List (List ℕ)
+  pub result : ℤ
+  pub listed : platform.system_calls name ≡ some row
+  pub numbered : call_number name ≡ some number
+  pub has_words : traverse word_of (take 6 operands) ≡ some words
+  pub has_bytes : HasBytesOf memory event.sent
+  pub opens : start_call_alone platform.target (some row) name operands event.sent.bytes memory ≡ done opened
+  pub function : event.function ≡ host_index calls_system
+  pub arguments : event.arguments ≡ call_arguments number words
+  pub results : event.results ≡ [ i64_of (modulo result (2 ^ 64)) ]
+  pub writes : (a : ℕ) → event.received.bytes a ≡ written_in event.sent.bytes opened.filled received a
+  pub is_exchange : exchange ≡ exchange_of opened received result
+
+-- The history, the latest call first, shows the trace's requests and replies, the oldest first.
+pub data Seen (platform : Platform) : List WS.Event → List Event → Type 0 where
+  nothing : Seen platform [] []
+  maps : {event : WS.Event} {history : List WS.Event} {trace : List Event}
+      → ¬ (event.function ≡ host_index calls_system)
+      → Seen platform history trace
+      → Seen platform (event ∷ history) trace
+  calls : {event : WS.Event} {history : List WS.Event} {trace : List Event} {exchange : Exchange}
+      → IsCallOf platform event exchange
+      → Seen platform history trace
+      → Seen platform (event ∷ history) (trace ++ [ requested main_thread exchange.request, replied main_thread exchange ])
+
+-- Where MIR is, in a state of the module's.
+abbrev pub Heard : Platform → Now → WS.State → Type 0
+Heard platform now s = Seen platform s.store.history (calls_in now.trace)
+
+-- ---- The calls in a trace
+
+-- A refusal adds no call.
+pub calls_skip : (trace : List Event) (e : Event) → is_refusal e ≡ true → calls_in (trace ++ [ e ]) ≡ calls_in trace
+calls_skip [] e is = ap (λ b. cond b [] [ e ]) is
+calls_skip (x ∷ rest) e is = ap (λ kept. cond (is_refusal x) kept (x ∷ kept)) (calls_skip rest e is)
+
+cond_append : {A : Type 0} (b : Bool) (x : A) (kept more : List A)
+    → cond b kept (x ∷ kept) ++ more ≡ cond b (kept ++ more) (x ∷ (kept ++ more))
+cond_append true _ _ _ = refl
+cond_append false _ _ _ = refl
+
+-- A request and its reply are calls.
+pub calls_pair : (trace : List Event) (a b : Event) → is_refusal a ≡ false → is_refusal b ≡ false
+    → calls_in (trace ++ [ a, b ]) ≡ calls_in trace ++ [ a, b ]
+calls_pair [] a b no_a no_b =
+    ap (λ c. cond c (calls_in [ b ]) (a ∷ calls_in [ b ])) no_a
+    ∙ ap (λ c. a ∷ cond c [] [ b ]) no_b
+calls_pair (x ∷ rest) a b no_a no_b =
+    ap (λ kept. cond (is_refusal x) kept (x ∷ kept)) (calls_pair rest a b no_a no_b)
+    ∙ sym (cond_append (is_refusal x) x (calls_in rest) [ a, b ])
+
+-- MIR's moves of memory add no call.
+pub calls_refusals : (o : MemoryOp) (answer : MemoryAnswer o) (trace : List Event)
+    → calls_in (refusals o answer trace) ≡ calls_in trace
+calls_refusals (map_pages size) none trace = calls_skip trace (map_refused size) refl
+calls_refusals (map_pages _) (some _) _ = refl
+calls_refusals (load _ _ _) _ _ = refl
+calls_refusals (store _ _ _ _) _ _ = refl
+calls_refusals (allocate_stack _ _) _ _ = refl
+calls_refusals (free_stack _ _) _ _ = refl
+calls_refusals (free_thread_local _ _) _ _ = refl
+calls_refusals (unmap_pages _ _) _ _ = refl
+calls_refusals (expose _) _ _ = refl
+calls_refusals (find_exposed _) _ _ = refl
+calls_refusals (find_static _) _ _ = refl
+
+-- Nor do its steps in the world: a spawn is refused.
+pub calls_step : {target : Target} {A : Type 0} {m middle : Memory} {t t' : Tree (Op ⊕ Call) A}
+    (step : WorldStep target m t middle t') (trace : List Event)
+    → calls_in (step_trace step trace) ≡ calls_in trace
+unfolding step_trace
+calls_step (spawn_step {stack_size = stack_size} _) trace = calls_skip trace (spawn_refused stack_size) refl
+calls_step _ _ = refl
+
+-- The host has seen as much where its history and MIR's calls stay.
+pub heard_after : {platform : Platform} {trace trace' : List Event} {s s' : WS.State}
+    → s'.store.history ≡ s.store.history
+    → calls_in trace' ≡ calls_in trace
+    → Seen platform s.store.history (calls_in trace)
+    → Seen platform s'.store.history (calls_in trace')
+heard_after {platform} {trace} {trace'} {s} {s'} same_history same_calls heard =
+    subst (λ calls. Seen platform s'.store.history calls) (sym same_calls)
+      (subst (λ history. Seen platform history (calls_in trace)) (sym same_history) heard)
+
+-- As above, for the store where the fuel ran out.
+pub seen_after : {platform : Platform} {trace trace' : List Event} {s : WS.State} {t : WS.Store}
+    → t.history ≡ s.store.history
+    → calls_in trace' ≡ calls_in trace
+    → Seen platform s.store.history (calls_in trace)
+    → Seen platform t.history (calls_in trace')
+seen_after {platform} {trace} {trace'} {s} {t} same_history same_calls heard =
+    subst (λ calls. Seen platform t.history calls) (sym same_calls)
+      (subst (λ history. Seen platform history (calls_in trace)) (sym same_history) heard)
+
+-- A call of the host's that is no system call adds nothing that MIR calls.
+pub heard_map : {platform : Platform} {trace : List Event} {s : WS.State} (x : ℕ) (arguments results : WS.Stack)
+    (received : WM.Memory)
+    → ¬ (x ≡ host_index calls_system)
+    → Seen platform s.store.history (calls_in trace)
+    → Seen platform (WS.answered s x arguments results received).store.history (calls_in trace)
+heard_map x arguments results received not_system heard = maps not_system heard
+
+-- ---- A call that exits
+
+-- The host was asked, from the store `t`, for the system call that exits with `request`: by its
+-- number and six words, from bytes that MIR's memory has, as MIR makes the request. It gave no
+-- reply.
+pub record AskedExit (h : Host) (platform : Platform) (t : WS.Store) (request : SystemRequest) : Type 0 where
+  pub memory : Memory
+  pub name : String
+  pub number : ℕ
+  pub operands : List Value
+  pub words : List ℕ
+  pub row : SystemCall
+  pub opened : OpenCall
+  pub listed : platform.system_calls name ≡ some row
+  pub numbered : call_number name ≡ some number
+  pub has_words : traverse word_of (take 6 operands) ≡ some words
+  pub has_bytes : HasBytesOf memory t.memory
+  pub opens : start_call_alone platform.target (some row) name operands t.memory.bytes memory ≡ done opened
+  pub exits : row.exits ≡ true
+  pub asked : h t.history (host_index calls_system) (call_arguments number words) t.memory ≡ none
+  pub is_request : opened.request ≡ request
+
+-- A trace that ends with a call that exits, as the host saw it from `t`: it has seen the calls
+-- before, and was asked for that one.
+pub record Exited (h : Host) (platform : Platform) (trace : List Event) (t : WS.Store) : Type 0 where
+  pub earlier : List Event
+  pub request : SystemRequest
+  pub is_trace : trace ≡ earlier ++ [ requested main_thread request ]
+  pub heard : Seen platform t.history (calls_in earlier)
+  pub asked : AskedExit h platform t request

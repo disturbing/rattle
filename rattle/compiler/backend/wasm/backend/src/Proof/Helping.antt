@@ -1,0 +1,114 @@
+-- The helper functions compute what `Helps` says they do: `Helps` is discharged for any module that
+-- has them as its functions 6, 7 and 8.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Wasm.Interpreter use Spent, Trapped, Host, after_call, compute, out_of_fuel, run
+from Wasm.Step use Stack, State, entered
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, function_in, i64_of, own, ◌⨾◌
+from WasmBackend.Helpers use multiply_high_function, multiply_high_helper
+from WasmBackend.Proof.Calling use Ending, Returns, leads_call
+from WasmBackend.Proof.Runs use Leads, ends_so, leads_straight
+from WasmCompiler.Straight use execute
+from WasmBackend.Proof.Kept use Spends
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mul-le-mul
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+-- ---- The high half of a product
+
+-- What the helper's code computes, step by step.
+abbrev wrap : ℕ → ℕ
+wrap n = n % 2 ^ 64
+
+abbrev high_by_parts : (a b : ℕ) → ℕ
+high_by_parts a b =
+    let a0 = bit_and a (2 ^ 32 - 1) in
+    let a1 = a / 2 ^ 32 in
+    let b0 = bit_and b (2 ^ 32 - 1) in
+    let b1 = b / 2 ^ 32 in
+    let p = wrap (a0 * b1) in
+    let q = wrap (a1 * b0) in
+    let middle = wrap (wrap (wrap (a0 * b0) / 2 ^ 32 + bit_and p (2 ^ 32 - 1)) + bit_and q (2 ^ 32 - 1)) in
+    wrap (wrap (wrap (wrap (a1 * b1) + p / 2 ^ 32) + q / 2 ^ 32) + middle / 2 ^ 32)
+
+computes_by_parts : (a b : ℕ) (s : State)
+    → (s' : State) × (s'.store ≡ s.store)
+      × (execute multiply_high_helper.body
+          (record { store = s.store; locals = entered multiply_high_helper [ i64_of b, i64_of a ] }) []
+        ≡ some (s', [ i64_of (high_by_parts a b) ]))
+unfolding compute
+computes_by_parts a b s = (_, refl, refl)
+
+small_product : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 → x * y < 2 ^ 64
+small_product x y xs ys =
+    let it : x * y ≤ (2 ^ 32 - 1) * (2 ^ 32 - 1) =
+      mul-le-mul {n₂ = 2 ^ 32 - 1} {m₂ = 2 ^ 32 - 1} (omega only xs) (omega only ys) in
+    omega only it
+
+-- The product from its four parts, as a schoolbook does it.
+by_parts : (x0 x1 y0 y1 : ℕ)
+    → x0 < 2 ^ 32 → x1 < 2 ^ 32 → y0 < 2 ^ 32 → y1 < 2 ^ 32
+    → (x1 * 2 ^ 32 + x0) * (y1 * 2 ^ 32 + y0) / 2 ^ 64
+      ≡ x1 * y1 + (x0 * y1) / 2 ^ 32 + (x1 * y0) / 2 ^ 32
+        + ((x0 * y0) / 2 ^ 32 + (x0 * y1) % 2 ^ 32 + (x1 * y0) % 2 ^ 32) / 2 ^ 32
+by_parts x0 x1 y0 y1 x0s x1s y0s y1s =
+    let whole : (x1 * 2 ^ 32 + x0) * (y1 * 2 ^ 32 + y0)
+        ≡ (x1 * y1) * 2 ^ 64 + (x0 * y1) * 2 ^ 32 + (x1 * y0) * 2 ^ 32 + x0 * y0 =
+      omega in
+    let low = small_product x0 y0 x0s y0s in
+    rw whole (omega only low)
+
+pub high_is : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → high_by_parts a b ≡ a * b / 2 ^ 64
+high_is a b a_small b_small =
+    rw (bit_and-two-pow-sub-one 32 a, bit_and-two-pow-sub-one 32 b) (
+      let a0s : a % 2 ^ 32 < 2 ^ 32 = omega in
+      let a1s : a / 2 ^ 32 < 2 ^ 32 = omega only a_small in
+      let b0s : b % 2 ^ 32 < 2 ^ 32 = omega in
+      let b1s : b / 2 ^ 32 < 2 ^ 32 = omega only b_small in
+      let p = small_product (a % 2 ^ 32) (b / 2 ^ 32) a0s b1s in
+      let q = small_product (a / 2 ^ 32) (b % 2 ^ 32) a1s b0s in
+      let r = small_product (a / 2 ^ 32) (b / 2 ^ 32) a1s b1s in
+      let s = small_product (a % 2 ^ 32) (b % 2 ^ 32) a0s b0s in
+      let parts = by_parts (a % 2 ^ 32) (a / 2 ^ 32) (b % 2 ^ 32) (b / 2 ^ 32) a0s a1s b0s b1s in
+      let a_is : a / 2 ^ 32 * 2 ^ 32 + a % 2 ^ 32 ≡ a = omega in
+      let b_is : b / 2 ^ 32 * 2 ^ 32 + b % 2 ^ 32 ≡ b = omega in
+      let whole : a * b / 2 ^ 64 ≡ _ = rw (a_is, b_is) at parts in
+      let below : a * b / 2 ^ 64 < 2 ^ 64 =
+        let ab : a * b ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) =
+          mul-le-mul {n₂ = 2 ^ 64 - 1} {m₂ = 2 ^ 64 - 1} (omega only a_small) (omega only b_small) in
+        omega only ab in
+      rw (bit_and-two-pow-sub-one 32 ((a % 2 ^ 32) * (b / 2 ^ 32) % 2 ^ 64),
+          bit_and-two-pow-sub-one 32 ((a / 2 ^ 32) * (b % 2 ^ 32) % 2 ^ 64))
+        (omega only (p, q, r, s, whole, below)))
+
+-- ---- Bodies that end
+
+mod _ (h : Host) (m : Module) where
+  -- A body that leads from an empty stack to `results` gives them back to its caller.
+  pub returns_by : {s s' : State} {body : Code} {count : ℕ} {results : Stack}
+      → Leads h m s [] body s' results → Returns h m s body count s'.store results
+  unfolding after_call
+  returns_by {s} {s'} {body} {count} {results} it = record { goes = by_fuel; keeps = it.keeps }
+    where
+      by_fuel : (fuel : ℕ)
+          → Spends s (run h m fuel s [] body) ⊎ Ending h m count (run h m fuel s [] body) s'.store results
+      by_fuel fuel = elim (ends_so h m it fuel) [
+        | inl ran_out ↦ inl ran_out
+        | inr ended ↦ inr (λ caller outer. rw ended refl)
+      ]
+
+  -- The multiply helper, called, leaves the high half of the product.
+  pub multiplies_by : function_in m multiply_high_function ≡ some (own multiply_high_helper)
+      → (s : State) (a b : ℕ) (vs : Stack) → a < 2 ^ 64 → b < 2 ^ 64
+      → Leads h m s (i64_of b ∷ i64_of a ∷ vs) (W.call multiply_high_function ⨾ done) s
+          (i64_of (a * b / 2 ^ 64) ∷ vs)
+  unfolding computes_by_parts
+  multiplies_by is_own s a b vs a_small b_small =
+      let (s', same, ran) = computes_by_parts a b s in
+      let body = leads_straight h m multiply_high_helper.body ran in
+      let called = leads_call h m {args = [ i64_of b, i64_of a ]} is_own refl (returns_by body) in
+      rw (← high_is a b a_small b_small) called
