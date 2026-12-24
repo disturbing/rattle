@@ -18,7 +18,6 @@ mod schedule;
 mod sources;
 mod specialized;
 mod stamp;
-mod wasm;
 mod whole;
 
 use crate::{bodies, config};
@@ -51,18 +50,6 @@ pub fn build(
     most_threads: usize,
 ) -> Result<(), Failure> {
     let listed = crates::parse(&arguments.inputs, arguments)?;
-    if arguments.target == Target::WasmJs {
-        if arguments.is_incremental || listed.iter().any(|it| it.built().is_some()) {
-            return Err(Failure::from(String::from(
-                "error: wasm-js requires a one-shot build from source",
-            )));
-        }
-        if arguments.wasm_exports.is_empty() {
-            return Err(Failure::from(String::from(
-                "error: wasm-js needs at least one `--wasm-export`",
-            )));
-        }
-    }
     if arguments.is_incremental {
         return incremental::run(arguments, &listed, pool).map_err(Failure::from);
     }
@@ -103,12 +90,6 @@ fn build_listed<'a>(
         build.add_at_once(schedule, listed, pool, started, most_threads)?;
     }
     steps::check_versions(&build.versions)?;
-
-    if arguments.target == Target::WasmJs {
-        let bytes = wasm::emit(&build.wasm, &arguments.wasm_exports).map_err(Failure::from)?;
-        disk::write(arguments.output, &bytes).map_err(Failure::from)?;
-        return note_unproved().map_err(Failure::from);
-    }
 
     if is_arm64 {
         if matches!(arguments.level(), Level::O3) {
@@ -204,7 +185,6 @@ fn note_unproved() -> Result<(), String> {
 
 #[derive(Drop)]
 struct Build {
-    wasm: Vec<wasm::Source>,
     /// Those of the crates that are already built, and those of the sources.
     objects: Vec<stored::Input>,
     own: Vec<Object>,
@@ -251,7 +231,6 @@ impl Build {
     #[never_panics]
     fn new() -> Self {
         Build {
-            wasm: Vec::new(),
             objects: Vec::new(),
             own: Vec::new(),
             versions: Vec::new(),
@@ -315,7 +294,6 @@ impl Build {
     #[never_panics]
     fn keep(&mut self, compiled: Compiled) {
         match compiled {
-            Compiled::Wasm(source) => self.wasm.push(source),
             Compiled::Code(object) => self.own.push(object),
             Compiled::ToOptimize(bodies, wanted) => {
                 self.bodies.push(bodies);
