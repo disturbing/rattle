@@ -320,7 +320,7 @@ fn each_command_takes_its_own_flags_and_no_others() {
         (&["--no-cache"], [true; 7]),
         (
             &["--goals"],
-            [true, false, false, false, false, false, false],
+            [true, false, false, false, true, false, false],
         ),
         (
             &["--timings"],
