@@ -240,7 +240,9 @@ def compile_library(compiler, target, folder):
         if target.startswith(("arm64-", "aarch64-")):
             (folder / f"{name}.rtg").unlink()
             continue
-        run(compiler, "object", "--target", target, "--crate-name", name, "--output", folder / f"{name}.rts",
+        # The dev generator writes the same code for both systems, so it takes no target for Windows.
+        named = () if target == "x86_64-windows" else ("--target", target)
+        run(compiler, "object", *named, "--crate-name", name, "--output", folder / f"{name}.rts",
             folder / f"{name}.rtb", *(folder / f"{dep}.rtg" for dep in deps), cwd=RATTLE)
         run(compiler, "object", "--baseline", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rto", root,
             cwd=RATTLE)
