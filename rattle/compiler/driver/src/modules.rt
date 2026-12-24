@@ -4,8 +4,8 @@
 //! Finding a crate's files. The module `a::b` is in `a/b.rt`, `a/b.rs` or `a/b/mod.rs`, beside the root,
 //! unless a `#[path]` says otherwise.
 //!
-//! For Windows, a file `a/b.windows.rt` stands in for `a/b.rt`, if it is there, and `a/b.wasm32.rt` for wasm32.
-//! See [`file_for`].
+//! For Windows, a file `a/b.windows.rt` stands in for `a/b.rt`, if it is there, `a/b.wasm32.rt` for wasm32,
+//! and `a/b.aarch64-linux.rt` and `a/b.arm64-macos.rt` for ARM64. See [`file_for`].
 //!
 //! The files are read before any macro runs. So a `mod name;` in a macro's text is *uncertain*, as is all
 //! below it. Its file is read if it can be, and counts only if an expansion declares it. Where a macro
@@ -343,8 +343,8 @@ impl Session {
         self.configuration.variables = variables;
     }
 
-    /// Makes the crate one for a target with files of its own, `windows` or `wasm32`, so that [`file_for`] prefers
-    /// one that ends in `.windows.rt` or `.wasm32.rt`. Call this before the first [`Self::load`].
+    /// Makes the crate one for a target with files of its own, such as `windows`, so that [`file_for`] prefers one
+    /// that ends in `.windows.rt`. Call this before the first [`Self::load`].
     pub fn set_twin(&mut self, twin: Option<&'static str>) {
         self.twin = twin;
     }
@@ -549,7 +549,8 @@ fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadErr
 }
 
 /// The file of a submodule. For Windows it is `NAME.windows.rt` if that is there, in place of `NAME.rt` (for
-/// wasm32, `NAME.wasm32.rt`), and otherwise [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder `NAME/`, and a
+/// wasm32, `NAME.wasm32.rt`, and for ARM64, `NAME.aarch64-linux.rt` or `NAME.arm64-macos.rt`), and otherwise
+/// [`file_in`]'s. Nothing else changes: the submodules of either file are in the folder `NAME/`, and a
 /// `NAME.rs` or `NAME/mod.rs` beside `NAME.windows.rt` is a second file, as it is beside `NAME.rt`. A `#[path]`
 /// and the crate's root file never come here. No module's `.rt` file can be spelled like a `.windows.rt` one:
 /// a module's name is an identifier, which has no `.`.
