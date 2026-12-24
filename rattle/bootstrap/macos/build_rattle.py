@@ -29,6 +29,9 @@ REPO_DIR = RATTLE_DIR.parent
 sys.path.insert(0, str(MACOS_DIR))
 import generate_sources as gs  # noqa: E402
 
+# The `minos` that the compiler writes into each Mach-O file (compiler/backend/arm64/src/macho.rt).
+DEPLOYMENT_TARGET = "15.0"
+
 LIBRARY_CRATES = "core,os,access,heap,global,alloc,std"
 
 
@@ -151,6 +154,23 @@ def compile_graph(
     return crates
 
 
+def facade_env() -> dict[str, str]:
+    """Cargo's environment for a dylib that names no folder of the machine that built it.
+
+    A user's own compiler wrapper, such as a shared cache, could put in code that this build didn't compile.
+    """
+    env = os.environ.copy()
+    env["RUSTC_WRAPPER"] = env["RUSTC_WORKSPACE_WRAPPER"] = ""
+    env["MACOSX_DEPLOYMENT_TARGET"] = DEPLOYMENT_TARGET
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    cargo_home = env.get("CARGO_HOME") or str(Path.home() / ".cargo")
+    rustup_home = env.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
+    names = {str(REPO_DIR): "/rattle", cargo_home: "/cargo", rustup_home: "/rustup"}
+    env["RUSTFLAGS"] = " ".join(f"--remap-path-prefix={path}={name}" for path, name in names.items())
+    env["CFLAGS"] = " ".join(f"-ffile-prefix-map={path}={name}" for path, name in names.items())
+    return env
+
+
 def build_facade_dylib(shims_file: Path, out_dylib: Path) -> None:
     """Build native Apple Silicon `libantt_facade.dylib` exporting all `rattle_shim_*` symbols."""
     ws = REPO_DIR / "build" / "macos-facade-dylib"
@@ -217,6 +237,7 @@ members = [".", "facade-pkg"]
 lto = "thin"
 codegen-units = 4
 overflow-checks = true
+strip = "symbols"
 package.antt-appendvec.debug-assertions = true
 """,
         encoding="utf-8",
@@ -244,7 +265,7 @@ pub mod shims;
         "--target-dir",
         str(target_dir),
     ]
-    res = subprocess.run(cmd, cwd=REPO_DIR / "antt", capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=REPO_DIR / "antt", env=facade_env(), capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"cargo build libantt_facade.dylib failed:\n{res.stdout}\n{res.stderr}")
 
