@@ -94,8 +94,9 @@ options:
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
   --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
-                            or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
-                            is about MIR only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
+                            or x86_64-windows (default on Windows, for the steps that take it). No
+                            machine-code theorem covers ARM64 yet: a verdict for these targets is about MIR
+                            only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
                             makes or checks a proof refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
@@ -153,7 +154,8 @@ options of link and verdict:
 
 option of the steps that read source and write no proof (interface, codegen-interface, shims,
 mir, bodies, expand, test-list, and object with --baseline), and of link:
-  --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
+  --target NAME     x86_64-linux, or x86_64-windows, which is the default of a rattle that runs on
+                    Windows, and of no other. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet. build takes it only in a
                     rattle that runs on Windows, with --unproved and --baseline, and says that no proof
@@ -281,6 +283,8 @@ pub struct Arguments<'a> {
     pub threads: Option<usize>,
     pub seed: Option<u64>,
     pub target: Target,
+    /// Whether `--target` was given.
+    names_target: bool,
     pub cpu: Option<Arm64Cpu>,
     pub dynamic_linker: Option<&'a str>,
 }
@@ -350,6 +354,7 @@ impl<'a> Arguments<'a> {
             threads: None,
             seed: None,
             target: Target::X86_64Linux,
+            names_target: false,
             cpu: None,
             dynamic_linker: None,
         };
@@ -395,6 +400,9 @@ impl<'a> Arguments<'a> {
             }
         }
 
+        if links_windows {
+            arguments.default_to_windows();
+        }
         if arguments.crate_name.is_empty() || arguments.output.is_empty() {
             return Err(String::from("error: `--crate-name` and `--output` are required"));
         }
@@ -585,12 +593,19 @@ impl<'a> Arguments<'a> {
         }
     }
 
-    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
-    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
-    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or without an
-    /// `--image`, which for Windows is a DLL.
-    fn check_target(&self, links_windows: bool) -> Result<(), String> {
-        let reads_source = match self.step {
+    /// Without a `--target`, a `rattle` that runs on Windows compiles and links for Windows. The steps that refuse
+    /// Windows are for Linux there too, as a proof is, and so what they read has to be made with
+    /// `--target x86_64-linux`.
+    fn default_to_windows(&mut self) {
+        if !self.names_target && (self.reads_source() || matches!(self.step, Step::Link)) {
+            self.target = Target::X86_64Windows;
+            self.is_windows = true;
+        }
+    }
+
+    /// Whether the step reads a crate's source, and makes no proof of it.
+    fn reads_source(&self) -> bool {
+        match self.step {
             Step::Build
             | Step::Interface
             | Step::CodegenInterface
@@ -610,11 +625,18 @@ impl<'a> Arguments<'a> {
             | Step::Theorem
             | Step::Typing
             | Step::Verdict => false,
-        };
+        }
+    }
+
+    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
+    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
+    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or without an
+    /// `--image`, which for Windows is a DLL.
+    fn check_target(&self, links_windows: bool) -> Result<(), String> {
         if self.is_windows && matches!(self.step, Step::Build) {
             self.check_windows_build(links_windows)?;
         }
-        if !self.is_windows || reads_source || matches!(self.step, Step::Link) {
+        if !self.is_windows || self.reads_source() || matches!(self.step, Step::Link) {
             return Ok(());
         }
         if matches!(
@@ -641,12 +663,12 @@ impl<'a> Arguments<'a> {
         }
         if !matches!(self.level(), Level::Baseline) {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet",
+                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet. It is the default target of a `rattle` that runs on Windows, and `--target x86_64-linux` asks for the other",
             ));
         }
         if self.is_incremental {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file",
+                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file. `--target x86_64-linux` takes them",
             ));
         }
         Ok(())
@@ -888,6 +910,7 @@ impl<'a> Arguments<'a> {
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
             "--target" => {
                 self.target = parse_target(value)?;
+                self.names_target = true;
                 self.is_windows = matches!(self.target, Target::X86_64Windows);
             }
             "--threads" => self.threads = Some(parse_count(value)?),
