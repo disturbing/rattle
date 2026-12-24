@@ -3005,7 +3005,10 @@ impl<'a> Checking<'a, '_> {
                 .or(held_up);
             // (Where an import cannot be had, to run the lower steps again would not bring it. Nor would it mend a file that was made under other options.)
             let other_options = turn.for_other_limits.get() || why == crate::artifact::HOLED_FILE;
-            let run_again = no_import.is_none() && below.is_none() && !other_options;
+            // (Nor one that another process wrote, where antt cannot tell its own build: it would refuse the new one too.)
+            let refuses_all = !crate::artifact::build_is_identified();
+            let run_again =
+                no_import.is_none() && below.is_none() && !other_options && !refuses_all;
             let why = match no_import {
                 Some((import, no)) => {
                     format!("{why} (module {import}: {no})")

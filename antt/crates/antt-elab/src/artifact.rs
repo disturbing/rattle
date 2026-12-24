@@ -587,6 +587,21 @@ pub fn build_unidentified_because() -> Option<&'static str> {
     build_stamp().1.as_deref()
 }
 
+/// Why a file whose build isn't this one's can't be used, after "it cannot be used:". A process that can't tell its own
+/// build ([`build_unidentified_because`]) refuses every file, those of its own build too, so it says that instead.
+pub(crate) fn written_elsewhere() -> String {
+    refused_as(build_unidentified_because())
+}
+
+fn refused_as(unidentified: Option<&str>) -> String {
+    match unidentified {
+        None => "another build of antt wrote it".into(),
+        Some(why) => format!(
+            "antt cannot tell which build it is, so it takes no file that another process wrote: {why}"
+        ),
+    }
+}
+
 /// The build's stamp alone, as `antt report` prints it (`antt.kernel_build`).
 pub fn kernel_build() -> &'static str {
     &build_stamp().0
@@ -6588,6 +6603,14 @@ mod header_tests {
             "antt-appendvec,antt-bytes,antt-elab,antt-formats,antt-ide,antt-judge,antt-matches,antt-process-sys,antt-refiner,antt-tactics,antt-terms,antt-text,antt-tree,antt-values",
             "the crates build.rs hashed: this crate and its workspace dependencies, transitively, by the manifests"
         );
+    }
+
+    #[test]
+    fn a_process_that_cannot_tell_its_build_does_not_blame_another() {
+        assert_eq!(refused_as(None), "another build of antt wrote it");
+        let words = refused_as(Some("there is no /proc"));
+        assert!(!words.contains("another build"), "{words}");
+        assert!(words.ends_with(": there is no /proc"), "{words}");
     }
 
     const EXP: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";

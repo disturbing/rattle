@@ -2058,6 +2058,7 @@ impl Tree {
                 let then = match &*why {
                     crate::carried::UNTOLD => "Give it the records of all steps",
                     crate::carried::PLAIN => "Have that step write an interface",
+                    _ if !crate::artifact::build_is_identified() => "Run both where antt can tell",
                     _ => "Run that step again with this build of antt",
                 };
                 return Err(format!(

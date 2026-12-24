@@ -98,7 +98,10 @@ impl Interface {
         };
         match by == crate::artifact::kernel_id() {
             true => Ok(it),
-            false => Err(format!("another build of antt wrote it: {AGAIN}")),
+            false if crate::artifact::build_is_identified() => {
+                Err(format!("{}: {AGAIN}", crate::artifact::written_elsewhere()))
+            }
+            false => Err(crate::artifact::written_elsewhere()),
         }
     }
 

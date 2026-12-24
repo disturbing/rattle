@@ -428,7 +428,7 @@ fn held<'b>(part: impl Into<shelf::Held<'b>>) -> Result<Header, String> {
     let mut header = Header::but_the_interface(bytes)?;
     header.head_intact(bytes)?;
     if header.kernel != crate::artifact::kernel_id() {
-        return Err("another build of antt wrote it".into());
+        return Err(crate::artifact::written_elsewhere());
     }
     header.part.ok_or("the file has no `--@ part` line")?;
     if header.seal.is_empty() {
