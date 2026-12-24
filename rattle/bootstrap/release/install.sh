@@ -182,6 +182,9 @@ write_words() {
     done
     echo "$words" > "$1/lib/$target/std.crates"
   done
+  # WebAssembly is made from the same files as a program for x86-64 Linux.
+  mkdir "$1/lib/wasm32"
+  cp "$1/lib/x86_64-linux/std.crates" "$1/lib/wasm32/std.crates"
 
   words="--logic-hashes $2/logic.hashes"
   while read -r library _; do
