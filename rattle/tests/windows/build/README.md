@@ -3,7 +3,7 @@
 
 # `rattle.exe build` for Windows
 
-Nothing here is proved. `rattle build --unproved --baseline --target x86_64-windows` compiles and links a program in one process, with no proof, and its note says that nothing models Windows, so nothing about the program is proved. Only a `rattle` that is built for Windows does it (`bootstrap/windows.sh`); one on Linux refuses and names `link_windows`.
+Nothing here is proved. `rattle build --unproved --baseline`, whose default target on Windows is `x86_64-windows`, compiles and links a program in one process, with no proof, and its note says that nothing models Windows, so nothing about the program is proved. Only a `rattle` that is built for Windows does it (`bootstrap/windows.sh`); one on Linux refuses and names `link_windows`.
 
 Run it on a Windows machine, with the folder that `bootstrap/windows.sh` wrote and the eight programs that `tests/windows/compiler/reference.sh` wrote (`progs\`): `run.cmd -Build DIR -Programs DIR` (Windows PowerShell 5.1). The standard library is given as built crates, `std\NAME.interface`, `.codegen-interface` and `.object` copied to `NAME.rti`, `.rtc` and `.rto`.
 

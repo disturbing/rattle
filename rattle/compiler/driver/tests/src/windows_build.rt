@@ -87,10 +87,43 @@ fn it_still_needs_unproved() {
 
 #[test]
 fn build_for_linux_is_what_it_was() {
+    assert_eq!(is_windows(&build_with(&[]), false), Ok(false));
     for links_windows in [false, true] {
-        assert_eq!(is_windows(&build_with(&[]), links_windows), Ok(false));
         assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux"]), links_windows), Ok(false));
         assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux", "-O3"]), links_windows), Ok(false));
+        assert_eq!(is_windows(&build_with(&["--target", "x86_64-linux", "--watch"]), links_windows), Ok(false));
+    }
+}
+
+/// Whether this step is for Windows if no `--target` is given.
+fn default_of(step: &str, more: &[&str], links_windows: bool) -> Result<bool, String> {
+    let mut all = words(&[step, "--crate-name", "app", "--output", "o"]);
+    all.append(&mut words(more));
+    all.push(String::from("input"));
+    is_windows(&all, links_windows)
+}
+
+#[test]
+fn a_rattle_that_runs_on_windows_compiles_for_windows_by_default() {
+    assert_eq!(is_windows(&build_with(&["--baseline"]), true), Ok(true));
+    for step in ["interface", "codegen-interface", "shims", "mir", "bodies", "expand", "test-list"] {
+        assert_eq!(default_of(step, &[], true), Ok(true), "{step}");
+        assert_eq!(default_of(step, &["--target", "x86_64-linux"], true), Ok(false), "{step}");
+        assert_eq!(default_of(step, &[], false), Ok(false), "{step}");
+    }
+    for (step, option) in [("object", "--baseline"), ("link", "--unproved")] {
+        assert_eq!(default_of(step, &[option], true), Ok(true), "{step}");
+        assert_eq!(default_of(step, &[option], false), Ok(false), "{step}");
+    }
+}
+
+#[test]
+fn a_step_that_refuses_windows_is_never_for_windows_by_default() {
+    for step in ["contracts", "theorem", "typing", "verdict", "logic", "object", "export", "interpret"] {
+        assert_eq!(default_of(step, &[], true), default_of(step, &[], false), "{step}");
+        if let Ok(windows) = default_of(step, &[], true) {
+            assert!(!windows, "{step}");
+        }
     }
 }
 
