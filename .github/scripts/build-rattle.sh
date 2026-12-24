@@ -9,6 +9,11 @@
 #
 # The seed was built by mikamika06/rattleup, not by us or by Anthropic. It is
 # checked against both sums before it runs, and it is never cached.
+#
+# To replace it with one that we build: start ci.yml on main by hand with run_bootstrap,
+# which builds a compiler from AnTT with no seed. Its artifact rattle-from-antt has the
+# compiler and SHA256SUMS. Publish both as a release, and put its address and the two sums
+# here. That compiler knows this tree's lang items, so then delete the bridge too.
 
 set -euo pipefail
 
@@ -30,6 +35,39 @@ gzip --decompress --stdout build/seed/rattle.gz > build/seed/rattle
 echo "$compiler_sha  build/seed/rattle" | sha256sum --check --strict -
 chmod +x build/seed/rattle
 
-./bootstrap.sh build/seed/rattle
+# The seed refuses library/core, since it doesn't know the lang item that #14 added there:
+# "error: unknown lang item" at #[lang = "win64_fn"]. So it first builds a bridge: this
+# tree's stage 1, from a copy of core without that line. The bridge knows the item, and
+# builds the real stage 1 from the unchanged tree. Only stage 1 is built twice.
+# steps.sh is made for `set -euo pipefail` and for this folder. The options for antt are
+# those of bootstrap.sh with a compiler given, so that it doesn't build antt again.
+build_bridge() (
+  # shellcheck source=/dev/null
+  source bootstrap/steps.sh
+  build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
+  generate_sources
+
+  rm -rf build/seed/{core,bridge}
+  mkdir build/seed/bridge
+  cp --recursive --dereference library/core build/seed/core
+  local marker='#[lang = "win64_fn"]' file=build/seed/core/src/ffi/function.rt
+  [ "$(grep --count --line-regexp --fixed-strings "$marker" "$file")" = 1 ] ||
+    { echo "error: library/core has no single line $marker, so the bridge needs a review" >&2; exit 1; }
+  grep --invert-match --line-regexp --fixed-strings "$marker" "$file" > build/seed/function.rt
+  mv build/seed/function.rt "$file"
+
+  # steps.sh asks this for the file of each crate's root module.
+  eval "tree_$(declare -f root)"
+  # shellcheck disable=SC2329  # steps.sh calls it.
+  root() {
+    if [ "$1" = library/core ]; then echo build/seed/core/src/lib.rt; else tree_root "$1"; fi
+  }
+  compile build/seed/rattle build/seed/bridge compiler/cli/bootstrap
+  link build/seed/rattle build/seed/bridge bootstrap
+)
+
+echo "Bridge"
+build_bridge
+./bootstrap.sh build/seed/bridge/bootstrap
 
 rm -rf build/stage1/antt-cache
