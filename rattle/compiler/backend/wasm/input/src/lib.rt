@@ -1,0 +1,70 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR that `--target wasm32` compiles, from a whole program's. The build and the comparison with the AnTT
+//! backend both take it from here.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use backend::{Config, Program, Scope};
+use codegen::{BuildError, Unit};
+use mir_library::{Bodies, Hint, Source};
+use pool::Pool;
+
+/// `is_o3`: also what the optimizer makes of it, with atomic operations kept as they are.
+pub fn units(program: Program<'_>, is_o3: bool, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    if is_o3 {
+        let settings = Config::o3(Scope::WholeProgram).keeping_atomics();
+        let hints = loops_apart(program.hints);
+        let program = Program { hints: &hints, ..program };
+        if let Some(changed) = backend::optimized_mir(program, settings, pool)? {
+            return Ok(changed);
+        }
+    }
+    pruned(program, pool)
+}
+
+/// The hints, but with none to inline a function that has a loop, unless it says `inline(always)`. V8 starts with a
+/// quick compiler, and moves a function to its optimizing one when it is called again: it can't replace one that is
+/// running. So a hot loop inlined into `main`, which runs once, would stay slow. by77er's backend picks the same
+/// (`../tools/listing/optimize.rt`, `out_of_line`). Hints needn't be trusted: any choice of what to inline is a run
+/// of the optimizer.
+fn loops_apart(hints: &[Bodies]) -> Vec<Bodies> {
+    let mut all = Vec::new();
+    for bodies in hints {
+        let mut functions = Vec::new();
+        for it in bodies.functions() {
+            let mut one = it.clone();
+            if let Some(source) = &mut one.source {
+                // `build` leaves the depth out of its summaries (`Summary::of_count`), so this one is counted again.
+                let hint = source.summary.hint;
+                let counted = Source::new(source.function.clone(), hint);
+                if counted.summary.loop_depth > 0 && !hint.is_always() {
+                    source.summary.hint = Hint::NEVER;
+                }
+            }
+            functions.push(one);
+        }
+        all.push(Bodies::new(functions, Vec::new(), Vec::new()));
+    }
+    all
+}
+
+/// Only what `main` reaches, with no code in methods that nothing calls and no bytes in statics that nothing names.
+fn pruned(program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    let (main, limits) = (program.main, program.limits);
+    let mut units = kept(program.crates, program, pool)?;
+    if let Some(hollowed) = pruning::hollow(&units, main, &[], pool) {
+        units = kept(&hollowed, program, pool)?;
+    }
+    if let Some(vacated) = pruning::vacate(&units, main, &[], limits, pool) {
+        units = kept(&vacated, program, pool)?;
+    }
+    Ok(units)
+}
+
+fn kept(units: &[Unit], program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    pruning::prune(units, program.main, pool).map_err(|same| BuildError::SameId(same.0))
+}

@@ -1,0 +1,80 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A coroutine as the ordinary function that it means: `RattleDenotation.Coroutine.resumed`. It loads its tag, and
+//! for each label has an arm with what is left to run from there. So its code grows with the labels times the body.
+
+use mir::{
+    AbortKind, ArmBuf, Body, BodyBuf, Entry, List, Operand, PackedFunction, Rvalue, Statement,
+};
+
+/// What is left to run from the first label with this number. One inside a `WithStorage` isn't found.
+#[partial]
+fn from_label(number: u32, body: &Body<'_>) -> Option<BodyBuf> {
+    let mut rest = body.clone();
+    while let Some(first) = rest.next() {
+        if let Some(mut part) = inside(number, &first) {
+            for it in rest {
+                part.push(&it);
+            }
+            return Some(part);
+        }
+    }
+    None
+}
+
+#[partial]
+fn inside(number: u32, statement: &Statement<'_>) -> Option<BodyBuf> {
+    match statement {
+        Statement::Label(own) if *own == number => Some(BodyBuf::new()),
+        Statement::Block(body) => {
+            let mut found = BodyBuf::new();
+            found.push_block(&mut from_label(number, body)?);
+            Some(found)
+        }
+        // The rest of this round, and then the others.
+        Statement::Loop(body) => {
+            let mut found = BodyBuf::new();
+            found.push_block(&mut from_label(number, body)?);
+            found.push(statement);
+            Some(found)
+        }
+        Statement::Cond(_, on_true, on_false) => match from_label(number, on_true) {
+            Some(found) => Some(found),
+            None => from_label(number, on_false),
+        },
+        Statement::Switch(_, arms, otherwise) => {
+            for arm in arms.clone() {
+                if let Some(found) = from_label(number, &arm.body) {
+                    return Some(found);
+                }
+            }
+            from_label(number, otherwise)
+        }
+        _ => None,
+    }
+}
+
+/// `None` if the function is no coroutine.
+pub fn resumed(packed: &PackedFunction) -> Option<PackedFunction> {
+    let f = packed.get();
+    let Entry::Resume(tag, tag_local, label_count) = packed.get().entry else {
+        return None;
+    };
+    // Resuming at a tag with no label aborts.
+    let abort = || {
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Abort(AbortKind::UserAbort));
+        body
+    };
+    let mut entries = ArmBuf::new();
+    // `entries` counts down.
+    for number in (0..label_count).rev() {
+        let mut part = from_label(number, &f.body).unwrap_or_else(&abort);
+        entries.push_arm(List::new(&[number as u128]), &mut part);
+    }
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(tag_local, Rvalue::Load(tag)));
+    body.push_switch(Operand::Copy(tag_local), &mut entries, &mut abort());
+    Some(PackedFunction::restarted(&f, &body.as_body()))
+}

@@ -10,7 +10,7 @@ use base::ItemId;
 use cli::arguments::{Arguments, Level};
 use cli::exports::{self, Export};
 use cli::header::Kind;
-use cli::steps::{add_own_versions, check_layouts, check_versions, open_for_linking};
+use cli::steps::{add_own_versions, check_layouts, check_versions, open_for_linking, write_interfaces};
 use cli::{disk, messages, render};
 use codegen::BuildError;
 use limits::CompilationConfig;
@@ -28,10 +28,25 @@ const ALL: &str = "all bodies";
 #[never_panics]
 #[unconfined]
 pub fn bodies(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    bodies_beside(arguments, None, pool)
+}
+
+/// With paths, it also writes the interface and the codegen interface, as the step `interface` does.
+#[never_panics]
+#[unconfined]
+pub fn bodies_beside(
+    arguments: &Arguments<'_>,
+    beside: Option<(&str, &str)>,
+    pool: &Pool,
+) -> Result<(), String> {
     if let Some(path) = arguments.export_output {
         disk::remove_old(path)?;
     }
     let (mut session, mut versions) = open_for_linking(arguments, pool)?;
+    // The bodies need less of the interface than its file has, so this order makes it only once.
+    if let Some((interface_path, layouts_path)) = beside {
+        write_interfaces(arguments, &mut session, interface_path, Some(layouts_path), pool)?;
+    }
     let outcome = session.bodies_and_interfaces(pool);
     check_layouts(arguments, &session)?;
     let (bodies, interface, layouts) = match outcome {

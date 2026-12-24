@@ -1,0 +1,160 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program, as the front end gives it, and where its items are. The counterpart of `RattleMini.Source`,
+//! and of `Layouts`, whose work the `layout` crate does.
+
+use crate::mini::frames::Plan;
+use crate::mini::words::Item;
+use base::ItemId;
+use layout::{Concrete, Environment, Types, View};
+use mir::{Declaration, Generics, Impl, PackedDeclaration, PackedFunction, Ty};
+use std::collections::HashMap;
+
+/// Each item's number: a function's place in the table, or a datum's offset in the image.
+#[derive(Drop)]
+pub struct Places {
+    places: HashMap<Item, u64>,
+    /// While the program's items are being found: each has a place, and those that code names are noted.
+    is_survey: bool,
+    noted: Vec<Item>,
+}
+
+impl Places {
+    pub fn new() -> Self {
+        Places {
+            places: HashMap::new(),
+            is_survey: false,
+            noted: Vec::new(),
+        }
+    }
+
+    pub fn survey() -> Self {
+        Places {
+            places: HashMap::new(),
+            is_survey: true,
+            noted: Vec::new(),
+        }
+    }
+
+    pub fn insert(&mut self, item: Item, place: u64) {
+        self.places.insert(item, place);
+    }
+
+    pub fn find(&self, item: &Item) -> Option<u64> {
+        if self.is_survey {
+            return Some(0);
+        }
+        self.places.get(item).copied()
+    }
+
+    pub fn note(&mut self, item: &Item) {
+        if self.is_survey {
+            self.noted.push(item.clone());
+        }
+    }
+
+    pub fn take_noted(&mut self) -> Vec<Item> {
+        std::mem::take(&mut self.noted)
+    }
+}
+
+#[derive(Drop)]
+pub struct Program<'a> {
+    pub types: Types<'a>,
+    pub functions: HashMap<ItemId, &'a PackedFunction>,
+    pub statics: HashMap<ItemId, &'a PackedDeclaration>,
+    pub main: ItemId,
+    pub places: Places,
+}
+
+/// What a function's statements are compiled in: `Context` and `Plan` there.
+#[derive(Drop)]
+pub struct Inside<'c, 'a> {
+    pub program: &'c mut Program<'a>,
+    pub environment: &'c Environment,
+    pub plan: &'c Plan,
+}
+
+impl<'a> Program<'a> {
+    pub fn scalar(&self, ty: Concrete) -> Option<Ty> {
+        match self.types.try_view(ty) {
+            Some(View::Scalar(own)) => Some(own),
+            _ => None,
+        }
+    }
+
+    /// The type and the number of its elements.
+    pub fn as_elements(&self, ty: Concrete) -> Option<(Concrete, u64)> {
+        match self.types.try_view(ty) {
+            Some(View::Array(element, count) | View::Simd(element, count)) => Some((element, count)),
+            _ => None,
+        }
+    }
+
+    // A handle from another table has no layout, no parts and no arguments.
+
+    pub fn layout_of(&mut self, ty: Concrete) -> Option<layout::Layout> {
+        if self.types.owns(ty) { self.types.layout(ty).ok() } else { None }
+    }
+
+    pub fn part_of(&mut self, witness: Concrete, index: u32) -> Option<Concrete> {
+        if self.types.owns(witness) { self.types.part(witness, index).ok() } else { None }
+    }
+
+    pub fn argument_of(&self, witness: Concrete, index: u32) -> Option<Concrete> {
+        if self.types.owns(witness) { self.types.argument(witness, index).ok() } else { None }
+    }
+
+    pub fn arguments_of(&self, of: Concrete) -> Vec<Concrete> {
+        if self.types.owns(of) { self.types.arguments_of(of) } else { Vec::new() }
+    }
+
+    pub fn environment_of(
+        &mut self,
+        generics: &Generics<'_>,
+        arguments: &[Concrete],
+    ) -> Option<Environment> {
+        if self.types.owns_all(arguments) {
+            self.types.instantiate(generics, arguments).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn size(&mut self, ty: Concrete) -> Option<u64> {
+        Some(self.layout_of(ty)?.size())
+    }
+
+    pub fn alignment(&mut self, ty: Concrete) -> Option<u64> {
+        Some(self.layout_of(ty)?.align())
+    }
+
+    /// A field's offset and type.
+    pub fn find_field(&mut self, ty: Concrete, variant: u32, index: u64) -> Option<(u64, Concrete)> {
+        if let Some((element, count)) = self.as_elements(ty) {
+            let size = self.size(element)?;
+            return if variant == 0 && index < count {
+                Some((index.wrapping_mul(size), element))
+            } else {
+                None
+            };
+        }
+        self.size(ty)?;
+        self.types.try_shape(ty)?.field(variant, index)
+    }
+
+    pub fn impl_of(&self, witness: Concrete) -> Option<Impl<'a>> {
+        let Some(View::Witness(id)) = self.types.try_view(witness) else {
+            return None;
+        };
+        match self.types.declaration(id)? {
+            Declaration::Impl(found) => Some(found),
+            _ => None,
+        }
+    }
+}
+
+pub fn concrete(environment: &Environment, ty: Ty) -> Option<Concrete> {
+    environment.resolve(ty).ok()
+}

@@ -1,0 +1,284 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Expressions that compute a number from numbers. They also run in the lanes of a vector. The counterpart
+//! of `RattleMini.Statements.Scalars` and `Vectors`.
+
+use crate::mini::arithmetic;
+use crate::mini::objects::Object;
+use crate::mini::program::{Inside, Program};
+use crate::mini::simple::Part;
+use crate::mini::terms::{difference, picked, plus};
+use crate::mini::words::{Binary, Command, Number, Word, binary, choose, literal, of_word};
+use layout::{Concrete, View};
+use mir::{BinaryOp, Format, IntTy, Intrinsic, Local, Mask, Mode, Operand, Rvalue, Ty, UnaryOp, VectorOp};
+
+/// How scalar operands are found: as they are, or in a lane of a vector. The result goes in `target`, which
+/// is therefore no operand.
+#[derive(Clone, Copy)]
+pub enum Reader {
+    Whole,
+    Lane { lane: u64, target: Local },
+}
+
+fn sign_bit(format: Format) -> Word {
+    Word::Number(match format {
+        Format::Binary32 => 1 << 31,
+        Format::Binary64 => 1 << 63,
+    })
+}
+
+fn by_sign(format: Format, bits: &Word, if_positive: &Word, if_negative: &Word) -> Number {
+    let test = binary(Binary::IsBelow, bits, &sign_bit(format));
+    of_word(choose(&test, if_positive, if_negative))
+}
+
+fn without_sign(format: Format, bits: &Word) -> Word {
+    binary(Binary::Subtract, bits, &sign_bit(format))
+}
+
+fn negated(format: Format, a: &Number) -> Number {
+    let flipped = binary(Binary::Add, &a.low, &sign_bit(format));
+    by_sign(format, &a.low, &flipped, &without_sign(format, &a.low))
+}
+
+fn absolute(format: Format, a: &Number) -> Number {
+    by_sign(format, &a.low, &a.low, &without_sign(format, &a.low))
+}
+
+fn apply_unary(op: UnaryOp, ty: Ty, a: &Number) -> Option<Number> {
+    match (op, ty) {
+        (_, Ty::Int(own)) => arithmetic::unary(own, op, a),
+        (UnaryOp::Not, Ty::Bool) => Some(arithmetic::bool_not(a)),
+        (UnaryOp::Neg, Ty::Float(format)) => Some(negated(format, a)),
+        (UnaryOp::Abs(Mode::Strict), Ty::Float(format)) => Some(absolute(format, a)),
+        _ => None,
+    }
+}
+
+fn apply_binary(op: BinaryOp, ty: Ty, a: &Number, b: &Number) -> Option<Number> {
+    match ty {
+        Ty::Int(own) => arithmetic::binary(own, op, a, b),
+        Ty::Bool => arithmetic::bool_binary(op, a, b),
+        Ty::RawPointer | Ty::NonNull => arithmetic::binary(IntTy::U64, op, a, b),
+        _ => None,
+    }
+}
+
+/// Each is 0 or 1, and the first is the lowest.
+fn as_bits(flags: &[Word]) -> Word {
+    let mut found = Word::Number(0);
+    for it in flags.iter().rev() {
+        found = plus(it, &binary(Binary::ShiftLeft, &found, &Word::Number(1)));
+    }
+    found
+}
+
+impl<'a> Program<'a> {
+    pub fn as_int(&self, ty: Concrete) -> Option<IntTy> {
+        match self.scalar(ty)? {
+            Ty::Int(own) => Some(own),
+            _ => None,
+        }
+    }
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    /// A scalar stands for itself in every lane.
+    fn lane_of(&mut self, lane: u64, target: Local, index: Local) -> Option<Object> {
+        if index == target {
+            return None;
+        }
+        let it = self.local(index)?;
+        if let Some(View::Simd(own, _)) = self.program.types.try_view(it.ty) {
+            if self.program.scalar(own).is_some() {
+                return self.program.field(&it, 0, lane);
+            }
+        }
+        Some(it)
+    }
+
+    fn reader_type(&mut self, reader: Reader, a: &Operand) -> Option<Concrete> {
+        match (reader, a) {
+            (Reader::Lane { lane, target }, Operand::Copy(index)) => {
+                Some(self.lane_of(lane, target, *index)?.ty)
+            }
+            _ => self.type_of(a),
+        }
+    }
+
+    fn reader_number(&mut self, reader: Reader, a: &Operand) -> Option<Number> {
+        match (reader, a) {
+            (Reader::Lane { lane, target }, Operand::Copy(index)) => {
+                let it = self.lane_of(lane, target, *index)?;
+                self.program.get(&it)
+            }
+            _ => self.read(a),
+        }
+    }
+
+    fn resized(&mut self, reader: Reader, from: Ty, to: Ty, a: &Operand) -> Option<Number> {
+        let old = self.concrete(from)?;
+        let new = self.concrete(to)?;
+        self.program.as_int(new)?;
+        let it = self.reader_number(reader, a)?;
+        match self.program.scalar(old)? {
+            Ty::Int(_) | Ty::Bool => Some(it),
+            _ => None,
+        }
+    }
+
+    fn on_words(&mut self, reader: Reader, op: Binary, a: &Operand, b: &Operand) -> Option<Number> {
+        let x = self.reader_number(reader, a)?;
+        let y = self.reader_number(reader, b)?;
+        Some(of_word(binary(op, &x.low, &y.low)))
+    }
+
+    fn funneled(
+        &mut self,
+        reader: Reader,
+        to_the_left: bool,
+        a: &Operand,
+        b: &Operand,
+        c: &Operand,
+    ) -> Option<Number> {
+        let own = self.reader_type(reader, a)?;
+        let ty = self.program.as_int(own)?;
+        let high = self.reader_number(reader, a)?;
+        let low = self.reader_number(reader, b)?;
+        let amount = self.reader_number(reader, c)?;
+        arithmetic::funnel(ty, to_the_left, &high, &low, &amount)
+    }
+
+    pub fn computed_intrinsic(
+        &mut self,
+        reader: Reader,
+        name: &Intrinsic<'_>,
+        operands: &[Operand],
+    ) -> Option<Number> {
+        match (name, operands) {
+            (Intrinsic::Offset, [a, b]) => self.on_words(reader, Binary::Add, a, b),
+            (Intrinsic::Distance, [a, b]) => self.on_words(reader, Binary::Subtract, a, b),
+            (Intrinsic::Addr, [a]) => self.reader_number(reader, a),
+            (Intrinsic::WithAddr, [a, b]) => {
+                self.reader_number(reader, a)?;
+                self.reader_number(reader, b)
+            }
+            (Intrinsic::FunnelShl, [a, b, c]) => self.funneled(reader, true, a, b, c),
+            (Intrinsic::FunnelShr, [a, b, c]) => self.funneled(reader, false, a, b, c),
+            _ => None,
+        }
+    }
+
+    pub fn computed(&mut self, reader: Reader, rvalue: &Rvalue<'_>) -> Option<Number> {
+        match rvalue {
+            Rvalue::Operand(a) => {
+                let ty = self.reader_type(reader, a)?;
+                let it = self.reader_number(reader, a)?;
+                match self.program.scalar(ty) {
+                    Some(Ty::MaybeNan(_)) => None,
+                    _ => Some(it),
+                }
+            }
+            Rvalue::Unary(op, ty, a) => {
+                let own = self.concrete(*ty)?;
+                let x = self.reader_number(reader, a)?;
+                apply_unary(*op, self.program.scalar(own)?, &x)
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                let own = self.concrete(*ty)?;
+                let x = self.reader_number(reader, a)?;
+                let y = self.reader_number(reader, b)?;
+                apply_binary(*op, self.program.scalar(own)?, &x, &y)
+            }
+            Rvalue::Cast(from, to, a) | Rvalue::TruncatingCast(from, to, a) => {
+                self.resized(reader, *from, *to, a)
+            }
+            Rvalue::SaturatingCast(from, to, a) => {
+                let old = self.concrete(*from)?;
+                let new = self.concrete(*to)?;
+                let (old, new) = (self.program.as_int(old)?, self.program.as_int(new)?);
+                let x = self.reader_number(reader, a)?;
+                Some(arithmetic::saturating_cast(old, new, &x))
+            }
+            Rvalue::BitCast(_, _, a) => self.reader_number(reader, a),
+            Rvalue::Intrinsic(name, operands) => {
+                let all: Vec<Operand> = operands.clone().collect();
+                self.computed_intrinsic(reader, name, &all)
+            }
+            _ => None,
+        }
+    }
+
+    // ---- Vectors, a lane at a time
+
+    /// Only up to 64 bits.
+    fn top_bit(&mut self, reader: Reader, a: &Operand) -> Option<Word> {
+        let own = self.reader_type(reader, a)?;
+        let ty = self.program.as_int(own)?;
+        let it = self.reader_number(reader, a)?;
+        if arithmetic::is_long(ty) {
+            return None;
+        }
+        let amount = Word::Number(arithmetic::width(ty).saturating_sub(1));
+        Some(binary(Binary::ShiftRight, &arithmetic::own_bits(ty, &it), &amount))
+    }
+
+    fn lane_number(&mut self, reader: Reader, op: &VectorOp<'_>) -> Option<Number> {
+        match op {
+            VectorOp::EachLane(rvalue) => self.computed(reader, rvalue),
+            VectorOp::AllOnesIf(test) => {
+                let it = self.computed(reader, test)?;
+                Some(difference(&literal(0), &arithmetic::extended(IntTy::U8, &it)))
+            }
+            VectorOp::Select(Mask::TopBits(mask), a, b) => {
+                let test = self.top_bit(reader, mask)?;
+                let x = self.computed(reader, &Rvalue::Operand(*a))?;
+                let y = self.computed(reader, &Rvalue::Operand(*b))?;
+                Some(picked(&test, &x, &y))
+            }
+            _ => None,
+        }
+    }
+
+    /// An array and a vector have the same bytes.
+    fn convert(&mut self, to: &Object, a: &Operand) -> Option<Command> {
+        let from = self.source(a)?;
+        let old = self.program.size(from.ty)?;
+        let new = self.program.size(to.ty)?;
+        if old != new {
+            return None;
+        }
+        self.program.move_object(to, &from)
+    }
+
+    pub fn vector(&mut self, target: Local, to: &Object, op: &VectorOp<'_>) -> Option<Command> {
+        match op {
+            VectorOp::FromArray(a) | VectorOp::ToArray(a) => self.convert(to, a),
+            VectorOp::EachLane(_)
+            | VectorOp::AllOnesIf(_)
+            | VectorOp::Select(Mask::TopBits(_), _, _) => {
+                let Some(View::Simd(_, count)) = self.program.types.try_view(to.ty) else {
+                    return None;
+                };
+                let mut parts = Vec::new();
+                for lane in 0..count {
+                    parts.push(Part::Number(self.lane_number(Reader::Lane { lane, target }, op)?));
+                }
+                self.build(0, &parts, to)
+            }
+            VectorOp::ToBitmask(a) => {
+                let own = self.type_of(a)?;
+                let Some(View::Simd(_, count)) = self.program.types.try_view(own) else {
+                    return None;
+                };
+                let mut flags = Vec::new();
+                for lane in 0..count {
+                    flags.push(self.top_bit(Reader::Lane { lane, target }, a)?);
+                }
+                self.program.set(to, &of_word(as_bits(&flags)))
+            }
+            _ => None,
+        }
+    }
+}

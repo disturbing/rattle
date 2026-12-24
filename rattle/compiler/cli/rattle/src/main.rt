@@ -19,6 +19,7 @@ mod hosted;
 mod ids;
 mod inputs;
 mod interpret;
+mod kept_library;
 mod notes;
 mod proofs;
 mod proved;
@@ -67,7 +68,11 @@ fn run() -> Result<(), String>
         return print_usage();
     }
 
-    let arguments = Arguments::parse(&words)?;
+    let mut arguments = Arguments::parse(&words)?;
+    let with_kept = kept_library::words(&words, &arguments);
+    if let Some(words) = &with_kept {
+        arguments = Arguments::parse(words)?;
+    }
     let prepared = disk::remove_old_output(arguments.output);
     if arguments.json_diagnostics && prepared.is_err() {
         return finish_build(prepared.map_err(build::Failure::from), true);

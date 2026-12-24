@@ -1,0 +1,43 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The statics that Linux's loader gives a program with no arguments and no environment. The counterpart of
+//! `WasmBackend.Loading`, and of `input_statics no_inputs` in `logic/linux/inputs`.
+
+use base::ItemId;
+use mir::{Constant, ConstantBuf, Declaration, IntTy, List, PackedDeclaration, Static, Term, Ty};
+
+const BYTES: u64 = 2000;
+
+const BOUNDS: u64 = 2001;
+
+const POINTERS: u64 = 2002;
+
+fn read_only_array(id: u64, element: Ty, items: &[Constant<'_>]) -> PackedDeclaration {
+    let mut initial = ConstantBuf::new();
+    for it in items {
+        initial.push(it);
+    }
+    let terms = [Term::FixedArray(element, items.len() as u64)];
+    PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::from_bits(id),
+        terms: List::new(&terms),
+        ty: Ty::Term(0),
+        initial: Constant::Aggregate(Ty::Term(0), 0, initial.as_constants()),
+        writable: false,
+    }))
+}
+
+/// In the order in which they follow the crates' own.
+pub fn input_statics() -> Vec<(ItemId, PackedDeclaration)> {
+    let null = [Constant::Scalar(Ty::RawPointer, 0), Constant::Scalar(Ty::RawPointer, 0)];
+    let mut bounds = Vec::new();
+    for (id, offset) in [(BYTES, 0), (BYTES, 0), (BYTES, 0), (POINTERS, 0), (POINTERS, 8), (POINTERS, 16)] {
+        bounds.push(Constant::Static(ItemId::from_bits(id), offset));
+    }
+    vec![
+        (ItemId::from_bits(BYTES), read_only_array(BYTES, Ty::Int(IntTy::U8), &[])),
+        (ItemId::from_bits(POINTERS), read_only_array(POINTERS, Ty::RawPointer, &null)),
+        (ItemId::from_bits(BOUNDS), read_only_array(BOUNDS, Ty::NonNull, &bounds)),
+    ]
+}

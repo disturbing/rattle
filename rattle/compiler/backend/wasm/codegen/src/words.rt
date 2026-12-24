@@ -1,0 +1,717 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! WebAssembly for the language of words. The counterpart of `WasmBackend.Words`, which says why each piece
+//! of code is as it is.
+//!
+//! Each function appends to `out`, and gives `None` where that one has no code. Then `out` may have a part
+//! of it, which the caller drops.
+
+use crate::helpers::{COMPARE_BYTES_FUNCTION, LONG_DIVISION_FUNCTION, MULTIPLY_HIGH_FUNCTION};
+use crate::mini::objects::width_for;
+use crate::mini::program::Places;
+use crate::mini::words::{Binary, Command, Half, Item, Unary, Width, Word, byte_count};
+use crate::syntax::{
+    BinaryOp, Code, Comparison, Conversion, FloatTy, FunctionType, Instr, Sign, Ty, UnaryOp, Value, WORD,
+    plain,
+};
+
+/// Where the image starts: after 64 KiB that nothing uses, and the stack.
+pub const IMAGE: u64 = 65536 + 1024 * 1024;
+
+/// A home that lives in a WebAssembly local instead of the frame. A `float`'s local is an `f64`.
+#[derive(Clone, Copy)]
+pub struct Promoted {
+    pub depth: u64,
+    pub index: u64,
+    pub width: Width,
+    pub float: bool,
+}
+
+/// What stays the same while a function runs.
+#[derive(Clone, Copy)]
+pub struct Frame<'f> {
+    pub places: &'f Places,
+    pub promoted: &'f [Promoted],
+}
+
+pub const FRAME_POINTER: u64 = 0;
+
+pub const AS_ADDRESS: Instr = Instr::Change(Conversion::WrapI64);
+
+pub const AND: Instr = Instr::Binary(Ty::I64, BinaryOp::And);
+
+pub const SUB: Instr = Instr::Binary(Ty::I64, BinaryOp::Sub);
+
+pub const ADD: Instr = Instr::Binary(Ty::I64, BinaryOp::Add);
+
+pub const EXTEND: Instr = Instr::Change(Conversion::ExtendI32(Sign::Unsigned));
+
+pub const TO_INT: Instr = Instr::Change(Conversion::ToInt(FloatTy::F64));
+
+pub const TO_FLOAT: Instr = Instr::Change(Conversion::ToFloat(FloatTy::F64));
+
+pub fn load_word(w: Width, offset: u64) -> Instr {
+    Instr::Load(Ty::I64, w, Sign::Unsigned, offset)
+}
+
+pub fn store_word(w: Width) -> Instr {
+    Instr::Store(Ty::I64, w, 0)
+}
+
+/// From what the local holds to the word.
+pub fn to_word(out: &mut Code, float: bool) {
+    if float {
+        out.push(TO_INT);
+    }
+}
+
+/// And back.
+pub fn of_word(out: &mut Code, float: bool) {
+    if float {
+        out.push(TO_FLOAT);
+    }
+}
+
+pub fn number_code(out: &mut Code, n: u64) {
+    out.push(Instr::Const(Value::I64Of(n)));
+}
+
+/// The address this many bytes below the frame pointer.
+pub fn below_code(out: &mut Code, depth: u64) {
+    out.push(Instr::LocalGet(FRAME_POINTER));
+    number_code(out, depth);
+    out.push(SUB);
+}
+
+pub fn gives() -> FunctionType {
+    FunctionType { parameters: Vec::new(), results: vec![WORD] }
+}
+
+fn mask(w: Width) -> u64 {
+    match w {
+        Width::Bits8 => 0xff,
+        Width::Bits16 => 0xffff,
+        Width::Bits32 => 0xffff_ffff,
+        Width::Bits64 => u64::MAX,
+    }
+}
+
+fn unary_code(out: &mut Code, op: Unary) {
+    match op {
+        Unary::ZeroExtend(w) => {
+            number_code(out, mask(w));
+            out.push(AND);
+        }
+        Unary::SignExtendFrom(Width::Bits64) => {}
+        Unary::SignExtendFrom(w) => out.push(Instr::Change(Conversion::ExtendLow(Ty::I64, w))),
+        Unary::LeadingZeros => out.push(Instr::Unary(Ty::I64, UnaryOp::Clz)),
+        Unary::TrailingZeros => out.push(Instr::Unary(Ty::I64, UnaryOp::Ctz)),
+        Unary::CountOnes => out.push(Instr::Unary(Ty::I64, UnaryOp::Popcnt)),
+    }
+}
+
+/// A test gives 0 or 1, as a word.
+fn test_code(out: &mut Code, c: Comparison) {
+    out.push(Instr::Compare(Ty::I64, c));
+    out.push(EXTEND);
+}
+
+/// With both operands on the stack.
+fn binary_code(out: &mut Code, op: Binary) {
+    let own = match op {
+        Binary::Add => BinaryOp::Add,
+        Binary::Subtract => BinaryOp::Sub,
+        Binary::Multiply => BinaryOp::Mul,
+        Binary::Divide => BinaryOp::Div(Sign::Unsigned),
+        Binary::Remainder => BinaryOp::Rem(Sign::Unsigned),
+        Binary::And => BinaryOp::And,
+        Binary::Or => BinaryOp::Or,
+        Binary::Xor => BinaryOp::Xor,
+        Binary::ShiftLeft => BinaryOp::Shl,
+        Binary::ShiftRight => BinaryOp::Shr(Sign::Unsigned),
+        Binary::ShiftRightSigned => BinaryOp::Shr(Sign::Signed),
+        Binary::IsEqual => return test_code(out, Comparison::Eq),
+        Binary::IsBelow => return test_code(out, Comparison::Lt(Sign::Unsigned)),
+        Binary::IsLess => return test_code(out, Comparison::Lt(Sign::Signed)),
+        Binary::MultiplyHigh => return out.push(Instr::Call(MULTIPLY_HIGH_FUNCTION)),
+    };
+    out.push(Instr::Binary(Ty::I64, own));
+}
+
+/// The largest word that this one times keeps within a word.
+fn most_by(c: u64) -> u64 {
+    if c == 0 { u64::MAX } else { u64::MAX / c }
+}
+
+/// With a word on the stack: 1 if it is at most `most_by c`, else 0.
+fn at_most_code(out: &mut Code, c: u64) {
+    number_code(out, most_by(c));
+    test_code(out, Comparison::Le(Sign::Unsigned));
+}
+
+fn half_kind(half: Half) -> u64 {
+    match half {
+        Half::Low => 0,
+        Half::High => 1,
+    }
+}
+
+/// How many locals of its own a command's code needs, each a word.
+pub const TEMPORARIES: u64 = 3;
+
+/// The most bytes that go as loads and stores, rather than with a call into the engine.
+pub const SMALL_COPY: u64 = 64;
+
+/// The pieces of a small copy of `left` bytes.
+pub fn pieces(left: u64) -> Vec<Width> {
+    let mut found = Vec::new();
+    let mut left = left;
+    for w in [Width::Bits64, Width::Bits32, Width::Bits16, Width::Bits8] {
+        while byte_count(w) <= left {
+            found.push(w);
+            left = left.saturating_sub(byte_count(w));
+        }
+    }
+    found
+}
+
+/// With the count on the stack and the others in the temporaries: the bulk instruction, unless it is 0.
+fn unless_none(out: &mut Code, t: u64, bulk: Instr) {
+    out.push(Instr::LocalTee(t.saturating_add(2)));
+    out.push(Instr::Eqz(Ty::I64));
+    let body = vec![
+        Instr::LocalGet(t),
+        AS_ADDRESS,
+        Instr::LocalGet(t.saturating_add(1)),
+        AS_ADDRESS,
+        Instr::LocalGet(t.saturating_add(2)),
+        AS_ADDRESS,
+        bulk,
+    ];
+    out.push(Instr::If(plain(), Vec::new(), body));
+}
+
+// ---- Homes in locals
+
+#[derive(Clone, Copy)]
+pub enum Access {
+    InLocal(u64, bool),
+    InLow(u64),
+    InMemory,
+    Refused,
+}
+
+/// The `count` bytes `depth` below the frame pointer miss the home.
+pub fn misses(p: &Promoted, depth: u64, count: u64) -> bool {
+    p.depth.saturating_add(count) <= depth
+        || depth.saturating_add(byte_count(p.width)) <= p.depth
+}
+
+pub fn home_access(promoted: &[Promoted], depth: u64, w: Width) -> Access {
+    for p in promoted {
+        if p.depth == depth {
+            return if p.width == w {
+                Access::InLocal(p.index, p.float)
+            } else if byte_count(w) < byte_count(p.width) && !p.float {
+                Access::InLow(p.index)
+            } else {
+                Access::Refused
+            };
+        }
+        if !misses(p, depth, byte_count(w)) {
+            return Access::Refused;
+        }
+    }
+    Access::InMemory
+}
+
+pub fn misses_all(promoted: &[Promoted], depth: u64, count: u64) -> bool {
+    promoted.iter().all(|p| misses(p, depth, count))
+}
+
+/// Each of the others has another local and other bytes.
+pub fn apart_all(p: &Promoted, others: &[Promoted]) -> bool {
+    others.iter().all(|q| p.index != q.index && misses(q, p.depth, byte_count(p.width)))
+}
+
+/// No home is in local 0, and no two share a local or a byte.
+pub fn valid(homes: &[Promoted]) -> bool {
+    let mut rest = homes;
+    while let Some((p, others)) = rest.split_first() {
+        if p.index == 0 || !apart_all(p, others) {
+            return false;
+        }
+        rest = others;
+    }
+    true
+}
+
+pub fn inside_homes(homes_end: u64, homes: &[Promoted]) -> bool {
+    homes.iter().all(|p| byte_count(p.width).saturating_add(64) <= p.depth && p.depth <= homes_end)
+}
+
+pub fn indexed_below(count: u64, homes: &[Promoted]) -> bool {
+    homes.iter().all(|p| p.index < count)
+}
+
+/// An access at an address below the frame pointer goes where the home there is.
+fn access(promoted: &[Promoted], address: &Word, w: Width) -> Access {
+    match address {
+        Word::Below(depth) => home_access(promoted, *depth, w),
+        _ => Access::InMemory,
+    }
+}
+
+fn is_framed(address: &Word) -> bool {
+    matches!(address, Word::Below(_))
+}
+
+/// Whether a word reads only homes.
+#[partial]
+fn framed(word: &Word) -> bool {
+    match word {
+        Word::Load(_, a) => is_framed(a),
+        Word::Unary(_, a) => framed(a),
+        Word::Binary(_, a, b) => framed(a) && framed(b),
+        Word::Choose(test, a, b) => framed(test) && framed(a) && framed(b),
+        Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
+            framed(a) && framed(b) && framed(c) && framed(d)
+        }
+        Word::CompareBytes(..) => false,
+        _ => true,
+    }
+}
+
+/// Whether a command reads and writes only homes.
+#[partial]
+pub fn framed_command(command: &Command) -> bool {
+    match command {
+        Command::Skip => true,
+        Command::Then(first, rest) => framed_command(first) && framed_command(rest),
+        Command::Branch(test, a, b) => framed(test) && framed_command(a) && framed_command(b),
+        Command::Store(_, to, a) => is_framed(to) && framed(a),
+        Command::StoreLong(to, a, b) => is_framed(to) && framed(a) && framed(b),
+        Command::Copy(_, to, from) => is_framed(to) && is_framed(from),
+        Command::MoveBytes(..) | Command::FillBytes(..) => false,
+        Command::Spread(to, _, _) => is_framed(to),
+    }
+}
+
+/// The low `w` of a word, as a store of `w` keeps it.
+pub fn low_part(out: &mut Code, w: Width) {
+    if w != Width::Bits64 {
+        number_code(out, mask(w));
+        out.push(AND);
+    }
+}
+
+/// The low `w` of the word on the stack replaces that of the local, which keeps the rest.
+pub fn low_store(out: &mut Code, w: Width, index: u64) {
+    low_part(out, w);
+    out.push(Instr::LocalGet(index));
+    number_code(out, u64::MAX - mask(w));
+    out.push(AND);
+    out.push(Instr::Binary(Ty::I64, BinaryOp::Or));
+    out.push(Instr::LocalSet(index));
+}
+
+/// A float's copy from one `f64` local to another, with no word between: the locals to and from.
+fn float_move(to: Access, promoted: &[Promoted], w: Width, a: &Word) -> Option<(u64, u64)> {
+    let (Access::InLocal(j, true), Width::Bits64, Word::Load(Width::Bits64, from)) = (to, w, a) else {
+        return None;
+    };
+    match access(promoted, from, Width::Bits64) {
+        Access::InLocal(i, true) => Some((j, i)),
+        _ => None,
+    }
+}
+
+/// Each promoted home's local, from the frame.
+pub fn fill_code(out: &mut Code, homes: &[Promoted]) {
+    for p in homes {
+        below_code(out, p.depth);
+        out.push(AS_ADDRESS);
+        out.push(load_word(p.width, 0));
+        of_word(out, p.float);
+        out.push(Instr::LocalSet(p.index));
+    }
+}
+
+/// Each promoted home back to the frame, from its local.
+pub fn flush_code(out: &mut Code, homes: &[Promoted]) {
+    for p in homes {
+        below_code(out, p.depth);
+        out.push(AS_ADDRESS);
+        out.push(Instr::LocalGet(p.index));
+        to_word(out, p.float);
+        out.push(store_word(p.width));
+    }
+}
+
+// ---- Loads and stores
+
+/// The word on the stack goes to a home's local, or its low bytes, or to memory, at the address below it.
+fn put_code(out: &mut Code, w: Width, to: Access) -> Option<()> {
+    match to {
+        Access::InLocal(index, float) => {
+            low_part(out, w);
+            of_word(out, float);
+            out.push(Instr::LocalSet(index));
+        }
+        Access::InLow(index) => low_store(out, w, index),
+        Access::InMemory => out.push(store_word(w)),
+        Access::Refused => return None,
+    }
+    Some(())
+}
+
+impl<'f> Frame<'f> {
+    /// The same, with every home in the frame.
+    pub fn with(self, promoted: &'f [Promoted]) -> Frame<'f> {
+        Frame { places: self.places, promoted }
+    }
+
+    fn address_for(&self, item: &Item) -> u64 {
+        match self.places.find(item) {
+            Some(offset) => offset.saturating_add(IMAGE),
+            None => 0,
+        }
+    }
+
+    /// Of the bytes `depth` below the frame pointer.
+    pub fn load_below(&self, out: &mut Code, depth: u64, w: Width) -> Option<()> {
+        match home_access(self.promoted, depth, w) {
+            Access::InLocal(index, float) => {
+                out.push(Instr::LocalGet(index));
+                to_word(out, float);
+            }
+            Access::InLow(index) => {
+                out.push(Instr::LocalGet(index));
+                low_part(out, w);
+            }
+            Access::InMemory => {
+                below_code(out, depth);
+                out.push(AS_ADDRESS);
+                out.push(load_word(w, 0));
+            }
+            Access::Refused => return None,
+        }
+        Some(())
+    }
+
+    /// Code that pushes the word.
+    #[partial]
+    pub fn word_code(&self, out: &mut Code, word: &Word) -> Option<()> {
+        match word {
+            Word::Number(n) => number_code(out, *n),
+            Word::Below(offset) => below_code(out, *offset),
+            Word::Above(offset) => {
+                out.push(Instr::LocalGet(FRAME_POINTER));
+                number_code(out, *offset);
+                out.push(ADD);
+            }
+            Word::AddressOf(item) => number_code(out, self.address_for(item)),
+            Word::ThreadPointer => number_code(out, 0),
+            Word::Load(w, address) => {
+                if let Word::Below(depth) = &**address {
+                    return self.load_below(out, *depth, *w);
+                }
+                self.word_code(out, address)?;
+                out.push(AS_ADDRESS);
+                out.push(load_word(*w, 0));
+            }
+            Word::Unary(op, a) => {
+                self.word_code(out, a)?;
+                unary_code(out, *op);
+            }
+            Word::Binary(op, a, b) => {
+                // Whether a product with a constant fits in a word: a compare instead of the helper.
+                if let (Binary::IsEqual, Word::Binary(Binary::MultiplyHigh, x, y), Word::Number(0)) =
+                    (*op, &**a, &**b)
+                {
+                    if let Word::Number(c) = &**x {
+                        self.word_code(out, y)?;
+                        at_most_code(out, *c);
+                        return Some(());
+                    }
+                    if let Word::Number(c) = &**y {
+                        self.word_code(out, x)?;
+                        at_most_code(out, *c);
+                        return Some(());
+                    }
+                }
+                self.word_code(out, a)?;
+                self.word_code(out, b)?;
+                binary_code(out, *op);
+            }
+            Word::Choose(test, a, b) => {
+                self.word_code(out, test)?;
+                let (mut first, mut second) = (Vec::new(), Vec::new());
+                self.word_code(&mut first, a)?;
+                self.word_code(&mut second, b)?;
+                out.push(Instr::Eqz(Ty::I64));
+                out.push(Instr::If(gives(), second, first));
+            }
+            Word::LongQuotient(half, a, b, c, d) => {
+                self.word_code(out, a)?;
+                self.word_code(out, b)?;
+                self.word_code(out, c)?;
+                self.word_code(out, d)?;
+                number_code(out, half_kind(*half));
+                out.push(Instr::Call(LONG_DIVISION_FUNCTION));
+            }
+            Word::LongRemainder(half, a, b, c, d) => {
+                self.word_code(out, a)?;
+                self.word_code(out, b)?;
+                self.word_code(out, c)?;
+                self.word_code(out, d)?;
+                number_code(out, half_kind(*half).saturating_add(2));
+                out.push(Instr::Call(LONG_DIVISION_FUNCTION));
+            }
+            Word::CompareBytes(left, right, count) => {
+                self.word_code(out, left)?;
+                self.word_code(out, right)?;
+                self.word_code(out, count)?;
+                out.push(Instr::Call(COMPARE_BYTES_FUNCTION));
+            }
+        }
+        Some(())
+    }
+
+    pub fn address_code(&self, out: &mut Code, a: &Word) -> Option<()> {
+        self.word_code(out, a)?;
+        out.push(AS_ADDRESS);
+        Some(())
+    }
+
+    /// The address, where the access needs one.
+    fn under_code(&self, out: &mut Code, address: &Word, to: Access) -> Option<()> {
+        match to {
+            Access::InMemory => self.address_code(out, address),
+            _ => Some(()),
+        }
+    }
+
+    pub fn store_in(&self, out: &mut Code, w: Width, to: &Word, a: &Word) -> Option<()> {
+        let place = access(self.promoted, to, w);
+        if let Some((j, i)) = float_move(place, self.promoted, w, a) {
+            out.push(Instr::LocalGet(i));
+            out.push(Instr::LocalSet(j));
+            return Some(());
+        }
+        self.under_code(out, to, place)?;
+        self.word_code(out, a)?;
+        put_code(out, w, place)
+    }
+
+    // ---- A copy in pieces
+
+    /// A piece `at` bytes into the source, on the stack.
+    fn part_load(&self, out: &mut Code, t: u64, from: &Word, w: Width, at: u64) -> Option<()> {
+        if let Word::Below(depth) = from {
+            return self.load_below(out, depth.saturating_sub(at), w);
+        }
+        out.push(Instr::LocalGet(t));
+        out.push(AS_ADDRESS);
+        out.push(load_word(w, at));
+        Some(())
+    }
+
+    /// What the stack needs below a piece to store it `at` bytes into the destination.
+    fn part_address(&self, out: &mut Code, t: u64, to: &Word, w: Width, at: u64) -> Option<()> {
+        if let Word::Below(depth) = to {
+            let place = depth.saturating_sub(at);
+            return self.under_code(out, &Word::Below(place), home_access(self.promoted, place, w));
+        }
+        out.push(Instr::LocalGet(t));
+        out.push(AS_ADDRESS);
+        Some(())
+    }
+
+    fn part_store(&self, out: &mut Code, to: &Word, w: Width, at: u64) -> Option<()> {
+        if let Word::Below(depth) = to {
+            return put_code(out, w, home_access(self.promoted, depth.saturating_sub(at), w));
+        }
+        out.push(Instr::Store(Ty::I64, w, at));
+        Some(())
+    }
+
+    fn keeps_side(&self, out: &mut Code, t: u64, a: &Word) -> Option<()> {
+        if !is_framed(a) {
+            self.word_code(out, a)?;
+            out.push(Instr::LocalSet(t));
+        }
+        Some(())
+    }
+
+    /// Every load comes before any store. Then the stores, the last piece first.
+    fn split_copy(&self, out: &mut Code, t: u64, to: &Word, from: &Word, size: u64) -> Option<()> {
+        self.keeps_side(out, t, to)?;
+        self.keeps_side(out, t.saturating_add(1), from)?;
+        let all = pieces(size);
+        let mut at = 0;
+        for w in &all {
+            self.part_address(out, t, to, *w, at)?;
+            self.part_load(out, t.saturating_add(1), from, *w, at)?;
+            at = at.saturating_add(byte_count(*w));
+        }
+        for w in all.iter().rev() {
+            at = at.saturating_sub(byte_count(*w));
+            self.part_store(out, to, *w, at)?;
+        }
+        Some(())
+    }
+
+    /// A side that goes to memory whole.
+    fn whole_side(&self, side: &Word, count: u64) -> bool {
+        match side {
+            Word::Below(depth) => misses_all(self.promoted, *depth, count),
+            _ => true,
+        }
+    }
+
+    /// Between places in memory, or wherever they are if they are small.
+    pub fn copy_code(&self, out: &mut Code, t: u64, size: u64, to: &Word, from: &Word) -> Option<()> {
+        if size == 0 {
+            return Some(());
+        }
+        if let Some(w) = width_for(size) {
+            return self.store_in(out, w, to, &crate::mini::words::load(w, from));
+        }
+        if size <= SMALL_COPY {
+            if !indexed_below(t, self.promoted) || !fits_side(to, size) || !fits_side(from, size) {
+                return None;
+            }
+            return self.split_copy(out, t, to, from, size);
+        }
+        if !self.whole_side(to, size) || !self.whole_side(from, size) {
+            return None;
+        }
+        self.bulk_copy(out, size, to, from)
+    }
+
+    pub fn bulk_copy(&self, out: &mut Code, size: u64, to: &Word, from: &Word) -> Option<()> {
+        self.address_code(out, to)?;
+        self.address_code(out, from)?;
+        out.push(Instr::Const(Value::I32Of(size % (1 << 32))));
+        out.push(Instr::MemoryCopy);
+        Some(())
+    }
+
+    fn keep_word(&self, out: &mut Code, word: &Word, index: u64) -> Option<()> {
+        self.word_code(out, word)?;
+        out.push(Instr::LocalSet(index));
+        Some(())
+    }
+
+    /// Code for the command. `t` is the first local that it may use.
+    #[partial]
+    pub fn command_code(&self, out: &mut Code, t: u64, command: &Command) -> Option<()> {
+        match command {
+            Command::Skip => {}
+            Command::Then(first, rest) => {
+                self.command_code(out, t, first)?;
+                self.command_code(out, t, rest)?;
+            }
+            Command::Branch(test, a, b) => {
+                self.word_code(out, test)?;
+                let (mut first, mut second) = (Vec::new(), Vec::new());
+                self.command_code(&mut first, t, a)?;
+                self.command_code(&mut second, t, b)?;
+                out.push(Instr::Eqz(Ty::I64));
+                out.push(Instr::If(plain(), second, first));
+            }
+            Command::Store(w, to, a) => self.store_in(out, *w, to, a)?,
+            Command::Copy(size, to, from) => self.copy_code(out, t, *size, to, from)?,
+            Command::StoreLong(to, a, b) => {
+                self.needs_temporaries(t)?;
+                if !self.whole_side(to, 16) {
+                    return None;
+                }
+                self.keep_word(out, to, t)?;
+                self.keep_word(out, a, t.saturating_add(1))?;
+                self.keep_word(out, b, t.saturating_add(2))?;
+                out.push(Instr::LocalGet(t));
+                out.push(AS_ADDRESS);
+                out.push(Instr::LocalGet(t.saturating_add(1)));
+                out.push(store_word(Width::Bits64));
+                out.push(Instr::LocalGet(t));
+                number_code(out, 8);
+                out.push(ADD);
+                out.push(AS_ADDRESS);
+                out.push(Instr::LocalGet(t.saturating_add(2)));
+                out.push(store_word(Width::Bits64));
+            }
+            Command::MoveBytes(to, from, count) => {
+                self.needs_temporaries(t)?;
+                self.keep_word(out, to, t)?;
+                self.keep_word(out, from, t.saturating_add(1))?;
+                self.word_code(out, count)?;
+                unless_none(out, t, Instr::MemoryCopy);
+            }
+            Command::FillBytes(to, byte, count) => {
+                self.needs_temporaries(t)?;
+                self.keep_word(out, to, t)?;
+                self.keep_word(out, byte, t.saturating_add(1))?;
+                self.word_code(out, count)?;
+                unless_none(out, t, Instr::MemoryFill);
+            }
+            Command::Spread(to, size, count) => {
+                self.needs_temporaries(t)?;
+                let total = size.saturating_mul(*count);
+                if !self.whole_side(to, total) {
+                    return None;
+                }
+                self.keep_word(out, to, t)?;
+                spread_code(out, t, *size, total);
+            }
+        }
+        Some(())
+    }
+
+    /// The temporaries come after the promoted homes' locals.
+    fn needs_temporaries(&self, t: u64) -> Option<()> {
+        if indexed_below(t, self.promoted) { Some(()) } else { None }
+    }
+}
+
+/// A side of a copy in pieces doesn't go past the frame pointer.
+fn fits_side(side: &Word, count: u64) -> bool {
+    match side {
+        Word::Below(depth) => count <= *depth,
+        _ => true,
+    }
+}
+
+/// Each byte from the `size`th on is the one `size` before it.
+fn spread_code(out: &mut Code, t: u64, size: u64, total: u64) {
+    number_code(out, size);
+    out.push(Instr::LocalSet(t.saturating_add(1)));
+    number_code(out, total);
+    out.push(Instr::LocalSet(t.saturating_add(2)));
+    let round = vec![
+        Instr::LocalGet(t.saturating_add(1)),
+        Instr::LocalGet(t.saturating_add(2)),
+        Instr::Compare(Ty::I64, Comparison::Ge(Sign::Unsigned)),
+        Instr::BrIf(1),
+        Instr::LocalGet(t),
+        Instr::LocalGet(t.saturating_add(1)),
+        ADD,
+        AS_ADDRESS,
+        Instr::LocalGet(t),
+        Instr::LocalGet(t.saturating_add(1)),
+        ADD,
+        Instr::Const(Value::I64Of(size)),
+        SUB,
+        AS_ADDRESS,
+        Instr::Load(Ty::I32, Width::Bits8, Sign::Unsigned, 0),
+        Instr::Store(Ty::I32, Width::Bits8, 0),
+        Instr::LocalGet(t.saturating_add(1)),
+        Instr::Const(Value::I64Of(1)),
+        ADD,
+        Instr::LocalSet(t.saturating_add(1)),
+        Instr::Br(0),
+    ];
+    out.push(Instr::Block(plain(), vec![Instr::Loop(plain(), round)]));
+}

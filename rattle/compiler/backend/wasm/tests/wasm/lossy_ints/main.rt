@@ -1,0 +1,40 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Casts between integers whose number doesn't fit: to a wider unsigned type a negative number's sign fills the high
+//! bits, and to a narrower type the low bits stay. Its output is what `rustc` gives too.
+
+#![dialect(Rust)]
+
+use std::hint::black_box as b;
+
+macro_rules! to { ($x:ident: $($t:ident)*) => { $( print!(" {}", b($x as $t)); )* } }
+macro_rules! from { ($($t:ident)*) => { $(
+    for x in [$t::MIN, $t::MIN + 1, $t::MAX / 2 + 1, $t::MAX - 1, $t::MAX, 0, 1, (0 as $t).wrapping_sub(3), 0x5a] {
+        let x = b(x);
+        print!("{} {}:", stringify!($t), x);
+        to!(x: u8 i8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
+        println!();
+    }
+)* } }
+
+/// Through two casts, where the bits that the first drops or fills must not come back.
+fn twice(x: i32) -> [u64; 6] {
+    [x as u16 as u64, x as i16 as u64, x as u8 as i64 as u64, x as i8 as u32 as u64, x as u32 as u64, x as u64]
+}
+
+/// A widened number as an index's sum and as a comparison, which may be compiled without the cast.
+fn used(x: i32, n: u64) -> (u64, bool, bool, u64) {
+    ((x as u64).wrapping_add(n), x as u64 > n, x as u64 == u64::MAX - 2, x as u64 >> 32)
+}
+
+fn main() {
+    from!(u8 i8 u16 i16 u32 i32 u64 i64 usize isize u128 i128);
+    for x in [-3, -1, i32::MIN, -128, -32769, 0x1_8000, 0xff80, 389] {
+        println!("{:?} {:?}", twice(b(x)), used(b(x), b(7)));
+    }
+    let bytes: [i8; 9] = b([-3, 5, -128, 127, -1, 0, 1, -77, 64]);
+    let mut sum = 0u64;
+    for x in bytes { sum = sum.wrapping_mul(31).wrapping_add(x as u64) ^ (x as u16 as u64); }
+    println!("{sum} {} {} {}", b('\u{141}') as u8, b(true) as u64, b(-3i32) as usize);
+}

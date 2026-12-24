@@ -1,0 +1,60 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loops whose checks earlier tests decide, which is what `checks.rt` drops from optimized code. In this
+//! dialect an index past the end panics, and so does an overflow. Without it, each would be a proof obligation, and
+//! nothing would check it as the program runs.
+
+#![dialect(Rust)]
+
+use std::hint::black_box;
+
+#[inline(never)]
+fn sum(values: &[u64]) -> u64 {
+    let (mut total, mut i) = (0u64, 0usize);
+    while i < values.len() {
+        total = total.wrapping_mul(31).wrapping_add(values[i]);
+        i += 1;
+    }
+    total
+}
+
+#[inline(never)]
+fn sort(values: &mut [u64]) {
+    let mut i = 1;
+    while i < values.len() {
+        let mut j = i;
+        while j > 0 && values[j - 1] > values[j] {
+            values.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// Past the end in the last round, so that a check that has to stay is tested too.
+#[inline(never)]
+fn pairs(values: &[u64], count: usize) -> usize {
+    let (mut found, mut i) = (0, 0);
+    while i < count {
+        if values[i] < values[i + 1] {
+            found += 1;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn main() {
+    let mut values = Vec::new();
+    let mut x = 7u64;
+    for _ in 0..50 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        values.push(x >> 40);
+    }
+    println!("{}", sum(black_box(&values)));
+    sort(black_box(&mut values));
+    println!("{} {} {}", sum(&values), values[0], values[49]);
+    println!("{}", pairs(&values, black_box(49)));
+    println!("{}", pairs(&values, black_box(50)));
+}
