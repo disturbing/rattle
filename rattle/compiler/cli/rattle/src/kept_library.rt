@@ -12,13 +12,14 @@
 //! a folder of its own and then renamed, and holds the hash of each of its files, so one that is damaged or not whole
 //! is made again. If anything fails here, the build goes on as if this module weren't there.
 //!
-//! The entries are in `$RATTLE_CACHE`, or else in `$XDG_CACHE_HOME/rattle`, or in `$HOME/.cache/rattle`. An empty
-//! `RATTLE_CACHE` turns this off. Nothing deletes old entries, and it is safe to delete any of them between builds.
+//! The entries are in `$RATTLE_CACHE`, or else in `$XDG_CACHE_HOME/rattle`, or in `$HOME/.cache/rattle`, which is
+//! `%LOCALAPPDATA%\rattle` on Windows. An empty `RATTLE_CACHE` turns this off. Nothing deletes old entries, and it is
+//! safe to delete any of them between builds.
 
 use crate::bodies;
 use crate::build::crates::{self, Crate};
 use cli::arguments::{Arguments, Step, Target, has_name};
-use cli::header;
+use cli::{header, host, paths};
 use pool::Pool;
 use std::hash::{DefaultHasher, Hasher};
 use std::{env, fs, process};
@@ -99,7 +100,10 @@ fn library_among<'l, 'a>(listed: &'l [Crate<'a>]) -> Option<Vec<&'l Crate<'a>>> 
 #[never_panics]
 fn folder() -> Option<String> {
     if let Ok(own) = env::var("RATTLE_CACHE") {
-        return if own.is_empty() { None } else { Some(own) };
+        return if own.is_empty() { None } else { spelled(own) };
+    }
+    if host::splits_at_backslash() {
+        return windows_folder();
     }
     match env::var("XDG_CACHE_HOME") {
         Ok(base) if base.starts_with("/") => Some(format!("{base}/rattle")),
@@ -107,6 +111,33 @@ fn folder() -> Option<String> {
             Ok(home) if home.starts_with("/") => Some(format!("{home}/.cache/rattle")),
             _ => None,
         },
+    }
+}
+
+/// This module splits a path at `/` only, and Windows reads both separators.
+#[never_panics]
+fn spelled(path: String) -> Option<String> {
+    if host::splits_at_backslash() { paths::slashed(path.as_str()).ok() } else { Some(path) }
+}
+
+/// `HOME` isn't asked, since a shell such as Git's has one that no Windows program can read (`/c/Users/me`).
+#[never_panics]
+fn windows_folder() -> Option<String> {
+    for name in ["XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        if let Ok(base) = env::var(name) {
+            if starts_at_a_drive(&base) {
+                return spelled(format!("{base}/rattle"));
+            }
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn starts_at_a_drive(path: &str) -> bool {
+    match path.as_bytes() {
+        [letter, b':', b'/' | b'\\', ..] => letter.is_ascii_alphabetic(),
+        _ => false,
     }
 }
 
@@ -223,6 +254,10 @@ fn fill(own: &str, library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<
             String::from("bodies"),
             String::from("--library-crates"),
             names.clone(),
+            // A build for wasm32 reads the files of the library that Linux does. A `rattle` on Windows would take
+            // its own if this didn't say so.
+            String::from("--target"),
+            String::from("x86_64-linux"),
             String::from("--crate-name"),
             String::from(it.name),
             // As in every crate of a build.
