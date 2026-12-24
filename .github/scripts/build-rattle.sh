@@ -35,33 +35,76 @@ gzip --decompress --stdout build/seed/rattle.gz > build/seed/rattle
 echo "$compiler_sha  build/seed/rattle" | sha256sum --check --strict -
 chmod +x build/seed/rattle
 
-# The seed refuses library/core, since it doesn't know the lang item that #14 added there:
-# "error: unknown lang item" at #[lang = "win64_fn"]. So it first builds a bridge: this
-# tree's stage 1, from a copy of core without that line. The bridge knows the item, and
-# builds the real stage 1 from the unchanged tree. Only stage 1 is built twice.
+# The seed can't read two things of this tree, both from the port to Windows:
+#
+# - the lang item that #14 added to library/core: "error: unknown lang item" at #[lang = "win64_fn"];
+# - the target of a crate that supports Windows too: "error: unknown target" at
+#   #![targets("x86_64-linux", "x86_64-windows")].
+#
+# So it first builds a bridge: this tree's stage 1, from a copy of the crates without that line of
+# core, and with only Linux in each such list. Neither changes what is compiled for Linux. The
+# bridge knows both, and builds the real stage 1 from the unchanged tree. Only stage 1 is built twice.
 # steps.sh is made for `set -euo pipefail` and for this folder. The options for antt are
 # those of bootstrap.sh with a compiler given, so that it doesn't build antt again.
+
+# copy_for_seed FOLDER CRATE.. Copies the crates' sources into FOLDER, as the seed can read them. It
+# stops if they have either thing in a form that this wasn't written for.
+copy_for_seed() {
+  local copies=$1 crate folder file lines changed=0
+  local both='#![targets("x86_64-linux", "x86_64-windows")]' linux='#![targets("x86_64-linux")]'
+  local item='#[lang = "win64_fn"]'
+  shift
+
+  rm -rf "$copies"
+  for crate; do
+    file=$(root "$crate")
+    [ -f "$file" ] || { echo "error: the bridge finds no single root file of $crate" >&2; return 1; }
+    folder=$(dirname "$file")
+    mkdir -p "$copies/$folder"
+    cp --recursive --dereference "$folder/." "$copies/$folder"
+
+    file=$copies/$file
+    lines=$(grep -E '^[[:space:]]*#!\[[[:space:]]*targets' "$file" || true)
+    case $lines in
+      '' | "$linux") ;;
+      "$both")
+        awk -v both="$both" -v linux="$linux" '{ print($0 == both ? linux : $0) }' "$file" > "$copies/rewritten"
+        mv "$copies/rewritten" "$file"
+        changed=$((changed + 1))
+        ;;
+      *)
+        echo "error: $crate has other targets than the bridge knows, so it needs a review: $lines" >&2
+        return 1
+        ;;
+    esac
+  done
+  [ "$changed" -gt 0 ] ||
+    { echo "error: no crate of stage 1 lists x86_64-windows, so the bridge needs a review" >&2; return 1; }
+
+  file=$copies/library/core/src/ffi/function.rt
+  [ "$(grep --recursive --fixed-strings --no-filename 'lang = "win64_fn"' "$copies")" = "$item" ] &&
+    [ "$(grep --count --line-regexp --fixed-strings "$item" "$file")" = 1 ] ||
+    { echo "error: library/core has no single line $item, so the bridge needs a review" >&2; return 1; }
+  grep --invert-match --line-regexp --fixed-strings "$item" "$file" > "$copies/rewritten"
+  mv "$copies/rewritten" "$file"
+  echo "  the seed reads $# crates, $changed of them with only Linux as their target"
+}
+
 build_bridge() (
   # shellcheck source=/dev/null
   source bootstrap/steps.sh
   build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
   generate_sources
 
-  rm -rf build/seed/{core,bridge}
+  rm -rf build/seed/bridge
   mkdir build/seed/bridge
-  cp --recursive --dereference library/core build/seed/core
-  local marker='#[lang = "win64_fn"]' file=build/seed/core/src/ffi/function.rt
-  [ "$(grep --count --line-regexp --fixed-strings "$marker" "$file")" = 1 ] ||
-    { echo "error: library/core has no single line $marker, so the bridge needs a review" >&2; exit 1; }
-  grep --invert-match --line-regexp --fixed-strings "$marker" "$file" > build/seed/function.rt
-  mv build/seed/function.rt "$file"
+  # shellcheck disable=SC2046  # No crate's name has a space.
+  copy_for_seed build/seed/tree $(crates compiler/cli/bootstrap) || exit 1
 
   # steps.sh asks this for the file of each crate's root module.
   eval "tree_$(declare -f root)"
   # shellcheck disable=SC2329  # steps.sh calls it.
-  root() {
-    if [ "$1" = library/core ]; then echo build/seed/core/src/lib.rt; else tree_root "$1"; fi
-  }
+  root() { echo "build/seed/tree/$(tree_root "$1")"; }
   compile build/seed/rattle build/seed/bridge compiler/cli/bootstrap
   link build/seed/rattle build/seed/bridge bootstrap
 )
