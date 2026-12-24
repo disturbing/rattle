@@ -67,6 +67,7 @@ from RattleLinux.Calls use Entry, allowed
 from RattleLinux.SystemCalls use same_name
 from Prim.Native.String use String
 use Wasm.Syntax as W
+from Wasm.Syntax use float_of
 from Wasm.Syntax use Code, FloatTy, FunctionType, Instr, ValueTy, done, i32_of, i64_of, int, ◌then◌, ◌⨾◌
 from WasmBackend.Words use
     Frame, Promoted, address_code, apart_all, around, as_address, command_code, flush_code, frame_pointer,
@@ -303,7 +304,7 @@ float_arith (div _) W.f64 = some W.over
 float_arith copy_sign W.f64 = some W.copysign
 float_arith _ _ = none
 
--- To a whole number, as a float. No instruction rounds ties away from zero.
+-- To a whole number, as a float. No instruction rounds ties away from zero: `float_steps` has that.
 abbrev pub float_whole : Rounding → Option W.FloatUnaryOp
 float_whole toward_zero = some W.trunc
 float_whole toward_negative = some W.floor
@@ -319,6 +320,19 @@ float_unary_op (to_whole _ way) = float_whole way
 float_unary_op neg = some W.neg
 float_unary_op (abs strict) = some W.abs
 float_unary_op _ = none
+
+-- The largest float below a half.
+abbrev pub just_below_half : FloatTy → ℕ
+just_below_half W.f32 = 0x3effffff
+just_below_half W.f64 = 0x3fdfffffffffffff
+
+-- The code of an operation on one float, from the code that pushes its operand. Ties go away from zero by
+-- adding almost a half, with the operand's sign, and dropping the fraction; a half would be too much
+-- for the float just below one.
+abbrev pub float_steps : UnaryOp → FloatTy → (operand : Code) → Option Code
+float_steps (to_whole _ ties_away) f operand = some (operand then W.const (float_of f (just_below_half f))
+    ⨾ (operand then W.float_binary f W.copysign ⨾ W.float_binary f W.plus ⨾ W.float_unary f W.trunc ⨾ done))
+float_steps op f operand = bind (float_unary_op op) λ wop. some (operand then W.float_unary f wop ⨾ done)
 
 abbrev pub float_change : (from to : FloatTy) → Code
 float_change W.f32 W.f64 = one (W.change W.promote)
@@ -848,9 +862,9 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       home ← plan.home to
       own ← concrete context ty
       f ← float_type own
-      wop ← float_unary_op op
       it ← as_word context plan a
-      some (passed_code it then to_float f then W.float_unary f wop ⨾ (from_float f then keep temporary home))
+      steps ← float_steps op f (passed_code it then to_float f)
+      some (steps then from_float f then keep temporary home)
 
     abbrev pub special : (to : ℕ) → Rvalue → Option Code
     special to (intrinsic map_pages [ a ]) =
@@ -1000,11 +1014,11 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       home ← plan.home to
       own ← concrete context ty
       f ← float_type own
-      wop ← float_unary_op op
       it ← as_word context plan a
       it' ← float_pushed f a it
+      steps ← float_steps op f it'
       kept ← cast_keep (as_a_float f) home
-      some (it' then W.float_unary f wop ⨾ kept)
+      some (steps then kept)
 
     -- A float operation or a cast with the promoted homes in their locals: as `special`
     -- does it, with each operand from its `f64` local or its word, and the result where

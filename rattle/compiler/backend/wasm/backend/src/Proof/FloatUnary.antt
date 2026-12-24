@@ -1,7 +1,7 @@
 -- Added by d-rattle.
 --
 -- The operations on one float that `Bodies.float_one` compiles: the square root, and rounding to a whole
--- number toward zero, down, up, or to the nearest with ties to even.
+-- number toward zero, down, up, or to the nearest, with ties to even or away from zero; and the sign.
 --
 -- MIR and the WebAssembly model use the same functions of Rattle's IEEE 754 library, so what is left is the
 -- bits and the NaNs, as for `FloatOps`' arithmetic. The statements follow `Casts`.
@@ -19,7 +19,7 @@ from RattleFunction.Processor use Setting
 use RattleIeee.Arithmetic as A
 from RattleIeee.Bits use of_bits
 use RattleIeee.Float
-from RattleIeee.Float use Float, Format, canonical_nan, nan, with_sign
+from RattleIeee.Float use Float, Format, canonical_nan, is_nan, nan, with_sign
 from RattleLanguage.Bytes use end_of
 use RattleLanguage.Floats as LF
 from RattleLanguage.Operators use float_unary, unary_mode, unary_value
@@ -40,24 +40,25 @@ use RattleMiniProof.Host as MiniHost
 from RattleMiniProof.Objects.Claims use IsOf
 from RattleMiniProof.Objects.Typing use is_of_type
 from RattleSep.Proofs.Floats use bits_are_pattern, unary_on
-from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits, of_bits-to_bits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatHalves use nearly_half, truncating_rounds_away
 from RattleSep.Proofs.Ieee.Class use fits
-from RattleSep.Proofs.Ieee.Fits use sqrt-fits, to_whole-fits
+from RattleSep.Proofs.Ieee.Fits use add-fits, sqrt-fits, to_whole-fits
 from RattleTrees.Tree use ◌>>=◌
 from RattleTriples.Tests use T
 from Rattle.x64_refinement.specs.Internal.Frame use a_float
 from Rattle.x64_refinement.specs.Lemmas.Values use extend
-from Wasm.Floats use chosen, float_unary_of, format, is_minus, settled, signed_as
+from Wasm.Floats use canonical_bits, chosen, float_binary_of, float_unary_of, format, is_minus, settled, signed_as
 from Wasm.Interpreter use Host, compute, perform
 from Wasm.Step use Stack, State
 use Wasm.Syntax as W
-from Wasm.Syntax use Code, Module, done, float_of, i64_of, ◌⨾◌
+from Wasm.Syntax use Code, Module, done, float_of, i64_of, ◌then◌, ◌⨾◌
 use WasmBackend.Bodies as B
 from WasmBackend.Proof.Casts use cast_kept, left
 from WasmBackend.Proof.Control use Follows
 from WasmBackend.Proof.Entering use Stops
 from WasmBackend.Proof.FloatOps use
-    Agrees, Ends, EndsIn, Exact, Settles, agree1, agrees_in, delivers, finish_at, finish_at_in, from_float_leads,
+    Agrees, Ends, EndsIn, Exact, Settles, agree1, agrees_in, binary_leads, delivers, nan_shape, sign_of-bits, finish_at, finish_at_in, from_float_leads,
     leads_computed, low, neg_gives, operand_format, operand_of, pushes_float_in, result_represents, settled_settles,
     sign_gives, signed_is_pattern, small_of_pattern,
     to_float_leads, typed_format
@@ -69,7 +70,7 @@ from WasmBackend.Proof.Passing use context_is_for_x86, pushes_passed, word_for, 
 from WasmBackend.Proof.Reaches use Answers, Platform
 from WasmBackend.Proof.Returning use passed_is_small
 use WasmBackend.Proof.Returning as Returning
-from WasmBackend.Proof.Runs use Leads, leads_as, leads_then
+from WasmBackend.Proof.Runs use Leads, leads_as, leads_straight, leads_then
 from WasmBackend.Proof.WordCode use Helps, code_frame, code_frame_in
 from WasmBackend.Words use Promoted, valid
 from std.Bool use Bool, false, not, true
@@ -138,6 +139,47 @@ record Does (h : Host) (wasm : Module) (P : Provenance → Type 0) (f : W.FloatT
   leads : (s : State) (vs : Stack)
       → Leads h wasm s (float_of f (low f w) ∷ vs) (W.float_unary f wop ⨾ done) s (float_of f word ∷ vs)
   rep : Represents P word r
+
+-- ---- Ties away from zero
+
+-- Rattle's x86-64 backend rounds so too, and `truncating_rounds_away` is its proof.
+half_signed : (f : W.FloatTy) (s : Bool)
+    → of_bits (format f) (signed_as f s (B.just_below_half f)) ≡ nearly_half (format f) s
+half_signed W.f32 true = refl
+half_signed W.f32 false = refl
+half_signed W.f64 true = refl
+half_signed W.f64 false = refl
+
+-- A function that doesn't see a NaN's bits gives the same for a float and for its settled bits.
+settled_same : (f : W.FloatTy) (z : Float) → T (fits (format f) z) → (g : Float → Float)
+    → ((s q : Bool) (p : ℕ) → g (nan s q p) ≡ g canonical_nan)
+    → g (of_bits (format f) (settled f z)) ≡ g z
+settled_same f z held g blind = by_nan (is_nan z) refl
+  where
+    by_nan : (b : Bool) → is_nan z ≡ b → g (of_bits (format f) (settled f z)) ≡ g z
+    by_nan false e = ap g (ap (of_bits (format f)) (rw e refl) ∙ of_bits-to_bits (format f) z held)
+    by_nan true e =
+        let (s, q, p, shape) = nan_shape z e in
+        ap g (ap (of_bits (format f)) (rw e refl) ∙ canonical f) ∙ sym (ap g shape ∙ blind s q p)
+      where
+        canonical : (f : W.FloatTy) → of_bits (format f) (canonical_bits f) ≡ canonical_nan
+        canonical W.f32 = refl
+        canonical W.f64 = refl
+
+-- What the three instructions leave: the number that MIR rounds to.
+rounded_away : (f : W.FloatTy) (a : ℕ)
+    → chosen f (float_unary_of f W.trunc (chosen f (float_binary_of f W.plus a
+        (chosen f (float_binary_of f W.copysign (B.just_below_half f) a)))))
+      ≡ settled f (A.to_whole A.ties_away (format f) (of_bits (format f) a))
+rounded_away f a =
+    let F = format f in
+    let x = of_bits F a in
+    let sum = A.add F x (of_bits F (signed_as f (is_minus f a) (B.just_below_half f))) in
+    ap (settled f) (
+      settled_same f sum (add-fits F x _) (A.to_whole A.toward_zero F) (λ _ _ _. refl)
+      ∙ ap (λ y. A.to_whole A.toward_zero F (A.add F x y))
+          (half_signed f (is_minus f a) ∙ ap (nearly_half F) (sym (sign_of-bits f a)))
+      ∙ truncating_rounds_away F x (of_bits-fits F a))
 
 mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
     (Describes : Provenance → Type 0) (memory : Memory) (h : Host) (wasm : Module) where
@@ -210,21 +252,81 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
   unary_does op wop is_op own f is_f w small v typed holds r gives =
       arithmetic_does op wop refl is_op own f is_f w small v typed holds r gives
 
+  -- What an operation's code leaves, where `operand` pushes its operand's float, and that MIR's result is held by it.
+  record StepsDo (f : W.FloatTy) (steps : Code) (s : State) (r : V.Value) : Type 0 where
+    word : ℕ
+    small : word < 2 ^ 64
+    leads : (vs : Stack) → Leads h wasm s vs steps s (float_of f word ∷ vs)
+    rep : Represents (IsPublic Describes memory) word r
+
+  steps_do : (op : UnaryOp) (own : Concrete) (f : W.FloatTy) → B.float_type own ≡ some f
+      → (w : ℕ) → w < 2 ^ 64 → (v : V.Value) → IsOf declarations v own
+      → Holds declarations (Encodes Describes memory) v (word_bytes w)
+      → (r : V.Value) → unary_value op v ≡ some r
+      → (s : State) (operand : Code) → ((vs : Stack) → Leads h wasm s vs operand s (float_of f (low f w) ∷ vs))
+      → (steps : Code) → B.float_steps op f operand ≡ some steps
+      → StepsDo f steps s r
+  unfolding compute
+  steps_do (to_whole mode A.ties_away) own f is_f w small v typed holds r gives s operand pushes steps found =
+      let (pa, as_a, fmt_a) = typed_format declarations is_for_x86 Describes memory own f v is_f typed in
+      let oa = operand_of declarations is_for_x86 Describes memory w v small holds as_a in
+      let oa_f : oa.ty.format ≡ format f = operand_format oa as_a fmt_a in
+      let OP : Format → Float → Float = A.to_whole A.ties_away in
+      let z = OP (format f) oa.x in
+      let settles : Settles (format f) z (settled f z) =
+        settled_settles f z (bits_are_pattern (format f) z (to_whole-fits A.ties_away (format f) oa.x))
+          (of_bits-to_bits (format f) z (to_whole-fits A.ties_away (format f) oa.x)) in
+      let a = low f w in
+      let half = B.just_below_half f in
+      let signed = chosen f (float_binary_of f W.copysign half a) in
+      let sum = chosen f (float_binary_of f W.plus a signed) in
+      let is_z : chosen f (float_unary_of f W.trunc sum) ≡ settled f z =
+        rounded_away f a ∙ ap (settled f) (agree1 (OP (format f)) (λ _ _ _. refl) (agrees_in f w oa_f oa.agrees)) in
+      record {
+        word = settled f z;
+        small = small_of_pattern f (settled f z) settles.0;
+        leads = λ vs. subst (λ c. Leads h wasm s vs c s (float_of f (settled f z) ∷ vs)) (some-injective _ _ found)
+          (leads_as h wasm refl (ap (λ n. float_of f n ∷ vs) is_z)
+            (leads_then h wasm (pushes vs)
+              (leads_then h wasm {a = W.const (float_of f half) ⨾ done} (leads_straight h wasm _ refl)
+                (leads_then h wasm (pushes (float_of f half ∷ float_of f a ∷ vs))
+                  (leads_then h wasm {a = W.float_binary f W.copysign ⨾ done}
+                    (binary_leads h wasm s f W.copysign half a (float_of f a ∷ vs))
+                    (leads_then h wasm {a = W.float_binary f W.plus ⨾ done} (binary_leads h wasm s f W.plus a signed vs)
+                      (unary_leads h wasm s f W.trunc sum vs)))))));
+        rep = result_represents mode oa.ty (OP oa.ty.format oa.x) (settled f z) r
+          (subst (λ g. Settles g (OP g oa.x) (settled f z)) (sym oa_f) settles)
+          (sym (unary_on (to_whole mode A.ties_away) oa.denotes) ∙ gives);
+      }
+  steps_do op own f is_f w small v typed holds r gives s operand pushes steps found =
+      let (wop, is_op, same) =
+        bind_found (B.float_unary_op op) (λ wop. some (operand then W.float_unary f wop ⨾ done)) found in
+      let does = unary_does op wop is_op own f is_f w small v typed holds r gives in
+      record {
+        word = does.word;
+        small = does.small;
+        rep = does.rep;
+        leads = λ vs. subst (λ c. Leads h wasm s vs c s (float_of f does.word ∷ vs)) (some-injective _ _ same)
+          (leads_then h wasm {a = operand} {b = W.float_unary f wop ⨾ done} (pushes vs) (does.leads s vs));
+      }
+
 -- ---- The statements
 
 mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
     (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
     (limit stack_limit : ℕ) where
   -- What the statement's operand and result are, once MIR finds them.
-  does_here : {before : Memory} {locals : Locals} {s : State} (word : ℕ) → word < 2 ^ 64 → {op : UnaryOp} {wop : W.FloatUnaryOp}
-      → B.float_unary_op op ≡ some wop → {own : Concrete} {ty : Ty} → concrete this.context ty ≡ some own
+  does_here : {before : Memory} (word : ℕ) → word < 2 ^ 64 → {op : UnaryOp} {own : Concrete} {ty : Ty}
+      → concrete this.context ty ≡ some own
       → {f : W.FloatTy} → B.float_type own ≡ some f → {va : V.Value} → has_type this.context va ty ≡ true
       → Holds this.context.declarations (Encodes (Described this) before) va (word_bytes word)
       → {r : V.Value} → unary_value op va ≡ some r
-      → Does h wasm (IsPublic (Described this) before) f wop word r
-  does_here {before} word small {op} {wop} is_op {own} {ty} is_own {f} is_f {va} typed holds {r} gives =
-      unary_does this.context.declarations (context_is_for_x86 this) (Described this) before h wasm op wop is_op own f
-        is_f word small va (is_of_type this.context va ty own is_own typed) holds r gives
+      → (s : State) {operand : Code} → ((vs : Stack) → Leads h wasm s vs operand s (float_of f (low f word) ∷ vs))
+      → {steps : Code} → B.float_steps op f operand ≡ some steps
+      → StepsDo this.context.declarations (context_is_for_x86 this) (Described this) before h wasm f steps s r
+  does_here {before} word small {op} {own} {ty} is_own {f} is_f {va} typed holds {r} gives s {operand} pushes {steps} found =
+      steps_do this.context.declarations (context_is_for_x86 this) (Described this) before h wasm op own f
+        is_f word small va (is_of_type this.context va ty own is_own typed) holds r gives s operand pushes steps found
 
   -- With no promoted homes: the operand's word, the instruction, and the result's word in its home.
   unary_follows : (labels : ℕ → ℕ) (to : ℕ) (op : UnaryOp) (ty : Ty) (a : Operand) (code : Code)
@@ -237,8 +339,9 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
       let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
       let (f, is_f, found3) = bind_found (B.float_type own) _ found2 in
-      let (wop, is_op, found4) = bind_found (B.float_unary_op op) _ found3 in
-      let (it, is_it, found5) = bind_found (as_word this.context this.plan a) _ found4 in
+      let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+      let (steps, is_steps, found5) =
+        bind_found (B.float_steps op f (B.passed_code (code_frame (the_frame this)) stack_limit it then B.to_float f)) _ found4 in
       let next = finish_with this.context (local_types this.f) locals to in
       let wa = word_for this st.bytes it in
       let at : At platform.target
@@ -252,15 +355,16 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
           let (typed_a, same_a) = only_if_found _ _ ok_a in
             let (inside_a, holds_a, _) =
               word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
-            let does = does_here {locals = locals} {s = s} wa (passed_is_small this st.bytes it) is_op {ty = ty} is_own is_f
-              (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) holds_a is_r in
+            let does = does_here wa (passed_is_small this st.bytes it) {op = op} {ty = ty} is_own is_f
+              (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) holds_a is_r s
+              (λ vs. leads_then h wasm (pushes_passed h wasm this helps st stack_limit it inside_a vs)
+                (to_float_leads h wasm s f wa vs))
+              is_steps in
             delivers platform.target next (unary_mode op) r does.word does.rep λ v rep_v.
               arrives (refl, v, does.word, rep_v, refl, λ s' keeps.
                 subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found5)
-                  (leads_then h wasm (pushes_passed h wasm this helps st stack_limit it inside_a vs)
-                    (leads_then h wasm (to_float_leads h wasm s f wa vs)
-                      (leads_then h wasm {a = W.float_unary f wop ⨾ done} (does.leads s vs)
-                        (leads_then h wasm (from_float_leads h wasm s f does.word vs) keeps))))) in
+                  (leads_then h wasm (does.leads vs)
+                    (leads_then h wasm (from_float_leads h wasm s f does.word vs) keeps))) in
       finish_at h wasm platform answers this scope touched t helps Gives limit stack_limit st heard rest fuel within to
         home is_home code _ at
 
@@ -278,9 +382,9 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
         let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
         let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
         let (f, is_f, found3) = bind_found (B.float_type own) _ found2 in
-        let (wop, is_op, found4) = bind_found (B.float_unary_op op) _ found3 in
-        let (it, is_it, found5) = bind_found (as_word this.context this.plan a) _ found4 in
-        let (it', is_it', found6) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f a it) _ found5 in
+        let (it, is_it, found4) = bind_found (as_word this.context this.plan a) _ found3 in
+        let (it', is_it', found5) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f a it) _ found4 in
+        let (steps, is_steps, found6) = bind_found (B.float_steps op f it') _ found5 in
         let (kept, is_kept, found7) =
           bind_found (B.cast_keep cfq stack_limit this.context this.plan t (B.as_a_float f) home) _ found6 in
         let (g, k0, is_k0, joins_k) = cast_kept h wasm platform answers this scope touched t helps Gives limit stack_limit
@@ -298,14 +402,12 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
               let pushed_a =
                 pushes_float_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st f a va
                   (read_a ∙ ap some same_a) it is_it it' is_it' in
-              let does = does_here {locals = locals} {s = s} pushed_a.word pushed_a.small is_op {ty = ty} is_own is_f
-                (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) pushed_a.holds is_r in
+              let does = does_here pushed_a.word pushed_a.small {op = op} {ty = ty} is_own is_f
+                (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) pushed_a.holds is_r s pushed_a.leads is_steps in
               delivers platform.target next (unary_mode op) r does.word does.rep λ v rep_v.
                 arrives (refl, v, does.word, does.small, rep_v, refl, λ s' keeps.
                   subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found7)
-                    (leads_then h wasm (pushed_a.leads vs)
-                      (leads_then h wasm {a = W.float_unary f wop ⨾ done} (does.leads s vs)
-                        (joins_k s s' does.word vs keeps)))) in
+                    (leads_then h wasm (does.leads vs) (joins_k s s' does.word vs keeps))) in
         finish_at_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st heard rest
           fuel within to home is_home g k0 is_k0 code _ at
 
