@@ -3,11 +3,13 @@
 
 //! The binary format. The counterpart of `Wasm.Encoder`, whose functions give lists. These append to a buffer.
 
+use crate::bodies::FIRST_OWN;
 use crate::leb::{s32, s33, s64, u32 as number};
 use crate::syntax::{
     BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
-    FunctionType, Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
+    FunctionType, Instr, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
 };
+use crate::words::IMAGE;
 
 fn ty_code(ty: ValueTy) -> u8 {
     match ty {
@@ -217,79 +219,146 @@ impl Types {
         }
         index
     }
+}
 
-    #[partial]
-    fn code_names(&mut self, code: &[Instr]) {
-        for it in code {
-            match it {
-                Instr::Block(ty, body) | Instr::Loop(ty, body) => {
-                    self.add(ty);
-                    self.code_names(body);
-                }
-                Instr::If(ty, on_true, on_false) => {
-                    self.add(ty);
-                    self.code_names(on_true);
-                    self.code_names(on_false);
-                }
-                Instr::CallIndirect(ty) => self.add(ty),
-                _ => {}
-            }
+/// A number that only the whole module gives.
+#[derive(Clone, Copy)]
+enum Hole {
+    /// The address of an item that the function names, and the function's number.
+    Address(u32),
+    Callee(u32),
+    /// The number of one of the function's `types`, after `call_indirect` and in a block.
+    Type(u32),
+    BlockType(u32),
+}
+
+/// A function's code, but for those numbers. It depends on no other function.
+#[derive(Drop)]
+pub struct Encoded {
+    ty: FunctionType,
+    bytes: Vec<u8>,
+    /// Each hole, and how many of the bytes come before it.
+    holes: Vec<(u32, Hole)>,
+    /// Those that the code names, each once, in the order of their first uses.
+    types: Vec<FunctionType>,
+}
+
+/// What is left of a body, and the other arm that comes after it.
+#[derive(Clone, Copy)]
+struct Inside<'c> {
+    left: &'c [Instr],
+    on_false: Option<&'c [Instr]>,
+}
+
+impl Encoded {
+    pub fn of(f: &Function) -> Encoded {
+        let mut it = Encoded { ty: f.ty.clone(), bytes: Vec::new(), holes: Vec::new(), types: Vec::new() };
+        number(&mut it.bytes, f.locals.len() as u64);
+        for ty in &f.locals {
+            it.bytes.push(0x01);
+            it.bytes.push(ty_code(*ty));
         }
+        it.code(&f.body);
+        it.bytes.push(0x0b);
+        it
     }
 
-    fn block_type(&self, out: &mut Vec<u8>, ty: &FunctionType) {
+    fn type_number(&mut self, ty: &FunctionType) -> u32 {
+        let mut index = 0u32;
+        for it in &self.types {
+            if *it == *ty {
+                return index;
+            }
+            index = index.saturating_add(1);
+        }
+        self.types.push(ty.clone());
+        index
+    }
+
+    fn hole(&mut self, it: Hole) {
+        self.holes.push((self.bytes.len() as u32, it));
+    }
+
+    fn block_type(&mut self, ty: &FunctionType) {
+        // The module lists it even if the code doesn't use its number.
+        let index = self.type_number(ty);
         if ty.parameters.is_empty() {
             if ty.results.is_empty() {
-                out.push(0x40);
+                self.bytes.push(0x40);
                 return;
             }
             if let [only] = ty.results.as_slice() {
-                out.push(ty_code(*only));
+                self.bytes.push(ty_code(*only));
                 return;
             }
         }
-        s33(out, self.type_index(ty));
+        self.hole(Hole::BlockType(index));
     }
 
+    /// With a stack of its own, as deep as the blocks nest.
     #[partial]
-    fn code(&self, out: &mut Vec<u8>, code: &[Instr]) {
-        for it in code {
-            self.instr(out, it);
+    fn code(&mut self, code: &[Instr]) {
+        let mut around = Vec::new();
+        let mut now = Inside { left: code, on_false: None };
+        loop {
+            let Some((first, rest)) = now.left.split_first() else {
+                if let Some(on_false) = now.on_false {
+                    self.bytes.push(0x05);
+                    now = Inside { left: on_false, on_false: None };
+                    continue;
+                }
+                match around.pop() {
+                    Some(outer) => {
+                        self.bytes.push(0x0b);
+                        now = outer;
+                        continue;
+                    }
+                    None => return,
+                }
+            };
+            now.left = rest;
+            let (byte, ty, inner) = match first {
+                Instr::Block(ty, body) => (0x02, ty, Inside { left: body.as_slice(), on_false: None }),
+                Instr::Loop(ty, body) => (0x03, ty, Inside { left: body.as_slice(), on_false: None }),
+                Instr::If(ty, on_true, on_false) => {
+                    (0x04, ty, Inside { left: on_true.as_slice(), on_false: Some(on_false.as_slice()) })
+                }
+                _ => {
+                    self.instr(first);
+                    continue;
+                }
+            };
+            self.bytes.push(byte);
+            self.block_type(ty);
+            around.push(now);
+            now = inner;
         }
     }
 
-    #[partial]
-    fn instr(&self, out: &mut Vec<u8>, it: &Instr) {
+    /// Of one that holds no others.
+    fn instr(&mut self, it: &Instr) {
+        let out = &mut self.bytes;
         match it {
             Instr::Unreachable => out.push(0x00),
-            Instr::Block(ty, body) => {
-                out.push(0x02);
-                self.block_type(out, ty);
-                self.code(out, body);
-                out.push(0x0b);
+            Instr::Block(..) | Instr::Loop(..) | Instr::If(..) => {}
+            Instr::CallIndirect(ty) => {
+                let index = self.type_number(ty);
+                self.bytes.push(0x11);
+                self.hole(Hole::Type(index));
+                self.bytes.push(0x00);
             }
-            Instr::Loop(ty, body) => {
-                out.push(0x03);
-                self.block_type(out, ty);
-                self.code(out, body);
-                out.push(0x0b);
+            Instr::Address(item) => {
+                out.push(0x42);
+                self.hole(Hole::Address(*item));
             }
-            Instr::If(ty, on_true, on_false) => {
-                out.push(0x04);
-                self.block_type(out, ty);
-                self.code(out, on_true);
-                out.push(0x05);
-                self.code(out, on_false);
-                out.push(0x0b);
+            Instr::CallNamed(item) => {
+                out.push(0x10);
+                self.hole(Hole::Callee(*item));
             }
             Instr::Br(depth) => with_number(out, 0x0c, *depth),
             Instr::BrIf(depth) => with_number(out, 0x0d, *depth),
             Instr::Return => out.push(0x0f),
             Instr::Call(x) => with_number(out, 0x10, *x),
-            Instr::CallIndirect(ty) => {
-                with_number(out, 0x11, self.type_index(ty));
-                out.push(0x00);
-            }
             Instr::Drop => out.push(0x1a),
             Instr::Select => out.push(0x1b),
             Instr::LocalGet(x) => with_number(out, 0x20, *x),
@@ -322,18 +391,6 @@ impl Types {
             Instr::MemoryFill => out.extend_from_slice(&[0xfc, 0x0b, 0x00]),
         }
     }
-
-    fn function_body(&self, out: &mut Vec<u8>, f: &Function) {
-        let mut body = Vec::new();
-        number(&mut body, f.locals.len() as u64);
-        for ty in &f.locals {
-            body.push(0x01);
-            body.push(ty_code(*ty));
-        }
-        self.code(&mut body, &f.body);
-        body.push(0x0b);
-        vector(out, body.len() as u64, &body);
-    }
 }
 
 fn with_number(out: &mut Vec<u8>, byte: u8, n: u64) {
@@ -365,8 +422,70 @@ fn data_entry(out: &mut Vec<u8>, it: &Segment) {
     vector(out, it.contents.len() as u64, &it.contents);
 }
 
+/// A function of a module, and the items that its code names, as numbers for `Module::places`.
+#[derive(Clone, Copy)]
+pub struct Piece<'a> {
+    pub code: &'a Encoded,
+    pub names: &'a [u32],
+}
+
+/// It has no globals. Its table has the program's own functions, which are all but the first and the last few.
+#[derive(Drop)]
+pub struct Module<'a> {
+    pub imports: Vec<FunctionType>,
+    pub functions: Vec<Piece<'a>>,
+    /// For each item, a function's place in the table, or a datum's offset in the image.
+    pub places: &'a [u64],
+    pub table: Vec<u64>,
+    pub pages: u64,
+    pub max_pages: u64,
+    pub data_segments: Vec<Segment>,
+}
+
+fn place_of(m: &Module<'_>, piece: Piece<'_>, item: u32) -> u64 {
+    let place = piece.names.get(item as usize).and_then(|it| m.places.get(*it as usize));
+    place.copied().unwrap_or(0)
+}
+
+/// The function's code with its numbers, after its length. `numbers` and `ends` are room to work in.
+fn close(
+    out: &mut Vec<u8>,
+    m: &Module<'_>,
+    types: &Types,
+    piece: Piece<'_>,
+    numbers: &mut Vec<u8>,
+    ends: &mut Vec<usize>,
+) {
+    numbers.clear();
+    ends.clear();
+    let mut own_types = Vec::new();
+    for ty in &piece.code.types {
+        own_types.push(types.type_index(ty));
+    }
+    for (_, hole) in &piece.code.holes {
+        match *hole {
+            Hole::Address(item) => s64(numbers, IMAGE.saturating_add(place_of(m, piece, item))),
+            Hole::Callee(item) => number(numbers, FIRST_OWN.saturating_add(place_of(m, piece, item))),
+            Hole::Type(index) => number(numbers, own_types.get(index as usize).copied().unwrap_or(0)),
+            Hole::BlockType(index) => s33(numbers, own_types.get(index as usize).copied().unwrap_or(0)),
+        }
+        ends.push(numbers.len());
+    }
+
+    let bytes = piece.code.bytes.as_slice();
+    number(out, bytes.len().saturating_add(numbers.len()) as u64);
+    let (mut from, mut start) = (0usize, 0usize);
+    for ((at, _), end) in piece.code.holes.iter().zip(ends.iter()) {
+        let at = *at as usize;
+        out.extend_from_slice(bytes.get(from..at).unwrap_or(&[]));
+        out.extend_from_slice(numbers.get(start..*end).unwrap_or(&[]));
+        (from, start) = (at, *end);
+    }
+    out.extend_from_slice(bytes.get(from..).unwrap_or(&[]));
+}
+
 /// The module, with its memory from the host: `encoded_as true`.
-pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
+pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
     let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
     let mut types = Types {
         found: Vec::new(),
@@ -376,10 +495,12 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
         types.add(ty);
     }
     for f in &m.functions {
-        types.add(&f.ty);
+        types.add(&f.code.ty);
     }
     for f in &m.functions {
-        types.code_names(&f.body);
+        for ty in &f.code.types {
+            types.add(ty);
+        }
     }
 
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -402,7 +523,7 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
 
     let mut indices = Vec::new();
     for f in &m.functions {
-        number(&mut indices, types.type_index(&f.ty));
+        number(&mut indices, types.type_index(&f.code.ty));
     }
     section(&mut out, 3, count, &indices);
 
@@ -431,9 +552,9 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
     }
     section(&mut out, 9, m.table.len() as u64, &elements);
 
-    let mut bodies = Vec::new();
+    let (mut bodies, mut numbers, mut ends) = (Vec::new(), Vec::new(), Vec::new());
     for f in &m.functions {
-        types.function_body(&mut bodies, f);
+        close(&mut bodies, m, &types, *f, &mut numbers, &mut ends);
     }
     section(&mut out, 10, count, &bodies);
 

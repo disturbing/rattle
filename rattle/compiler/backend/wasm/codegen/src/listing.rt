@@ -4,10 +4,9 @@
 //! A layout as an AnTT term, with the names that `bootstrap/imports` gives. Only the comparison with the AnTT
 //! backend uses it.
 
-use crate::mini::program::Program;
-use crate::mini::words::{Callee, Item};
 use crate::program::Layout;
-use layout::{Concrete, View};
+use crate::table::{Shape, Table, Thing};
+use base::ItemId;
 use mir::{Format, IntTy, Ty};
 
 fn int_name(ty: IntTy) -> &'static str {
@@ -44,67 +43,73 @@ fn scalar_text(ty: Ty) -> String {
     }
 }
 
-impl<'a> Program<'a> {
-    #[partial]
-    fn type_text(&self, ty: Concrete) -> String {
-        let Some(view) = self.types.try_view(ty) else {
-            return String::from("(C.a_const 0)");
+/// By the types' numbers. A type's parts come before it.
+fn type_texts(table: &Table) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    for shape in table.shapes() {
+        let text = match shape {
+            Shape::Scalar(own) => format!("(C.scalar {})", scalar_text(*own)),
+            Shape::Array(element, count) => format!("(C.array_of {} {count})", text_of(&texts, *element)),
+            Shape::Simd(lane, count) => format!("(C.simd_of {} {count})", text_of(&texts, *lane)),
+            Shape::MaybeUninit(inner) => format!("(C.maybe_uninit_of {})", text_of(&texts, *inner)),
+            Shape::Const(n) => format!("(C.a_const {n})"),
+            Shape::Instance(id, all) => {
+                format!("(C.instance_of {} {})", id.to_bits(), arguments_text(&texts, all))
+            }
+            Shape::Witness(id, all) => {
+                format!("(C.witness_of {} {})", id.to_bits(), arguments_text(&texts, all))
+            }
         };
-        match view {
-            View::Scalar(own) => format!("(C.scalar {})", scalar_text(own)),
-            View::Array(element, count) => format!("(C.array_of {} {count})", self.type_text(element)),
-            View::Simd(lane, count) => format!("(C.simd_of {} {count})", self.type_text(lane)),
-            View::MaybeUninit(inner) => format!("(C.maybe_uninit_of {})", self.type_text(inner)),
-            View::Const(n) => format!("(C.a_const {n})"),
-            View::Instance(id) => {
-                let arguments = self.arguments_text(&self.arguments_of(ty));
-                format!("(C.instance_of {} {arguments})", id.to_bits())
-            }
-            View::Witness(id) => {
-                let arguments = self.arguments_text(&self.arguments_of(ty));
-                format!("(C.witness_of {} {arguments})", id.to_bits())
-            }
-        }
+        texts.push(text);
     }
+    texts
+}
 
-    #[partial]
-    fn arguments_text(&self, all: &[Concrete]) -> String {
-        let mut found = String::from("C.no_args");
-        for ty in all.iter().rev() {
-            found = format!("(C.next_arg {} {found})", self.type_text(*ty));
-        }
-        found
+fn text_of(texts: &[String], ty: u32) -> &str {
+    texts.get(ty as usize).map_or("(C.a_const 0)", |it| it.as_str())
+}
+
+fn arguments_text(texts: &[String], all: &[u32]) -> String {
+    let mut found = String::from("C.no_args");
+    for ty in all.iter().rev() {
+        found = format!("(C.next_arg {} {found})", text_of(texts, *ty));
     }
+    found
+}
 
-    fn callee_text(&self, it: &Callee) -> String {
-        format!("(callee {} {})", it.id.to_bits(), self.arguments_text(&it.generic_args))
+fn callee_text(texts: &[String], id: ItemId, all: &[u32]) -> String {
+    format!("(callee {} {})", id.to_bits(), arguments_text(texts, all))
+}
+
+fn thing_text(texts: &[String], thing: &Thing) -> String {
+    match thing {
+        Thing::Function(id, all) => format!("function_item {}", callee_text(texts, *id, all)),
+        Thing::Descriptor(id, all) => format!("descriptor_item {}", callee_text(texts, *id, all)),
+        Thing::Table(it) => format!("table_item {}", text_of(texts, *it)),
+        Thing::Static(id) => format!("static_item {}", id.to_bits()),
+        Thing::Local(id) => format!("local_item {}", id.to_bits()),
     }
+}
 
-    pub fn item_text(&self, item: &Item) -> String {
-        match item {
-            Item::Function(it) => format!("function_item {}", self.callee_text(it)),
-            Item::Descriptor(it) => format!("descriptor_item {}", self.callee_text(it)),
-            Item::Table(it) => format!("table_item {}", self.type_text(*it)),
-            Item::Static(id) => format!("static_item {}", id.to_bits()),
-            Item::Local(id) => format!("local_item {}", id.to_bits()),
-        }
-    }
-
-    pub fn layout_text(&self, layout: &Layout) -> String {
-        let mut out = String::from("record { callees = ");
-        for it in &layout.callees {
-            out.push_str(&self.callee_text(it));
+pub fn layout_text(table: &Table, layout: &Layout) -> String {
+    let texts = type_texts(table);
+    let mut out = String::from("record { callees = ");
+    for it in &layout.callees {
+        if let Some(Thing::Function(id, all)) = table.thing(*it) {
+            out.push_str(&callee_text(&texts, *id, all));
             out.push_str(" ∷ ");
         }
-        out.push_str("[]; datums = ");
-        for it in &layout.datums {
-            out.push_str(&format!("({}) ∷ ", self.item_text(it)));
-        }
-        out.push_str("[]; statics = ");
-        for it in &layout.statics {
-            out.push_str(&format!("{} ∷ ", it.to_bits()));
-        }
-        out.push_str("[] }");
-        out
     }
+    out.push_str("[]; datums = ");
+    for it in &layout.datums {
+        if let Some(thing) = table.thing(*it) {
+            out.push_str(&format!("({}) ∷ ", thing_text(&texts, thing)));
+        }
+    }
+    out.push_str("[]; statics = ");
+    for it in &layout.statics {
+        out.push_str(&format!("{} ∷ ", it.to_bits()));
+    }
+    out.push_str("[] }");
+    out
 }

@@ -4,15 +4,14 @@
 //! The whole program, as one module. The counterpart of `WasmBackend.Program`, which says what is where in
 //! memory.
 
-use crate::bodies::functions::or_stub;
 use crate::bodies::{CALLS_SYSTEM, FIRST_OWN, host_types};
 use crate::calls::EXIT_NUMBER;
+use crate::encoder::{Encoded, Module, Piece, encoded_as_importing};
 use crate::helpers::helpers;
-use crate::mini::data::{Chunk, Datum, digits, total};
 use crate::mini::frames::round_up;
-use crate::mini::program::{Places, Program};
-use crate::mini::words::{Callee, Item};
-use crate::syntax::{Function, Instr, Module, Segment, plain};
+use crate::survey::{Contents, Made, Part, Shared, Things};
+use crate::syntax::{Function, Instr, Segment, plain};
+use crate::table::Thing;
 use crate::words::{IMAGE, number_code};
 use base::ItemId;
 use mir::{IntTy, Ty};
@@ -29,11 +28,11 @@ const PAGE: u64 = 65536;
 /// A new memory is all zeros, so a run of this many or more is left out of the module.
 const SHORTEST_GAP: usize = 16;
 
-/// The functions, `main` first, and the data, in the order to lay them out.
+/// The functions, `main` first, and the data, by number, in the order to lay them out.
 #[derive(Drop)]
 pub struct Layout {
-    pub callees: Vec<Callee>,
-    pub datums: Vec<Item>,
+    pub callees: Vec<u32>,
+    pub datums: Vec<u32>,
     pub statics: Vec<ItemId>,
 }
 
@@ -71,136 +70,139 @@ impl fmt::Display for Error {
     }
 }
 
-impl<'a> Program<'a> {
-    pub fn datum_of(&mut self, listed: &HashSet<ItemId>, item: &Item) -> Result<Datum, Error> {
-        let found = match item {
-            // It holds its function's number, which is the function's entry in the table.
-            Item::Descriptor(callee) => match self.places.find(&Item::Function(callee.clone())) {
-                Some(index) => {
-                    let chunks = vec![Chunk::Literal(digits(8, index as u128))];
-                    Some(Datum { chunks, align: 8 })
+/// No generic arguments, no parameters, and a `u8` for the exit status.
+fn main_is_first(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &Layout) -> bool {
+    let first = layout.callees.first().and_then(|it| things.table.thing(*it));
+    let (Some(Thing::Function(id, generic_args)), Some(found)) = (first, shared.functions.get(&main)) else {
+        return false;
+    };
+    let f = (*found).get();
+    *id == main
+        && generic_args.is_empty()
+        && f.generics.parameter_count == 0
+        && f.parameters.len() == 0
+        && f.result == Ty::Int(IntTy::U8)
+}
+
+/// A datum's parts, and their alignment.
+fn datum_of<'t>(things: &'t Things, thing: u32) -> Result<(&'t [Part], u64), Error> {
+    match things.made(thing) {
+        Some(Made { contents: Contents::Datum { parts, align }, .. }) => Ok((parts.as_slice(), *align)),
+        _ => Err(Error::Datum(describe(things.table.thing(thing)))),
+    }
+}
+
+fn size_of(parts: &[Part]) -> u64 {
+    let mut size: u64 = 0;
+    for it in parts {
+        size = size.saturating_add(match it {
+            Part::Literal(bytes) => bytes.len() as u64,
+            Part::Zeros(count) => *count,
+            Part::Pointer(..) | Part::Index(_) => 8,
+        });
+    }
+    size
+}
+
+/// Every datum after the last. It gives where the last ends.
+fn laid(things: &Things, layout: &Layout, places: &mut Vec<u64>) -> Result<u64, Error> {
+    let mut offset = 0;
+    for thing in &layout.datums {
+        let (parts, align) = datum_of(things, *thing)?;
+        let at = round_up(offset, align.max(1));
+        set_place(places, *thing, at);
+        offset = at.saturating_add(size_of(parts));
+    }
+    Ok(offset)
+}
+
+fn set_place(places: &mut Vec<u64>, thing: u32, place: u64) {
+    if let Some(slot) = places.get_mut(thing as usize) {
+        *slot = place;
+    }
+}
+
+/// Every thing that something names has a place.
+fn place_of(places: &[u64], thing: u32) -> u64 {
+    places.get(thing as usize).copied().unwrap_or(0)
+}
+
+fn data_bytes(things: &Things, layout: &Layout, places: &[u64]) -> Result<Vec<u8>, Error> {
+    let mut found = Vec::new();
+    for thing in &layout.datums {
+        let (parts, align) = datum_of(things, *thing)?;
+        let at = place_of(places, *thing);
+        if IMAGE.saturating_add(at).checked_rem(align.max(1)) != Some(0) {
+            return Err(Error::Alignment);
+        }
+        found.resize(at as usize, 0);
+        for part in parts {
+            match part {
+                Part::Literal(bytes) => found.extend_from_slice(bytes),
+                Part::Zeros(size) => found.resize(found.len().saturating_add(*size as usize), 0),
+                Part::Pointer(target, addend) => {
+                    let address = IMAGE.saturating_add(place_of(places, *target)).saturating_add(*addend);
+                    found.extend_from_slice(&address.to_le_bytes());
                 }
-                None => None,
-            },
-            Item::Table(it) => self.table_datum(*it),
-            Item::Static(id) => self.static_datum(listed, *id),
-            Item::Local(id) => self.local_datum(*id),
-            Item::Function(_) => None,
-        };
-        found.ok_or_else(|| Error::Datum(describe(item)))
-    }
-
-    /// Every datum after the last. It gives where the last ends.
-    fn laid(
-        &mut self,
-        listed: &HashSet<ItemId>,
-        items: &[Item],
-        places: &mut Places,
-    ) -> Result<u64, Error> {
-        let mut offset = 0;
-        for item in items {
-            let it = self.datum_of(listed, item)?;
-            let at = round_up(offset, it.align.max(1));
-            places.insert(item.clone(), at);
-            offset = at.saturating_add(total(&it.chunks));
-        }
-        Ok(offset)
-    }
-
-    fn data_bytes(&mut self, listed: &HashSet<ItemId>, items: &[Item]) -> Result<Vec<u8>, Error> {
-        let mut found = Vec::new();
-        for item in items {
-            let it = self.datum_of(listed, item)?;
-            let at = self.places.find(item).ok_or(Error::TooLarge)?;
-            if IMAGE.saturating_add(at).checked_rem(it.align.max(1)) != Some(0) {
-                return Err(Error::Alignment);
-            }
-            found.resize(at as usize, 0);
-            for chunk in &it.chunks {
-                match chunk {
-                    Chunk::Literal(bytes) => found.extend_from_slice(bytes),
-                    Chunk::Zeros(size) => found.resize(found.len().saturating_add(*size as usize), 0),
-                    Chunk::Pointer(target, addend) => {
-                        let place = self.places.find(target);
-                        let offset = place.ok_or_else(|| Error::Datum(describe(target)))?;
-                        found.extend_from_slice(&IMAGE.saturating_add(offset).saturating_add(*addend).to_le_bytes());
-                    }
+                Part::Index(function) => {
+                    found.extend_from_slice(&place_of(places, *function).to_le_bytes());
                 }
             }
         }
-        Ok(found)
     }
+    Ok(found)
+}
 
-    /// No generic arguments, no parameters, and a `u8` for the exit status.
-    fn main_is_first(&self, callees: &[Callee]) -> bool {
-        let Some(first) = callees.first() else {
-            return false;
-        };
-        let Some(found) = self.functions.get(&self.main) else {
-            return false;
-        };
-        let f = (*found).get();
-        first.id == self.main
-            && first.generic_args.is_empty()
-            && f.generics.parameter_count == 0
-            && f.parameters.len() == 0
-            && f.result == Ty::Int(IntTy::U8)
+/// The module's bytes.
+pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &Layout) -> Result<Vec<u8>, Error> {
+    let mut listed = HashSet::new();
+    for id in &layout.statics {
+        if !listed.insert(*id) || !shared.statics.contains_key(id) {
+            return Err(Error::Static(*id));
+        }
     }
+    let mut places = vec![0u64; things.table.things().len()];
+    let mut index: u64 = 0;
+    for callee in &layout.callees {
+        set_place(&mut places, *callee, index);
+        index = index.saturating_add(1);
+    }
+    let end = laid(things, layout, &mut places)?;
+    if IMAGE.saturating_add(end).saturating_add(index).saturating_add(8) >= 1 << 31 {
+        return Err(Error::TooLarge);
+    }
+    if !main_is_first(shared, things, main, layout) {
+        return Err(Error::Main);
+    }
+    let bytes = data_bytes(things, layout, &places)?;
 
-    /// The module, and the numbers of the functions that can't be compiled, which overflow as they start.
-    pub fn module_of(&mut self, layout: &Layout) -> Result<(Module, Vec<u32>), Error> {
-        let mut listed = HashSet::new();
-        for id in &layout.statics {
-            if !listed.insert(*id) || !self.statics.contains_key(id) {
-                return Err(Error::Static(*id));
-            }
-        }
-        let mut places = Places::new();
-        let mut index = 0;
-        for callee in &layout.callees {
-            places.insert(Item::Function(callee.clone()), index);
-            index = index.saturating_add(1);
-        }
-        self.places = Places::survey();
-        let end = self.laid(&listed, &layout.datums, &mut places)?;
-        self.places = places;
-        if IMAGE.saturating_add(end).saturating_add(index).saturating_add(8) >= 1 << 31 {
-            return Err(Error::TooLarge);
-        }
-        if !self.main_is_first(&layout.callees) {
+    let (mut before, mut table) = (Vec::new(), Vec::new());
+    for it in &helpers() {
+        before.push(Encoded::of(it));
+    }
+    let last = Encoded::of(&entry());
+    let mut functions = Vec::new();
+    for code in &before {
+        functions.push(Piece { code, names: &[] });
+    }
+    for callee in &layout.callees {
+        let Some(Made { contents: Contents::Function { code, .. }, names }) = things.made(*callee) else {
             return Err(Error::Main);
-        }
-        for id in &layout.statics {
-            if self.places.find(&Item::Static(*id)).is_none() {
-                return Err(Error::Static(*id));
-            }
-        }
-        let bytes = self.data_bytes(&listed, &layout.datums)?;
-
-        let mut functions = helpers();
-        let mut stubs = Vec::new();
-        let mut table = Vec::new();
-        for callee in &layout.callees {
-            let number = table.len() as u64;
-            let found = self.function_code(callee);
-            if found.is_none() {
-                stubs.push(u32::try_from(number).map_err(|_| Error::TooLarge)?);
-            }
-            functions.push(or_stub(found));
-            table.push(FIRST_OWN + number);
-        }
-        functions.push(entry());
-
-        let module = Module {
-            imports: host_types(),
-            functions,
-            table,
-            pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
-            max_pages: PAGE,
-            data_segments: pieces_of(IMAGE, &bytes),
         };
-        Ok((module, stubs))
+        functions.push(Piece { code, names });
+        table.push(FIRST_OWN.saturating_add(table.len() as u64));
     }
+    functions.push(Piece { code: &last, names: &[] });
+
+    Ok(encoded_as_importing(&Module {
+        imports: host_types(),
+        functions,
+        places: &places,
+        table,
+        pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
+        max_pages: PAGE,
+        data_segments: pieces_of(IMAGE, &bytes),
+    }))
 }
 
 /// The data in pieces between long runs of zeros. A piece starts and ends with a byte that isn't 0. The AnTT function
@@ -251,12 +253,12 @@ fn entry() -> Function {
     Function { ty: plain(), locals: Vec::new(), body }
 }
 
-pub fn describe(item: &Item) -> String {
-    match item {
-        Item::Function(callee) => format!("function {:?}", callee.id),
-        Item::Descriptor(callee) => format!("descriptor of {:?}", callee.id),
-        Item::Table(_) => String::from("table"),
-        Item::Static(id) => format!("static {:?}", id),
-        Item::Local(id) => format!("thread local {:?}", id),
+fn describe(thing: Option<&Thing>) -> String {
+    match thing {
+        Some(Thing::Function(id, _)) => format!("function {:?}", id),
+        Some(Thing::Descriptor(id, _)) => format!("descriptor of {:?}", id),
+        Some(Thing::Table(_)) | None => String::from("table"),
+        Some(Thing::Static(id)) => format!("static {:?}", id),
+        Some(Thing::Local(id)) => format!("thread local {:?}", id),
     }
 }

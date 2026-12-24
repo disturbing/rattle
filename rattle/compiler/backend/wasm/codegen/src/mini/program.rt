@@ -1,60 +1,42 @@
 // Copyright 2026 d-rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A program, as the front end gives it, and where its items are. The counterpart of `RattleMini.Source`,
+//! A program, as the front end gives it, and the items that its code names. The counterpart of `RattleMini.Source`,
 //! and of `Layouts`, whose work the `layout` crate does.
 
 use crate::mini::frames::Plan;
 use crate::mini::words::Item;
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
-use mir::{Declaration, Generics, Impl, PackedDeclaration, PackedFunction, Ty};
+use mir::{Declaration, Generics, Impl, PackedDeclaration, Ty};
 use std::collections::HashMap;
 
-/// Each item's number: a function's place in the table, or a datum's offset in the image.
+/// The items that a function's code names, by numbers of the function's own. Where they are in the module isn't known
+/// yet, so the code of a function doesn't depend on any other function.
 #[derive(Drop)]
 pub struct Places {
-    places: HashMap<Item, u64>,
-    /// While the program's items are being found: each has a place, and those that code names are noted.
-    is_survey: bool,
+    numbers: HashMap<Item, u32>,
     noted: Vec<Item>,
 }
 
 impl Places {
     pub fn new() -> Self {
-        Places {
-            places: HashMap::new(),
-            is_survey: false,
-            noted: Vec::new(),
-        }
+        Places { numbers: HashMap::new(), noted: Vec::new() }
     }
 
-    pub fn survey() -> Self {
-        Places {
-            places: HashMap::new(),
-            is_survey: true,
-            noted: Vec::new(),
-        }
-    }
-
-    pub fn insert(&mut self, item: Item, place: u64) {
-        self.places.insert(item, place);
-    }
-
-    pub fn find(&self, item: &Item) -> Option<u64> {
-        if self.is_survey {
-            return Some(0);
-        }
-        self.places.get(item).copied()
+    pub fn find(&self, item: &Item) -> Option<u32> {
+        self.numbers.get(item).copied()
     }
 
     pub fn note(&mut self, item: &Item) {
-        if self.is_survey {
+        if !self.numbers.contains_key(item) {
+            self.numbers.insert(item.clone(), self.noted.len() as u32);
             self.noted.push(item.clone());
         }
     }
 
     pub fn take_noted(&mut self) -> Vec<Item> {
+        self.numbers.clear();
         std::mem::take(&mut self.noted)
     }
 }
@@ -62,9 +44,7 @@ impl Places {
 #[derive(Drop)]
 pub struct Program<'a> {
     pub types: Types<'a>,
-    pub functions: HashMap<ItemId, &'a PackedFunction>,
-    pub statics: HashMap<ItemId, &'a PackedDeclaration>,
-    pub main: ItemId,
+    pub statics: &'a HashMap<ItemId, &'a PackedDeclaration>,
     pub places: Places,
 }
 

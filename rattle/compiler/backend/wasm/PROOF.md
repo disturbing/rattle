@@ -29,7 +29,7 @@ pub fn compile(source: &Source<'_>, rewrites: Rewrites) -> Result<Compiled, Erro
 ```
 
 where `indices` is `with_inputs own`, or `checked_indices (sunk_indices (with_inputs own))` for `-O3`. The layout is
-only a hint: by77er's theorem holds for every one that `module_of` takes, so nothing has to be proved about `survey.rt`.
+only a hint: by77er's theorem holds for every one that `module_of` takes, so nothing has to be proved about the order in `survey.rt`.
 From this, `module_meets_claim` (or `module_meets_claim_checked`, with what `optimize_mir` ensures as `ArePassed`)
 gives the claim for the module, and a verdict can write one.
 
@@ -50,7 +50,7 @@ AnTT function gives, or `None` where that gives `none`.
 - [ ] 5. `mini/frames.rt`, `mini/calls.rt`, `calls.rt`: the same frames and call numbers.
 - [ ] 6. `selecting.rt`, `words.rt`: the same instructions for a word and for a command.
 - [ ] 7. `bodies.rt`, `bodies/uses.rt`, `bodies/choices.rt`, `bodies/functions.rt`: the same function.
-- [ ] 8. `mini/data.rt`, `loading.rt`, `program.rt`: the same data and the same module.
+- [ ] 8. `mini/data.rt`, `loading.rt`, `table.rt`, `survey.rt`, `program.rt`: the same data and the same module.
 - [ ] 9. `resume.rt`, `sinking.rt`, `checks.rt`: the same MIR.
 - [ ] 10. `lib.rt`: the theorem above.
 - [ ] 11. `input` and `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
@@ -70,7 +70,9 @@ These need a lemma of their own, not just an induction along both functions.
 | `checks.rt` keeps facts as a set, and what a body changes as a set | lists, looked through for each fact | Only membership is ever asked |
 | `sinking.rt` goes on after a window | starts over without it | If the rest fails, both fail |
 | `mini/data.rt` `scalar_bytes`, `is_within` | `by_semantics` encodes a value by the semantics | One case for each scalar type |
-| `survey.rt` makes a type's steps of `mix` into one | goes through them all | Each step is `so_far * a + b` modulo a number. It only picks a layout |
+| `survey.rt` compiles a function once, with the numbers of functions, addresses and types left open, and `encoder.rt` `close` fills them in | `function_code` takes the places | The places are used only as numbers in the code (`number_code`, `call`), and every item that code names has one |
+| `encoder.rt` `code` has a stack | recurs | The same steps in the same order |
+| `table.rt` makes a type's steps of `mix` into one | goes through them all | Each step is `so_far * a + b` modulo a number. It only picks a layout |
 | All of `codegen` adds and multiplies with `saturating_…` | natural numbers | A module's sizes are far below 2^64, and `module_of` refuses 2^31 |
 | `program.rt` `pieces_of` goes from the first byte to the last | from the last to the first | Both split at just the runs of 16 or more zeros between two other bytes, and leave out those at both ends |
 | `encoder.rt`, `words.rt`, `bodies.rt` append to one buffer | append lists | `◌++◌` is associative |
@@ -101,8 +103,8 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_statement`, `check_function`
   - otherwise: `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
 - [ ] **`encoder.rt`**
-  - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_unary_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `code_names`, `block_type`, `code`, `instr`, `function_body`, `vector`, `section`
-  - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `name` (`code_names`); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
+  - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_unary_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `block_type`, `code`, `instr`, `vector`, `section`
+  - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `of` (`function_body`, before its numbers are known); `type_number` (`code_names`, for one function); `hole` (`instr`, for a number that isn't known yet); `place_of` (the number that `instr` has); `close` (the rest of `function_body`); `name` (as in the import and export sections); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
 - [ ] **`helpers.rt`**
   - as in `WasmBackend.Helpers`: `get`, `put`, `k`, `op`, `division_round`, `division_choice`, `compare_round`, `compare_next`, `compare_answer`, `multiply_high_helper`, `long_division_helper`, `compare_bytes_helper`, `helpers`
   - as in `Wasm.Syntax`: `compare`
@@ -111,10 +113,10 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
   - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**
-  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`)
+  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses)
 - [ ] **`listing.rt`**
-  - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `type_text`, `arguments_text`, `callee_text`, `item_text`
-  - otherwise: `layout_text` (none: only the comparison uses it)
+  - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `arguments_text`, `callee_text`
+  - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `layout_text` (none: only the comparison uses it)
 - [ ] **`loading.rt`**
   - otherwise: `read_only_array` (`input_statics` in `RattleLinuxInputs.Inputs`); `input_statics` (`input_statics no_inputs`, in the order of `with_inputs`)
 - [ ] **`mini/arithmetic.rt`**
@@ -127,7 +129,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `RattleMini.Statements.Calls`: `word_in`, `incoming`, `is_word`, `as_word`, `lay`
   - as in `RattleMini.Control`: `has_key`, `is_one_of`, `bits_of`
 - [ ] **`mini/data.rt`**
-  - as in `RattleMini.Chunks`: `size_of`, `total`, `is_zero`, `repeated`, `lay`, `needs_in`
+  - as in `RattleMini.Chunks`: `size_of`, `total`, `is_zero`, `repeated`, `lay`
   - as in `RattleMini.Data`: `digits`, `word`, `points`, `scalar_chunks`, `chunks_of`, `elements_of`, `fields_of`, `static_datum`, `rows`, `table_datum`
   - otherwise: `is_over` (`n < 2 ^ (8 * size)`, negated); `push_gap` (`lay`); `is_closed` (`closed` gives a value); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
 - [ ] **`mini/frames.rt`**
@@ -148,7 +150,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `RattleMini.Data`: `as_elements`
   - as in `RattleMini.Objects`: `size`, `alignment`
   - as in `RattleMini.Layouts`: `find_field`
-  - otherwise: `new` (a constructor); `survey` (none: places while surveying); `insert` (`numbered`, `laid`: how places are added); `note` (none: only the survey uses it); `take_noted` (none: only the survey uses it); `scalar` (the pattern `scalar ty`); `layout_of` (`layout_of` of `RattleLanguage`); `part_of` (`part_of` there); `argument_of` (`argument_of` there); `arguments_of` (the pattern `instance_of _ arguments`); `environment_of` (`Context` of a function's terms); `impl_of` (`impl_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`)
+  - otherwise: `new` (a constructor); `note` (none: it numbers the items that a function names); `take_noted` (none: the same); `scalar` (the pattern `scalar ty`); `layout_of` (`layout_of` of `RattleLanguage`); `part_of` (`part_of` there); `argument_of` (`argument_of` there); `arguments_of` (the pattern `instance_of _ arguments`); `environment_of` (`Context` of a function's terms); `impl_of` (`impl_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`)
 - [ ] **`mini/scalars.rt`**
   - as in `RattleMini.Statements.Scalars`: `by_sign`, `without_sign`, `negated`, `absolute`, `apply_unary`, `apply_binary`, `as_int`, `resized`, `on_words`, `funneled`, `computed_intrinsic`, `computed`
   - as in `RattleMini.Statements.Vectors`: `as_bits`, `lane_of`, `top_bit`, `lane_number`, `convert`, `vector`
@@ -169,7 +171,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - otherwise: `vector` (as in `encoder.rt`); `name_section` (none: only `--wasm-names` uses it, after the module)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `pieces_of` (whose steps are those of before), `module_of`, `entry`
-  - otherwise: `text` (a message); `fmt` (a message); `describe` (a message)
+  - otherwise: `text` (a message); `fmt` (a message); `describe` (a message); `size_of` (`total`); `set_place` (how `numbered` and `laid` add places); `place_of` (`find`)
 - [ ] **`resume.rt`**
   - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `inside` (as there, with `inside_arms`); `resumed` (as there, with `entries` and `or_abort`)
 - [ ] **`selecting.rt`**
@@ -179,12 +181,14 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `prefixed`, `window`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
   - otherwise: `has` (the predicate `dead`)
 - [ ] **`survey.rt`**
-  - as in `RattleMini.Linker.Directory`: `scalar_number`, `mix_type`, `mix_types`, `hash`
   - as in `RattleMini.Survey`: `survey`
-  - otherwise: `and` (`mix`); `then` (two steps of `mix`); `from` (steps of `mix`); `times_plus` (a step of `mix`); `needs_of` (`needs`, in the text that `survey` gives); `reached_from` (none: it only decides what is refused)
+  - otherwise: `function_of` (`function_code`, with its items by number); `datum_made` (`datum_of`, likewise); `batch_of` (some of both); `renumber` (none: from one table's numbers to another's); `new` (a constructor); `made` (a lookup); `put` (an insertion); `make` (`function_code` and `datum_of`, on several threads); `reached_from` (none: it only decides what is refused); `mark` (an insertion in a set); `has` (a lookup)
 - [ ] **`syntax.rt`**
   - as in `Wasm.Syntax`: `plain`
   - as in `RattleMini.Words`: `then`
+- [ ] **`table.rt`**
+  - as in `RattleMini.Linker.Directory`: `scalar_number`, `hash`
+  - otherwise: `and` (`mix`); `then` (two steps of `mix`); `from` (steps of `mix`); `times_plus` (a step of `mix`); `mix_of` (`mix_type`, looked up); `mix_all` (`mix_types`); `add_shape` (`mix_type`, a type at a time); `add_thing` (`hash`); `new` (a constructor); `shapes` (a field); `things` (a field); `shape` (a lookup); `thing` (a lookup); `take_in` (none: from one table's numbers to another's); `renumbered` (none: the same); `all_renumbered` (none: the same); `known_all` (none: the same); `number` (none: a type for its handle); `number_all` (none: the same); `value_of` (none: a handle for its type); `handle` (none: the same); `handles` (none: the same)
 - [ ] **`words.rt`**
-  - as in `WasmBackend.Words`: `to_word`, `of_word`, `number_code`, `gives`, `mask`, `unary_code`, `test_code`, `binary_code`, `most_by`, `at_most_code`, `half_kind`, `pieces`, `unless_none`, `misses`, `home_access`, `misses_all`, `apart_all`, `valid`, `inside_homes`, `indexed_below`, `access`, `is_framed`, `framed`, `framed_command`, `low_part`, `low_store`, `float_move`, `fill_code`, `flush_code`, `put_code`, `address_for`, `word_code`, `address_code`, `under_code`, `store_in`, `part_load`, `part_address`, `part_store`, `keeps_side`, `split_copy`, `whole_side`, `command_code`, `fits_side`
-  - otherwise: `load_word` (cases of `load_code`); `store_word` (cases of `store_code`); `below_code` (`word_code` under a store); `with` (`◌++◌`); `load_below` (cases of `part_load`); `copy_code` (the copy in `command_code`); `bulk_copy` (the copy in `command_code`); `keep_word` (`store_in`); `needs_temporaries` (`split_copy`); `spread_code` (`doubled`, `copy_on` and `next_part`, in one loop)
+  - as in `WasmBackend.Words`: `to_word`, `of_word`, `number_code`, `gives`, `mask`, `unary_code`, `test_code`, `binary_code`, `most_by`, `at_most_code`, `half_kind`, `pieces`, `unless_none`, `misses`, `home_access`, `misses_all`, `apart_all`, `valid`, `inside_homes`, `indexed_below`, `access`, `is_framed`, `framed`, `framed_command`, `low_part`, `low_store`, `float_move`, `fill_code`, `flush_code`, `put_code`, `word_code`, `address_code`, `under_code`, `store_in`, `part_load`, `part_address`, `part_store`, `keeps_side`, `split_copy`, `whole_side`, `command_code`, `fits_side`
+  - otherwise: `address_of` (`address_for`, left open); `load_word` (cases of `load_code`); `store_word` (cases of `store_code`); `below_code` (`word_code` under a store); `with` (`◌++◌`); `load_below` (cases of `part_load`); `copy_code` (the copy in `command_code`); `bulk_copy` (the copy in `command_code`); `keep_word` (`store_in`); `needs_temporaries` (`split_copy`); `spread_code` (`doubled`, `copy_on` and `next_part`, in one loop)
