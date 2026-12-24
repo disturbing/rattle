@@ -14,6 +14,7 @@
 #
 # A run is good if nothing failed but what .github/known-failures.json lists (known_failures.py). Main has failures that
 # take long to fix, and a new one has to show beside them. That list may only get shorter.
+# Each new failure gets one issue, with the commits that it came between. Later runs update and close it (issues.py).
 #
 # The first run needs no published compiler: build-rattle.sh starts from a seed that it pins by SHA-256. That stays
 # so for every later one, so a bad compiler that got published can't hand itself on.
@@ -368,6 +369,69 @@ jobs:
           rm -f rattle/user.bazelrc
           chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
           rm -rf "${RUNNER_TEMP}/d-rattle"
+
+  # One issue for each new failure. It has no right to anything else, since it handles what the tests printed.
+  report:
+    name: report-failures
+    needs: [decide, build, publish, check]
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # For the commits since the last full run.
+          fetch-depth: 0
+
+      - name: Fetch the report of job check
+        if: contains(fromJSON('["success", "failure"]'), needs.check.outputs.judged)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: failures-full
+          path: ${{ runner.temp }}/full
+
+      - name: Open, update and close the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Until a person has set this to `on`, the log and the summary have what it would open.
+          SWITCH: ${{ vars.FULL_RUN_ISSUES }}
+        run: |
+          set -euo pipefail
+          report=()
+          if [ -f "$RUNNER_TEMP/full/report.json" ]; then report=("$RUNNER_TEMP/full/report.json"); fi
+          python3 -I .github/scripts/issues.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "${report[@]}" \
+            "$([ "$SWITCH" = on ] && echo --live || echo --dry)" | tee "$RUNNER_TEMP/issues.log"
+          head --bytes 500000 "$RUNNER_TEMP/issues.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
   record:
     name: record-what-passed
