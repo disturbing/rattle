@@ -13,6 +13,7 @@
 
 mod arm64;
 mod buf;
+mod c_entry;
 mod darwin;
 mod data;
 mod emit;
@@ -56,6 +57,7 @@ impl Arm64Os {
 
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
+use crate::c_entry::ThreadSlots;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{EncodedData, Interner};
 use crate::linux_runtime::linux_base_imports;
@@ -69,6 +71,7 @@ use layout::{Concrete, ItemMap, Types};
 use limits::CompilationConfig;
 use mir::{Constant, Declaration, Generics, PackedDeclaration, PackedFunction, Static};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(crate) fn align_up(v: u64, align: u64) -> u64 {
     let a = align.max(1);
@@ -120,6 +123,176 @@ pub(crate) fn extract_crossing(id: ItemId, st: &Static<'_>) -> Option<Crossing> 
         }
     }
     None
+}
+
+fn calls_c(role: Role) -> bool {
+    matches!(role, Role::Import | Role::ShimImport | Role::CallOfPointer)
+}
+
+/// The id of the adapter that a function which calls C calls instead.
+fn adapter_of(crossing: &Crossing) -> u64 {
+    let adapter = foreign::adapter_name(crossing.name().as_str());
+    object::foreign_id(adapter.as_str()).to_bits()
+}
+
+fn extra_adapter<'a>(extra: &[&'a Crossing], bits: u64) -> Option<&'a Crossing> {
+    for &crossing in extra {
+        if calls_c(crossing.role()) && adapter_of(crossing) == bits {
+            return Some(crossing);
+        }
+    }
+    None
+}
+
+fn extra_import<'a>(extra: &[&'a Crossing], function: u64) -> Option<&'a Crossing> {
+    for &crossing in extra {
+        if matches!(crossing.role(), Role::Import) && crossing.function().to_bits() == function {
+            return Some(crossing);
+        }
+    }
+    None
+}
+
+/// The crossings of a program, by the ids that code has for them.
+#[derive(Drop)]
+pub(crate) struct Crossings {
+    /// The functions that call C, by the id of the adapter that they call.
+    adapters: HashMap<u64, Arc<Crossing>>,
+    pub(crate) adapter_ids: HashSet<u64>,
+    /// The functions that C can have a pointer to, and the one that drops a thread's locals, by id.
+    functions: HashMap<u64, Arc<Crossing>>,
+    drop_locals: Option<u64>,
+}
+
+impl Crossings {
+    pub(crate) fn new() -> Crossings {
+        Crossings {
+            adapters: HashMap::new(),
+            adapter_ids: HashSet::new(),
+            functions: HashMap::new(),
+            drop_locals: None,
+        }
+    }
+
+    /// If two have the same id, the last stays.
+    pub(crate) fn add(&mut self, crossing: Crossing) {
+        let (role, function) = (crossing.role(), crossing.function().to_bits());
+        let shared = Arc::new(crossing);
+        if calls_c(role) {
+            let bits = adapter_of(&shared);
+            self.adapter_ids.insert(bits);
+            self.adapters.insert(bits, Arc::clone(&shared));
+        }
+        if matches!(role, Role::Import | Role::Entry | Role::ThreadEnd) {
+            self.functions.insert(function, shared);
+        }
+        if matches!(role, Role::ThreadEnd) {
+            self.drop_locals = Some(function);
+        }
+    }
+
+    pub(crate) fn adapter(&self, bits: u64) -> Option<&Crossing> {
+        Some(&**self.adapters.get(&bits)?)
+    }
+
+    pub(crate) fn function(&self, bits: u64) -> Option<&Crossing> {
+        Some(&**self.functions.get(&bits)?)
+    }
+
+    /// Whether C can have a pointer to the function, so that a constant for one is its C code.
+    pub(crate) fn has_pointer(&self, function: u64) -> bool {
+        match self.functions.get(&function) {
+            Some(it) => !matches!(it.role(), Role::ThreadEnd),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_entry(&self, function: u64) -> bool {
+        matches!(self.functions.get(&function), Some(it) if matches!(it.role(), Role::Entry))
+    }
+
+    pub(crate) fn drop_locals(&self) -> Option<ItemKey> {
+        Some(data::c_code_key(self.drop_locals?))
+    }
+}
+
+/// The GOT slot of the symbol that an import calls, which is added if there is none yet.
+pub(crate) fn slot_of_import(
+    crossing: &Crossing,
+    is_linux: bool,
+    foreign_dylib: Option<&str>,
+    imports: &mut Vec<DylibImport>,
+    linux_imports: &mut Vec<String>,
+    foreign_got_by_sym: &mut HashMap<String, u32>,
+    uses_foreign_dylib: &mut bool,
+) -> Result<u32, String> {
+    let Some(sym) = crossing.symbol() else {
+        return Err(format!(
+            "arm64: foreign function `{}` has no symbol",
+            crossing.name().as_str()
+        ));
+    };
+    let slot = if is_linux {
+        if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
+            return Err(format!(
+                "error: foreign function `{}` requires `--image <shared-library>`",
+                crossing.name().as_str()
+            ));
+        }
+        if foreign_dylib.is_some() {
+            *uses_foreign_dylib = true;
+        }
+        let linux_sym = String::from(sym.as_str());
+        if let Some(&slot) = foreign_got_by_sym.get(&linux_sym) {
+            slot
+        } else {
+            let slot = linux_imports.len() as u32;
+            linux_imports.push(linux_sym.clone());
+            foreign_got_by_sym.insert(linux_sym, slot);
+            slot
+        }
+    } else {
+        let darwin_sym = format!("_{}", sym.as_str());
+        if let Some(&slot) = foreign_got_by_sym.get(&darwin_sym) {
+            slot
+        } else {
+            let needs_dylib = matches!(crossing.role(), Role::ShimImport)
+                || foreign_dylib.is_some();
+            let ordinal: u8 = if needs_dylib {
+                if foreign_dylib.is_none() {
+                    return Err(format!(
+                        "error: foreign function `{}` requires `--image <dylib>`",
+                        crossing.name().as_str()
+                    ));
+                }
+                *uses_foreign_dylib = true;
+                2
+            } else {
+                1
+            };
+            let slot = imports.len() as u32;
+            imports.push(DylibImport {
+                symbol: darwin_sym.clone(),
+                ordinal,
+            });
+            foreign_got_by_sym.insert(darwin_sym, slot);
+            slot
+        }
+    };
+    Ok(slot)
+}
+
+/// Whether the optimizer emptied a function, since nothing used it.
+fn is_hollow(function: &PackedFunction) -> bool {
+    let mut count: usize = 0;
+    let mut has_other = false;
+    for statement in mir::AllStatements::new(function.get().body) {
+        count = count.wrapping_add(1);
+        if !matches!(statement, mir::Statement::Unreachable) {
+            has_other = true;
+        }
+    }
+    count == 1 && !has_other
 }
 
 /// Compile a full program's MIR [`Unit`]s into a self-signed native Apple Silicon ARM64 Mach-O binary.
@@ -281,8 +454,12 @@ fn emit_program(
     let mut funcs: HashMap<u64, &PackedFunction> = HashMap::new();
     let mut statics: HashMap<u64, &PackedDeclaration> = HashMap::new();
     let mut locals: HashMap<u64, &PackedDeclaration> = HashMap::new();
-    let mut owned_crossings: Vec<(u64, Crossing)> = Vec::new();
-    let mut foreign_adapter_ids: HashSet<u64> = HashSet::new();
+    let mut crossings = Crossings::new();
+    // The function that each constant has a pointer to, if it could be an `extern "C" fn` pointer's.
+    let mut behind: HashMap<u64, u64> = HashMap::new();
+    // What the optimizer dropped, for `drop_locals`.
+    let mut dropped_funcs: HashMap<u64, &PackedFunction> = HashMap::new();
+    let mut dropped_items: HashMap<u64, &PackedDeclaration> = HashMap::new();
 
     // Seed type/item declarations and foreign crossings from `original_crates` first,
     // because whole-program MIR pruning vacates unreferenced `extern-crossing` statics.
@@ -292,13 +469,9 @@ fn emit_program(
             item_map.insert(d.id(), &decl);
             if let Declaration::Static(st) = &decl {
                 if let Some(crossing) = extract_crossing(d.id(), st) {
-                    if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                        let adapter = foreign::adapter_name(crossing.name().as_str());
-                        let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                        if foreign_adapter_ids.insert(adapter_bits) {
-                            owned_crossings.push((adapter_bits, crossing));
-                        }
-                    }
+                    crossings.add(crossing);
+                } else if let Some(function) = c_entry::function_behind(st) {
+                    behind.insert(d.id().to_bits(), function);
                 }
             }
         }
@@ -315,13 +488,9 @@ fn emit_program(
                 Declaration::Static(st) => {
                     statics.insert(d.id().to_bits(), d.item());
                     if let Some(crossing) = extract_crossing(d.id(), st) {
-                        if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                            let adapter = foreign::adapter_name(crossing.name().as_str());
-                            let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                            if foreign_adapter_ids.insert(adapter_bits) {
-                                owned_crossings.push((adapter_bits, crossing));
-                            }
-                        }
+                        crossings.add(crossing);
+                    } else if let Some(function) = c_entry::function_behind(st) {
+                        behind.insert(d.id().to_bits(), function);
                     }
                 }
                 Declaration::ThreadLocal(_) => {
@@ -332,25 +501,39 @@ fn emit_program(
         }
     }
 
-    let mut foreign_adapters: HashMap<u64, &Crossing> = HashMap::new();
-    let mut ci: usize = 0;
-    while ci < owned_crossings.len() {
-        if let Some((bits, crossing)) = owned_crossings.get(ci) {
-            foreign_adapters.insert(*bits, crossing);
+    for &crossing in extra_crossings {
+        if calls_c(crossing.role()) {
+            crossings.adapter_ids.insert(adapter_of(crossing));
         }
-        ci = ci.wrapping_add(1);
     }
-    ci = 0;
-    while ci < extra_crossings.len() {
-        if let Some(&crossing) = extra_crossings.get(ci) {
-            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                let adapter = foreign::adapter_name(crossing.name().as_str());
-                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                foreign_adapter_ids.insert(adapter_bits);
-                foreign_adapters.insert(adapter_bits, crossing);
+    let mut c_pointers: HashMap<u64, u64> = HashMap::new();
+    let mut has_entry = false;
+    for (&constant, &function) in behind.iter() {
+        if crossings.has_pointer(function) || extra_import(extra_crossings, function).is_some() {
+            c_pointers.insert(constant, function);
+            has_entry = has_entry || crossings.is_entry(function);
+        }
+    }
+
+    // The optimizer keeps what `main` reaches. A thread that C started also drops its locals at its end.
+    if has_entry && let Some(drop_locals) = crossings.drop_locals {
+        if funcs.get(&drop_locals).map(|it| is_hollow(it)).unwrap_or(true) {
+            for unit in original_crates {
+                for f in unit.functions() {
+                    let bits = f.id().to_bits();
+                    if funcs.get(&bits).map(|it| is_hollow(it)).unwrap_or(true) {
+                        dropped_funcs.insert(bits, f.item());
+                    }
+                }
+                for d in unit.declarations() {
+                    let bits = d.id().to_bits();
+                    let kept = statics.get(&bits).or(locals.get(&bits));
+                    if !matches!(kept, Some(it) if it.is_same(d.item())) {
+                        dropped_items.insert(bits, d.item());
+                    }
+                }
             }
         }
-        ci = ci.wrapping_add(1);
     }
 
     let main_id = ItemId::root(main_crate).child("main");
@@ -361,6 +544,8 @@ fn emit_program(
     // 2. Initialize layout engine, interner, and OS GOT import tables
     let mut types = Types::new(&item_map);
     let mut interner = Interner::new();
+    interner.c_pointers = Arc::new(c_pointers);
+    let mut thread_slots: Option<ThreadSlots> = None;
 
     let mut imports: Vec<DylibImport> = Vec::new();
     let mut linux_imports: Vec<String> = Vec::new();
@@ -418,8 +603,8 @@ fn emit_program(
     let mut data_items: Vec<(ItemKey, EncodedData)> = Vec::new();
     let mut bss_items: Vec<(ItemKey, u64, u64)> = Vec::new();
     let mut local_items: Vec<(ItemKey, u64, u64)> = Vec::new();
-    let mut linux_start_idx: Option<usize> = None;
-    let mut linux_spawn_idx: Option<usize> = None;
+    let mut start_idx: Option<usize> = None;
+    let mut spawn_idx: Option<usize> = None;
 
     // Code that opens a table compares it with each table there is, so it is compiled again
     // once all are known.
@@ -461,7 +646,9 @@ fn emit_program(
             let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
                 return Err(String::from("arm64: internal missing callee in interner"));
             };
-            let Some(&pf) = funcs.get(&callee.id.to_bits()) else {
+            let bits = callee.id.to_bits();
+            let kept = funcs.get(&bits).copied();
+            let Some(pf) = dropped_funcs.get(&bits).copied().or(kept) else {
                 return Err(format!(
                     "arm64: missing MIR function id={}",
                     callee.id.to_bits()
@@ -473,7 +660,7 @@ fn emit_program(
                 &func,
                 &callee.args,
                 &mut interner,
-                &foreign_adapter_ids,
+                &crossings.adapter_ids,
                 armv80_atomics,
                 short_branches,
             )?;
@@ -512,7 +699,8 @@ fn emit_program(
                 data_items.push((key, enc));
             }
         } else if key.kind == KIND_STATIC {
-            let Some(&pd) = statics.get(&key.id) else {
+            let kept = statics.get(&key.id).copied();
+            let Some(pd) = dropped_items.get(&key.id).copied().or(kept) else {
                 return Err(format!("arm64: missing static declaration id={}", key.id));
             };
             let decl = pd.get();
@@ -531,7 +719,8 @@ fn emit_program(
                 }
             }
         } else if key.kind == KIND_LOCAL {
-            let Some(&pd) = locals.get(&key.id) else {
+            let kept = locals.get(&key.id).copied();
+            let Some(pd) = dropped_items.get(&key.id).copied().or(kept) else {
                 return Err(format!("arm64: missing thread_local declaration id={}", key.id));
             };
             let decl = pd.get();
@@ -553,11 +742,11 @@ fn emit_program(
             }
         } else if key.kind == KIND_RUNTIME {
             if key.id == RT_START {
+                start_idx = Some(code_items.len());
                 let buf = if is_linux {
-                    linux_start_idx = Some(code_items.len());
                     linux_runtime::emit_start(main_key)
                 } else {
-                    runtime::emit_start(main_key)
+                    runtime::emit_start(main_key, None)
                 };
                 code_items.push((key, buf));
             } else if key.id == RT_PANIC {
@@ -600,11 +789,11 @@ fn emit_program(
                 };
                 code_items.push((key, buf));
             } else if key.id == RT_SPAWN {
+                spawn_idx = Some(code_items.len());
                 let buf = if is_linux {
-                    linux_spawn_idx = Some(code_items.len());
                     linux_runtime::emit_spawn()
                 } else {
-                    runtime::emit_spawn()
+                    runtime::emit_spawn(None)
                 };
                 code_items.push((key, buf));
             } else if key.id == RT_SETTINGS {
@@ -613,6 +802,17 @@ fn emit_program(
                 bss_items.push((key, 32, 8));
             } else if key.id == RT_BOUNDS {
                 bss_items.push((key, 48, 8));
+            } else if key.id == RT_C_KEY {
+                bss_items.push((key, c_entry::KEY_ITEM_SIZE, 16));
+            } else if let Some(slots) = thread_slots {
+                let buf = if key.id == RT_C_ENTER {
+                    c_entry::emit_enter(slots, is_linux)
+                } else if key.id == RT_C_LEAVE {
+                    c_entry::emit_leave()
+                } else {
+                    c_entry::emit_thread_end(slots, crossings.drop_locals(), is_linux)
+                };
+                code_items.push((key, buf));
             }
         } else if key.kind == KIND_SYSCALL {
             let Some(name) = interner.syscalls.get(key.id as usize) else {
@@ -628,80 +828,88 @@ fn emit_program(
             let Some(&adapter_id) = interner.foreign_adapters.get(key.id as usize) else {
                 return Err(String::from("arm64: internal missing foreign adapter"));
             };
-            let Some(&crossing) = foreign_adapters.get(&adapter_id.to_bits()) else {
+            let bits = adapter_id.to_bits();
+            let extra = extra_adapter(extra_crossings, bits);
+            let Some(crossing) = extra.or(crossings.adapter(bits)) else {
                 return Err(String::from("arm64: internal missing foreign crossing"));
             };
-            let Some(sym) = crossing.symbol() else {
-                return Err(format!(
-                    "arm64: foreign function `{}` has no symbol",
-                    crossing.name().as_str()
-                ));
-            };
-            let got_slot = if is_linux {
-                linux_dynamic = true;
-                if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
-                    return Err(format!(
-                        "error: foreign function `{}` requires `--image <shared-library>`",
-                        crossing.name().as_str()
-                    ));
-                }
-                if foreign_dylib.is_some() {
-                    uses_foreign_dylib = true;
-                }
-                let linux_sym = String::from(sym.as_str());
-                if let Some(&slot) = foreign_got_by_sym.get(&linux_sym) {
-                    slot
-                } else {
-                    let slot = linux_imports.len() as u32;
-                    linux_imports.push(linux_sym.clone());
-                    foreign_got_by_sym.insert(linux_sym, slot);
-                    slot
-                }
+            let got_slot = if matches!(crossing.role(), Role::CallOfPointer) {
+                None
             } else {
-                let darwin_sym = format!("_{}", sym.as_str());
-                if let Some(&slot) = foreign_got_by_sym.get(&darwin_sym) {
-                    slot
-                } else {
-                    let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                        || foreign_dylib.is_some();
-                    let ordinal: u8 = if needs_dylib {
-                        if foreign_dylib.is_none() {
-                            return Err(format!(
-                                "error: foreign function `{}` requires `--image <dylib>`",
-                                crossing.name().as_str()
-                            ));
-                        }
-                        uses_foreign_dylib = true;
-                        2
-                    } else {
-                        1
-                    };
-                    let slot = imports.len() as u32;
-                    imports.push(DylibImport {
-                        symbol: darwin_sym.clone(),
-                        ordinal,
-                    });
-                    foreign_got_by_sym.insert(darwin_sym, slot);
-                    slot
-                }
+                linux_dynamic = is_linux;
+                Some(slot_of_import(
+                    crossing,
+                    is_linux,
+                    foreign_dylib,
+                    &mut imports,
+                    &mut linux_imports,
+                    &mut foreign_got_by_sym,
+                    &mut uses_foreign_dylib,
+                )?)
             };
             let buf = runtime::emit_foreign_adapter(crossing, &mut types, got_slot, is_linux)?;
+            code_items.push((key, buf));
+        } else if key.kind == KIND_C_CODE {
+            linux_dynamic = is_linux;
+            let extra = extra_import(extra_crossings, key.id);
+            let Some(crossing) = extra.or(crossings.function(key.id)) else {
+                return Err(String::from("arm64: internal missing crossing of a pointer"));
+            };
+            let buf = if matches!(crossing.role(), Role::Import) {
+                let slot = slot_of_import(
+                    crossing,
+                    is_linux,
+                    foreign_dylib,
+                    &mut imports,
+                    &mut linux_imports,
+                    &mut foreign_got_by_sym,
+                    &mut uses_foreign_dylib,
+                )?;
+                c_entry::emit_import_code(key, slot)
+            } else {
+                if thread_slots.is_none() {
+                    thread_slots = Some(ThreadSlots::add(
+                        is_linux,
+                        &mut imports,
+                        &mut linux_imports,
+                        &mut foreign_got_by_sym,
+                    ));
+                    interner.enqueue(rt_key(RT_C_ENTER));
+                    interner.enqueue(rt_key(RT_C_LEAVE));
+                    interner.enqueue(rt_key(RT_C_KEY));
+                    interner.enqueue(rt_key(RT_C_THREAD_END));
+                    if let Some(code) = crossings.drop_locals() {
+                        interner.enqueue(code);
+                    }
+                }
+                let function = ItemKey {
+                    kind: KIND_FUNCTION,
+                    id: interner.intern_callee(ItemId::from_bits(key.id), Vec::new()),
+                    extra: 0,
+                };
+                c_entry::emit_entry_code(key, crossing, &mut types, function, is_linux)?
+            };
             code_items.push((key, buf));
         }
     }
 
     // Upgrade Linux `_start` and `spawn` to hosted libc (`__libc_start_main`/`__libc_init` + `pthread_create`)
     // when emitting a dynamic-PIE ELF64 binary; static-PIE keeps raw `_start` + `clone(220)`.
-    if is_linux && linux_dynamic {
-        if let Some(idx) = linux_start_idx {
-            if let Some(slot) = code_items.get_mut(idx) {
-                slot.1 = linux_runtime::emit_start_dynamic(main_key, is_bionic);
-            }
+    // Where C can call the program, they register their threads too.
+    if (is_linux && linux_dynamic) || thread_slots.is_some() {
+        if let Some(slot) = start_idx.and_then(|at| code_items.get_mut(at)) {
+            slot.1 = if is_linux {
+                linux_runtime::emit_start_dynamic(main_key, is_bionic, thread_slots)
+            } else {
+                runtime::emit_start(main_key, thread_slots)
+            };
         }
-        if let Some(idx) = linux_spawn_idx {
-            if let Some(slot) = code_items.get_mut(idx) {
-                slot.1 = linux_runtime::emit_spawn_dynamic();
-            }
+        if let Some(slot) = spawn_idx.and_then(|at| code_items.get_mut(at)) {
+            slot.1 = if is_linux {
+                linux_runtime::emit_spawn_dynamic(thread_slots)
+            } else {
+                runtime::emit_spawn(thread_slots)
+            };
         }
     }
 

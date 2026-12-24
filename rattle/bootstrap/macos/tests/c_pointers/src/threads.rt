@@ -1,0 +1,39 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Only C starts threads here, so an optimized `main` never drops a thread's locals. C's threads still do.
+
+use std::cell::RefCell;
+
+unsafe extern "C" {
+    fn call_on_threads(f: extern "C" fn(u64) -> u64) -> u64;
+    fn add_to_dropped(amount: u64) -> u64;
+}
+
+struct Total(Vec<u64>);
+
+impl Drop for Total {
+    fn drop(&mut self) {
+        let sum = self.0.iter().fold(0, |sum, it| sum + *it);
+        unsafe { add_to_dropped(sum) };
+    }
+}
+
+std::thread_local! {
+    static TOTAL: RefCell<Total> = RefCell::new(Total(Vec::new()));
+}
+
+extern "C" fn add(amount: u64) -> u64 {
+    TOTAL.with_borrow_mut(|it| it.0.push(amount));
+    amount
+}
+
+fn main() -> u8 {
+    let sum = 2 * (1000 * 120 * 100 + 16 * 4950);
+    unsafe {
+        if call_on_threads(add) != sum {
+            return 1;
+        }
+        if add_to_dropped(0) != sum { 2 } else { 42 }
+    }
+}
