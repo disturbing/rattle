@@ -39,6 +39,9 @@ class World:
         for system in systems:
             root = temp / "made" / f"rattle-{VERSION}-{system}"
             program(root / "bin/rattle", f'echo "{system} $*"')
+            for target in package.TARGETS:
+                (root / "lib" / target).mkdir(parents=True)
+                (root / "lib" / target / "core.rti").touch()
             (root / "logic.hashes").write_text("std 01 Lib.antt\nnative 02 Lib.antt\n")
             package.write_archive(root, self.dist / f"{root.name}.tar.xz")
         root = temp / "proofs" / f"rattle-{VERSION}-arm64-macos"
@@ -95,9 +98,12 @@ def main():
             expect(done.returncode == 0 and command.exists(), f"installs on {name}", done)
             ran = subprocess.run([command, "a b", "c"], capture_output=True, text=True)
             expect(ran.stdout == f"{name} a b c\n", f"the command runs the compiler on {name}", ran)
-            crates = (home / f"rattle/rattle-{VERSION}-{name}/std.crates").read_text()
-            expect(crates.count(".rti") == 7 and str(home) in crates, f"names the library on {name}", done)
             folder = home / f"rattle/rattle-{VERSION}-{name}"
+            for target in package.TARGETS:
+                crates = (folder / "lib" / target / "std.crates").read_text()
+                expect(crates.count(f"={folder}/lib/{target}/") == 7, f"names the library for {target} on {name}", done)
+            expect(f"--target {name} " in done.stdout and f"/lib/{name}/std.crates" in done.stdout,
+                   f"says how to build for {name}", done)
             expect((folder / "logic.words").read_text() == f"--logic-hashes {folder}/logic.hashes --logic std={folder}/logic/std "
                    f"--logic native={folder}/logic/native\n", f"names the logic on {name}", done)
             again, _ = world.install(system, home)
@@ -135,7 +141,7 @@ def main():
             done, home = everything.install(SUPPORTED["x86_64-linux"], features=features)
             folders = [it.name for it in (home / "rattle").glob("*")]
             expect(done.returncode == 0 and folders == [f"rattle-{VERSION}-x86_64-linux-baseline"]
-                   and f"lacks: {' '.join(missing)}. " in done.stdout and "--target" not in done.stdout,
+                   and f"lacks: {' '.join(missing)}. " in done.stdout and "--target x86_64-linux --crate-name" in done.stdout,
                    f"gives a processor without {names} the baseline build", done)
         done, home = everything.install(SUPPORTED["x86_64-linux"])
         folders = [it.name for it in (home / "rattle").glob("*")]

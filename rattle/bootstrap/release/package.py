@@ -12,7 +12,8 @@
 notices and version of Python give the same bytes. An archive holds:
 
     bin/        the compiler, and on macOS the prover's library beside it
-    lib/        each library crate, compiled: .rti and .rtc to check against, .rtb to make code from
+    lib/TARGET/ each library crate, compiled for a target: .rti and .rtc to check against, .rtb to make code from.
+                For x86-64 also its machine code, .rts (.rto for --baseline), and .rtg, the bodies that others copy
     library/    the library's sources and specs, to read
     logic/      the logic that proofs are checked with, by the names in logic.hashes
     notices/    all licenses and notices
@@ -45,6 +46,9 @@ import prove_macos  # noqa: E402
 
 REPO = RATTLE.parent
 FACADE = REPO / "build/macos-facade-dylib"
+
+# What `build` takes the compiled library for. x86_64-windows isn't here, since `build` writes no Windows program.
+TARGETS = ("x86_64-linux", "arm64-macos", "aarch64-linux")
 
 # In the order of their dependencies, with those.
 CRATES = {
@@ -171,16 +175,25 @@ def check_macos(files):
         run("codesign", "--verify", "--strict", file)
 
 
-def compile_library(compiler, target):
-    """The paths are relative, since the compiler may keep them for its messages."""
+def compile_library(compiler, target, folder):
+    """The paths are relative, since the compiler may keep them for its messages. A target has files of its own, since
+    a source file can have a twin that takes its place for one target."""
+    folder.mkdir(parents=True)
     for name, deps in CRATES.items():
-        flags = ["--crate-name", name, "--library-crates", ",".join(CRATES)]
+        flags = ["--target", target, "--crate-name", name, "--library-crates", ",".join(CRATES)]
         for dep in deps:
-            flags += ["--interface", target / f"{dep}.rti", "--codegen-interface", target / f"{dep}.rtc"]
+            flags += ["--interface", folder / f"{dep}.rti", "--codegen-interface", folder / f"{dep}.rtc"]
         root = f"library/{name}/src/lib.rt"
-        run(compiler, "interface", *flags, "--codegen-output", target / f"{name}.rtc",
-            "--output", target / f"{name}.rti", root, cwd=RATTLE)
-        run(compiler, "bodies", *flags, "--output", target / f"{name}.rtb", root, cwd=RATTLE)
+        run(compiler, "interface", *flags, "--codegen-output", folder / f"{name}.rtc",
+            "--output", folder / f"{name}.rti", root, cwd=RATTLE)
+        if target.startswith(("arm64-", "aarch64-")):
+            run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb", root, cwd=RATTLE)
+            continue
+        run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb",
+            "--export-output", folder / f"{name}.rtg", root, cwd=RATTLE)
+        run(compiler, "object", "--target", target, "--crate-name", name, "--output", folder / f"{name}.rts",
+            folder / f"{name}.rtb", *(folder / f"{dep}.rtg" for dep in deps), cwd=RATTLE)
+        run(compiler, "object", "--baseline", *flags, "--output", folder / f"{name}.rto", root, cwd=RATTLE)
 
 
 def copy_sources(target):
@@ -243,20 +256,20 @@ def pack(system, compiler, given_notices, output, allow_dirty):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp, name)
         (root / "bin").mkdir(parents=True)
-        (root / "lib").mkdir()
         binaries = [root / "bin" / it for it in SYSTEMS[system]]
         for file in binaries:
             shutil.copyfile(compiler.parent / file.name, file)
             file.chmod(0o755)
         if system.endswith("-macos"):
             check_macos(binaries)
-        compile_library(binaries[0], root / "lib")
+        for target in TARGETS:
+            compile_library(binaries[0], target, root / "lib" / target)
         copy_sources(root / "library")
         copy_logic(root)
         shutil.copytree(given_notices, root / "notices")
         shutil.copyfile(REPO / "LICENSE", root / "LICENSE")
         shutil.copyfile(REPO / "NOTICE", root / "NOTICE")
-        (root / "BUILD-INFO").write_text(f"commit {head}\nsystem {system}\n" + "".join(
+        (root / "BUILD-INFO").write_text(f"commit {head}\nsystem {system}\ntargets {' '.join(TARGETS)}\n" + "".join(
             f"{sha256(file.read_bytes())}  bin/{file.name}\n" for file in binaries))
         check_names_no_folder(root)
         output.mkdir(parents=True, exist_ok=True)

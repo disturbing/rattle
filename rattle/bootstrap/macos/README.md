@@ -177,7 +177,7 @@ curl -fsSL https://github.com/disturbing/rattle/releases/latest/download/install
 R=~/.rattle/rattle-VERSION-arm64-macos
 
 # Build with the compiled standard library
-rattle build --unproved --target arm64-macos --crate-name hello --output hello $(cat $R/std.crates) hello=hello.rt,core,std
+rattle build --unproved --target arm64-macos --crate-name hello --output hello $(cat $R/lib/arm64-macos/std.crates) hello=hello.rt,core,std
 
 # Check the logic once, which RATTLE_PROOFS=1 makes unnecessary. Then prove a program and build it from its MIR
 mkdir $R/checked && rattle logic --crate-name checked_linux_logic --output $R/checked --threads 8 $(cat $R/logic.words)
@@ -186,7 +186,9 @@ rattle theorem --crate-name NAME --output NAME.theorem --checked-logic $R/checke
 rattle verdict --crate-name NAME --target arm64-macos --output NAME --checked-logic $R/checked $(cat $R/logic.words) NAME.theorem
 ```
 
-A program over `core` also needs `--interface $R/lib/core.rti --contracts $R/proofs/core.contracts` for its theorem, and `$R/proofs/core.theorem` before its own for its verdict. As above, the verdict covers the MIR and not the ARM64 code.
+A program over `core` also needs `--interface $R/lib/x86_64-linux/core.rti --contracts $R/proofs/core.contracts` for its theorem, and `$R/proofs/core.theorem` before its own for its verdict. As above, the verdict covers the MIR and not the ARM64 code.
+
+`lib/` has the compiled library for each of the targets x86_64-linux, arm64-macos and aarch64-linux. Name the target in `--target` and take the library from its folder.
 
 To make a release, build the compiler as above and commit everything. Then:
 
@@ -195,7 +197,7 @@ P=rattle/bootstrap/release/package.py
 python3 $P notices build/notices
 python3 $P pack --system arm64-macos --compiler build/rattle --notices build/notices dist
 tar -xJf dist/rattle-*-arm64-macos.tar.xz -C build
-python3 rattle/bootstrap/macos/prove_library.py --interfaces build/rattle-*-arm64-macos/lib build/library-proofs \
+python3 rattle/bootstrap/macos/prove_library.py --interfaces build/rattle-*-arm64-macos/lib/x86_64-linux build/library-proofs \
   core os access global alloc heap  # not std: three of its functions have goals that AnTT doesn't prove
 python3 $P pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
 python3 $P finish dist

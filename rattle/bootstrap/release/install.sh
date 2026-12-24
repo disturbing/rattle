@@ -168,18 +168,20 @@ main() {
     *) echo "Add it to your PATH:  export PATH=\"$bin:\$PATH\"" ;;
   esac
   echo "To build hello.rt with the standard library:"
-  echo "  rattle build --unproved $(host_target "$system")--crate-name hello --output hello \\"
-  echo "    \$(cat $folder/std.crates) hello=hello.rt,core,std"
+  echo "  rattle build --unproved --target $(target_of "$system") --crate-name hello --output hello \\"
+  echo "    \$(cat $folder/lib/$(target_of "$system")/std.crates) hello=hello.rt,core,std"
 }
 
 # Writes the words that give a build the compiled standard library, and those that give a proof its logic. $1 is where
 # the files are now, and $2 where they will be. A crate comes after its dependencies.
 write_words() {
-  words='--library-crates core,os,access,global,alloc,heap,std'
-  for crate in core os access global alloc heap std; do
-    words="$words $crate=$2/lib/$crate.rti"
+  for target in $(ls "$1/lib"); do
+    words='--library-crates core,os,access,global,alloc,heap,std'
+    for crate in core os access global alloc heap std; do
+      words="$words $crate=$2/lib/$target/$crate.rti"
+    done
+    echo "$words" > "$1/lib/$target/std.crates"
   done
-  echo "$words" > "$1/std.crates"
 
   words="--logic-hashes $2/logic.hashes"
   while read -r library _; do
@@ -188,11 +190,12 @@ write_words() {
   echo "$words" > "$1/logic.words"
 }
 
-# The compiler's default target is x86_64-linux on every system.
-host_target() {
+# Prints the compiler's name for the target that is this system.
+target_of() {
   case $1 in
-    x86_64-linux*) ;;
-    *) echo "--target $1 " ;;
+    x86_64-linux*) echo x86_64-linux ;;
+    arm64-linux) echo aarch64-linux ;;
+    *) echo "$1" ;;
   esac
 }
 
