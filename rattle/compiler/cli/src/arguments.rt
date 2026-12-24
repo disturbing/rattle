@@ -93,12 +93,15 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
-  --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
-                            or x86_64-windows (default on Windows, for the steps that take it). No
-                            machine-code theorem covers ARM64 yet: a verdict for these targets is about MIR
-                            only. NAME.TARGET.rt takes the place of NAME.rt for ARM64, with aarch64-linux or
-                            arm64-macos, and NAME.windows.rt does for Windows; a step that
-                            makes or checks a proof refuses `--target x86_64-windows`
+  --target TARGET           executable target: x86_64-linux, arm64-macos, aarch64-linux (or arm64-linux),
+                            or x86_64-windows. The default of build, of arm64-link and of the steps that read
+                            source and write no proof is the system that rattle runs on, and x86_64-linux
+                            for the others: object, link (on Windows it is Windows, for both) and each step
+                            that makes or checks a proof, verdict included. No machine-code theorem covers
+                            ARM64 yet: a verdict for these targets is about MIR only. For ARM64, a file
+                            NAME.aarch64-linux.rt or NAME.arm64-macos.rt takes the place of NAME.rt, and for
+                            Windows NAME.windows.rt does. A step that makes or checks a proof refuses
+                            `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -155,8 +158,8 @@ options of link and verdict:
 
 option of the steps that read source and write no proof (interface, codegen-interface, shims,
 mir, bodies, expand, test-list, and object with --baseline or -O3), and of link:
-  --target NAME     x86_64-linux, or x86_64-windows, which is the default of a rattle that runs on
-                    Windows, and of no other. For Windows, a file NAME.windows.rt
+  --target NAME     x86_64-linux, x86_64-windows, or for all but object and link one of ARM64's.
+                    Without it, see --target above. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet. build takes it only in a
                     rattle that runs on Windows, with --unproved and without -O3, and says that no proof
@@ -294,12 +297,14 @@ pub struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     pub fn parse(words: &'a [String]) -> Result<Self, String> {
-        Arguments::parse_on(words, host::links_windows())
+        Arguments::parse_on(words, host::target())
     }
 
-    /// `links_windows` is whether the program that parses can write a Windows program, which only a `rattle`
-    /// that runs on Windows can. A test passes it, to take every branch on one machine.
-    pub fn parse_on(words: &'a [String], links_windows: bool) -> Result<Self, String> {
+    /// `runs_on` is the system that the program that parses runs on. A test passes it, to take every branch on one
+    /// machine.
+    pub fn parse_on(words: &'a [String], runs_on: Target) -> Result<Self, String> {
+        // Only a `rattle` that runs on Windows can write a Windows program.
+        let links_windows = matches!(runs_on, Target::X86_64Windows);
         let mut words = words.iter().enumerate();
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |(_, word)| word.as_str()))?,
@@ -403,8 +408,9 @@ impl<'a> Arguments<'a> {
             }
         }
 
-        if links_windows {
-            arguments.default_to_windows();
+        if !arguments.names_target {
+            arguments.target = arguments.default_target(runs_on);
+            arguments.is_windows = matches!(arguments.target, Target::X86_64Windows);
         }
         if arguments.crate_name.is_empty() || arguments.output.is_empty() {
             return Err(String::from("error: `--crate-name` and `--output` are required"));
@@ -596,13 +602,25 @@ impl<'a> Arguments<'a> {
         }
     }
 
-    /// Without a `--target`, a `rattle` that runs on Windows compiles and links for Windows. The steps that refuse
-    /// Windows are for Linux there too, as a proof is, and so what they read has to be made with
-    /// `--target x86_64-linux`.
-    fn default_to_windows(&mut self) {
-        if !self.names_target && (self.reads_source() || matches!(self.step, Step::Link)) {
-            self.target = Target::X86_64Windows;
-            self.is_windows = true;
+    /// The target of a step that is given none. A step that reads source and makes no proof is for the system that
+    /// `rattle` runs on, and so is the link of a program for that system. Everything else is for x86-64 Linux on
+    /// every system: a proof and a verdict mean the same everywhere, and only there does a theorem cover the machine
+    /// code. What they read on another system then has to be made with `--target x86_64-linux`, or they need its
+    /// `--target` too.
+    fn default_target(&self, runs_on: Target) -> Target {
+        let is_for_this_system = match runs_on {
+            Target::X86_64Linux => false,
+            Target::X86_64Windows => self.reads_source() || matches!(self.step, Step::Link),
+            Target::Arm64Macos | Target::Arm64Linux => {
+                // `object` makes x86-64 code whatever its target, and `link` takes only that.
+                matches!(self.step, Step::Arm64Link)
+                    || self.reads_source() && !matches!(self.step, Step::Object)
+            }
+        };
+        if is_for_this_system {
+            runs_on
+        } else {
+            Target::X86_64Linux
         }
     }
 

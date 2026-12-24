@@ -40,7 +40,7 @@ python3 rattle/bootstrap/linux-arm64/build_rattle_linux.py self-host \
 RATTLE=build/rattle python3 -B rattle/bootstrap/linux-arm64/tests/run_static_test.py
 ```
 
-No theorem covers ARM64 code, the join or the foreign code, so every build here is `--unproved`. Pass `--target aarch64-linux` to `rattle build` on this host too, since the default is `x86_64-linux` everywhere.
+No theorem covers ARM64 code, the join or the foreign code, so every build here is `--unproved`. `rattle build` on this host makes ARM64 Linux programs unless it is given another `--target`. The steps for proofs are for `x86_64-linux` on every host, so give them, `verdict` and the `interface` steps before them the same `--target`.
 
 ### 3. Custom ELF dynamic linkers (`--dynamic-linker`)
 
