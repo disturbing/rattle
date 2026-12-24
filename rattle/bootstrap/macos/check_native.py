@@ -7,6 +7,8 @@ import signal
 import subprocess as sp
 import tempfile
 
+from check_frames import check_frames
+
 TESTS = Path(__file__).resolve().parent / 'tests'
 
 # An unproved build's `as` keeps the low bits, as in Rust, through these items of `core` (#943). The minimal
@@ -268,6 +270,7 @@ def main():
             check_sockets(compiler, Path(temp), args)
             check_thread_stack(compiler, Path(temp), args)
             check_casts(compiler, Path(temp), args)
+            check_frames([compiler], temp, *args)
             check_c_pointers(compiler, Path(temp), args)
         check_c_pointers_again(compiler, Path(temp))
 
