@@ -6,6 +6,7 @@
 use super::facts::From;
 use super::matching::Top;
 use super::proof::{Of, P, Pf};
+use super::read::quoted;
 use super::says::{Says, St};
 use super::search::Goal;
 use super::terms::{Head, N};
@@ -321,7 +322,10 @@ impl Search<'_, '_, '_> {
         if !self.of_witnesses.spread.insert(it) {
             return Ok(None);
         }
-        let whole = self.tc.m.quote(self.cx, self.ty(it));
+        // (the goal of a premise may name a variable that has no term in the context)
+        let Some(whole) = quoted(self.tc.m, self.cx, self.ty(it), Val::NONE) else {
+            return Ok(None);
+        };
         let Node::RecTy(_, fields) = self.tc.m.node(whole) else {
             return Ok(None);
         };
@@ -1193,7 +1197,10 @@ impl Search<'_, '_, '_> {
         if self.ground || !matches!(self.view(head), View::Pi(..)) {
             return Vec::new();
         }
-        let whole = self.tc.m.quote(self.cx, ty);
+        // (as may the type of a field)
+        let Some(whole) = quoted(self.tc.m, self.cx, ty, Val::NONE) else {
+            return Vec::new();
+        };
         let Node::Pi(_, gives) = self.tc.m.node(whole) else {
             return Vec::new();
         };
