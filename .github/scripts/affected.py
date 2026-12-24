@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """affected.py BASE [HEAD]: prints a Bazel query for the tests that a changed compiler has to pass in a pull request.
+affected.py --wasm BASE [HEAD]: prints whether the change reaches the wasm32 backend's own AnTT project (wasm-check.sh).
 
 Every action has the compiler as an input, so when that changes, Bazel's cache has no result for any test or proof.
 All of them take hours. This picks:
@@ -78,6 +79,22 @@ def is_proving(files):
                and not it.endswith(".md") for it in files)
 
 
+def reaches_wasm(files, rattle):
+    """It mounts libraries from all over the tree, so any AnTT file of rattle/ counts, and what its mounts are made from."""
+    made_from, folder = set(), {}
+    for line in (rattle / "bootstrap/mounts/sources").read_text(encoding="utf-8").splitlines():
+        crate, kind, path, *_ = line.split()
+        if kind == "folder":
+            folder[crate] = path
+        else:
+            made_from.add(f"rattle/{folder[crate]}/{path}")
+    roots = ("rattle/compiler/backend/wasm/", "rattle/bootstrap/mounts/", "rattle/bootstrap/macos/generate_mounts.py",
+             "antt/Cargo", "antt/rust-toolchain.toml", ".github/scripts/wasm-check.sh")
+    return is_proving(files) or any(
+        it.startswith(roots) or it in made_from or it.endswith("/antt-project.json")
+        or (it.startswith("rattle/") and it.endswith(".antt")) for it in files)
+
+
 def query(names, proving=False):
     def without_manual(targets):
         # A query lists these, though `bazel test //...` skips them. Some need gigabytes, or a processor that the
@@ -100,9 +117,14 @@ def query(names, proving=False):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
+    only_wasm = sys.argv[1:2] == ["--wasm"]
+    commits = sys.argv[2:] if only_wasm else sys.argv[1:]
+    if len(commits) not in (1, 2):
         sys.exit(__doc__)
-    files = changed(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "HEAD")
+    files = changed(*(commits if len(commits) == 2 else [*commits, "HEAD"]))
+    if only_wasm:
+        print("true" if reaches_wasm(files, ROOT / "rattle") else "false")
+        sys.exit()
     found, proving = packages(files, ROOT / "rattle"), is_proving(files)
     print(f"Changed packages: {' '.join('//' + it for it in found) or 'none'}", file=sys.stderr)
     if proving:

@@ -350,7 +350,7 @@ def is_main_good(repository, run=gh):
     listed = run(f"repos/{repository}/actions/workflows/full.yml/runs?branch=main&status=completed&per_page=20", "--jq", ".workflow_runs[].id")
     for it in listed.split():
         ends = lines(f"repos/{repository}/actions/runs/{it}/jobs", "--jq",
-                     ".jobs[] | select(.name == \"full-check\") | .conclusion | @json", run=run)
+                     ".jobs[] | select(.name == \"full-good\") | .conclusion | @json", run=run)
         if ends and ends[0] in ("success", "failure"):
             return ends[0] == "success"
     return True

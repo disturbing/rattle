@@ -243,6 +243,13 @@ class Affected(Tree):
         self.assertEqual(affected.packages(files, self.root / "rattle"), ["compiler/a"])
         self.assertEqual(affected.packages(["rattle/compiler/BUILD.bazel"], self.root / "rattle"), ["compiler"])
 
+    def test_what_reaches_the_wasm_project(self):
+        self.write({"rattle/bootstrap/mounts/sources": "link folder compiler/link\nlink types src/section.rt Site\n"})
+        for path, wanted in [("rattle/compiler/backend/wasm/tools/a.sh", True), ("rattle/compiler/a/specs/A.antt", True),
+                             ("rattle/compiler/link/src/section.rt", True), ("antt/lib/std/Bool.antt", True), ("antt/Cargo.lock", True),
+                             ("rattle/compiler/link/src/other.rt", False), ("rattle/docs/a.md", False), ("antt/docs/a.md", False)]:
+            self.assertEqual(affected.reaches_wasm([path], self.root / "rattle"), wanted, path)
+
     def test_what_checks_proofs_picks_every_proof(self):
         for path, wanted in [("antt/crates/antt-tactics/src/grind.rs", True), ("antt/lib/std/Bool.antt", True), ("rattle/logic/sep/src/A.antt", True),
                              ("antt/crates/antt/tests/grind.rs", False), ("antt/crates/antt-cli/src/lib.rs", False),
@@ -502,6 +509,20 @@ class Judging(unittest.TestCase):
         after = list(known.propose(before, report))
         self.assertEqual([(it["target"], it["errors"]) for it in after], [("//a:a", ["goals: f"]), ("//t:red", ["two"])])
 
+    def test_checks_outside_bazel_are_judged_the_same(self):
+        name = ("wasm/backend", "wasm-check")
+        bad, fine = ("wasm/backend", 1, "error: a hole\n"), ("wasm/model", 0, "")
+        self.assertTrue(known.judge_checks([fine], {})["good"])
+        report = known.judge_checks([fine, bad], {})
+        self.assertEqual((report["good"], report["complete"], report["failures"][0]["new_errors"]), (False, True, ["a hole"]))
+        self.assertTrue(known.judge_checks([fine, bad], {name: {"a hole"}, self.PROOF: {"goals: f"}})["good"])
+        antt = "src/A.antt:2:9: Scope: `x` is not in scope\nsrc/A.antt: 0 declaration(s) admitted\n"
+        failure = known.judge_checks([(*bad[:2], antt)], {})["failures"][0]
+        self.assertEqual((failure["errors"], failure["tail"]), (["src/A.antt: Scope: `x` is not in scope"], antt.splitlines()[0]))
+        gone = known.judge_checks([("wasm/backend", 0, "")], {name: {"a hole"}, self.PROOF: {"goals: f"}})
+        self.assertEqual([it["target"] for it in gone["out_of_date"]], ["wasm/backend"])
+        self.assertEqual(self.judge(listed={name: {"a hole"}}, code=0)["out_of_date"], [])
+
     def test_the_notes_keep_what_was_there_and_say_it_once(self):
         report = self.judge(self.proof(), listed={self.PROOF: {"goals: f"}})
         once = known.notes("A compiler.\r\n", report, "c0ffee", "https://run/1")
@@ -576,6 +597,12 @@ class Issues(unittest.TestCase):
         self.assertEqual(self.there[self.A]["data"]["since"], {"odd --> <!-- text": ["c0", "c1"]})
         self.assertIn("````\n``` @someone --> rattle/a.rt:1 PATH ADDRESS\n````", body)
         self.assertIn("by @ someone (#7)", body)
+
+    def test_a_run_is_as_good_as_its_worst_part(self):
+        self.assertIsNone(issues.merged([]))
+        parts = [{"complete": True, "good": it, "passed": 2, "failures": [it], "blocked": [], "out_of_date": []} for it in (True, False)]
+        both = issues.merged(parts)
+        self.assertEqual((both["complete"], both["good"], both["passed"], both["failures"]), (True, False, 4, [True, False]))
 
     def test_it_counts_only_the_bots_own_issues(self):
         mark = issues.write_mark({"name": "x"})
@@ -864,16 +891,17 @@ class Releasing(unittest.TestCase):
 class Result(unittest.TestCase):
     """The check that merging needs. GitHub reads a skipped job as passed, and this one must not."""
 
-    def passes(self, event="pull_request", light="false", **results):
+    def passes(self, event="pull_request", light="false", wasm="true", **results):
         steps = rules.load(HERE.parent / "workflows/ci.yml")["jobs"]["result"]["steps"]
         script = next(it["run"] for it in steps if it["name"].startswith("Require every job"))
-        given = {"HYGIENE": "success", "CONTRACT_GUARD": "success", "PUBLISHED_COMPILER": "success", "BAZEL_TEST": "success"}
-        own = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "SKIP_HEAVY": light}
+        given = {"HYGIENE": "success", "CONTRACT_GUARD": "success", "PUBLISHED_COMPILER": "success", "BAZEL_TEST": "success",
+                 "WASM_LOGIC": "success"}
+        own = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "SKIP_HEAVY": light, "WASM": wasm}
         return subprocess.run(["bash", "-c", script], env=own | given | results, capture_output=True, check=False).returncode == 0
 
     def test_it_needs_every_job(self):
         self.assertTrue(self.passes())
-        for job in ["HYGIENE", "CONTRACT_GUARD", "PUBLISHED_COMPILER", "BAZEL_TEST"]:
+        for job in ["HYGIENE", "CONTRACT_GUARD", "PUBLISHED_COMPILER", "BAZEL_TEST", "WASM_LOGIC"]:
             for result in ["failure", "cancelled", "skipped"]:
                 with self.subTest(job, result=result):
                     self.assertFalse(self.passes(**{job: result}))
@@ -883,6 +911,8 @@ class Result(unittest.TestCase):
         self.assertTrue(self.passes(light="true", **skipped))
         self.assertFalse(self.passes(light="", **skipped))
         self.assertTrue(self.passes(event="workflow_dispatch", CONTRACT_GUARD="skipped"))
+        self.assertTrue(self.passes(wasm="false", WASM_LOGIC="skipped"))
+        self.assertFalse(self.passes(wasm="", WASM_LOGIC="skipped"))
 
 
 if __name__ == "__main__":

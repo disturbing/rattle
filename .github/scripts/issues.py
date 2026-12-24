@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Keeps one issue for each failure of full.yml on main: opens it, updates it, and closes it once it passes.
 
-issues.py REPOSITORY COMMIT RUN [REPORT] --live|--dry
+issues.py REPOSITORY COMMIT RUN [REPORT..] --live|--dry
 
-REPORT is what known_failures.py wrote. Without it, the run failed before its tests. RUN is the run's address.
+Each REPORT is what known_failures.py wrote. Without any, the run failed before its tests. RUN is the run's address.
 With --dry, or if the repository has its issues switched off, it only prints what it would do. full.yml leaves --dry
 out once the repository variable FULL_RUN_ISSUES is `on`.
 
@@ -86,6 +86,8 @@ def in_words(name, since, test=None):
     step = step.removesuffix(")")
     if step == "test":
         return f"Test {target} fails on main", f"The test `{target}` fails on main.", f"bazel test --define checked=off {target}"
+    if step == "wasm-check":
+        return f"{target} fails its check on main", f"The check of `{target}` fails on main.", "cd .. && .github/scripts/wasm-check.sh all /tmp/wasm"
     if step == "RattleTheorem":
         proof = f"bazel test {test}" if test else f"bazel build {target}"
         functions = [it.removeprefix("goals: ") for it in since if it.startswith("goals: ")]
@@ -233,6 +235,16 @@ def carry_out(repository, actions, issues, run=gh):
         run("--method", "PATCH", f"repos/{repository}/issues/{number}", body=change)
 
 
+def merged(reports):
+    """One report of a run's parts, or None if there is no part."""
+    if not reports:
+        return None
+    return {
+        "complete": all(it["complete"] for it in reports), "good": all(it["good"] for it in reports),
+        "passed": sum(it["passed"] for it in reports),
+    } | {key: [one for it in reports for one in it[key]] for key in ("failures", "blocked", "out_of_date")}
+
+
 def commits_of(good, bad):
     done = subprocess.run(["git", "log", "--first-parent", "--format=%h %s", f"{good}..{bad}"], capture_output=True, text=True, check=False)
     return done.stdout.splitlines() if done.returncode == 0 else []
@@ -240,10 +252,10 @@ def commits_of(good, bad):
 
 def main(words):
     options, words = [it for it in words if it.startswith("--")], [it for it in words if not it.startswith("--")]
-    if options not in (["--live"], ["--dry"]) or len(words) not in (3, 4):
+    if options not in (["--live"], ["--dry"]) or len(words) < 3:
         sys.exit(__doc__)
-    repository, commit, run, *file = words
-    report = json.loads(Path(file[0]).read_text(encoding="utf-8")) if file else None
+    repository, commit, run, *files = words
+    report = merged([json.loads(Path(it).read_text(encoding="utf-8")) for it in files])
     is_on = gh(f"repos/{repository}", "--jq", ".has_issues").strip() == "true"
     issues = existing(repository) if is_on else {}
     actions = list(plan(report, issues, commit, run, commits_of))
