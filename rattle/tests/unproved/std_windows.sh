@@ -6,7 +6,7 @@
 #  * for Linux, std's interface, codegen interface and object are the same as with those files and `os.windows.rt`
 #    deleted, so a Linux program or proof cannot see them;
 #  * `os.windows.rt` is `os.rt` and one more line;
-#  * the twins of the system calls (`os/linux.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
+#  * the twins of the system calls (`os/linux.windows.rt`, `os/linux/unproved.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
 #    from `os/linux.rt` and `intrinsics.rt`, and are those files but for the bodies of the calls;
 #  * the hand-written twins have the interface of their originals, and differ in the lines of
 #    `std_windows/twins/*.diff` only;
