@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 d-rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """Tests install.sh with small stand-ins for the archives, in a temporary folder and without a network.
 
@@ -39,7 +39,13 @@ class World:
         for system in systems:
             root = temp / "made" / f"rattle-{VERSION}-{system}"
             program(root / "bin/rattle", f'echo "{system} $*"')
+            (root / "logic.hashes").write_text("std 01 Lib.antt\nnative 02 Lib.antt\n")
             package.write_archive(root, self.dist / f"{root.name}.tar.xz")
+        root = temp / "proofs" / f"rattle-{VERSION}-arm64-macos"
+        for name in ("proofs/core.theorem", "checked/logic"):
+            (root / name).parent.mkdir(parents=True)
+            (root / name).write_text(name)
+        package.write_archive(root, self.dist / f"{root.name}-proofs.tar.xz")
         package.finish(self.dist)
         for name in ("docker", "podman", "git", "gcc", "cc", "xcrun", "xcodebuild"):
             program(self.tools / name, f'echo "{name}" >> {temp}/forbidden')
@@ -52,7 +58,7 @@ class World:
         assert script.count("/proc/cpuinfo") == 1
         self.installer.write_text(script.replace("/proc/cpuinfo", str(self.cpuinfo)))
 
-    def install(self, system, home=None, macos="15.0", translated=False, features=FEATURES):
+    def install(self, system, home=None, macos="15.0", translated=False, features=FEATURES, proofs=0):
         flags = " ".join(["fpu", "sse4_1", "avx", *features, "avx512f"])
         self.cpuinfo.write_text(f"processor\t: 0\nflags\t\t: {flags}\nbugs\t\t: x\n\n" * 2)
         self.tries += 1
@@ -61,7 +67,7 @@ class World:
         program(self.tools / "sysctl", f'[ "$2" = sysctl.proc_translated ] && echo {int(translated)}')
         environment = {"PATH": f"{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.temp / "nobody"),
                        "RATTLE_HOME": str(home / "rattle"), "RATTLE_BIN": str(home / "bin"),
-                       "RATTLE_DOWNLOADS": self.dist.as_uri(), "MACOS_VERSION": macos}
+                       "RATTLE_DOWNLOADS": self.dist.as_uri(), "MACOS_VERSION": macos, "RATTLE_PROOFS": str(proofs)}
         done = subprocess.run(["/bin/sh", self.installer], env=environment, capture_output=True, text=True)
         return done, home
 
@@ -91,10 +97,27 @@ def main():
             expect(ran.stdout == f"{name} a b c\n", f"the command runs the compiler on {name}", ran)
             crates = (home / f"rattle/rattle-{VERSION}-{name}/std.crates").read_text()
             expect(crates.count(".rti") == 7 and str(home) in crates, f"names the library on {name}", done)
+            folder = home / f"rattle/rattle-{VERSION}-{name}"
+            expect((folder / "logic.words").read_text() == f"--logic-hashes {folder}/logic.hashes --logic std={folder}/logic/std "
+                   f"--logic native={folder}/logic/native\n", f"names the logic on {name}", done)
             again, _ = world.install(system, home)
             expect(again.returncode == 0 and "already" in again.stdout, f"runs again on {name}", again)
             expect(sorted(it.name for it in (home / "rattle").iterdir()) == [f"rattle-{VERSION}-{name}"],
                    f"leaves nothing else on {name}", again)
+
+        def has_proofs(home):
+            folder = home / f"rattle/rattle-{VERSION}-arm64-macos"
+            return all((folder / it).exists() for it in ("proofs/core.theorem", "checked/logic", "bin/rattle"))
+
+        done, home = world.install(SUPPORTED["arm64-macos"], proofs=1)
+        expect(done.returncode == 0 and has_proofs(home), "installs the proofs if asked", done)
+        done, home = world.install(SUPPORTED["arm64-macos"])
+        expect(done.returncode == 0 and not has_proofs(home), "leaves the proofs out if not asked", done)
+        done, _ = world.install(SUPPORTED["arm64-macos"], home, proofs=1)
+        expect(done.returncode == 0 and has_proofs(home), "adds the proofs to an install", done)
+        done, home = world.install(SUPPORTED["x86_64-linux"], proofs=1)
+        expect(done.returncode == 1 and "no recorded proofs for x86_64-linux" in done.stderr and not has_installed(home),
+               "says when a system has no proofs", done)
 
         done, home = world.install(("Darwin", "x86_64"), translated=True)
         expect(done.returncode == 0 and "arm64-macos" in done.stdout, "installs the native one under Rosetta", done)
@@ -134,6 +157,11 @@ def main():
         expect(done.returncode == 1 and (home / "bin/rattle").read_text() == before and not (home / "rattle").exists(),
                "leaves another program's `rattle` alone", done)
 
+        proofs = world.dist / f"rattle-{VERSION}-arm64-macos-proofs.tar.xz"
+        proofs.write_bytes(proofs.read_bytes() + b"x")
+        done, home = world.install(SUPPORTED["arm64-macos"], proofs=1)
+        expect(done.returncode == 1 and "wrong checksum" in done.stderr and not has_installed(home),
+               "installs nothing if only the proofs are damaged", done)
         for archive in world.dist.glob("*.tar.xz"):
             data = bytearray(archive.read_bytes())
             data[len(data) // 2] ^= 1

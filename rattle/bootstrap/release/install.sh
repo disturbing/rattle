@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 d-rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 #
 # Installs a prebuilt, native Rattle compiler with its standard library.
@@ -8,6 +8,7 @@
 #
 # RATTLE_HOME       the folder to install into (default: ~/.rattle)
 # RATTLE_BIN        the folder that gets the `rattle` command (default: ~/.local/bin)
+# RATTLE_PROOFS     if 1, also install the recorded proofs of the standard library, which are larger
 # RATTLE_DOWNLOADS  another place to download from, such as file:///some/folder
 #
 # It needs curl, tar and a SHA-256 tool, which macOS has. It runs nothing in a container, needs no root and changes
@@ -78,6 +79,16 @@ sha256() {
   fi
 }
 
+# Unpacks an archive below $new, once its checksum is right.
+fetch() {
+  echo "Downloading $1.tar.xz"
+  curl -fL --retry 3 --progress-bar -o "$new/archive" "$downloads/$1.tar.xz" ||
+    die "couldn't download $downloads/$1.tar.xz"
+  [ "$(sha256 "$new/archive")" = "$2" ] || die "$1.tar.xz has the wrong checksum, so nothing was installed"
+  tar -xJf "$new/archive" -C "$new" || die "couldn't unpack $1.tar.xz. On Linux, tar needs xz (xz-utils)"
+  rm "$new/archive"
+}
+
 main() {
   home=${RATTLE_HOME:-$HOME/.rattle}
   bin=${RATTLE_BIN:-$HOME/.local/bin}
@@ -110,24 +121,33 @@ main() {
 
   name=rattle-$version-$system
   folder=$home/$name
-  if [ -e "$folder/installed" ]; then
-    echo "Rattle $version is already in $folder"
-  else
-    [ ! -e "$folder" ] || die "$folder exists but isn't a finished install. Move it away and try again"
+  wants_proofs=
+  if [ "${RATTLE_PROOFS:-0}" = 1 ] && [ ! -e "$folder/proofs" ]; then
+    wants_proofs=$(checksum_for "$system-proofs") || die "Rattle $version has no recorded proofs for $system"
+  fi
+  if [ -e "$folder" ] && [ ! -e "$folder/installed" ]; then
+    die "$folder exists but isn't a finished install. Move it away and try again"
+  fi
+
+  if [ ! -e "$folder" ] || [ -n "$wants_proofs" ]; then
     mkdir -p "$home"
     new=$(mktemp -d "$home/new.XXXXXX")
     trap 'rm -rf "$new"' EXIT
     trap 'exit 1' HUP INT TERM
-
-    echo "Downloading $name.tar.xz"
-    curl -fL --retry 3 --progress-bar -o "$new/archive" "$downloads/$name.tar.xz" ||
-      die "couldn't download $downloads/$name.tar.xz"
-    [ "$(sha256 "$new/archive")" = "$expected" ] ||
-      die "$name.tar.xz has the wrong checksum, so nothing was installed"
-    tar -xJf "$new/archive" -C "$new" || die "couldn't unpack $name.tar.xz. On Linux, tar needs xz (xz-utils)"
-
+  fi
+  if [ -n "$wants_proofs" ]; then
+    fetch "$name-proofs" "$wants_proofs"
+  fi
+  if [ -e "$folder" ]; then
+    echo "Rattle $version is already in $folder"
+    if [ -n "$wants_proofs" ]; then
+      mv "$new/$name/checked" "$folder/checked"
+      mv "$new/$name/proofs" "$folder/proofs"
+    fi
+  else
+    fetch "$name" "$expected"
     "$new/$name/bin/rattle" --help >/dev/null || die "the compiler doesn't start here, so nothing was installed"
-    write_crates "$new/$name" "$folder"
+    write_words "$new/$name" "$folder"
     : > "$new/$name/installed"
     mv "$new/$name" "$folder"
   fi
@@ -152,13 +172,20 @@ main() {
   echo "    \$(cat $folder/std.crates) hello=hello.rt,core,std"
 }
 
-# Writes the words that give a build the compiled standard library. A crate comes after its dependencies.
-write_crates() {
+# Writes the words that give a build the compiled standard library, and those that give a proof its logic. $1 is where
+# the files are now, and $2 where they will be. A crate comes after its dependencies.
+write_words() {
   words='--library-crates core,os,access,global,alloc,heap,std'
   for crate in core os access global alloc heap std; do
     words="$words $crate=$2/lib/$crate.rti"
   done
   echo "$words" > "$1/std.crates"
+
+  words="--logic-hashes $2/logic.hashes"
+  while read -r library _; do
+    words="$words --logic $library=$2/logic/$library"
+  done < "$1/logic.hashes"
+  echo "$words" > "$1/logic.words"
 }
 
 # The compiler's default target is x86_64-linux on every system.
