@@ -59,9 +59,13 @@ toolchain_crates() {
 # copy_crate NAME VERSION, and print its row. Cargo only unpacks the crate.
 copy_crate() {
   local manifest license files
-  echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
-  manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
-    grep -o "[^\"]*/$1-$2/Cargo.toml")
+  # Cargo refuses a crate that was withdrawn since, unless a lock file names it. locked_crates has fetched those.
+  manifest=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -mindepth 3 -maxdepth 3 -path "*/$1-$2/Cargo.toml" | head -n 1)
+  if [ -z "$manifest" ]; then
+    echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
+    manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
+      grep -o "[^\"]*/$1-$2/Cargo.toml")
+  fi
 
   license=$(sed -En 's/^license = "(.*)"/\1/p' "$manifest")
   [[ $license =~ ^(MIT|Apache-2\.0|LLVM-exception|Unlicense|0BSD|Zlib|OR|AND|WITH|[ ()/])+$ ]] ||
