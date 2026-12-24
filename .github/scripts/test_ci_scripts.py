@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests what decides which compiler, tests and shared results CI takes: toolchain.py, affected.py, bazel-cache.sh,
-workflow_rules.py, known_failures.py and the last job of ci.yml."""
+workflow_rules.py, known_failures.py, issues.py and the last job of ci.yml."""
 
 import base64
 import copy
@@ -25,7 +25,8 @@ def load(name):
     return module
 
 
-toolchain, affected, rules, known = (load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures"])
+toolchain, affected, rules, known, issues = (
+    load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures", "issues"])
 
 
 class Tree(unittest.TestCase):
@@ -364,6 +365,7 @@ class Rules(unittest.TestCase):
             ("job check must not have a right", lambda _, jobs: jobs["check"].update(permissions={"contents": "write"})),
             ("job build must not have a right", lambda _, jobs: jobs["build"].update(permissions={"contents": "write"})),
             ("job record must not have a right", lambda _, jobs: jobs["record"]["permissions"].update({"attestations": "write"})),
+            ("job report must not have a right", lambda _, jobs: jobs["report"]["permissions"].update({"contents": "write"})),
             ("job build must not take a secret", lambda _, jobs: jobs["build"].update(environment="main-cache")),
             ("job publish must not take a secret", lambda _, jobs: jobs["publish"].update(environment="main-cache")),
             ("must run on ubuntu-latest", lambda _, jobs: jobs["publish"].update({"runs-on": "battleship-16core"})),
@@ -417,6 +419,7 @@ class Judging(unittest.TestCase):
         report = self.judge(self.proof(), self.red(), listed={self.PROOF: {"goals: f"}, self.TEST: {"two"}})
         self.assertTrue(report["good"])
         self.assertEqual(report["blocked"], ["//a:a_test", "//b:verdict_test"])
+        self.assertEqual([it["seen_by"] for it in report["failures"]], ["//a:a_test", "//t:red"])
         self.assertTrue(self.judge(self.proof(), listed={self.PROOF: None})["good"])
 
     def test_a_known_failure_hides_no_other(self):
@@ -475,6 +478,81 @@ class Judging(unittest.TestCase):
         self.assertTrue(once.startswith("A compiler.\n\n"))
         self.assertIn("Known failures: 1", once)
         self.assertEqual(known.notes(once, report, "c0ffee", "https://run/1"), once)
+
+
+class Issues(unittest.TestCase):
+    """A few full runs after each other, with the issues that GitHub would have."""
+
+    def setUp(self):
+        self.there = {}
+
+    def failure(self, target="//a:a", errors=("goals: f",), new=True, step="RattleTheorem", tail="error: `f` has goals"):
+        return {"target": target, "step": step, "errors": list(errors), "new": new, "new_errors": list(errors) if new else [],
+                "unlisted": False, "tail": tail, "seen_by": target}
+
+    def full(self, commit, *failures, complete=True, blocked=(), out_of_date=()):
+        report = {"complete": complete, "good": complete and not any(it["new"] for it in failures), "all": True, "passed": 5,
+                  "failures": list(failures), "blocked": list(blocked), "out_of_date": list(out_of_date)}
+        return self.step(commit, report)
+
+    def step(self, commit, report):
+        actions = list(issues.plan(report, self.there, commit, "https://run", lambda good, bad: [f"{bad} by @someone (#7)"]))
+        for action, name, _, text in actions:
+            issue = self.there.setdefault(name, {"number": len(self.there) + 1})
+            issue["open"] = action != "close"
+            if action != "close":
+                issue["body"], issue["data"] = text, issues.read_mark(text)
+        return [(it[0], it[1]) for it in actions if it[1] != issues.STATE]
+
+    A = "//a:a (RattleTheorem)"
+
+    def test_one_failure_has_one_issue_until_it_passes(self):
+        self.assertEqual(self.full("c1"), [])
+        self.assertEqual(self.full("c2", self.failure()), [("open", self.A)])
+        self.assertEqual(self.there[self.A]["data"]["since"], {"goals: f": ["c1", "c2"]})
+        self.assertEqual(self.full("c3", self.failure(errors=["goals: f", "goals: g"])), [("update", self.A)])
+        self.assertEqual(self.there[self.A]["data"]["since"], {"goals: f": ["c1", "c2"], "goals: g": ["c2", "c3"]})
+        self.assertEqual(self.full("c4"), [("close", self.A)])
+        self.assertEqual(self.full("c5"), [])
+        self.assertEqual(self.full("c6", self.failure()), [("reopen", self.A)])
+        self.assertEqual(self.there[self.A]["data"]["since"], {"goals: f": ["c5", "c6"]})
+
+    def test_a_run_that_says_nothing_closes_nothing(self):
+        self.full("c1", self.failure())
+        self.assertEqual(self.full("c2", complete=False), [("open", issues.BROKEN)])
+        self.assertEqual(self.step("c3", None), [("update", issues.BROKEN)])
+        self.assertEqual(self.there[issues.STATE]["data"]["commit"], "c1")
+        self.assertEqual(self.full("c4", self.failure("//b:b", new=False), blocked=["//a:a_test"]), [("close", issues.BROKEN)])
+        self.assertTrue(self.there[self.A]["open"])
+        self.assertEqual(self.full("c5", self.failure(new=False)), [("close", self.A)])
+
+    def test_known_failures_need_no_issue_but_what_is_gone_does(self):
+        self.assertEqual(self.full("c1", self.failure(new=False)), [])
+        gone = [{"target": "//a:a", "step": "RattleTheorem", "errors": ["goals: f"]}]
+        self.assertEqual(self.full("c2", out_of_date=gone), [("open", issues.OUT_OF_DATE)])
+        self.assertEqual(self.full("c3"), [("close", issues.OUT_OF_DATE)])
+
+    def test_a_broken_compiler_is_one_issue(self):
+        self.full("c1", self.failure())
+        many = [self.failure(f"//t:t{it}", step="test") for it in range(99)]
+        self.assertEqual(self.full("c2", self.failure(), *many), [("update", self.A), ("open", issues.MANY)])
+
+    def test_what_a_test_printed_stays_text(self):
+        address = ".".join(["10", "1", "2", "3"])
+        tail = f"``` @someone --> /home/me/work/rattle/rattle/rattle/a.rt:1 /home/me/secret {address}"
+        self.full("c0")
+        self.full("c1", self.failure(errors=["odd --> <!-- text"], tail=tail))
+        body = self.there[self.A]["body"]
+        self.assertEqual(self.there[self.A]["data"]["since"], {"odd --> <!-- text": ["c0", "c1"]})
+        self.assertIn("````\n``` @someone --> rattle/a.rt:1 PATH ADDRESS\n````", body)
+        self.assertIn("by @ someone (#7)", body)
+
+    def test_it_counts_only_the_bots_own_issues(self):
+        mark = issues.write_mark({"name": "x"})
+        listed = [{"number": n, "state": "open", "body": body, "by": by, "pull": False}
+                  for n, body, by in [(1, mark, issues.BOT), (2, mark, "someone"), (3, "text\n" + mark, issues.BOT), (4, None, issues.BOT)]]
+        found = issues.existing("o/r", lambda *words: "\n".join(json.dumps(it) for it in listed))
+        self.assertEqual({name: it["number"] for name, it in found.items()}, {"x": 1})
 
 
 class Result(unittest.TestCase):

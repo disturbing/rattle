@@ -23,6 +23,8 @@ ON_MAIN = "github.ref == 'refs/heads/main'"
 MAY_WRITE = {
     "publish": {"contents": "write", "id-token": "write", "attestations": "write"},
     "record": {"contents": "write"},
+    # It opens an issue for each new failure.
+    "report": {"issues": "write"},
 }
 
 

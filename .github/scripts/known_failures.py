@@ -30,7 +30,7 @@ LIST = Path(__file__).resolve().parents[1] / "known-failures.json"
 UNLISTED = "unlisted"
 # Bazel's codes for a run that got to its end: all passed, an action failed, a test failed.
 ENDED = {0, 1, 3}
-TAIL_LINES, TAIL_BYTES = 40, 4000
+TAIL_LINES, TAIL_BYTES = 20, 3000
 
 
 def read_list(path):
@@ -78,11 +78,11 @@ def errors_in(text):
 
 
 def tail(text):
-    """The first error with what follows it, or else the last lines, for a person to read."""
-    lines = text.splitlines()
-    first = next((at for at, line in enumerate(lines) if line.startswith("error: ")), None)
-    kept = lines[-TAIL_LINES:] if first is None else lines[first : first + TAIL_LINES]
-    return "\n".join(it[:300] for it in kept)[:TAIL_BYTES]
+    """The telling lines, for a person to read: each error with its place and its goals, or else the end of the output."""
+    lines = [it for it in text.splitlines() if it.strip() and not re.match(r'exec \$\{PAGER|Executing tests from |-+$', it)]
+    if any(it.startswith("error: ") for it in lines):
+        lines = [it for it in lines if re.match(r"error: | *--> | *\d* *\| *\S| +goal ", it)][:TAIL_LINES]
+    return "\n".join(it[:160] for it in lines[-TAIL_LINES:])[:TAIL_BYTES]
 
 
 def output(file):
@@ -140,6 +140,13 @@ def read_run(lines):
     return failed, unbuilt, passed, code
 
 
+def seen_by(target, unbuilt):
+    """A test that needs what failed, so that a person can run just that: its own if there is one. Or else None."""
+    tests = sorted(it for it, causes in unbuilt.items() if target in causes and it.endswith("_test"))
+    near = [it for it in tests if it.partition(":")[0] == target.partition(":")[0]]
+    return next((it for it in [f"{target}_test"] if it in tests), None) or next(iter(near + tests), None)
+
+
 def judge(lines, known, has_all=False):
     failed, unbuilt, passed, code = read_run(lines)
     broken = {target for target, step in failed if step != "test"}
@@ -158,6 +165,7 @@ def judge(lines, known, has_all=False):
         failures.append({
             "target": target, "step": step, "errors": sorted(errors), "new": is_new,
             "new_errors": sorted(others), "unlisted": name in known and allowed is None, "tail": entry["tail"],
+            "seen_by": target if step == "test" else seen_by(target, unbuilt),
         })
 
     out_of_date = []
