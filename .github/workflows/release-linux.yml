@@ -1,0 +1,233 @@
+# Builds, packs and tests the release for x86-64 Linux on GitHub's own runners. It publishes nothing: a person takes
+# the artifact `release`, or `release-with-proofs`, and makes the release.
+#
+#   compiler   the seed of build-rattle.sh builds this tree's compiler, whose last two stages have to be equal,
+#              and packs it twice
+#   test       a machine that never had the build installs the archive and uses it
+#   arm64      a machine with an ARM64 processor runs the programs that the installed compiler made for it
+#   proofs     adds the recorded proofs of the library. The others don't wait for it
+#
+# As in ci.yml, no cache outlives a job, and jobs hand on only artifacts of their own run.
+
+name: release-linux
+
+on:
+  push:
+    branches: [work/linux-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Make room for steps that need more memory than the machine has
+        run: |
+          set -euo pipefail
+          nproc; lscpu | grep 'Model name'; free -g; df -h
+          sudo fallocate -l 24G /swap-for-rattle
+          sudo chmod 600 /swap-for-rattle
+          sudo mkswap /swap-for-rattle
+          sudo swapon /swap-for-rattle
+
+      # First, since it can fail and the build takes long. The build leaves this folder alone.
+      - name: Collect the notices
+        run: |
+          set -euo pipefail
+          (cd antt && rustup target add x86_64-unknown-linux-musl)
+          rattle/bootstrap/notices.sh
+          python3 -B rattle/bootstrap/release/package.py --help > /dev/null
+
+      - name: Build the compiler from the pinned seed
+        run: |
+          set -euo pipefail
+          export XDG_CACHE_HOME="$RUNNER_TEMP/xdg"
+          .github/scripts/build-rattle.sh 2>&1 | while IFS= read -r line; do printf '%(%T)T %s\n' -1 "$line"; done
+          cmp rattle/build/stage4/rattle rattle/build/stage5/rattle
+          file rattle/build/rattle
+          { echo "Stages 4 and 5:"; echo '```'; sha256sum rattle/build/stage{4,5}/rattle; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          free -g; df -h .
+
+      # The table of system calls is made by the build, and the proofs need it.
+      - name: Hand the compiler on
+        run: tar -cf compiler.tar -C rattle/build rattle call-table
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler
+          path: compiler.tar
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Pack it twice
+        run: |
+          set -euo pipefail
+          for folder in dist again; do
+            python3 rattle/bootstrap/release/package.py pack --system x86_64-linux --compiler rattle/build/rattle \
+              --notices rattle/build/notices "$folder"
+          done
+          cmp dist/*.tar.xz again/*.tar.xz
+          python3 rattle/bootstrap/release/package.py finish dist
+          { echo "Packed:"; echo '```'; cat dist/SHA256SUMS; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      - name: The installer's own tests
+        run: python3 rattle/bootstrap/release/test_install.py | grep -v '^[0-9a-f]\{64\} '
+
+      - name: Get workerd, only to run the test's modules in it
+        run: npm install --prefix "$RUNNER_TEMP/workerd" --no-audit --no-fund workerd@1.20261217.1
+
+      - name: Install it and use it
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+          # WebAssembly needs a recent Node, which the runner keeps beside its default one.
+          newest=$(find "$RUNNER_TOOL_CACHE/node" -path '*/bin/node' | sort -V | tail -1)
+          [ -z "$newest" ] || export PATH="${newest%/node}:$PATH"
+          node --version
+          export WORKERD="$RUNNER_TEMP/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd"
+          rattle/bootstrap/release/test_release.sh dist "$RUNNER_TEMP/release" 2>&1 | tee test.log
+          { echo "Test:"; echo '```'; grep '^ok\|^note' test.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install it on systems with an old C library, and with another one
+        run: |
+          set -euo pipefail
+          cat > in-container.sh << 'END'
+          set -eu
+          mkdir /tmp/home && cd /tmp
+          HOME=/tmp/home RATTLE_DOWNLOADS=file:///dist sh /dist/install.sh > log 2>&1 || { cat log; exit 1; }
+          printf 'fn main() {\n    println!("hello");\n}\n' > hello.rt
+          for level in '' -O3; do
+            /tmp/home/.local/bin/rattle build --unproved --target x86_64-linux $level --crate-name hello --output hello \
+              $(cat /tmp/home/.rattle/rattle-*/lib/x86_64-linux/std.crates) hello=hello.rt,core,std
+            [ "$(./hello)" = hello ]
+          done
+          END
+          # The first two have curl and xz. The others show that the compiler asks for nothing of the system.
+          for image in centos:7 fedora:28; do
+            docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/in-container.sh:/in-container.sh:ro" "$image" sh /in-container.sh
+            echo "ok: installs on $image" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          mkdir unpacked && tar -xJf dist/rattle-*-x86_64-linux.tar.xz -C unpacked --strip-components=1
+          for image in debian:10 ubuntu:18.04 alpine:3.20; do
+            docker run --rm -v "$PWD/unpacked:/r:ro" "$image" sh -c '
+              cd /tmp && printf "fn main() {\n    println!(\"hello\");\n}\n" > hello.rt
+              /r/bin/rattle build --unproved --target x86_64-linux --crate-name hello --output hello \
+                --library-crates core,os,access,global,alloc,heap,std \
+                $(for c in core os access global alloc heap std; do echo $c=/r/lib/x86_64-linux/$c.rti; done) \
+                hello=hello.rt,core,std && [ "$(./hello)" = hello ]'
+            echo "ok: runs on $image" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-programs
+          path: ${{ runner.temp }}/release/arm64
+          if-no-files-found: error
+          retention-days: 3
+
+  arm64:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm64-programs
+      - name: Run them
+        run: |
+          set -euo pipefail
+          uname -m
+          for program in {hello,sums}-{dev,O3}; do
+            chmod +x "$program"
+            "./$program" | diff - "${program%-*}.expected"
+            echo "ok: $program on ARM64" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  proofs:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      - name: Prove the library, and pack the proofs
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 24G /swap-for-rattle
+          sudo chmod 600 /swap-for-rattle
+          sudo mkswap /swap-for-rattle
+          sudo swapon /swap-for-rattle
+          mkdir -p rattle/build unpacked
+          tar -xf compiler.tar -C rattle/build
+          tar -xJf dist/rattle-*-x86_64-linux.tar.xz -C unpacked --strip-components=1
+          python3 -u rattle/bootstrap/macos/prove_library.py --rattle "$PWD/rattle/build/rattle" --target x86_64-linux \
+            --interfaces unpacked/lib/x86_64-linux --logic-cache "$PWD/logic" -j "$(nproc)" "$PWD/proofs"
+          python3 rattle/bootstrap/release/package.py pack-proofs --system x86_64-linux --proofs proofs \
+            --checked logic/checked_linux_logic dist
+          python3 rattle/bootstrap/release/package.py finish dist
+
+      - name: Install it with the proofs, and prove a program that prints
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/home" && cd "$RUNNER_TEMP"
+          HOME="$RUNNER_TEMP/home" RATTLE_PROOFS=1 RATTLE_DOWNLOADS="file://$GITHUB_WORKSPACE/dist" sh "$GITHUB_WORKSPACE/dist/install.sh"
+          folder=$(echo home/.rattle/rattle-*)
+          below=() theorems=()
+          for crate in core os access global alloc heap std; do
+            below+=(--interface "$folder/lib/x86_64-linux/$crate.rti" --contracts "$folder/proofs/$crate.contracts")
+            theorems+=("$folder/proofs/$crate.theorem")
+          done
+          read -ra logic <<< "--checked-logic $folder/checked $(cat "$folder/logic.words")"
+          home/.local/bin/rattle theorem --crate-name hello --output hello.theorem "${logic[@]}" "${below[@]}" \
+            --untracked "$GITHUB_WORKSPACE/rattle/tests/programs/hello/src/main.rt"
+          home/.local/bin/rattle verdict --crate-name hello --output hello "${logic[@]}" "${theorems[@]}" hello.theorem
+          [ "$(./hello)" = hello ]
+          { echo "With the proofs:"; echo '```'; cat "$GITHUB_WORKSPACE/dist/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-with-proofs
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
