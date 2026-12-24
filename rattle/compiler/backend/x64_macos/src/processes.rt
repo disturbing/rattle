@@ -1,0 +1,129 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The system calls that start a process and wait for one, and those that map a file. The logic has
+//! no model of them, so a program that uses them never has a verdict.
+
+use crate::calls::{call_checked, close_frame, map_bits, open_frame};
+use crate::routines::{self, leave};
+use arm64_macos::darwin;
+use assembler::AluOp::{Add, And, Cmp, Or};
+use assembler::Instruction::{Alu, Load, Mov, ShiftImm, Store};
+use assembler::Register::{R8, R10, R12, Rax, Rbx, Rcx, Rdx, Rsi};
+use assembler::RelativeOp::{Jump, JumpIf, LoadAddress};
+use assembler::ShiftOp::{Shl, Shr};
+use assembler::Source::{Imm, Reg};
+use assembler::{Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Contents, Data, Declaration, Definition, Symbol};
+use runtime::at;
+
+/// The signals up to 31, by macOS's numbers: Linux's number for each. Linux lacks SIGEMT and SIGINFO, which stay 7 and 29,
+/// SIGBUS and SIGIO there.
+const LINUX_SIGNALS: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29, 24, 25, 26, 27, 28, 29, 10, 12,
+];
+
+/// `MAP_SHARED`, `MAP_PRIVATE`, `MAP_FIXED` and `MAP_ANONYMOUS`.
+const MAP_FLAGS: [(i32, i32); 4] = [(1, 1), (2, 2), (0x10, 0x10), (0x20, 0x1000)];
+
+/// `WNOHANG`, `WUNTRACED` and `WCONTINUED`.
+const WAIT_FLAGS: [(i32, i32); 3] = [(1, 1), (2, 2), (8, 0x10)];
+
+/// What the low byte of the status says of a process that has stopped. macOS says of one that goes on that it stopped by
+/// `SIGCONT`, and Linux has a number of its own.
+const STOPPED: i32 = 0x7F;
+const CONTINUES: i32 = 0x137F;
+const LINUX_CONTINUES: i32 = 0xFFFF;
+
+fn table() -> Symbol {
+    Symbol::Static(ItemId::root("x64_macos").child("processes").child("LINUX_SIGNALS"))
+}
+
+/// The table of signals.
+pub fn definition() -> Definition {
+    let declaration = Declaration::new(table(), Name::new("_linux_signals"), Vec::new());
+    Definition::new(declaration, Contents::Constant(Data::new(LINUX_SIGNALS.to_vec(), Vec::new(), 1)))
+}
+
+/// `number` is macOS's number of a signal, less than 32, and then Linux's. It changes `r8`.
+fn map_signal(asm: &mut Assembler, number: Register) {
+    asm.refer(LoadAddress(R8), table());
+    asm.emit(Alu(Add, R8, Reg(number)));
+    asm.emit(Load(number, Width::Bits8, at(R8, 0)));
+}
+
+/// `wait4(process, status, options, usage)`.
+pub fn wait_for(asm: &mut Assembler) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    let no_status = asm.new_label();
+    let to_no_status = no_status.label();
+    let stopped = asm.new_label();
+    let to_stopped = stopped.label();
+    let store = asm.new_label();
+    let to_store = store.label();
+    open_frame(asm, 0);
+    asm.emit(Mov(Rbx, Reg(Rsi)));
+    asm.emit(Mov(R12, Reg(Rcx)));
+    asm.emit(Mov(R8, Reg(Rdx)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    map_bits(asm, R8, Rdx, &WAIT_FLAGS);
+    call_checked(asm, routines::WAIT4);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::LessOrEqual), to_done);
+
+    asm.emit(Alu(Cmp, Rbx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_no_status);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rbx, 0)));
+    asm.emit(Mov(Rdx, Reg(Rcx)));
+    asm.emit(Alu(And, Rdx, Imm(STOPPED)));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_store);
+    asm.emit(Alu(Cmp, Rdx, Imm(STOPPED)));
+    asm.jump(JumpIf(Condition::Equal), to_stopped);
+    // A signal ended it. The bits below that number say so, and the next one whether there is a dump of its memory.
+    asm.emit(Alu(And, Rdx, Imm(31)));
+    map_signal(asm, Rdx);
+    asm.emit(Alu(And, Rcx, Imm(0x80)));
+    asm.emit(Alu(Or, Rcx, Reg(Rdx)));
+    asm.jump(Jump, to_store);
+
+    asm.bind(stopped);
+    let goes_on = asm.new_label();
+    let to_goes_on = goes_on.label();
+    asm.emit(Alu(Cmp, Rcx, Imm(CONTINUES)));
+    asm.jump(JumpIf(Condition::Equal), to_goes_on);
+    asm.emit(ShiftImm(Shr, Rcx, 8));
+    asm.emit(Alu(And, Rcx, Imm(31)));
+    map_signal(asm, Rcx);
+    asm.emit(ShiftImm(Shl, Rcx, 8));
+    asm.emit(Alu(Or, Rcx, Imm(STOPPED)));
+    asm.jump(Jump, to_store);
+    asm.bind(goes_on);
+    asm.emit(Mov(Rcx, Imm(LINUX_CONTINUES)));
+    asm.bind(store);
+    asm.emit(Store(Width::Bits32, at(Rbx, 0), Rcx));
+
+    // macOS's microseconds have half the size, and it counts the memory in bytes where Linux counts 1,024 of them.
+    asm.bind(no_status);
+    asm.emit(Alu(Cmp, R12, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Store(Width::Bits32, at(R12, 12), Rcx));
+    asm.emit(Store(Width::Bits32, at(R12, 28), Rcx));
+    asm.emit(Load(Rcx, Width::Bits64, at(R12, 32)));
+    asm.emit(ShiftImm(Shr, Rcx, 10));
+    asm.emit(Store(Width::Bits64, at(R12, 32), Rcx));
+    asm.bind(done);
+    close_frame(asm, 0);
+}
+
+/// `mmap` with a file. The result is an address, or minus an error.
+pub fn map_file(asm: &mut Assembler) {
+    asm.emit(Mov(R10, Reg(Rcx)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    map_bits(asm, R10, Rcx, &MAP_FLAGS);
+    call_checked(asm, darwin::IMP_MMAP);
+    leave(asm);
+}

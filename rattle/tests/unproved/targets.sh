@@ -73,4 +73,4 @@ done
 refuses 'reads no source' export --target x86_64-windows plain.linux
 refuses 'reads no source' object --target x86_64-windows plain.linux
 # The only other target is Linux.
-refuses 'unknown target `x86_64-macos`' mir --target x86_64-macos twin/app.rt
+refuses 'unknown target `x86_64-freebsd`' mir --target x86_64-freebsd twin/app.rt

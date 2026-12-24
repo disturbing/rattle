@@ -1,0 +1,35 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `link --unproved --target x86_64-macos` for a `rattle` that runs on an Intel Mac: the link of `link_macos`
+//! (`compiler/cli/link_macos`). Nothing here is proved, and no program that has a verdict reads this file.
+
+use crate::arguments::Arguments;
+use crate::stored::Input;
+use crate::{disk, messages, steps, stored};
+use pool::Pool;
+
+/// The objects are loaded whole, and the link keeps what `main` reaches.
+#[unconfined]
+pub fn link(arguments: &Arguments<'_>, inputs: Vec<Input>, pool: &Pool) -> Result<(), String> {
+    let objects = stored::load_whole(inputs, pool)?;
+    let program = x64_macos::link_macos(
+        objects,
+        arguments.crate_name,
+        arguments.limits,
+        arguments.runtime(),
+        arguments.image,
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| match &error {
+        x64_macos::Error::Build(error) => steps::link_error(arguments, error),
+        x64_macos::Error::Adapter(error) => format!("error: {}", messages::adapter_error(error)),
+        x64_macos::Error::NeedsImage(name) => {
+            format!("error: the foreign function `{name}` needs `--image` with the library that has it")
+        }
+    })?;
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}

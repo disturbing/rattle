@@ -1,0 +1,416 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The system calls about files whose flags or structures macOS has in another form: opening one, examining one,
+//! listing a folder, the working folder and the times of a file. `arm64_macos::runtime` does the same for ARM64.
+
+use crate::calls::{call_checked, close_frame, fix_folder, load_error, map_bits, open_frame};
+use crate::routines::{call_import, leave};
+use arm64_macos::darwin;
+use assembler::AluOp::{Add, And, Cmp, Or, Sub};
+use assembler::Instruction::{Alu, Cmov, Lea, Load, Mov, ShiftImm, Store, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R12, Rax, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Jump, JumpIf};
+use assembler::ShiftOp::{Shl, Shr};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Register, Width};
+use runtime::at;
+
+/// The size of macOS's `struct stat`.
+const STAT_BYTES: i32 = 144;
+
+/// Linux's number of each flag of `open`, and macOS's. `O_SYNC` has the bit of `O_DSYNC` too. The rest have no
+/// counterpart, and are left out.
+const OPEN_FLAGS: [(i32, i32); 11] = [
+    (0x40, 0x200),           // O_CREAT
+    (0x80, 0x800),           // O_EXCL
+    (0x200, 0x400),          // O_TRUNC
+    (0x100, 0x2_0000),       // O_NOCTTY
+    (0x400, 0x8),            // O_APPEND
+    (0x800, 0x4),            // O_NONBLOCK
+    (0x1000, 0x40_0000),     // O_DSYNC
+    (0x10_0000, 0x80),       // O_SYNC
+    (0x1_0000, 0x10_0000),   // O_DIRECTORY
+    (0x2_0000, 0x100),       // O_NOFOLLOW
+    (0x8_0000, 0x100_0000),  // O_CLOEXEC
+];
+
+/// What `F_GETFL` can answer, from macOS's numbers to Linux's.
+const STATUS_FLAGS: [(i32, i32); 5] =
+    [(0x8, 0x400), (0x4, 0x800), (0x40_0000, 0x1000), (0x80, 0x1000), (0x80, 0x10_0000)];
+
+const ACCESS_MODE: i32 = 3;
+const EMPTY_PATH: i32 = 0x1000;
+const LINUX_NO_FOLLOW: i32 = 0x100;
+const LINUX_FOLLOWS: i32 = 0x400;
+const NOW: i32 = 0x3FFF_FFFF;
+const OMIT: i32 = 0x3FFF_FFFE;
+const GET_STATUS_FLAGS: i32 = 3;
+
+/// `open(path, flags, mode)` becomes `openat` with the working folder, whose arguments `open_at` takes.
+pub fn open(asm: &mut Assembler) {
+    asm.emit(Mov(Rcx, Reg(Rdx)));
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rdi)));
+    asm.emit(Mov(Rdi, Imm(-100)));
+    open_at(asm);
+}
+
+pub fn open_at(asm: &mut Assembler) {
+    fix_folder(asm, Rdi);
+    asm.emit(Mov(R8, Reg(Rdx)));
+    asm.emit(Alu(And, Rdx, Imm(ACCESS_MODE)));
+    map_bits(asm, R8, Rdx, &OPEN_FLAGS);
+    call_checked(asm, darwin::IMP_OPENAT);
+    leave(asm);
+}
+
+pub fn status_flags(asm: &mut Assembler) {
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    asm.emit(Mov(Rsi, Imm(GET_STATUS_FLAGS)));
+    call_checked(asm, darwin::IMP_FCNTL);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Less), to_failed);
+    asm.emit(Mov(R8, Reg(Rax)));
+    asm.emit(Mov(Rdx, Reg(Rax)));
+    asm.emit(Alu(And, Rdx, Imm(ACCESS_MODE)));
+    map_bits(asm, R8, Rdx, &STATUS_FLAGS);
+    asm.emit(Mov(Rax, Reg(Rdx)));
+    asm.bind(failed);
+    leave(asm);
+}
+
+/// `stat`, `lstat` and `fstat`, whose second argument is Linux's structure.
+pub fn examine(asm: &mut Assembler, function: u32) {
+    open_frame(asm, STAT_BYTES);
+    asm.emit(Mov(Rbx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Reg(Rsp)));
+    call_checked(asm, function);
+    translate_if_zero(asm, false);
+}
+
+/// `newfstatat(folder, path, structure, flags)`, or `statx(folder, path, flags, mask, structure)`. With an empty path,
+/// the folder is the file itself.
+pub fn examine_at(asm: &mut Assembler, is_extended: bool) {
+    let by_path = asm.new_label();
+    let to_by_path = by_path.label();
+    let examined = asm.new_label();
+    let to_examined = examined.label();
+    open_frame(asm, STAT_BYTES);
+    asm.emit(Mov(Rbx, Reg(if is_extended { R8 } else { Rdx })));
+    if is_extended {
+        asm.emit(Mov(Rcx, Reg(Rdx)));
+    }
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    asm.emit(Alu(And, Rax, Imm(EMPTY_PATH)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_by_path);
+    asm.emit(Mov(Rsi, Reg(Rsp)));
+    call_checked(asm, darwin::IMP_FSTAT);
+    asm.jump(Jump, to_examined);
+
+    asm.bind(by_path);
+    fix_folder(asm, Rdi);
+    follow_or_not(asm, Rcx);
+    asm.emit(Mov(Rdx, Reg(Rsp)));
+    call_checked(asm, darwin::IMP_FSTATAT);
+    asm.bind(examined);
+    translate_if_zero(asm, is_extended);
+}
+
+/// `AT_SYMLINK_NOFOLLOW` is 0x100 on Linux and 0x20 on macOS, and no other flag stays.
+fn follow_or_not(asm: &mut Assembler, flags: Register) {
+    asm.emit(Alu(And, flags, Imm(LINUX_NO_FOLLOW)));
+    asm.emit(ShiftImm(Shr, flags, 3));
+}
+
+fn translate_if_zero(asm: &mut Assembler, is_extended: bool) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_done);
+    if is_extended {
+        translate_extended(asm);
+    } else {
+        translate(asm);
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.bind(done);
+    close_frame(asm, STAT_BYTES);
+}
+
+/// Copies from macOS's structure at `rsp` to Linux's at `rbx`, with zeros above what is read.
+fn copy(asm: &mut Assembler, read: Width, from: i32, written: Width, to: i32) {
+    asm.emit(Load(Rax, read, at(Rsp, from)));
+    asm.emit(Store(written, at(Rbx, to), Rax));
+}
+
+fn clear(asm: &mut Assembler, words: i32) {
+    asm.emit(Mov(Rax, Imm(0)));
+    for word in 0..words {
+        asm.emit(Store(Width::Bits64, at(Rbx, 8 * word), Rax));
+    }
+}
+
+fn translate(asm: &mut Assembler) {
+    clear(asm, 18);
+    for (from, to) in [(0, 0), (24, 40)] {
+        asm.emit(Load(Rax, Width::Bits32, at(Rsp, from)));
+        map_device(asm);
+        asm.emit(Store(Width::Bits64, at(Rbx, to), Rax)); // st_dev and st_rdev
+    }
+    copy(asm, Width::Bits64, 8, Width::Bits64, 8); // st_ino
+    copy(asm, Width::Bits16, 6, Width::Bits64, 16); // st_nlink
+    copy(asm, Width::Bits16, 4, Width::Bits32, 24); // st_mode
+    copy(asm, Width::Bits32, 16, Width::Bits32, 28); // st_uid
+    copy(asm, Width::Bits32, 20, Width::Bits32, 32); // st_gid
+    copy(asm, Width::Bits64, 96, Width::Bits64, 48); // st_size
+    copy(asm, Width::Bits32, 112, Width::Bits64, 56); // st_blksize
+    copy(asm, Width::Bits64, 104, Width::Bits64, 64); // st_blocks
+    // The times of the last access, of the last change of the contents and of the last change of the rest.
+    for word in 0..6 {
+        copy(asm, Width::Bits64, 32 + 8 * word, Width::Bits64, 72 + 8 * word);
+    }
+}
+
+fn translate_extended(asm: &mut Assembler) {
+    clear(asm, 32);
+    asm.emit(Mov(Rax, Imm(0xFFF)));
+    asm.emit(Store(Width::Bits32, at(Rbx, 0), Rax)); // all that `stat` gives, and the time of creation
+    copy(asm, Width::Bits32, 112, Width::Bits32, 4); // stx_blksize
+    copy(asm, Width::Bits16, 6, Width::Bits32, 16); // stx_nlink
+    copy(asm, Width::Bits32, 16, Width::Bits32, 20); // stx_uid
+    copy(asm, Width::Bits32, 20, Width::Bits32, 24); // stx_gid
+    copy(asm, Width::Bits16, 4, Width::Bits16, 28); // stx_mode
+    // stx_ino, stx_size, stx_blocks, and the times of access, creation, change and modification
+    for (from, to) in [(8, 32), (96, 40), (104, 48), (32, 64), (80, 80), (64, 96), (48, 112)] {
+        copy(asm, Width::Bits64, from, Width::Bits64, to);
+        if to >= 64 {
+            copy(asm, Width::Bits64, from + 8, Width::Bits64, to + 8);
+        }
+    }
+    // stx_rdev and stx_dev, a major and a minor number each
+    for (from, to) in [(24, 128), (0, 136)] {
+        asm.emit(Load(Rax, Width::Bits32, at(Rsp, from)));
+        asm.emit(Mov(Rcx, Reg(Rax)));
+        asm.emit(ShiftImm(Shr, Rcx, 24));
+        asm.emit(Alu(And, Rax, Imm(0xFF_FFFF)));
+        asm.emit(Store(Width::Bits32, at(Rbx, to), Rcx));
+        asm.emit(Store(Width::Bits32, at(Rbx, to + 4), Rax));
+    }
+}
+
+/// `rax` holds macOS's number of a device, and then Linux's. macOS has 8 bits for the major number and 24 for the
+/// minor one, whose low 8 bits Linux has at the bottom and the rest above 20.
+fn map_device(asm: &mut Assembler) {
+    asm.emit(Mov(Rcx, Reg(Rax)));
+    asm.emit(Alu(And, Rcx, Imm(0xFF)));
+    asm.emit(Mov(Rdx, Reg(Rax)));
+    asm.emit(ShiftImm(Shr, Rdx, 24));
+    asm.emit(ShiftImm(Shl, Rdx, 8));
+    asm.emit(Alu(Or, Rcx, Reg(Rdx)));
+    asm.emit(ShiftImm(Shr, Rax, 8));
+    asm.emit(Alu(And, Rax, Imm(0xFFFF)));
+    asm.emit(ShiftImm(Shl, Rax, 20));
+    asm.emit(Alu(Or, Rax, Reg(Rcx)));
+}
+
+/// `getdents64(folder, buffer, size)`. The entries have the same length in both systems. macOS's have the length of
+/// the name before the type, so the name moves two bytes down.
+pub fn list_folder(asm: &mut Assembler) {
+    const ROOM: i32 = 16;
+    let done = asm.new_label();
+    let to_done = done.label();
+    let copied = asm.new_label();
+    let to_copied = copied.label();
+    open_frame(asm, ROOM);
+    asm.emit(Mov(Rbx, Reg(Rsi)));
+    asm.emit(ZeroExtend(Rdx, Width::Bits32));
+    asm.emit(Mov(Rcx, Reg(Rsp)));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rax));
+    call_checked(asm, darwin::IMP_GETDIRENTRIES64);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::LessOrEqual), to_done);
+
+    asm.emit(Mov(Rdx, Reg(Rbx)));
+    asm.emit(Alu(Add, Rdx, Reg(Rax)));
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rbx, Reg(Rdx)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_done);
+    asm.emit(Load(Rcx, Width::Bits16, at(Rbx, 16)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Load(R8, Width::Bits16, at(Rbx, 18)));
+    asm.emit(Load(R9, Width::Bits8, at(Rbx, 20)));
+    asm.emit(Store(Width::Bits8, at(Rbx, 18), R9));
+    asm.emit(Alu(Add, R8, Imm(1)));
+    asm.emit(Mov(R10, Reg(Rbx)));
+    let next_byte = asm.label_here();
+    asm.emit(Load(R9, Width::Bits8, at(R10, 21)));
+    asm.emit(Store(Width::Bits8, at(R10, 19), R9));
+    asm.emit(Alu(Add, R10, Imm(1)));
+    asm.emit(Alu(Sub, R8, Imm(1)));
+    asm.jump(JumpIf(Condition::Equal), to_copied);
+    asm.jump(Jump, next_byte);
+    asm.bind(copied);
+    asm.emit(Alu(Add, Rbx, Reg(Rcx)));
+    asm.jump(Jump, next);
+    asm.bind(done);
+    close_frame(asm, ROOM);
+}
+
+/// `getcwd` gives a pointer on macOS, and Linux's call gives the length with the zero.
+pub fn working_folder(asm: &mut Assembler) {
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    call_import(asm, darwin::IMP_GETCWD);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_failed);
+    asm.emit(Mov(Rcx, Reg(Rax)));
+    let next = asm.label_here();
+    asm.emit(Load(Rdx, Width::Bits8, at(Rcx, 0)));
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), next);
+    asm.emit(Alu(Sub, Rcx, Reg(Rax)));
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    leave(asm);
+    asm.bind(failed);
+    load_error(asm);
+    leave(asm);
+}
+
+/// `linkat`, whose flag `AT_SYMLINK_FOLLOW` is 0x400 on Linux and 0x40 on macOS.
+pub fn link_at(asm: &mut Assembler) {
+    fix_folder(asm, Rdi);
+    fix_folder(asm, Rdx);
+    asm.emit(Alu(And, R8, Imm(LINUX_FOLLOWS)));
+    asm.emit(ShiftImm(Shr, R8, 4));
+    call_checked(asm, darwin::IMP_LINKAT);
+    leave(asm);
+}
+
+/// `utimensat(folder, path, times, flags)`. The two special numbers of nanoseconds are -1 and -2 on macOS.
+pub fn set_times(asm: &mut Assembler) {
+    const ROOM: i32 = 32;
+    let no_times = asm.new_label();
+    let to_no_times = no_times.label();
+    let by_path = asm.new_label();
+    let to_by_path = by_path.label();
+    open_frame(asm, ROOM);
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_no_times);
+    for time in [0, 16] {
+        asm.emit(Mov(Rax, Mem(at(Rdx, time))));
+        asm.emit(Store(Width::Bits64, at(Rsp, time), Rax));
+        asm.emit(Mov(Rax, Mem(at(Rdx, time + 8))));
+        for (linux, own) in [(NOW, -1), (OMIT, -2)] {
+            asm.emit(Mov(R9, Imm(own)));
+            asm.emit(Alu(Cmp, Rax, Imm(linux)));
+            asm.emit(Cmov(Condition::Equal, Rax, R9));
+        }
+        asm.emit(Store(Width::Bits64, at(Rsp, time + 8), Rax));
+    }
+    asm.emit(Lea(Rdx, at(Rsp, 0)));
+    asm.bind(no_times);
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    asm.emit(Alu(And, Rax, Imm(EMPTY_PATH)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_by_path);
+    asm.emit(Mov(Rsi, Reg(Rdx)));
+    call_checked(asm, darwin::IMP_FUTIMENS);
+    close_frame(asm, ROOM);
+    asm.bind(by_path);
+    fix_folder(asm, Rdi);
+    follow_or_not(asm, Rcx);
+    call_checked(asm, darwin::IMP_UTIMENSAT);
+    close_frame(asm, ROOM);
+}
+
+/// `preadv2` and `pwritev2`. With an offset of -1 Linux uses the file's own position. macOS has none of the flags.
+pub fn vectored(asm: &mut Assembler, positioned: u32, plain: u32, refusal: i32) {
+    let refused = asm.new_label();
+    let to_refused = refused.label();
+    let at_position = asm.new_label();
+    let to_at_position = at_position.label();
+    let some = asm.new_label();
+    let to_some = some.label();
+    asm.emit(ZeroExtend(R9, Width::Bits32));
+    asm.emit(Alu(Cmp, R9, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_refused);
+    asm.emit(ZeroExtend(Rdx, Width::Bits32));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_some);
+    asm.emit(Mov(Rax, Imm(0)));
+    leave(asm);
+    asm.bind(some);
+    asm.emit(Alu(Cmp, Rcx, Imm(-1)));
+    asm.jump(JumpIf(Condition::Equal), to_at_position);
+    call_checked(asm, positioned);
+    leave(asm);
+    asm.bind(at_position);
+    call_checked(asm, plain);
+    leave(asm);
+    asm.bind(refused);
+    asm.emit(Mov(Rax, Imm(-refusal)));
+    leave(asm);
+}
+
+/// `ioctl` with `TCGETS`. macOS's settings have another form and more bytes, so they go to the stack, and the caller's
+/// buffer stays as it is: only the answer says whether this is a terminal.
+pub fn terminal_settings(asm: &mut Assembler) {
+    const ROOM: i32 = 80;
+    const GET_ATTRIBUTES: i32 = 0x4048_7413;
+    open_frame(asm, ROOM);
+    asm.emit(Mov(Rsi, Imm(GET_ATTRIBUTES)));
+    asm.emit(Mov(Rdx, Reg(Rsp)));
+    call_checked(asm, darwin::IMP_IOCTL);
+    close_frame(asm, ROOM);
+}
+
+/// `sched_getaffinity(process, size, mask)`: as many bits as there are processors. macOS ties no thread to one.
+pub fn processors(asm: &mut Assembler) {
+    const ROOM: i32 = 0;
+    const COUNT_ONLINE: i32 = 58;
+    let last = asm.new_label();
+    let to_last = last.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    open_frame(asm, ROOM);
+    asm.emit(Mov(Rbx, Reg(Rdx)));
+    asm.emit(Mov(R12, Reg(Rsi)));
+    asm.emit(ZeroExtend(R12, Width::Bits32));
+    asm.emit(Mov(Rdi, Imm(COUNT_ONLINE)));
+    call_import(asm, darwin::IMP_SYSCONF);
+    asm.emit(Mov(Rcx, Imm(1)));
+    asm.emit(Alu(Cmp, Rax, Imm(1)));
+    asm.emit(Cmov(Condition::GreaterOrEqual, Rcx, Rax));
+    asm.emit(Mov(Rdx, Reg(Rbx)));
+    asm.emit(Alu(Add, R12, Reg(Rbx)));
+
+    let next = asm.label_here();
+    asm.emit(Alu(Cmp, Rdx, Reg(R12)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_done);
+    asm.emit(Alu(Cmp, Rcx, Imm(8)));
+    asm.jump(JumpIf(Condition::Below), to_last);
+    asm.emit(Mov(Rax, Imm(0xFF)));
+    asm.emit(Store(Width::Bits8, at(Rdx, 0), Rax));
+    asm.emit(Alu(Add, Rdx, Imm(1)));
+    asm.emit(Alu(Sub, Rcx, Imm(8)));
+    asm.jump(Jump, next);
+
+    asm.bind(last);
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(assembler::Instruction::Shift(Shl, Rax));
+    asm.emit(Alu(Sub, Rax, Imm(1)));
+    asm.emit(Store(Width::Bits8, at(Rdx, 0), Rax));
+    asm.emit(Alu(Add, Rdx, Imm(1)));
+    asm.bind(done);
+    asm.emit(Mov(Rax, Reg(Rdx)));
+    asm.emit(Alu(Sub, Rax, Reg(Rbx)));
+    close_frame(asm, ROOM);
+}

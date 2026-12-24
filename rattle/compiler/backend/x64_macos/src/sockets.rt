@@ -1,0 +1,433 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The system calls that make descriptors with Linux's flags, and those about sockets, whose addresses, options and
+//! messages macOS has in another form. `arm64_macos::runtime` does the same for ARM64.
+
+use crate::calls::{call_checked, close_frame, map_bits, map_error, open_frame};
+use crate::routines::{call_import, leave};
+use arm64_macos::darwin::{self, Form};
+use assembler::AluOp::{Add, And, Cmp};
+use assembler::Instruction::{Alu, Cmov, Load, Mov, ShiftImm, Store, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R12, R13, Rax, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Jump, JumpIf};
+use assembler::ShiftOp::Shr;
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Register, Width};
+use runtime::at;
+
+const LINUX_CLOEXEC: i32 = 0x8_0000;
+const NONBLOCK_BIT: u8 = 11;
+const CLOEXEC_BIT: u8 = 19;
+const SET_NONBLOCKING: u64 = 0x8004_667E;
+const SET_DESCRIPTOR_FLAGS: i32 = 2;
+const LINUX_EINVAL: i32 = 22;
+const LINUX_EOPNOTSUPP: i32 = 95;
+
+/// The type of a socket, without Linux's flags.
+const TYPE_BITS: i32 = 0xF;
+
+const UNIX: i32 = 1;
+const INTERNET: i32 = 2;
+const LINUX_INTERNET_6: i32 = 10;
+const INTERNET_6: i32 = 30;
+const INTERNET_BYTES: i32 = 16;
+const INTERNET_6_BYTES: i32 = 28;
+
+/// Linux's number of each flag for a message, and macOS's. The two others, `MSG_OOB` and `MSG_PEEK`, are the same.
+/// `MSG_NOSIGNAL` has no counterpart and needs none, since a program ignores `SIGPIPE` from its start.
+const MESSAGE_FLAGS: [(i32, i32); 5] = [(1, 1), (2, 2), (0x40, 0x80), (0x80, 0x8), (0x100, 0x40)];
+
+/// What macOS says of a message that came, and Linux's number for it.
+const RECEIVED_FLAGS: [(i32, i32); 4] = [(1, 1), (0x8, 0x80), (0x10, 0x20), (0x20, 0x8)];
+
+/// Gives the descriptor in `r13` what Linux's flags in `r12` ask for: `O_NONBLOCK` and `O_CLOEXEC`, which sockets and
+/// pipes share. If it `clears`, a descriptor that blocks is also set to. It uses the 8 bytes at `rsp`.
+fn apply_flags(asm: &mut Assembler, clears: bool) {
+    let blocks = asm.new_label();
+    let to_blocks = blocks.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Mov(Rax, Reg(R12)));
+    asm.emit(ShiftImm(Shr, Rax, NONBLOCK_BIT));
+    asm.emit(Alu(And, Rax, Imm(1)));
+    if !clears {
+        asm.jump(JumpIf(Condition::Equal), to_blocks);
+    }
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rax));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    asm.emit(assembler::Instruction::MovAbs(Rsi, SET_NONBLOCKING));
+    asm.emit(Mov(Rdx, Reg(Rsp)));
+    call_import(asm, darwin::IMP_IOCTL);
+    asm.bind(blocks);
+
+    asm.emit(Mov(Rdx, Reg(R12)));
+    asm.emit(ShiftImm(Shr, Rdx, CLOEXEC_BIT));
+    asm.emit(Alu(And, Rdx, Imm(1)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rdi, Reg(R13)));
+    asm.emit(Mov(Rsi, Imm(SET_DESCRIPTOR_FLAGS)));
+    call_import(asm, darwin::IMP_FCNTL);
+    asm.bind(done);
+}
+
+/// Jumps if `rax` is negative.
+fn jump_if_failed(asm: &mut Assembler, to: assembler::Label) {
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Less), to);
+}
+
+/// Calls a function that writes two descriptors at `rbx`, and applies Linux's flags in `r12` to them.
+fn make_pair(asm: &mut Assembler, function: u32, room: i32) {
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    call_checked(asm, function);
+    jump_if_failed(asm, to_failed);
+    for place in [0, 4] {
+        asm.emit(Load(R13, Width::Bits32, at(Rbx, place)));
+        apply_flags(asm, false);
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.bind(failed);
+    close_frame(asm, room);
+}
+
+/// `pipe2(descriptors, flags)`, or `pipe`, which has no flags.
+pub fn pipe(asm: &mut Assembler, has_flags: bool) {
+    open_frame(asm, 16);
+    asm.emit(Mov(Rbx, Reg(Rdi)));
+    asm.emit(Mov(R12, if has_flags { Reg(Rsi) } else { Imm(0) }));
+    make_pair(asm, darwin::IMP_PIPE, 16);
+}
+
+/// `socketpair(family, type, protocol, descriptors)`.
+pub fn socket_pair(asm: &mut Assembler) {
+    open_frame(asm, 16);
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Mov(R12, Reg(Rsi)));
+    asm.emit(Alu(And, Rsi, Imm(TYPE_BITS)));
+    make_pair(asm, darwin::IMP_SOCKETPAIR, 16);
+}
+
+/// Closes the frame of a call that made the descriptor in `rax`, after it has the flags in `r12`.
+fn finish_descriptor(asm: &mut Assembler, clears: bool, room: i32) {
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    jump_if_failed(asm, to_failed);
+    asm.emit(Mov(R13, Reg(Rax)));
+    apply_flags(asm, clears);
+    asm.emit(Mov(Rax, Reg(R13)));
+    asm.bind(failed);
+    close_frame(asm, room);
+}
+
+/// `dup3(old, new, flags)`, which refuses a descriptor in its own place. `O_NONBLOCK` would be the open file's.
+pub fn duplicate(asm: &mut Assembler) {
+    let differ = asm.new_label();
+    let to_differ = differ.label();
+    open_frame(asm, 16);
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(ZeroExtend(Rsi, Width::Bits32));
+    asm.emit(Alu(Cmp, Rdi, Reg(Rsi)));
+    asm.jump(JumpIf(Condition::NotEqual), to_differ);
+    asm.emit(Mov(Rax, Imm(-LINUX_EINVAL)));
+    close_frame(asm, 16);
+    asm.bind(differ);
+    asm.emit(Mov(R12, Reg(Rdx)));
+    asm.emit(Alu(And, R12, Imm(LINUX_CLOEXEC)));
+    call_checked(asm, darwin::IMP_DUP2);
+    finish_descriptor(asm, false, 16);
+}
+
+/// `socket(family, type, protocol)`.
+pub fn socket(asm: &mut Assembler) {
+    open_frame(asm, 16);
+    asm.emit(Mov(R12, Reg(Rsi)));
+    asm.emit(Alu(And, Rsi, Imm(TYPE_BITS)));
+    asm.emit(ZeroExtend(Rdi, Width::Bits32));
+    asm.emit(Mov(Rax, Imm(INTERNET_6)));
+    asm.emit(Alu(Cmp, Rdi, Imm(LINUX_INTERNET_6)));
+    asm.emit(Cmov(Condition::Equal, Rdi, Rax));
+    call_checked(asm, darwin::IMP_SOCKET);
+    finish_descriptor(asm, false, 16);
+}
+
+/// `accept4(socket, address, length, flags)`, or `accept`, which has no flags. macOS's new socket has `O_NONBLOCK` if
+/// the one that listens has it, and Linux's doesn't.
+pub fn accept(asm: &mut Assembler, has_flags: bool) {
+    open_frame(asm, 32);
+    asm.emit(Mov(R12, if has_flags { Reg(Rcx) } else { Imm(0) }));
+    call_for_address(asm, darwin::IMP_ACCEPT, Rsi, Rdx);
+    finish_descriptor(asm, true, 32);
+}
+
+/// `getsockname`, `getpeername` and `recvfrom`, which write an address, and its length over the room for it.
+pub fn give_address(asm: &mut Assembler, function: u32, address: Register, length: Register) {
+    open_frame(asm, 32);
+    if function == darwin::IMP_RECVFROM {
+        map_message_flags(asm, Rcx);
+    }
+    call_for_address(asm, function, address, length);
+    close_frame(asm, 32);
+}
+
+/// Calls the function and gives the address that it writes Linux's form. It uses 32 bytes at `rsp`.
+fn call_for_address(asm: &mut Assembler, function: u32, address: Register, length: Register) {
+    let sized = asm.new_label();
+    let to_sized = sized.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), address));
+    asm.emit(Store(Width::Bits64, at(Rsp, 16), length));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Cmp, length, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_sized);
+    asm.emit(Load(Rax, Width::Bits32, at(length, 0)));
+    asm.bind(sized);
+    asm.emit(Store(Width::Bits64, at(Rsp, 24), Rax));
+    call_checked(asm, function);
+    jump_if_failed(asm, to_done);
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 8))));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 16))));
+    asm.emit(Mov(R8, Mem(at(Rsp, 24))));
+    for pointer in [Rcx, Rdx] {
+        asm.emit(Alu(Cmp, pointer, Imm(0)));
+        asm.jump(JumpIf(Condition::Equal), to_done);
+    }
+    asm.emit(Load(Rdx, Width::Bits32, at(Rdx, 0)));
+    map_family(asm);
+    asm.bind(done);
+}
+
+/// Gives the address at `rcx` Linux's form: macOS's starts with its length and a family of one byte, and Linux's with a
+/// family of two. `r8` is the room there, and `rdx` the whole length. It changes `r9` and `r10`.
+fn map_family(asm: &mut Assembler) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    for size in [R8, Rdx] {
+        asm.emit(Alu(Cmp, size, Imm(2)));
+        asm.jump(JumpIf(Condition::Below), to_done);
+    }
+    asm.emit(Load(R9, Width::Bits8, at(Rcx, 1)));
+    asm.emit(Mov(R10, Imm(LINUX_INTERNET_6)));
+    asm.emit(Alu(Cmp, R9, Imm(INTERNET_6)));
+    asm.emit(Cmov(Condition::Equal, R9, R10));
+    asm.emit(Store(Width::Bits16, at(Rcx, 0), R9));
+    asm.bind(done);
+}
+
+/// The room for a copy of an address.
+const ADDRESS_ROOM: i32 = 128;
+
+/// `bind`, `connect` and `sendto`, which read an address.
+pub fn take_address(asm: &mut Assembler, function: u32, address: Register, length: Register) {
+    open_frame(asm, ADDRESS_ROOM);
+    if function == darwin::IMP_SENDTO {
+        map_message_flags(asm, Rcx);
+    }
+    map_address(asm, address, length);
+    call_checked(asm, function);
+    close_frame(asm, ADDRESS_ROOM);
+}
+
+/// Copies Linux's address to `rsp` in macOS's form, and points the register to that. An address of another family, or
+/// one that is null or too long, stays as it is. It changes `rax`, `r10` and `r11`.
+fn map_address(asm: &mut Assembler, address: Register, length: Register) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    let not_internet = asm.new_label();
+    let to_not_internet = not_internet.label();
+    let not_unix = asm.new_label();
+    let to_not_unix = not_unix.label();
+    let mapped = asm.new_label();
+    let to_mapped = mapped.label();
+    asm.emit(ZeroExtend(length, Width::Bits32));
+    asm.emit(Alu(Cmp, address, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Alu(Cmp, length, Imm(2)));
+    asm.jump(JumpIf(Condition::Below), to_done);
+    asm.emit(Alu(Cmp, length, Imm(ADDRESS_ROOM)));
+    asm.jump(JumpIf(Condition::Above), to_done);
+
+    asm.emit(Mov(R10, Imm(0)));
+    let next = asm.label_here();
+    asm.emit(Mov(R11, Reg(address)));
+    asm.emit(Alu(Add, R11, Reg(R10)));
+    asm.emit(Load(Rax, Width::Bits8, at(R11, 0)));
+    asm.emit(Mov(R11, Reg(Rsp)));
+    asm.emit(Alu(Add, R11, Reg(R10)));
+    asm.emit(Store(Width::Bits8, at(R11, 0), Rax));
+    asm.emit(Alu(Add, R10, Imm(1)));
+    asm.emit(Alu(Cmp, R10, Reg(length)));
+    asm.jump(JumpIf(Condition::Below), next);
+    asm.emit(Load(Rax, Width::Bits16, at(Rsp, 0)));
+
+    // Linux ignores what follows such an address, and macOS wants its exact length.
+    asm.emit(Alu(Cmp, Rax, Imm(INTERNET)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_internet);
+    asm.emit(Alu(Cmp, length, Imm(INTERNET_BYTES)));
+    asm.jump(JumpIf(Condition::Below), to_mapped);
+    asm.emit(Mov(length, Imm(INTERNET_BYTES)));
+    write_family(asm, INTERNET, length);
+    asm.jump(Jump, to_mapped);
+
+    asm.bind(not_internet);
+    asm.emit(Alu(Cmp, Rax, Imm(UNIX)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_unix);
+    write_family(asm, UNIX, length);
+    asm.jump(Jump, to_mapped);
+
+    asm.bind(not_unix);
+    asm.emit(Alu(Cmp, Rax, Imm(LINUX_INTERNET_6)));
+    asm.jump(JumpIf(Condition::NotEqual), to_mapped);
+    asm.emit(Alu(Cmp, length, Imm(INTERNET_6_BYTES)));
+    asm.jump(JumpIf(Condition::Below), to_mapped);
+    asm.emit(Mov(length, Imm(INTERNET_6_BYTES)));
+    write_family(asm, INTERNET_6, length);
+
+    asm.bind(mapped);
+    asm.emit(Mov(address, Reg(Rsp)));
+    asm.bind(done);
+}
+
+fn write_family(asm: &mut Assembler, family: i32, length: Register) {
+    asm.emit(Store(Width::Bits8, at(Rsp, 0), length));
+    asm.emit(Mov(Rax, Imm(family)));
+    asm.emit(Store(Width::Bits8, at(Rsp, 1), Rax));
+}
+
+fn map_message_flags(asm: &mut Assembler, flags: Register) {
+    asm.emit(Mov(R10, Reg(flags)));
+    asm.emit(Mov(flags, Imm(0)));
+    map_bits(asm, R10, flags, &MESSAGE_FLAGS);
+}
+
+/// `recvfrom` with no place for an address. macOS reads the length even then.
+pub fn receive(asm: &mut Assembler) {
+    map_message_flags(asm, Rcx);
+    asm.emit(Mov(R8, Imm(0)));
+    asm.emit(Mov(R9, Imm(0)));
+    call_checked(asm, darwin::IMP_RECVFROM);
+    leave(asm);
+}
+
+// Offsets in the header of a message. Up to the control message's address both systems have the same. Its size is a
+// `u64` on Linux with the flags after it, and a `u32` on macOS, where they are in its upper half.
+const ADDRESS: i32 = 0;
+const ADDRESS_BYTES: i32 = 8;
+const PARTS: i32 = 16;
+const PARTS_COUNT: i32 = 24;
+const CONTROL: i32 = 32;
+const CONTROL_BYTES: i32 = 40;
+const FLAGS: i32 = 44;
+const LINUX_FLAGS: i32 = 48;
+
+/// Jumps if the header at `rsi` has a control message. That has another form on macOS, so none is sent or received.
+fn refuse_control(asm: &mut Assembler, refused: assembler::Label) {
+    asm.emit(Mov(Rax, Mem(at(Rsi, CONTROL_BYTES))));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), refused);
+}
+
+/// `sendmsg(socket, header, flags)`.
+pub fn send_message(asm: &mut Assembler) {
+    const ROOM: i32 = ADDRESS_ROOM + 48;
+    let refused = asm.new_label();
+    let to_refused = refused.label();
+    open_frame(asm, ROOM);
+    refuse_control(asm, to_refused);
+    map_message_flags(asm, Rdx);
+    for word in [PARTS, PARTS_COUNT] {
+        asm.emit(Mov(Rax, Mem(at(Rsi, word))));
+        asm.emit(Store(Width::Bits64, at(Rsp, ADDRESS_ROOM + word), Rax));
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    for word in [CONTROL, CONTROL_BYTES] {
+        asm.emit(Store(Width::Bits64, at(Rsp, ADDRESS_ROOM + word), Rax));
+    }
+    asm.emit(Mov(R8, Mem(at(Rsi, ADDRESS))));
+    asm.emit(Load(R9, Width::Bits32, at(Rsi, ADDRESS_BYTES)));
+    map_address(asm, R8, R9);
+    asm.emit(Store(Width::Bits64, at(Rsp, ADDRESS_ROOM + ADDRESS), R8));
+    asm.emit(Store(Width::Bits64, at(Rsp, ADDRESS_ROOM + ADDRESS_BYTES), R9));
+    asm.emit(assembler::Instruction::Lea(Rsi, at(Rsp, ADDRESS_ROOM)));
+    call_checked(asm, darwin::IMP_SENDMSG);
+    close_frame(asm, ROOM);
+    asm.bind(refused);
+    asm.emit(Mov(Rax, Imm(-LINUX_EOPNOTSUPP)));
+    close_frame(asm, ROOM);
+}
+
+/// `recvmsg(socket, header, flags)`.
+pub fn receive_message(asm: &mut Assembler) {
+    let refused = asm.new_label();
+    let to_refused = refused.label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    open_frame(asm, 0);
+    refuse_control(asm, to_refused);
+    asm.emit(Mov(Rbx, Reg(Rsi)));
+    asm.emit(Load(R12, Width::Bits32, at(Rsi, ADDRESS_BYTES)));
+    map_message_flags(asm, Rdx);
+    call_checked(asm, darwin::IMP_RECVMSG);
+    jump_if_failed(asm, to_done);
+    asm.emit(Mov(R13, Reg(Rax)));
+
+    asm.emit(Load(R10, Width::Bits32, at(Rbx, FLAGS)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    map_bits(asm, R10, Rdx, &RECEIVED_FLAGS);
+    asm.emit(Store(Width::Bits32, at(Rbx, LINUX_FLAGS), Rdx));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits32, at(Rbx, FLAGS), Rax));
+
+    asm.emit(Mov(Rax, Reg(R13)));
+    asm.emit(Mov(Rcx, Mem(at(Rbx, ADDRESS))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Load(Rdx, Width::Bits32, at(Rbx, ADDRESS_BYTES)));
+    asm.emit(Mov(R8, Reg(R12)));
+    map_family(asm);
+    asm.bind(done);
+    close_frame(asm, 0);
+    asm.bind(refused);
+    asm.emit(Mov(Rax, Imm(-LINUX_EOPNOTSUPP)));
+    close_frame(asm, 0);
+}
+
+/// `setsockopt` for the option of this level. The socket is in `rdi`, and the value and its size in `rcx` and `r8`.
+pub fn set_option(asm: &mut Assembler, level: u32, option: u32) {
+    asm.emit(Mov(Rsi, Imm(level as i32)));
+    asm.emit(Mov(Rdx, Imm(option as i32)));
+    call_checked(asm, darwin::IMP_SETSOCKOPT);
+    leave(asm);
+}
+
+pub fn get_option(asm: &mut Assembler, level: u32, option: u32, form: Form) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    open_frame(asm, 0);
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    asm.emit(Mov(Rsi, Imm(level as i32)));
+    asm.emit(Mov(Rdx, Imm(option as i32)));
+    call_checked(asm, darwin::IMP_GETSOCKOPT);
+    jump_if_failed(asm, to_done);
+    match form {
+        Form::Same => {}
+        Form::Truth => {
+            // macOS gives the option's own bit, and Linux gives 1.
+            asm.emit(Load(Rax, Width::Bits32, at(Rbx, 0)));
+            asm.emit(Mov(Rcx, Imm(1)));
+            asm.emit(Alu(Cmp, Rax, Imm(0)));
+            asm.emit(Cmov(Condition::NotEqual, Rax, Rcx));
+            asm.emit(Store(Width::Bits32, at(Rbx, 0), Rax));
+        }
+        Form::Errno => {
+            asm.emit(Load(Rcx, Width::Bits32, at(Rbx, 0)));
+            map_error(asm);
+            asm.emit(Store(Width::Bits32, at(Rbx, 0), Rcx));
+        }
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.bind(done);
+    close_frame(asm, 0);
+}

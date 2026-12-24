@@ -58,7 +58,7 @@ refused() {
 }
 link_args=(link --library-crates $libs --crate-name app --output "$out/refused.exe")
 refused "$linker" "takes no \`--target x86_64-windows\`" "${link_args[@]}" --unproved --target x86_64-windows --image "$out/hello.object" "$out/hello.object" "$lib"/*.object
-refused "$linker" "unknown target \`x86_64-macos\`" "${link_args[@]}" --unproved --target x86_64-macos "$out/hello.object" "$lib"/*.object
+refused "$linker" "unknown target \`x86_64-freebsd\`" "${link_args[@]}" --unproved --target x86_64-freebsd "$out/hello.object" "$lib"/*.object
 refused "$linker" "needs \`--unproved\`" "${link_args[@]}" --target x86_64-windows "$out/hello.object" "$lib"/*.object
 refused "$linker" "does one step" object --library-crates $libs --crate-name app --output "$out/refused.object" --baseline --target x86_64-windows "$here/src/hello.rt"
 refused "$linker" "does one step" "${link_args[@]}" --unproved "$out/hello.object" "$lib"/*.object

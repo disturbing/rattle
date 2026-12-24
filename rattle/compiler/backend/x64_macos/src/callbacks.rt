@@ -1,0 +1,386 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! C functions that the program calls, and calls that C makes to the program's own `extern "C"` functions.
+//!
+//! `adapters` writes the code between the two conventions, as for Linux, since C's is System V's here too. It leaves
+//! two things to the system: where an imported function is, for which each has a `stub` here, and `adapters::enter`,
+//! which readies a thread for Rattle's code. The rules for that are those of `abi/ffi/hosted/src/enter.rt`, and
+//! `arm64_macos` has the same:
+//!
+//! - Rattle needs its thread locals in `r14` and the stack's limit in `r15`, where C keeps values of its own. So each
+//!   thread has a record of them, under a pthread key. A thread that C started gets one at its first call, with thread
+//!   locals, which are dropped when it ends.
+//! - A call stays on its stack if the record names that one. Otherwise nobody knows where the stack ends, as on a
+//!   thread that C started or a coroutine, so the call borrows one from the record.
+//!
+//! A program that gives C no function has none of this.
+
+use crate::routines::{
+    self, HEADROOM_BYTES, MAP_FAILED, call_import, load_block_size, map_zeros,
+};
+use arm64_macos::darwin;
+use assembler::AluOp::{Add, Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, FromXmm, JumpIndirect, Lea, Mov, Ret, Store, ToXmm, ZeroExtend};
+use assembler::Register::{R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Precision, Register, Width, Xmm};
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Marker, Runtime, Symbol};
+use runtime::{at, find_thread_pointer};
+
+// The words of a thread's record.
+
+/// The value of `r14`.
+const LOCALS: i32 = 0;
+
+/// The top of the stack that a call last used, and its limit, the value of `r15`.
+const TOP: i32 = 8;
+const LIMIT: i32 = 16;
+
+/// The same for the thread's own stack, or zeros if C started the thread.
+const OWN_TOP: i32 = 24;
+const OWN_LIMIT: i32 = 32;
+
+/// Null, or a stack that the next call can borrow.
+const SPARE: i32 = 40;
+
+/// The size of the mapping that the record begins, or 0 if C didn't start the thread.
+const MAPPED: i32 = 48;
+
+/// How many calls have borrowed a stack and not yet returned. A coroutine may leave one so.
+const OPEN: i32 = 56;
+
+pub const RECORD_BYTES: i32 = 64;
+
+/// The registers that C keeps, below a word for the function to call.
+const SAVED: [Register; 6] = [Rbx, Rbp, R12, R13, R14, R15];
+const FRAME_BYTES: i32 = 56;
+
+/// Pages below a borrowed stack that nothing can touch.
+const GUARD_BYTES: i32 = 0x4000;
+const NO_ACCESS: i32 = 0;
+
+/// What a call has of a borrowed stack, as of a thread's own.
+const BORROWED_BYTES: i32 = 16 << 20;
+
+/// The size of the mapping of a borrowed stack, in whole pages.
+fn region_bytes(reserve: i32) -> i32 {
+    (GUARD_BYTES + reserve + HEADROOM_BYTES + BORROWED_BYTES + 0x3FFF) & -0x4000
+}
+
+/// A jump to the function of the table with this number. `al` bounds how many vector registers a variadic function finds
+/// arguments in.
+pub fn stub(name: &str, function: u32) -> Definition {
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(R11), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(R11, Mem(at(R11, 8 * function as i32))));
+    asm.emit(adapters::bound_floats());
+    asm.emit(JumpIndirect(R11));
+    Definition::new(Declaration::foreign(name), Contents::Code(asm.finish_short()))
+}
+
+/// What a program has whose functions C may call. `thread_end` is C's code of the function that drops a thread's locals.
+pub fn definitions(reserve: i32, thread_end: Option<ItemId>) -> Vec<Definition> {
+    vec![
+        Definition::new(declare_key(), Contents::Zeroed(8, 8)),
+        Definition::new(adapters::enter(), Contents::Code(enter(reserve))),
+        define("_adopt_thread", adopt()),
+        define("_end_thread", end_thread(reserve, thread_end)),
+    ]
+}
+
+/// What the code that `create_key` and `register_thread` write refers to.
+pub fn imports() -> Vec<Declaration> {
+    vec![declare_key(), declare("_end_thread")]
+}
+
+fn declare_key() -> Declaration {
+    Declaration::new(key(), Name::new("_thread_key"), Vec::new())
+}
+
+fn declare(name: &str) -> Declaration {
+    Declaration::new(function(name), Name::new(name), Vec::new())
+}
+
+fn define(name: &str, code: Code) -> Definition {
+    Definition::new(declare(name), Contents::Code(code))
+}
+
+fn function(name: &str) -> Symbol {
+    Symbol::Function(ItemId::root("x64_macos").child("callbacks").child(name))
+}
+
+/// One more than the pthread key, or 0 until the program has started.
+fn key() -> Symbol {
+    Symbol::Static(ItemId::root("x64_macos").child("callbacks").child("KEY"))
+}
+
+fn store(asm: &mut Assembler, base: Register, offset: i32, value: Register) {
+    asm.emit(Store(Width::Bits64, at(base, offset), value));
+}
+
+/// Leaves the key in `rdi`, and panics if the program hasn't started.
+fn load_key(asm: &mut Assembler) {
+    asm.refer(LoadAddress(Rdi), key());
+    asm.emit(Mov(Rdi, Mem(at(Rdi, 0))));
+    asm.emit(Alu(Sub, Rdi, Imm(1)));
+    asm.refer(JumpIf(Condition::Below), Symbol::Runtime(Runtime::Panic));
+}
+
+/// Makes `rsi` the key's value for this thread.
+fn set_record(asm: &mut Assembler) {
+    load_key(asm);
+    call_import(asm, routines::PTHREAD_SETSPECIFIC);
+    overflow_unless_zero(asm);
+}
+
+/// The functions of keys fail only without memory, or if there are too many keys.
+fn overflow_unless_zero(asm: &mut Assembler) {
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.refer(JumpIf(Condition::NotEqual), Symbol::Runtime(Runtime::Overflow));
+}
+
+/// Makes the key. This needs 8 free bytes at `rsp`, which has to be aligned.
+pub fn create_key(asm: &mut Assembler) {
+    asm.emit(Mov(Rdi, Reg(Rsp)));
+    asm.refer(LoadAddress(Rsi), function("_end_thread"));
+    call_import(asm, routines::PTHREAD_KEY_CREATE);
+    overflow_unless_zero(asm);
+    asm.emit(Mov(Rax, Mem(at(Rsp, 0))));
+    asm.emit(Alu(Add, Rax, Imm(1)));
+    asm.refer(LoadAddress(Rdi), key());
+    store(asm, Rdi, 0, Rax);
+}
+
+/// Fills in the record at `rsi` for a thread of ours, whose `r14` and `r15` are set, and whose stack is at `rsp`.
+pub fn register_thread(asm: &mut Assembler) {
+    store(asm, Rsi, LOCALS, R14);
+    for (top, limit) in [(TOP, LIMIT), (OWN_TOP, OWN_LIMIT)] {
+        store(asm, Rsi, top, Rsp);
+        store(asm, Rsi, limit, R15);
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    for word in [SPARE, MAPPED, OPEN] {
+        store(asm, Rsi, word, Rax);
+    }
+    set_record(asm);
+}
+
+/// Forgets a thread of ours, whose record is at `r12`. What C still calls on it gets a record of its own. The number of
+/// open calls is in `r12` then. Unless it is 0, they still use the thread's memory.
+pub fn forget_thread(asm: &mut Assembler, reserve: i32) {
+    asm.emit(Mov(Rsi, Imm(0)));
+    set_record(asm);
+    asm.emit(Mov(Rdi, Mem(at(R12, SPARE))));
+    free_stack(asm, reserve);
+    asm.emit(Mov(R12, Mem(at(R12, OPEN))));
+}
+
+/// Unmaps the borrowed stack at `rdi`, if there is one.
+fn free_stack(asm: &mut Assembler, reserve: i32) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Alu(Cmp, Rdi, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Mov(Rsi, Imm(region_bytes(reserve))));
+    call_import(asm, darwin::IMP_MUNMAP);
+    asm.bind(done);
+}
+
+fn open_frame(asm: &mut Assembler) {
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    for (index, register) in SAVED.into_iter().enumerate() {
+        store(asm, Rsp, 8 + 8 * index as i32, register);
+    }
+}
+
+fn close_frame(asm: &mut Assembler) {
+    for (index, register) in SAVED.into_iter().enumerate() {
+        asm.emit(Mov(register, Mem(at(Rsp, 8 + 8 * index as i32))));
+    }
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+}
+
+/// Calls `r11` with `r10` at C's stack arguments. The other arguments are in the red zone already, so it leaves that
+/// alone. It changes no register that C keeps, and none of a result.
+fn enter(reserve: i32) -> Code {
+    let mut asm = Assembler::new();
+    let found = asm.new_label();
+    let to_found = found.label();
+    let elsewhere = asm.new_label();
+    let to_elsewhere = elsewhere.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(adapters::RED_ZONE_BYTES)));
+    open_frame(&mut asm);
+    store(&mut asm, Rsp, 0, R11);
+    load_key(&mut asm);
+    call_import(&mut asm, routines::PTHREAD_GETSPECIFIC);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_found);
+    asm.refer(Call, function("_adopt_thread"));
+    asm.bind(found);
+    asm.emit(Mov(R12, Reg(Rax)));
+    asm.emit(Mov(R14, Mem(at(R12, LOCALS))));
+
+    // What lies below the limit counts as part of the stack, so that endless recursion overflows, instead of borrowing
+    // stack after stack.
+    asm.emit(Mov(Rax, Mem(at(R12, TOP))));
+    asm.emit(Alu(Cmp, Rsp, Reg(Rax)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_elsewhere);
+    asm.emit(Mov(R15, Mem(at(R12, LIMIT))));
+    asm.emit(Lea(Rax, at(Rsp, reserve + HEADROOM_BYTES)));
+    asm.emit(Alu(Cmp, Rax, Reg(R15)));
+    asm.jump(JumpIf(Condition::Below), to_elsewhere);
+    asm.emit(Mov(R10, Reg(Rsp)));
+    call_saved(&mut asm);
+
+    let done = asm.label_here();
+    close_frame(&mut asm);
+    asm.emit(Alu(Add, Rsp, Imm(adapters::RED_ZONE_BYTES)));
+    asm.emit(Ret);
+
+    asm.bind(elsewhere);
+    borrow_stack(&mut asm, reserve);
+    call_saved(&mut asm);
+    return_stack(&mut asm, reserve);
+    asm.jump(Jump, done);
+    asm.finish_short()
+}
+
+/// Calls the function in the free word of the frame at `r10`. C's stack arguments are above that frame, the red zone and
+/// the return address.
+fn call_saved(asm: &mut Assembler) {
+    asm.emit(Mov(R11, Mem(at(R10, 0))));
+    asm.emit(Alu(Add, R10, Imm(FRAME_BYTES + adapters::RED_ZONE_BYTES + 8)));
+    asm.emit(CallIndirect(R11));
+}
+
+/// Moves to the spare stack or a new one, and leaves the old `rsp` in `r10`.
+fn borrow_stack(asm: &mut Assembler, reserve: i32) {
+    let mapped = asm.new_label();
+    let to_mapped = mapped.label();
+    asm.emit(Mov(Rbx, Mem(at(R12, SPARE))));
+    asm.emit(Mov(Rax, Imm(0)));
+    store(asm, R12, SPARE, Rax);
+    asm.emit(Alu(Cmp, Rbx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_mapped);
+    asm.emit(Mov(Rsi, Imm(region_bytes(reserve))));
+    map_zeros(asm);
+    asm.emit(Alu(Cmp, Rax, Imm(MAP_FAILED)));
+    asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rbx, Reg(Rax)));
+    asm.emit(Mov(Rdi, Reg(Rbx)));
+    asm.emit(Mov(Rsi, Imm(GUARD_BYTES)));
+    asm.emit(Mov(Rdx, Imm(NO_ACCESS)));
+    call_import(asm, routines::MPROTECT);
+    overflow_unless_zero(asm);
+
+    asm.bind(mapped);
+    asm.emit(Mov(R10, Reg(Rsp)));
+    asm.emit(Lea(R15, at(Rbx, GUARD_BYTES + reserve + HEADROOM_BYTES)));
+    asm.emit(Lea(Rsp, at(Rbx, region_bytes(reserve) - 32)));
+    store(asm, Rsp, 0, R10);
+    store(asm, Rsp, 8, R12);
+    store(asm, Rsp, 16, Rbx);
+    store(asm, R12, TOP, Rsp);
+    store(asm, R12, LIMIT, R15);
+    count_open(asm, 1);
+}
+
+fn count_open(asm: &mut Assembler, change: i32) {
+    asm.emit(Mov(Rcx, Mem(at(R12, OPEN))));
+    asm.emit(Alu(Add, Rcx, Imm(change)));
+    store(asm, R12, OPEN, Rcx);
+}
+
+/// Goes back to C's stack and keeps the result. The borrowed stack becomes the spare one.
+///
+/// The record then names the thread's own stack. Calls of coroutines may return in any order, so the stack that it named
+/// before may be gone.
+fn return_stack(asm: &mut Assembler, reserve: i32) {
+    asm.emit(Mov(R12, Mem(at(Rsp, 8))));
+    asm.emit(Mov(Rbx, Mem(at(Rsp, 16))));
+    asm.emit(Mov(Rsp, Mem(at(Rsp, 0))));
+    count_open(asm, -1);
+    for (own, last) in [(OWN_TOP, TOP), (OWN_LIMIT, LIMIT)] {
+        asm.emit(Mov(Rcx, Mem(at(R12, own))));
+        store(asm, R12, last, Rcx);
+    }
+    asm.emit(Mov(Rdi, Mem(at(R12, SPARE))));
+    store(asm, R12, SPARE, Rbx);
+
+    // A result has at most a word in each of these, and the frame has what C had in the registers that keep them.
+    asm.emit(Mov(R13, Reg(Rax)));
+    asm.emit(Mov(R14, Reg(Rdx)));
+    asm.emit(FromXmm(Precision::Double, R15, Xmm::Xmm0));
+    asm.emit(FromXmm(Precision::Double, Rbp, Xmm::Xmm1));
+    free_stack(asm, reserve);
+    asm.emit(Mov(Rax, Reg(R13)));
+    asm.emit(Mov(Rdx, Reg(R14)));
+    asm.emit(ToXmm(Xmm::Xmm0, R15));
+    asm.emit(ToXmm(Xmm::Xmm1, Rbp));
+}
+
+/// Gives a thread that C started its record and its thread locals, and returns the record.
+fn adopt() -> Code {
+    let mut asm = Assembler::new();
+    open_frame(&mut asm);
+    load_block_size(&mut asm, RECORD_BYTES);
+    asm.emit(Mov(R13, Reg(Rsi)));
+    map_zeros(&mut asm);
+    asm.emit(Alu(Cmp, Rax, Imm(MAP_FAILED)));
+    asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(R12, Reg(Rax)));
+    asm.emit(Lea(Rsi, at(R12, RECORD_BYTES)));
+    find_thread_pointer(&mut asm);
+    store(&mut asm, R12, LOCALS, R14);
+    store(&mut asm, R12, MAPPED, R13);
+    asm.emit(Mov(Rsi, Reg(R12)));
+    set_record(&mut asm);
+    asm.emit(Mov(Rax, Reg(R12)));
+    close_frame(&mut asm);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// pthread calls this with the record of a thread that ends, and has cleared the key, which the destructors of the
+/// thread locals still need. Of a thread of ours it has no record, unless C ended that one, and then what it has leaks.
+///
+/// If a call is open, the key stays set. pthread then calls this again after its other destructors, a few times at most.
+fn end_thread(reserve: i32, thread_end: Option<ItemId>) -> Code {
+    let mut asm = Assembler::new();
+    let kept = asm.new_label();
+    let to_kept = kept.label();
+    open_frame(&mut asm);
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Mov(R13, Mem(at(R12, MAPPED))));
+    asm.emit(Alu(Cmp, R13, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_kept);
+    asm.emit(Mov(Rsi, Reg(R12)));
+    set_record(&mut asm);
+    if let Some(id) = thread_end {
+        jump_if_open(&mut asm, to_kept);
+        asm.refer(Call, Symbol::Function(id));
+    }
+    jump_if_open(&mut asm, to_kept);
+    asm.emit(Mov(Rsi, Imm(0)));
+    set_record(&mut asm);
+    asm.emit(Mov(Rdi, Mem(at(R12, SPARE))));
+    free_stack(&mut asm, reserve);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    call_import(&mut asm, darwin::IMP_MUNMAP);
+    asm.bind(kept);
+    close_frame(&mut asm);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn jump_if_open(asm: &mut Assembler, to: assembler::Label) {
+    asm.emit(Mov(Rcx, Mem(at(R12, OPEN))));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to);
+}

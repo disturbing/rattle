@@ -2,7 +2,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# `std::env` has a file for each target of ARM64, for the sake of its constants. Checks that each is env.rt but for
+# `std::env` has a file for each target of ARM64 and for Intel Macs, for the sake of its constants. Checks that each is env.rt but for
 # those. After an edit of env.rt, `env_files.sh --write` makes them again.
 set -euo pipefail
 
@@ -38,3 +38,4 @@ if [[ ${1:-} == --write ]]; then write=true; fi
 
 check aarch64-linux aarch64 linux so "ARM64 Linux"
 check arm64-macos aarch64 macos dylib "macOS on Apple silicon"
+check x86_64-macos x86_64 macos dylib "macOS on Intel processors"

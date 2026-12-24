@@ -1,0 +1,500 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs in order to run on macOS for x86-64: a way to start, and a routine for each MIR operation
+//! and each system call that the library makes, written over functions of libSystem.
+//!
+//! The routines are called as on Linux, and macOS's C functions keep the same registers (`rbx`, `rbp`, `r12` to `r15`)
+//! and take their arguments in the same ones. So a routine is little more than a call through the table of addresses
+//! that dyld fills in, which is at `Marker::LocalsEnd`. A routine is entered with `rsp` 8 more than a multiple of 16.
+//!
+//! dyld starts the program at `Runtime::Start` as C's `main(argc, argv, envp, apple)`, on the stack that the
+//! executable asks for. Every other thread is one of `pthread_create`'s, on the stack that it makes. Rattle's code
+//! compares `rsp` with `r15`, which is [`HEADROOM_BYTES`] and more above the end of the stack: libSystem's functions
+//! run on the same stack, and don't check it.
+//!
+//! No check of the processor is made. A program asks for macOS 15, and each Intel Mac that has it has AVX2.
+
+use crate::{callbacks, calls, processes};
+use arm64_macos::darwin::{self, LIBSYSTEM_IMPORTS};
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, Cmov, Lea, Load, Mov, MovAbs, Ret, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Width};
+use base::ItemId;
+use object::{Code, Declaration, Marker, Object, Runtime, Symbol};
+use runtime::{Calls, Fills, RuntimeConfig, at, breakpoint, inputs, routine, settings, table_bytes, ud2};
+use runtime::{fill_in_pointers, find_thread_pointer, load_locals_size, load_stack_size, record_settings};
+
+/// The first stack, which `arm64_macos::macho::lc_main` asks for, less 2 MiB.
+const FIRST_STACK_BYTES: i32 = 30 << 20;
+
+/// The size of a thread's stack that is given none.
+const STACK_BYTES: i32 = 8 << 20;
+
+/// Room for libSystem's functions below each stack's limit.
+pub const HEADROOM_BYTES: i32 = 256 << 10;
+
+/// The largest reserve that `object` takes, so that its sum with the headroom fits an `i32`.
+pub const MAX_RESERVE: u32 = 1 << 30;
+
+// The functions that `imports` adds to `darwin`'s, after them.
+const FIRST_OWN: u32 = LIBSYSTEM_IMPORTS.len() as u32;
+const PTHREAD_ATTR_SETDETACHSTATE: u32 = FIRST_OWN;
+pub const PTHREAD_KEY_CREATE: u32 = FIRST_OWN + 1;
+pub const PTHREAD_GETSPECIFIC: u32 = FIRST_OWN + 2;
+pub const PTHREAD_SETSPECIFIC: u32 = FIRST_OWN + 3;
+pub const MPROTECT: u32 = FIRST_OWN + 4;
+pub const FORK: u32 = FIRST_OWN + 5;
+pub const EXECVE: u32 = FIRST_OWN + 6;
+pub const WAIT4: u32 = FIRST_OWN + 7;
+
+const OWN_IMPORTS: [&str; 8] = [
+    "_pthread_attr_setdetachstate", "_pthread_key_create", "_pthread_getspecific", "_pthread_setspecific", "_mprotect",
+    "_fork", "_execve", "_wait4",
+];
+
+/// More than any stack can have, so that rounding can't wrap.
+const MOST_STACK_BYTES: u64 = 1 << 46;
+
+const READ_AND_WRITE: i32 = 3;
+const PRIVATE_AND_ANONYMOUS: i32 = 0x1002;
+pub const MAP_FAILED: i32 = -1;
+const SIGPIPE: i32 = 13;
+const IGNORE: i32 = 1;
+
+/// The clock of `mach_absolute_time`, which a timeout of `os_sync_wait_on_address_with_timeout` counts by.
+const WAIT_CLOCK: i32 = 32;
+const WORD_BYTES: i32 = 4;
+
+/// The functions of the table, by the numbers that `darwin` gives them. On x86-64, the ones that write a `struct stat`
+/// or read a folder have a second name, for the form with 64-bit inode numbers that `darwin` means.
+pub fn imports() -> Vec<String> {
+    let mut names = Vec::new();
+    for name in LIBSYSTEM_IMPORTS {
+        names.push(match name {
+            "_stat" | "_lstat" | "_fstat" | "_fstatat" => format!("{name}$INODE64"),
+            _ => name.to_string(),
+        });
+    }
+    for name in OWN_IMPORTS {
+        names.push(name.to_string());
+    }
+    names
+}
+
+/// An object that calls `main` and exits with its result, as `runtime::object` for Linux. Each stack keeps `reserve`
+/// bytes below its limit, and more for libSystem. If C `calls_back`, each thread has what `callbacks` needs.
+pub fn object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+    calls_back: bool,
+) -> Object {
+    let tables = table_bytes(defaults.table_space());
+    let reserve_bytes = reserve.min(MAX_RESERVE) as i32;
+    let mut definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), tables, reserve_bytes, fills, calls_back)),
+        routine(Runtime::Overflow, "_overflow", breakpoint()),
+        routine(Runtime::MapPages, "_map_pages", map()),
+        routine(Runtime::UnmapPages, "_unmap_pages", unmap()),
+        routine(Runtime::Spawn, "_spawn", spawn(reserve_bytes, calls_back)),
+        routine(Runtime::Wait, "_wait", wait()),
+        routine(Runtime::Wake, "_wake", wake()),
+        routine(Runtime::Panic, "_panic", ud2()),
+        // Null says that the pages can't be moved, and the caller copies them.
+        routine(Runtime::RemapPages, "_remap_pages", returns(0)),
+        settings(tables),
+        inputs::bounds(),
+        calls::errors(),
+    ];
+    definitions.push(processes::definition());
+    let mut names = runtime::system_call_names();
+    for name in calls::OTHERS {
+        names.push(name.to_string());
+    }
+    for name in &names {
+        let id = ItemId::root(name);
+        if calls.has(id) {
+            definitions.push(routine(Runtime::SystemCall(id), &format!("_{name}"), calls::routine(name)));
+        }
+    }
+    let mut imports = vec![main];
+    imports.extend(fills.imports.clone());
+    if calls_back {
+        imports.append(&mut callbacks::imports());
+    }
+    Object::new(definitions, imports)
+}
+
+/// Aligns the stack for a call. The 8 bytes at `rsp` are free.
+pub fn enter(asm: &mut Assembler) {
+    asm.emit(Alu(Sub, Rsp, Imm(8)));
+}
+
+pub fn leave(asm: &mut Assembler) {
+    asm.emit(Alu(Add, Rsp, Imm(8)));
+    asm.emit(Ret);
+}
+
+/// Calls a function of the table. `rax` is 0, which tells a function like `fcntl` that no argument is in a vector
+/// register. The call changes what any C function may, `r11` too.
+pub fn call_import(asm: &mut Assembler, function: u32) {
+    asm.refer(LoadAddress(R11), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(R11, Mem(at(R11, 8 * function as i32))));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(CallIndirect(R11));
+}
+
+/// Maps as many bytes of zeros as `rsi` says. `rax` is `MAP_FAILED` if it can't.
+pub fn map_zeros(asm: &mut Assembler) {
+    asm.emit(Mov(Rdi, Imm(0)));
+    asm.emit(Mov(Rdx, Imm(READ_AND_WRITE)));
+    asm.emit(Mov(Rcx, Imm(PRIVATE_AND_ANONYMOUS)));
+    asm.emit(Mov(R8, Imm(-1)));
+    asm.emit(Mov(R9, Imm(0)));
+    call_import(asm, darwin::IMP_MMAP);
+}
+
+/// dyld gives `rdi`, `rsi` and `rdx`: how many arguments, their list, and the list of variables.
+fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills, calls_back: bool) -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(And, Rsp, Imm(-16)));
+    asm.emit(Mov(R13, Reg(Rsi)));
+    asm.emit(Mov(R14, Reg(Rdx)));
+    asm.emit(Mov(R12, Imm(STACK_BYTES)));
+    record_settings(&mut asm, tables);
+    fill_in_pointers(&mut asm);
+    copy_strings(&mut asm);
+    inputs::record_bounds(&mut asm);
+
+    asm.emit(Mov(Rdi, Imm(SIGPIPE)));
+    asm.emit(Mov(Rsi, Imm(IGNORE)));
+    call_import(&mut asm, darwin::IMP_SIGNAL);
+
+    asm.emit(Lea(Rbx, at(Rsp, -FIRST_STACK_BYTES)));
+    asm.emit(Lea(R15, at(Rbx, reserve + HEADROOM_BYTES)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    fills.make_tables(&mut asm);
+    if calls_back {
+        asm.emit(Alu(Sub, Rsp, Imm(callbacks::RECORD_BYTES)));
+        callbacks::create_key(&mut asm);
+        asm.emit(Mov(Rsi, Reg(Rsp)));
+        callbacks::register_thread(&mut asm);
+    }
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdi, Reg(Rax)));
+    asm.emit(ZeroExtend(Rdi, Width::Bits8));
+    call_import(&mut asm, darwin::IMP_EXIT);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+/// Copies the arguments and the variables, whose lists are in `r13` and `r14`, into a new mapping, after the lists of
+/// their new addresses, and leaves what `inputs::record_bounds` takes. `inputs::copy_strings` does the same for a
+/// program that libc starts on Linux.
+fn copy_strings(asm: &mut Assembler) {
+    asm.emit(Mov(Rsi, Imm(0)));
+    asm.emit(Mov(R11, Imm(0)));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    pass_list(asm, false);
+    asm.emit(Mov(Rdi, Reg(R14)));
+    pass_list(asm, false);
+    asm.emit(Mov(R12, Reg(R11)));
+    asm.emit(Alu(Add, Rsi, Reg(R12)));
+    map_zeros(asm);
+    asm.emit(Alu(Cmp, Rax, Imm(MAP_FAILED)));
+    asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+
+    // The lists begin at `r9` and `r10`, and the strings at `rdx` and `rcx`.
+    asm.emit(Mov(R9, Reg(Rax)));
+    asm.emit(Mov(R11, Reg(Rax)));
+    asm.emit(Alu(Add, Rax, Reg(R12)));
+    asm.emit(Mov(Rdx, Reg(Rax)));
+    asm.emit(Mov(Rsi, Reg(Rax)));
+    asm.emit(Mov(Rdi, Reg(R13)));
+    pass_list(asm, true);
+    asm.emit(Mov(Rcx, Reg(Rsi)));
+    asm.emit(Mov(R10, Reg(R11)));
+    asm.emit(Mov(Rdi, Reg(R14)));
+    pass_list(asm, true);
+    asm.emit(Mov(R8, Reg(Rsi)));
+    asm.emit(Mov(Rdi, Reg(R11)));
+}
+
+/// Walks the list at `rdi`, which a null ends. It adds the list's size to `r11`, and to `rsi` that of its strings with
+/// their zeros. If it `copies`, it first stores each byte at `rsi`, and each new address at `r11`.
+fn pass_list(asm: &mut Assembler, copies: bool) {
+    let done = asm.new_label();
+    let to_done = done.label();
+    let next_string = asm.label_here();
+    asm.emit(Mov(R8, Mem(at(Rdi, 0))));
+    asm.emit(Alu(Add, Rdi, Imm(8)));
+    asm.emit(Alu(Add, R11, Imm(8)));
+    asm.emit(Alu(Cmp, R8, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    if copies {
+        asm.emit(Store(Width::Bits64, at(R11, -8), Rsi));
+    }
+    let next_byte = asm.label_here();
+    asm.emit(Load(Rax, Width::Bits8, at(R8, 0)));
+    if copies {
+        asm.emit(Store(Width::Bits8, at(Rsi, 0), Rax));
+    }
+    asm.emit(Alu(Add, R8, Imm(1)));
+    asm.emit(Alu(Add, Rsi, Imm(1)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), next_byte);
+    asm.jump(Jump, next_string);
+    asm.bind(done);
+}
+
+fn returns(value: i32) -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(value)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(size: u64) -> *mut u8`, which is null if macOS refuses. A size of 0 asks for one byte, as on Linux.
+fn map() -> Code {
+    let mut asm = Assembler::new();
+    enter(&mut asm);
+    asm.emit(Mov(Rsi, Imm(1)));
+    asm.emit(Alu(Cmp, Rdi, Imm(0)));
+    asm.emit(Cmov(Condition::NotEqual, Rsi, Rdi));
+    map_zeros(&mut asm);
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Alu(Cmp, Rax, Imm(MAP_FAILED)));
+    asm.emit(Cmov(Condition::Equal, Rax, Rcx));
+    leave(&mut asm);
+    asm.finish_short()
+}
+
+/// `fn(start: *mut u8, size: u64)`. If macOS refuses, the pages leak, as on Linux.
+fn unmap() -> Code {
+    let mut asm = Assembler::new();
+    enter(&mut asm);
+    call_import(&mut asm, darwin::IMP_MUNMAP);
+    leave(&mut asm);
+    asm.finish_short()
+}
+
+// Offsets in the block that `spawn` gives its thread. The room for the thread locals follows.
+const ENTRY: i32 = 0;
+const ARGUMENT: i32 = 8;
+const BLOCK_SIZE: i32 = 16;
+const STACK_SIZE: i32 = 24;
+const BLOCK_BYTES: i32 = 32;
+
+/// How far the thread locals are from the block's start. If C calls back, the thread's record is before them.
+fn block_bytes(calls_back: bool) -> i32 {
+    if calls_back { BLOCK_BYTES + callbacks::RECORD_BYTES } else { BLOCK_BYTES }
+}
+
+/// Leaves in `rsi` the size of a block: its first bytes, the thread locals, and as much as rounding their copy up to its
+/// alignment can need. It changes `rax` and `rcx`.
+pub fn load_block_size(asm: &mut Assembler, first_bytes: i32) {
+    load_locals_size(asm);
+    asm.refer(LoadAddress(Rsi), Symbol::Marker(Marker::LocalsAlign));
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rsi, Reg(Rax)));
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Alu(Add, Rsi, Imm(first_bytes)));
+}
+
+/// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, which is false if macOS refuses. `size` is the
+/// stack's, in bytes, and 0 means the default. The entry is a function pointer, which points to a descriptor, just
+/// after the address of its code. The thread is detached: nothing waits for it but through memory.
+fn spawn(reserve: i32, calls_back: bool) -> Code {
+    // The attributes take 64 bytes, and the thread's number 8. It is 8 more than a multiple of 16.
+    const ATTRIBUTES: i32 = 0;
+    const NUMBER: i32 = 64;
+    const SAVED: i32 = 72;
+    const FRAME: i32 = 104;
+    const DETACHED: i32 = 2;
+
+    let mut asm = Assembler::new();
+    let shim = asm.new_label();
+    let to_shim = shim.label();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    let refused = asm.new_label();
+    let to_refused = refused.label();
+    let ends = asm.new_label();
+    let to_ends = ends.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME)));
+    asm.emit(Store(Width::Bits64, at(Rsp, SAVED), Rbx));
+    asm.emit(Store(Width::Bits64, at(Rsp, SAVED + 8), R12));
+    asm.emit(Store(Width::Bits64, at(Rsp, SAVED + 16), R13));
+    asm.emit(Mov(R12, Reg(Rdi)));
+    asm.emit(Mov(R13, Reg(Rsi)));
+
+    // The stack's size goes to `rbx`: what is asked, the room below its limit, and whole pages.
+    asm.emit(Mov(Rbx, Reg(Rdx)));
+    load_stack_size(&mut asm, Rax);
+    asm.emit(Alu(Cmp, Rbx, Imm(0)));
+    asm.emit(Cmov(Condition::Equal, Rbx, Rax));
+    asm.emit(MovAbs(Rax, MOST_STACK_BYTES));
+    asm.emit(Alu(Cmp, Rbx, Reg(Rax)));
+    asm.jump(JumpIf(Condition::Above), to_failed);
+    asm.emit(Alu(Add, Rbx, Imm(reserve + HEADROOM_BYTES + 0x3FFF)));
+    asm.emit(Alu(And, Rbx, Imm(-0x4000)));
+
+    load_block_size(&mut asm, block_bytes(calls_back));
+    asm.emit(Store(Width::Bits64, at(Rsp, NUMBER), Rsi));
+    map_zeros(&mut asm);
+    asm.emit(Alu(Cmp, Rax, Imm(MAP_FAILED)));
+    asm.jump(JumpIf(Condition::Equal), to_failed);
+    asm.emit(Mov(Rcx, Mem(at(Rsp, NUMBER))));
+    asm.emit(Store(Width::Bits64, at(Rax, ENTRY), R12));
+    asm.emit(Store(Width::Bits64, at(Rax, ARGUMENT), R13));
+    asm.emit(Store(Width::Bits64, at(Rax, BLOCK_SIZE), Rcx));
+    asm.emit(Store(Width::Bits64, at(Rax, STACK_SIZE), Rbx));
+    asm.emit(Mov(R12, Reg(Rax)));
+
+    asm.emit(Lea(Rdi, at(Rsp, ATTRIBUTES)));
+    call_import(&mut asm, darwin::IMP_PTHREAD_ATTR_INIT);
+    asm.emit(Lea(Rdi, at(Rsp, ATTRIBUTES)));
+    asm.emit(Mov(Rsi, Reg(Rbx)));
+    call_import(&mut asm, darwin::IMP_PTHREAD_ATTR_SETSTACKSIZE);
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_refused);
+    asm.emit(Lea(Rdi, at(Rsp, ATTRIBUTES)));
+    asm.emit(Mov(Rsi, Imm(DETACHED)));
+    call_import(&mut asm, PTHREAD_ATTR_SETDETACHSTATE);
+    asm.emit(Lea(Rdi, at(Rsp, NUMBER)));
+    asm.emit(Lea(Rsi, at(Rsp, ATTRIBUTES)));
+    asm.jump(LoadAddress(Rdx), to_shim);
+    asm.emit(Mov(Rcx, Reg(R12)));
+    call_import(&mut asm, darwin::IMP_PTHREAD_CREATE);
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_refused);
+    asm.emit(Mov(Rbx, Imm(1)));
+    asm.jump(Jump, to_ends);
+
+    asm.bind(refused);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Mov(Rsi, Mem(at(R12, BLOCK_SIZE))));
+    call_import(&mut asm, darwin::IMP_MUNMAP);
+    asm.bind(failed);
+    asm.emit(Mov(Rbx, Imm(0)));
+    asm.bind(ends);
+    asm.emit(Mov(Rax, Reg(Rbx)));
+    asm.emit(Load(Rbx, Width::Bits64, at(Rsp, SAVED)));
+    asm.emit(Load(R12, Width::Bits64, at(Rsp, SAVED + 8)));
+    asm.emit(Load(R13, Width::Bits64, at(Rsp, SAVED + 16)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
+    asm.emit(Ret);
+
+    asm.bind(shim);
+    thread_start(&mut asm, reserve, calls_back);
+    asm.finish_short()
+}
+
+/// What `pthread_create` calls, as `void *f(void *block)`. Rattle's code changes registers that C keeps, so it saves
+/// those. The limit is counted from where the stack is now, a little below its top, for which the headroom has room.
+fn thread_start(asm: &mut Assembler, reserve: i32, calls_back: bool) {
+    const FRAME: i32 = 56;
+    let kept = [Rbx, Rbp, R12, R13, R14, R15];
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME)));
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Store(Width::Bits64, at(Rsp, 8 * index as i32), *register));
+    }
+    asm.emit(Mov(Rbx, Reg(Rdi)));
+    asm.emit(Mov(R15, Reg(Rsp)));
+    asm.emit(Mov(Rax, Mem(at(Rbx, STACK_SIZE))));
+    asm.emit(Alu(Sub, R15, Reg(Rax)));
+    asm.emit(Alu(Add, R15, Imm(reserve + HEADROOM_BYTES)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Lea(Rsi, at(Rbx, block_bytes(calls_back))));
+    find_thread_pointer(asm);
+    if calls_back {
+        asm.emit(Lea(Rsi, at(Rbx, BLOCK_BYTES)));
+        callbacks::register_thread(asm);
+    }
+
+    asm.emit(Mov(Rdi, Mem(at(Rbx, ARGUMENT))));
+    asm.emit(Mov(R10, Mem(at(Rbx, ENTRY))));
+    asm.emit(Mov(Rax, Mem(at(R10, -8))));
+    asm.emit(CallIndirect(Rax));
+
+    let in_use = asm.new_label();
+    let to_in_use = in_use.label();
+    if calls_back {
+        asm.emit(Lea(R12, at(Rbx, BLOCK_BYTES)));
+        callbacks::forget_thread(asm, reserve);
+        asm.emit(Alu(Cmp, R12, Imm(0)));
+        asm.jump(JumpIf(Condition::NotEqual), to_in_use);
+    }
+    asm.emit(Mov(Rdi, Reg(Rbx)));
+    asm.emit(Mov(Rsi, Mem(at(Rbx, BLOCK_SIZE))));
+    call_import(asm, darwin::IMP_MUNMAP);
+    asm.bind(in_use);
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Load(*register, Width::Bits64, at(Rsp, 8 * index as i32)));
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
+    asm.emit(Ret);
+}
+
+/// `fn(word: *const u32, expected: u32, has_timeout: bool, nanoseconds: u64)`. The wait may end early, and a timeout of
+/// zero only lets other threads run. The library doesn't look at the answer.
+fn wait() -> Code {
+    let mut asm = Assembler::new();
+    let forever = asm.new_label();
+    let to_forever = forever.label();
+    let yields = asm.new_label();
+    let to_yields = yields.label();
+    enter(&mut asm);
+    asm.emit(ZeroExtend(Rsi, Width::Bits32));
+    asm.emit(ZeroExtend(Rdx, Width::Bits8));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_forever);
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_yields);
+    asm.emit(Mov(R9, Reg(Rcx)));
+    asm.emit(Mov(Rdx, Imm(WORD_BYTES)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Mov(R8, Imm(WAIT_CLOCK)));
+    call_import(&mut asm, darwin::IMP_WAIT_ADDR_TIMEOUT);
+    leave(&mut asm);
+    asm.bind(yields);
+    call_import(&mut asm, darwin::IMP_SCHED_YIELD);
+    leave(&mut asm);
+    asm.bind(forever);
+    asm.emit(Mov(Rdx, Imm(WORD_BYTES)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    call_import(&mut asm, darwin::IMP_WAIT_ADDR);
+    leave(&mut asm);
+    asm.finish_short()
+}
+
+/// `fn(address: u64, count: u32)`. A count of 1 wakes one waiter, and any other all of them, which a wait allows.
+fn wake() -> Code {
+    let mut asm = Assembler::new();
+    let one = asm.new_label();
+    let to_one = one.label();
+    enter(&mut asm);
+    asm.emit(Mov(Rax, Reg(Rsi)));
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Mov(Rsi, Imm(WORD_BYTES)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Alu(Cmp, Rax, Imm(1)));
+    asm.jump(JumpIf(Condition::Equal), to_one);
+    call_import(&mut asm, darwin::IMP_WAKE_ALL);
+    leave(&mut asm);
+    asm.bind(one);
+    call_import(&mut asm, darwin::IMP_WAKE_ANY);
+    leave(&mut asm);
+    asm.finish_short()
+}

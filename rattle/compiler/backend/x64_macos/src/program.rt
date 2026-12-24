@@ -1,0 +1,176 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a whole program for macOS on Intel processors. No theorem covers this module.
+
+use crate::callbacks;
+use crate::image::{Imports, link_macho};
+use crate::routines::{self, HEADROOM_BYTES, MAX_RESERVE};
+use assembler::Assembler;
+use assembler::Instruction::Ud2;
+use base::ItemId;
+use codegen::program::{byte_routines, declare_main};
+use codegen::{BuildError, fills, system_calls};
+use limits::CompilationConfig;
+use link::Rope;
+use object::{Contents, Declaration, Definition, Object, Symbol, foreign_id};
+use pool::Pool;
+use runtime::RuntimeConfig;
+use std::collections::HashSet;
+
+/// What each foreign function of a crate that uses `extern "Rust"` begins with (`foreign::shims`). Only a library that
+/// was built with the program has those.
+const SHIM_PREFIX: &str = "rattle_shim";
+
+/// Why a link for macOS failed.
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// The link itself, as for Linux.
+    Build(BuildError),
+    /// A value for a C function takes too much room.
+    Adapter(adapters::Error),
+    /// The program calls this function, which libSystem can't have, and names no library.
+    NeedsImage(String),
+}
+
+/// The executable of the whole objects, which are those of x86-64 Linux, compiled with `--target x86_64-macos` so that
+/// they read its files. It keeps what `main` reaches. With no `main` there, the link says that it is undefined.
+///
+/// The C functions that it calls are libSystem's, or with an `image`, the path of a dynamic library, that one's first.
+/// `foreign_stack` is how much of a stack C can count on.
+///
+/// No theorem covers it, and no proved program calls it.
+pub fn link_macos(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    image: Option<&str>,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let objects = adapters::add(objects, limits).map_err(|error| Error::Adapter(error))?;
+    let main_id = ItemId::root(main_crate).child("main");
+    let mut needed = link_prune::prune(&objects, vec![main_id], pool);
+    let calls_back = targets(&needed).contains(&item_of(adapters::enter().symbol()));
+    let thread_end = if calls_back { adapters::thread_end(&objects) } else { None };
+    if let Some(id) = thread_end {
+        needed = link_prune::prune(&objects, vec![main_id, id], pool);
+    }
+    let mut objects_left = link_prune::without_pointees(&needed, pool);
+
+    let (mut names, mut linkage) = (Vec::new(), Vec::new());
+    let reached = targets(&objects_left);
+    let mut seen = HashSet::new();
+    for name in adapters::imported_names(&objects) {
+        let id = foreign_id(name.as_str());
+        if !seen.insert(id) {
+            continue;
+        }
+        if reached.contains(&id) {
+            names.push(name.as_str().to_string());
+        } else {
+            linkage.push(unused(Declaration::foreign(name.as_str())));
+        }
+    }
+    if !calls_back {
+        linkage.push(unused(adapters::enter()));
+    }
+    // The whole objects are not used again, and freeing them is slow.
+    std::mem::forget(objects);
+    std::mem::forget(needed);
+
+    let own = routines::imports();
+    for (index, name) in names.iter().enumerate() {
+        if image.is_none() && name.starts_with(SHIM_PREFIX) {
+            return Err(Error::NeedsImage(name.clone()));
+        }
+        linkage.push(callbacks::stub(name, (own.len() + index) as u32));
+    }
+
+    let main = declare_main(main_crate);
+    let fills = fills::unproved(&[fills::holders(&objects_left, pool)]).map_err(|error| Error::Build(error))?;
+    // Each stack has more than this below its limit already.
+    let more = if names.is_empty() { 0 } else { foreign_stack.saturating_sub(HEADROOM_BYTES as u64) };
+    let reserve = tables::stack_reserve();
+    if more > MAX_RESERVE as u64 || reserve > MAX_RESERVE - more as u32 || !config.is_for(reserve) {
+        return Err(Error::Build(BuildError::OtherReserve));
+    }
+    let reserve = reserve + more as u32;
+    fills::check_short(&fills).map_err(|error| Error::Build(error))?;
+    let calls = system_calls::in_objects(&objects_left, pool);
+    if calls_back {
+        linkage.append(&mut callbacks::definitions(reserve as i32, thread_end));
+    }
+    let mut declared = Vec::new();
+    if let Some(id) = thread_end {
+        declared.append(&mut declarations(&objects_left, id));
+    }
+    objects_left.push(routines::object(main, &calls, &fills, config, reserve, calls_back));
+    if !linkage.is_empty() {
+        objects_left.push(Object::new(linkage, declared));
+    }
+    objects_left.push(tables::object(limits));
+    objects_left.push(byte_routines());
+
+    let imports = Imports { own: &own, foreign: &names, image };
+    let linked = link_macho(&objects_left, &imports, pool);
+    let mut batches = Vec::new();
+    for object in objects_left {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
+}
+
+/// `adapters` declares all that its code may refer to, and the link wants a definition of each, also if nothing that is
+/// left calls it. dyld shouldn't have to find those.
+fn unused(declaration: Declaration) -> Definition {
+    let mut asm = Assembler::new();
+    asm.emit(Ud2);
+    Definition::new(declaration, Contents::Code(asm.finish_short()))
+}
+
+/// The functions that the objects' code and data refer to.
+fn targets(objects: &[Object]) -> HashSet<ItemId> {
+    let mut found = HashSet::new();
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let contents: &Contents = definition.contents();
+                for relocation in contents.relocations() {
+                    if let Symbol::Function(id) = relocation.target() {
+                        found.insert(id);
+                    }
+                }
+                for pointer in contents.pointers() {
+                    if let Symbol::Function(id) = pointer.target() {
+                        found.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn item_of(symbol: Symbol) -> ItemId {
+    match symbol {
+        Symbol::Function(id) => id,
+        _ => unreachable!(),
+    }
+}
+
+fn declarations(objects: &[Object], id: ItemId) -> Vec<Declaration> {
+    let mut found = Vec::new();
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if definition.symbol() == Symbol::Function(id) {
+                    found.push(definition.declaration().clone());
+                }
+            }
+        }
+    }
+    found
+}

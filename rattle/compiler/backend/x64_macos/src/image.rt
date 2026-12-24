@@ -1,0 +1,274 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a Mach-O executable for x86-64 instead of an ELF one.
+//!
+//! The layout is the ELF writer's, as for Windows (`windows::image`), so every address in the code stays as it is:
+//!
+//! | Segment        | Rights        | What it holds                                                          |
+//! |----------------|---------------|------------------------------------------------------------------------|
+//! | `__TEXT`       | Read, execute | A page of headers, the list of pointers, the constants and the code    |
+//! | `__DATA`       | Read, write   | The variables, then zeros: the tables and the thread locals            |
+//! | `__DATA_CONST` | Read          | The addresses of libSystem's functions, which start where Linux's end  |
+//! | `__LINKEDIT`   | Read          | What dyld reads to fill those in                                       |
+//!
+//! The program fills in its own pointers from its load address, as on Linux, so dyld only binds the imports. It does
+//! that by `LC_DYLD_INFO_ONLY`, which every macOS for x86-64 reads. An executable for x86-64 needs no signature.
+
+use arm64_macos::macho::{
+    IMAGE_BASE, lc_build_version, lc_dylinker, lc_dysymtab, lc_load_dylib, lc_main, lc_segment64, lc_symtab, lc_uuid,
+    push_u32, push_u64, section64,
+};
+use arm64_macos::sha256::sha256;
+use link::layout::Layout;
+use link::parts::Parts;
+use link::section::{self, PAGE_BYTES, Section};
+use link::{Error, Rope, contents, elf, reach, stubs};
+use object::{Object, Runtime, Symbol};
+use pool::Pool;
+
+const LIBRARY: &str = "/usr/lib/libSystem.B.dylib";
+
+const READ: u32 = 1;
+const READ_WRITE: u32 = 3;
+const READ_EXECUTE: u32 = 5;
+
+/// `SG_READ_ONLY`: dyld makes the segment read-only once it has filled it in.
+const READ_ONLY_AFTER_BINDING: u32 = 0x10;
+
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
+
+/// The functions whose addresses dyld gives the program. The code finds the address of number `i` at `8 * i` after
+/// `Marker::LocalsEnd`.
+#[derive(Drop)]
+pub struct Imports<'a> {
+    /// Those of the runtime, which are libSystem's, with the underscore that C puts before a name in Mach-O.
+    pub own: &'a [String],
+    /// Those that the program calls, without it. They come after the others.
+    pub foreign: &'a [String],
+    /// The path of a library that dyld looks in first for those.
+    pub image: Option<&'a str>,
+}
+
+impl Imports<'_> {
+    fn len(&self) -> u64 {
+        (self.own.len() + self.foreign.len()) as u64
+    }
+}
+
+/// Makes an executable that starts at `Runtime::Start`.
+pub fn link_macho(objects: &[Object], imports: &Imports<'_>, pool: &Pool) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        return write(objects, &layout, imports, pool);
+    }
+    let larger = stubs::added(objects, pool);
+    write(&larger, &Layout::new_in(&larger, pool)?, imports, pool)
+}
+
+fn write(objects: &[Object], layout: &Layout<'_>, imports: &Imports<'_>, pool: &Pool) -> Result<Rope, Error> {
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, layout, pool)?;
+    reach::check(objects, layout)?;
+
+    let sizes = layout.sizes();
+    let body = elf::join_sections(
+        sizes,
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+
+    let (text_start, data_start) = (sizes.start(Section::Text), sizes.start(Section::Data));
+    let data_bytes = section::in_pages(sizes.size(Section::Data));
+    let table_start = sizes.locals_end();
+    let table_offset = data_start + data_bytes;
+    let table_bytes = section::in_pages(8 * imports.len());
+    let link_start = table_start + table_bytes;
+    let link_offset = table_offset + table_bytes;
+    let binds = bindings(imports);
+    // dyld wants the parts of `__LINKEDIT` in order and 8-byte aligned. The table of strings is one empty name.
+    let strings_offset = link_offset + binds.len() as u64;
+    let link_bytes = binds.len() as u64 + 8;
+
+    let code = section64(
+        "__text",
+        "__TEXT",
+        IMAGE_BASE + text_start,
+        sizes.size(Section::Text),
+        text_start as u32,
+        4,
+        0x8000_0400, // only instructions
+    );
+    let table = section64(
+        "__got",
+        "__DATA_CONST",
+        IMAGE_BASE + table_start,
+        8 * imports.len(),
+        table_offset as u32,
+        3,
+        6, // pointers that dyld fills in before the start
+    );
+    let mut constants = lc_segment64(
+        "__DATA_CONST",
+        IMAGE_BASE + table_start,
+        table_bytes,
+        table_offset,
+        table_bytes,
+        READ_WRITE,
+        READ_WRITE,
+        1,
+        &table,
+    );
+    set_flags(&mut constants, READ_ONLY_AFTER_BINDING);
+
+    let mut commands = vec![
+        lc_segment64("__PAGEZERO", 0, IMAGE_BASE, 0, 0, 0, 0, 0, &[]),
+        lc_segment64(
+            "__TEXT",
+            IMAGE_BASE,
+            data_start,
+            0,
+            data_start,
+            READ_EXECUTE,
+            READ_EXECUTE,
+            1,
+            &code,
+        ),
+        lc_segment64(
+            "__DATA",
+            IMAGE_BASE + data_start,
+            table_start - data_start,
+            data_start,
+            data_bytes,
+            READ_WRITE,
+            READ_WRITE,
+            0,
+            &[],
+        ),
+        constants,
+        lc_segment64(
+            "__LINKEDIT",
+            IMAGE_BASE + link_start,
+            section::in_pages(link_bytes),
+            link_offset,
+            link_bytes,
+            READ,
+            READ,
+            0,
+            &[],
+        ),
+        dyld_info(link_offset, binds.len() as u64),
+        lc_symtab(strings_offset as u32, strings_offset as u32, 8),
+        lc_dysymtab(),
+        lc_dylinker("/usr/lib/dyld"),
+    ];
+
+    let body = body.to_vec();
+    commands.push(lc_uuid(&uuid(&body, &binds)));
+    commands.push(lc_build_version());
+    commands.push(lc_main(layout.address(Symbol::Runtime(Runtime::Start))));
+    if let Some(path) = imports.image {
+        commands.push(lc_load_dylib(path));
+    }
+    commands.push(lc_load_dylib(LIBRARY));
+
+    let mut size = 0;
+    for command in &commands {
+        size += command.len();
+    }
+    let mut file = Vec::with_capacity((link_offset + link_bytes) as usize);
+    push_u32(&mut file, 0xFEED_FACF);
+    push_u32(&mut file, CPU_TYPE_X86_64);
+    push_u32(&mut file, CPU_SUBTYPE_X86_64_ALL);
+    push_u32(&mut file, 2); // an executable
+    push_u32(&mut file, commands.len() as u32);
+    push_u32(&mut file, size as u32);
+    push_u32(&mut file, 0x0020_0085); // it is complete, for dyld, with names in two levels, and at any address
+    push_u32(&mut file, 0);
+    for command in &commands {
+        file.extend_from_slice(command);
+    }
+    if file.len() as u64 > PAGE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    file.resize(PAGE_BYTES as usize, 0);
+    file.extend_from_slice(&body);
+    file.resize(link_offset as usize, 0);
+    file.extend_from_slice(&binds);
+    file.extend_from_slice(&[0; 8]);
+    Ok(Rope::from_vec(file))
+}
+
+/// The flags are the last word of a segment's command, before its sections.
+fn set_flags(segment: &mut [u8], flags: u32) {
+    for (index, byte) in flags.to_le_bytes().into_iter().enumerate() {
+        segment[68 + index] = byte;
+    }
+}
+
+fn dyld_info(binds: u64, size: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x8000_0022); // LC_DYLD_INFO_ONLY
+    push_u32(&mut out, 48);
+    for (offset, size) in [(0, 0), (binds, size), (0, 0), (0, 0), (0, 0)] {
+        push_u32(&mut out, offset as u32);
+        push_u32(&mut out, size as u32);
+    }
+    out
+}
+
+/// dyld's program for the table: each step names a function and stores its address in the next word.
+fn bindings(imports: &Imports<'_>) -> Vec<u8> {
+    const TABLE_SEGMENT: u8 = 3; // counted from `__PAGEZERO`
+    // From libSystem, which is the last library, a pointer each, starting at the segment's first byte.
+    let libsystem = if imports.image.is_some() { 0x12 } else { 0x11 };
+    let mut out = vec![libsystem, 0x51, 0x70 | TABLE_SEGMENT, 0];
+    for name in imports.own {
+        bind(&mut out, "", name);
+    }
+    if imports.image.is_some() {
+        out.push(0x3E); // from any library, in the order of the load commands
+    }
+    for name in imports.foreign {
+        bind(&mut out, "_", name);
+    }
+    out.push(0);
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn bind(out: &mut Vec<u8>, prefix: &str, name: &str) {
+    out.push(0x40);
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    out.push(0x90);
+}
+
+/// A hash of the file's contents, marked as one.
+fn uuid(body: &[u8], binds: &[u8]) -> [u8; 16] {
+    let mut seed = Vec::new();
+    seed.extend_from_slice(&sha256(body));
+    seed.extend_from_slice(&sha256(binds));
+    push_u64(&mut seed, body.len() as u64);
+    let digest = sha256(&seed);
+    let mut uuid = [0; 16];
+    for index in 0..16usize {
+        uuid[index] = digest[index];
+    }
+    uuid[6] = uuid[6] & 0x0F | 0x50;
+    uuid[8] = uuid[8] & 0x3F | 0x80;
+    uuid
+}

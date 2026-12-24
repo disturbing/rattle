@@ -24,8 +24,8 @@ fn chosen(options: &[&str]) -> String {
 
     let mut files = Memory::new();
     files.insert("src/lib.rt", b"mod a;".to_vec());
-    for path in ["src/a.rt", "src/a.aarch64-linux.rt", "src/a.arm64-macos.rt", "src/a.windows.rt"] {
-        files.insert(path, Vec::new());
+    for name in ["a", "a.aarch64-linux", "a.arm64-macos", "a.x86_64-macos", "a.windows"] {
+        files.insert(&format!("src/{name}.rt"), Vec::new());
     }
     let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
     let mut session = Session::new(Mode::OneShot, "app", limits, effort, Vec::new(), &[]);
@@ -42,6 +42,37 @@ fn each_target_has_its_own_file() {
     assert_eq!(chosen(&["--target", "arm64-linux"]), "src/a.aarch64-linux.rt");
     assert_eq!(chosen(&["--target", "arm64-macos"]), "src/a.arm64-macos.rt");
     assert_eq!(chosen(&["--target", "x86_64-windows"]), "src/a.windows.rt");
+    assert_eq!(chosen(&["--target", "x86_64-macos"]), "src/a.x86_64-macos.rt");
+}
+
+/// Whether this step takes the target of Intel Macs, for which only `link_macos` and a `rattle` that runs there link.
+fn takes_intel_mac(step: &str, options: &[&str]) -> bool {
+    let mut words = vec![String::from(step)];
+    for word in options {
+        words.push(String::from(*word));
+    }
+    for word in ["--target", "x86_64-macos", "--crate-name", "app", "--output", "o", "input"] {
+        words.push(String::from(word));
+    }
+    Arguments::parse(&words).is_ok()
+}
+
+#[test]
+fn intel_macs_have_no_proof() {
+    for step in ["interface", "codegen-interface", "mir", "bodies", "expand", "test-list"] {
+        assert!(takes_intel_mac(step, &[]), "{step}");
+    }
+    assert!(takes_intel_mac("object", &["--baseline"]));
+    assert!(takes_intel_mac("link", &["--unproved"]));
+    assert!(takes_intel_mac("build", &["--unproved"]));
+    assert!(takes_intel_mac("build", &["--unproved", "--baseline"]));
+    for option in ["-O3", "--incremental"] {
+        assert!(!takes_intel_mac("build", &["--unproved", option]), "{option}");
+    }
+    for step in ["link", "contracts", "theorem", "typing", "verdict", "object"] {
+        assert!(!takes_intel_mac(step, &[]), "{step}");
+    }
+    assert!(!takes_intel_mac("arm64-link", &["--unproved"]));
 }
 
 /// The target of this step, given no `--target`, in a `rattle` that runs on that system.

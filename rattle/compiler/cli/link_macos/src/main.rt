@@ -1,0 +1,67 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `link_macos`: the one step `link --unproved --target x86_64-macos`, which writes a Mach-O executable for Intel
+//! Macs. **Nothing here is proved**, and the compiler's programs that have a verdict (`rattle`, `bootstrap`,
+//! `verified`) don't reach the code that this calls (`compiler/backend/x64_macos`): they refuse that target and name
+//! this program.
+//!
+//!     link_macos link --unproved --target x86_64-macos --library-crates ... --crate-name app --output app app.object ...
+//!
+//! It reads the objects as `link` does. They are made with the same `--target`.
+
+#![targets("x86_64-linux")]
+
+use cli::arguments::{Arguments, Step, Target};
+use cli::{disk, messages, steps, stored};
+use pool::Pool;
+use std::process::ExitCode;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let Ok(arguments) = std::env::try_args() else {
+        return cli::finish(Err(String::from("error: can't read the arguments as UTF-8")));
+    };
+    let words: Vec<String> = arguments.skip(1).collect();
+    cli::finish(run(&words))
+}
+
+#[unconfined]
+fn run(words: &[String]) -> Result<(), String> {
+    let arguments = Arguments::parse(words)?;
+    if !matches!((arguments.step, arguments.target), (Step::Link, Target::X86_64Macos)) {
+        return Err(String::from(
+            "error: this program does one step, `link --unproved --target x86_64-macos`",
+        ));
+    }
+    disk::remove_old_output(arguments.output)?;
+    link(&arguments, &Pool::new(arguments.threads.unwrap_or(1)))
+}
+
+/// `cli::steps::link`, with `x64_macos::link_macos` as the linker. The objects are loaded whole, and the link keeps
+/// what `main` reaches.
+#[unconfined]
+fn link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let (versions, inputs) = steps::open_objects(arguments, pool)?;
+    steps::check_versions(&versions)?;
+    let objects = stored::load_whole(inputs, pool)?;
+    let program = x64_macos::link_macos(
+        objects,
+        arguments.crate_name,
+        arguments.limits,
+        arguments.runtime(),
+        arguments.image,
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| match &error {
+        x64_macos::Error::Build(error) => steps::link_error(arguments, error),
+        x64_macos::Error::Adapter(error) => format!("error: {}", messages::adapter_error(error)),
+        x64_macos::Error::NeedsImage(name) => {
+            format!("error: the foreign function `{name}` needs `--image` with the library that has it")
+        }
+    })?;
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}

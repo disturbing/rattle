@@ -1,0 +1,31 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a program for macOS on Intel processors. **Nothing here is proved.**
+//!
+//! It is made like `compiler/backend/windows`: the crates' objects are those of x86-64 Linux, and only the runtime and
+//! the file's format are another system's. This crate has no theorem (its rule says `proved = False`), so no proved
+//! crate may depend on it, and no program with a verdict may reach it. Only `compiler/cli/link_macos` does.
+//!
+//! - `image`: the Mach-O writer, over the linker's own layout. The load commands are those of `arm64_macos`.
+//! - `routines`: the runtime of a macOS program, over functions of libSystem.
+//! - `calls`: a routine for each system call. The table of names is that of `arm64_macos`. `files`, `sockets` and
+//!   `processes` have those that translate flags and structures.
+//! - `callbacks`: C functions, and calls that C makes.
+//! - `program`: `link_macos`, the whole link.
+//!
+//! A program for macOS keeps what Linux's has below `rsp`: Apple's convention for x86-64 is System V's, with its red
+//! zone, and the program handles no signal. So `windows::stack` has no counterpart.
+
+#![targets("x86_64-linux")]
+
+mod callbacks;
+mod calls;
+mod files;
+pub mod image;
+mod processes;
+mod program;
+mod routines;
+mod sockets;
+
+pub use program::{Error, link_macos};

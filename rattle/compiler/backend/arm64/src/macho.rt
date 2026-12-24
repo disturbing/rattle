@@ -27,14 +27,14 @@ fn push_u16(out: &mut Vec<u8>, v: u16) {
     out.push(((v >> 8) & 0xFF) as u8);
 }
 
-fn push_u32(out: &mut Vec<u8>, v: u32) {
+pub fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.push((v & 0xFF) as u8);
     out.push(((v >> 8) & 0xFF) as u8);
     out.push(((v >> 16) & 0xFF) as u8);
     out.push(((v >> 24) & 0xFF) as u8);
 }
 
-fn push_u64(out: &mut Vec<u8>, v: u64) {
+pub fn push_u64(out: &mut Vec<u8>, v: u64) {
     push_u32(out, (v & 0xFFFF_FFFF) as u32);
     push_u32(out, ((v >> 32) & 0xFFFF_FFFF) as u32);
 }
@@ -155,7 +155,7 @@ fn build_fixups(imports: &[DylibImport], data_seg_off: u64) -> Vec<u8> {
     out
 }
 
-fn lc_segment64(
+pub fn lc_segment64(
     name: &str,
     vmaddr: u64,
     vmsize: u64,
@@ -182,7 +182,7 @@ fn lc_segment64(
     out
 }
 
-fn section64(
+pub fn section64(
     sectname: &str,
     segname: &str,
     addr: u64,
@@ -216,7 +216,7 @@ fn lc_linkedit_data(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
     out
 }
 
-fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
+pub fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x02); // LC_SYMTAB
     push_u32(&mut out, 24);
@@ -227,7 +227,7 @@ fn lc_symtab(symoff: u32, stroff: u32, strsize: u32) -> Vec<u8> {
     out
 }
 
-fn lc_dysymtab() -> Vec<u8> {
+pub fn lc_dysymtab() -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x0B); // LC_DYSYMTAB
     push_u32(&mut out, 80);
@@ -236,7 +236,7 @@ fn lc_dysymtab() -> Vec<u8> {
 }
 
 #[partial]
-fn lc_dylinker(path: &str) -> Vec<u8> {
+pub fn lc_dylinker(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
     let raw_len = 12usize.wrapping_add(bytes.len()).wrapping_add(1);
     let total = raw_len.wrapping_add(7) & !7usize;
@@ -251,7 +251,7 @@ fn lc_dylinker(path: &str) -> Vec<u8> {
     out
 }
 
-fn lc_uuid(uuid: &[u8; 16]) -> Vec<u8> {
+pub fn lc_uuid(uuid: &[u8; 16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(24);
     push_u32(&mut out, 0x1B); // LC_UUID
     push_u32(&mut out, 24);
@@ -294,7 +294,7 @@ fn compute_uuid(
     uuid
 }
 
-fn lc_build_version() -> Vec<u8> {
+pub fn lc_build_version() -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x32); // LC_BUILD_VERSION
     push_u32(&mut out, 24);
@@ -305,7 +305,7 @@ fn lc_build_version() -> Vec<u8> {
     out
 }
 
-fn lc_main(entryoff: u64) -> Vec<u8> {
+pub fn lc_main(entryoff: u64) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, 0x8000_0028); // LC_MAIN
     push_u32(&mut out, 24);
@@ -315,7 +315,7 @@ fn lc_main(entryoff: u64) -> Vec<u8> {
 }
 
 #[partial]
-fn lc_load_dylib(path: &str) -> Vec<u8> {
+pub fn lc_load_dylib(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
     let raw_len = 24usize.wrapping_add(bytes.len()).wrapping_add(1);
     let total = raw_len.wrapping_add(7) & !7usize;

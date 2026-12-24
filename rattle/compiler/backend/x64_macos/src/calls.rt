@@ -1,0 +1,369 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A routine for each of Linux's system calls that a program makes, over a function of libSystem.
+//!
+//! `arm64_macos::darwin` says which function that is, and what differs. The routines here need no more than another
+//! number: an argument that stands for the working directory or for a clock, or a limit on a size. Those of `files`,
+//! `sockets` and `processes` translate flags and structures. A call that macOS has no counterpart for, or none here yet,
+//! gives `ENOSYS` when the program makes it, as Linux does for a call that it doesn't know. `arm64_macos` does so too.
+//!
+//! A routine gets its arguments in System V's registers, which are those of C on macOS too.
+
+use crate::routines::{self, call_import, enter, leave};
+use crate::{files, processes, sockets};
+use arm64_macos::LINUX_ERRORS;
+use arm64_macos::darwin::{self, CallKind};
+use assembler::AluOp::{Add, And, Cmp, Or, Sub};
+use assembler::Instruction::{Alu, Cmov, Load, Mov, MovAbs, Ret, ShiftImm, SignExtend, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R12, R13, Rax, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{JumpIf, LoadAddress};
+use assembler::ShiftOp::{Shl, Shr};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Data, Declaration, Definition, Symbol};
+use runtime::at;
+
+/// The calls of Linux that `runtime::system_call_names` leaves out, since the logic has no model of them.
+pub const OTHERS: [&str; 9] = [
+    // A panic's message, for which Linux's runtime has a routine of its own.
+    "report",
+    "fork", "execve", "wait4", "mmap_fd", "munmap_raw", "io_uring_setup", "io_uring_enter", "io_uring_register",
+];
+
+const LINUX_WORKING_FOLDER: i32 = -100;
+const WORKING_FOLDER: i32 = -2;
+const LINUX_REMOVES_FOLDER: i32 = 0x200;
+const REMOVES_FOLDER: i32 = 0x80;
+const LINUX_RENAME_NOREPLACE: i32 = 1;
+const RENAME_EXCL: i32 = 4;
+const RENAME_EXCHANGE: i32 = 2;
+const LINUX_EINVAL: i32 = 22;
+const STANDARD_ERROR: i32 = 2;
+
+const LINUX_ENOSYS: i32 = 38;
+const LINUX_EOPNOTSUPP: i32 = 95;
+const LINUX_MONOTONIC: i32 = 1;
+const MONOTONIC: i32 = 6;
+const MOST_RANDOM_BYTES: i32 = 256;
+
+pub fn routine(name: &str) -> Code {
+    let mut asm = Assembler::new();
+    if !matches!(framed(&mut asm, name), Framed::No) {
+        return asm.finish_short();
+    }
+    enter(&mut asm);
+    match name {
+        "fork" => {
+            finish(&mut asm, routines::FORK);
+            return asm.finish_short();
+        }
+        "execve" => {
+            finish(&mut asm, routines::EXECVE);
+            return asm.finish_short();
+        }
+        "mmap_fd" => {
+            processes::map_file(&mut asm);
+            return asm.finish_short();
+        }
+        "munmap_raw" => {
+            finish(&mut asm, darwin::IMP_MUNMAP);
+            return asm.finish_short();
+        }
+        _ => {}
+    }
+    match darwin::lookup_syscall(name) {
+        CallKind::Exit => {
+            call_import(&mut asm, darwin::IMP_EXIT);
+            asm.emit(Ud2);
+        }
+        CallKind::Direct(function) => finish(&mut asm, function),
+        CallKind::Vectored(function) => {
+            // A list of no buffers moves no bytes on Linux. Darwin refuses it.
+            let some = asm.new_label();
+            let to_some = some.label();
+            asm.emit(ZeroExtend(Rdx, Width::Bits32));
+            asm.emit(Alu(Cmp, Rdx, Imm(0)));
+            asm.jump(JumpIf(Condition::NotEqual), to_some);
+            asm.emit(Mov(Rax, Imm(0)));
+            leave(&mut asm);
+            asm.bind(some);
+            finish(&mut asm, function);
+        }
+        CallKind::Dirfd(function) => {
+            fix_folder(&mut asm, Rdi);
+            finish(&mut asm, function);
+        }
+        CallKind::Dirfd2(function) => {
+            fix_folder(&mut asm, Rdi);
+            fix_folder(&mut asm, Rdx);
+            finish(&mut asm, function);
+        }
+        CallKind::NoFlags(function) => {
+            fix_folder(&mut asm, Rdi);
+            asm.emit(Mov(Rcx, Imm(0)));
+            finish(&mut asm, function);
+        }
+        CallKind::Symlinkat => {
+            fix_folder(&mut asm, Rsi);
+            finish(&mut asm, darwin::IMP_SYMLINKAT);
+        }
+        CallKind::Unlink => {
+            asm.emit(Mov(Rsi, Reg(Rdi)));
+            asm.emit(Mov(Rdi, Imm(WORKING_FOLDER)));
+            asm.emit(Mov(Rdx, Imm(0)));
+            finish(&mut asm, darwin::IMP_UNLINKAT);
+        }
+        CallKind::Unlinkat => {
+            fix_folder(&mut asm, Rdi);
+            asm.emit(Alu(And, Rdx, Imm(LINUX_REMOVES_FOLDER)));
+            asm.emit(Mov(Rax, Imm(REMOVES_FOLDER)));
+            asm.emit(Alu(Cmp, Rdx, Imm(0)));
+            asm.emit(Cmov(Condition::NotEqual, Rdx, Rax));
+            finish(&mut asm, darwin::IMP_UNLINKAT);
+        }
+        CallKind::Rename => {
+            asm.emit(Mov(Rcx, Reg(Rsi)));
+            asm.emit(Mov(Rsi, Reg(Rdi)));
+            asm.emit(Mov(Rdi, Imm(WORKING_FOLDER)));
+            asm.emit(Mov(Rdx, Imm(WORKING_FOLDER)));
+            finish(&mut asm, darwin::IMP_RENAMEAT);
+        }
+        CallKind::Renameat2 => {
+            fix_folder(&mut asm, Rdi);
+            fix_folder(&mut asm, Rdx);
+            asm.emit(ZeroExtend(R8, Width::Bits32));
+            let refused = asm.new_label();
+            let to_refused = refused.label();
+            asm.emit(Alu(Cmp, R8, Imm(RENAME_EXCHANGE)));
+            asm.jump(JumpIf(Condition::Above), to_refused);
+            // To exchange is the same number, and `renameatx_np` with 0 is `renameat`.
+            asm.emit(Mov(Rax, Imm(RENAME_EXCL)));
+            asm.emit(Alu(Cmp, R8, Imm(LINUX_RENAME_NOREPLACE)));
+            asm.emit(Cmov(Condition::Equal, R8, Rax));
+            finish(&mut asm, darwin::IMP_RENAMEATX_NP);
+            asm.bind(refused);
+            asm.emit(Mov(Rax, Imm(-LINUX_EINVAL)));
+            leave(&mut asm);
+        }
+        CallKind::Flock => finish(&mut asm, darwin::IMP_FLOCK),
+        CallKind::Fcntl(darwin::F_GETFL) => files::status_flags(&mut asm),
+        CallKind::Fcntl(command) => {
+            asm.emit(Mov(Rsi, Imm(command as i32)));
+            finish(&mut asm, darwin::IMP_FCNTL);
+        }
+        CallKind::Ioctl(request) => {
+            asm.emit(MovAbs(Rsi, request));
+            finish(&mut asm, darwin::IMP_IOCTL);
+        }
+        CallKind::Report => {
+            asm.emit(Mov(Rdx, Reg(Rsi)));
+            asm.emit(Mov(Rsi, Reg(Rdi)));
+            asm.emit(Mov(Rdi, Imm(2)));
+            finish(&mut asm, darwin::IMP_WRITE);
+        }
+        CallKind::Clock => {
+            asm.emit(Mov(Rax, Imm(MONOTONIC)));
+            asm.emit(ZeroExtend(Rdi, Width::Bits32));
+            asm.emit(Alu(Cmp, Rdi, Imm(LINUX_MONOTONIC)));
+            asm.emit(Cmov(Condition::Equal, Rdi, Rax));
+            finish(&mut asm, darwin::IMP_CLOCK_GETTIME);
+        }
+        CallKind::Getrandom => get_random(&mut asm),
+        CallKind::Report => {
+            asm.emit(Mov(Rdx, Reg(Rsi)));
+            asm.emit(Mov(Rsi, Reg(Rdi)));
+            asm.emit(Mov(Rdi, Imm(STANDARD_ERROR)));
+            finish(&mut asm, darwin::IMP_WRITE);
+        }
+        CallKind::Open => files::open(&mut asm),
+        CallKind::Openat => files::open_at(&mut asm),
+        CallKind::Getcwd => files::working_folder(&mut asm),
+        CallKind::Linkat => files::link_at(&mut asm),
+        CallKind::Vectored2(positioned, plain) => files::vectored(&mut asm, positioned, plain, LINUX_EOPNOTSUPP),
+        CallKind::RecvfromNoAddress => sockets::receive(&mut asm),
+        CallKind::Setsockopt(level, option) => sockets::set_option(&mut asm, level, option),
+        _ => {
+            asm.emit(Mov(Rax, Imm(-LINUX_ENOSYS)));
+            leave(&mut asm);
+        }
+    }
+    asm.finish_short()
+}
+
+enum Framed {
+    Yes,
+    No,
+}
+
+/// Writes the routine if it is one of those that make a frame of their own.
+fn framed(asm: &mut Assembler, name: &str) -> Framed {
+    if name == "wait4" {
+        processes::wait_for(asm);
+        return Framed::Yes;
+    }
+    match darwin::lookup_syscall(name) {
+        CallKind::Stat(function) => files::examine(asm, function),
+        CallKind::Newfstatat => files::examine_at(asm, false),
+        CallKind::Statx => files::examine_at(asm, true),
+        CallKind::Getdents64 => files::list_folder(asm),
+        CallKind::Utimensat => files::set_times(asm),
+        CallKind::TerminalSettings => files::terminal_settings(asm),
+        CallKind::SchedAffinity => files::processors(asm),
+        CallKind::Pipe2 => sockets::pipe(asm, name == "pipe2"),
+        CallKind::Socketpair => sockets::socket_pair(asm),
+        CallKind::Dup3 => sockets::duplicate(asm),
+        CallKind::Socket => sockets::socket(asm),
+        CallKind::Accept(has_flags) => sockets::accept(asm, has_flags),
+        CallKind::SockaddrCall(function, address, length) => {
+            sockets::take_address(asm, function, argument(address), argument(length));
+        }
+        CallKind::SockaddrResult(function, address, length) => {
+            sockets::give_address(asm, function, argument(address), argument(length));
+        }
+        CallKind::Sendmsg => sockets::send_message(asm),
+        CallKind::Recvmsg => sockets::receive_message(asm),
+        CallKind::Getsockopt(level, option, form) => sockets::get_option(asm, level, option, form),
+        _ => return Framed::No,
+    }
+    Framed::Yes
+}
+
+/// The register of an argument, which `darwin` counts from 0.
+fn argument(index: u32) -> Register {
+    match index {
+        0 => Rdi,
+        1 => Rsi,
+        2 => Rdx,
+        3 => Rcx,
+        4 => R8,
+        _ => R9,
+    }
+}
+
+/// Makes `room` free bytes at `rsp`, a multiple of 16, and saves `rbx`, `r12` and `r13` above them. The stack is then
+/// aligned for a call.
+pub fn open_frame(asm: &mut Assembler, room: i32) {
+    asm.emit(Alu(Sub, Rsp, Imm(room + 24)));
+    for (index, register) in [Rbx, R12, R13].into_iter().enumerate() {
+        asm.emit(Store(Width::Bits64, at(Rsp, room + 8 * index as i32), register));
+    }
+}
+
+pub fn close_frame(asm: &mut Assembler, room: i32) {
+    for (index, register) in [Rbx, R12, R13].into_iter().enumerate() {
+        asm.emit(Mov(register, Mem(at(Rsp, room + 8 * index as i32))));
+    }
+    asm.emit(Alu(Add, Rsp, Imm(room + 24)));
+    asm.emit(Ret);
+}
+
+/// For each pair, adds the second bit to `to` if `from` has the first. It changes `rax`.
+pub fn map_bits(asm: &mut Assembler, from: Register, to: Register, pairs: &[(i32, i32)]) {
+    for &(old, new) in pairs {
+        let (low, high) = (old.trailing_zeros() as u8, new.trailing_zeros() as u8);
+        asm.emit(Mov(Rax, Reg(from)));
+        asm.emit(Alu(And, Rax, Imm(old)));
+        if low < high {
+            asm.emit(ShiftImm(Shl, Rax, high - low));
+        } else if low > high {
+            asm.emit(ShiftImm(Shr, Rax, low - high));
+        }
+        asm.emit(Alu(Or, to, Reg(Rax)));
+    }
+}
+
+/// The function's result is 64 bits wide. The others return an `int`.
+fn is_wide(function: u32) -> bool {
+    matches!(
+        function,
+        darwin::IMP_READ | darwin::IMP_WRITE | darwin::IMP_PREAD | darwin::IMP_PWRITE | darwin::IMP_LSEEK
+            | darwin::IMP_READV | darwin::IMP_WRITEV | darwin::IMP_PREADV | darwin::IMP_PWRITEV
+            | darwin::IMP_READLINK | darwin::IMP_READLINKAT | darwin::IMP_GETDIRENTRIES64 | darwin::IMP_SENDTO
+            | darwin::IMP_RECVFROM | darwin::IMP_SENDMSG | darwin::IMP_RECVMSG | darwin::IMP_MMAP
+    )
+}
+
+/// Calls the function and returns its result, or minus Linux's number of its error.
+fn finish(asm: &mut Assembler, function: u32) {
+    call_checked(asm, function);
+    leave(asm);
+}
+
+/// The same, but it leaves that in `rax` and goes on.
+pub fn call_checked(asm: &mut Assembler, function: u32) {
+    let succeeded = asm.new_label();
+    let to_succeeded = succeeded.label();
+    call_import(asm, function);
+    if !is_wide(function) {
+        asm.emit(SignExtend(Rax, Width::Bits32));
+    }
+    asm.emit(Alu(Cmp, Rax, Imm(-1)));
+    asm.jump(JumpIf(Condition::NotEqual), to_succeeded);
+    load_error(asm);
+    asm.bind(succeeded);
+}
+
+/// Puts minus Linux's number of the last error in `rax`.
+pub fn load_error(asm: &mut Assembler) {
+    call_import(asm, darwin::IMP_ERROR);
+    asm.emit(Load(Rcx, Width::Bits32, at(Rax, 0)));
+    map_error(asm);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Sub, Rax, Reg(Rcx)));
+}
+
+/// `rcx` holds macOS's number of an error, and then Linux's. It changes `rax`.
+pub fn map_error(asm: &mut Assembler) {
+    let unknown = asm.new_label();
+    let to_unknown = unknown.label();
+    asm.emit(Alu(Cmp, Rcx, Imm(4 * LINUX_ERRORS.len() as i32)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), to_unknown);
+    asm.refer(LoadAddress(Rax), errors_symbol());
+    asm.emit(Alu(Add, Rax, Reg(Rcx)));
+    asm.emit(Load(Rcx, Width::Bits8, at(Rax, 0)));
+    asm.bind(unknown);
+}
+
+/// `getentropy` gives at most 256 bytes at a time, and says only whether it did. Linux's call may give fewer than
+/// asked.
+fn get_random(asm: &mut Assembler) {
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    asm.emit(Mov(Rax, Imm(MOST_RANDOM_BYTES)));
+    asm.emit(Alu(Cmp, Rsi, Reg(Rax)));
+    asm.emit(Cmov(Condition::Above, Rsi, Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), Rsi));
+    call_import(asm, darwin::IMP_GETENTROPY);
+    asm.emit(SignExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_failed);
+    asm.emit(Mov(Rax, Mem(at(Rsp, 0))));
+    leave(asm);
+    asm.bind(failed);
+    load_error(asm);
+    leave(asm);
+}
+
+/// Linux's number for the working directory becomes Darwin's.
+pub fn fix_folder(asm: &mut Assembler, register: Register) {
+    asm.emit(SignExtend(register, Width::Bits32));
+    asm.emit(Mov(Rax, Imm(WORKING_FOLDER)));
+    asm.emit(Alu(Cmp, register, Imm(LINUX_WORKING_FOLDER)));
+    asm.emit(Cmov(Condition::Equal, register, Rax));
+}
+
+fn errors_symbol() -> Symbol {
+    Symbol::Static(ItemId::root("x64_macos").child("calls").child("ERRORS"))
+}
+
+/// Linux's number for each of Darwin's errors, a byte each.
+pub fn errors() -> Definition {
+    let mut bytes = Vec::new();
+    for word in LINUX_ERRORS {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let declaration = Declaration::new(errors_symbol(), Name::new("_linux_errors"), Vec::new());
+    Definition::new(declaration, Contents::Constant(Data::new(bytes, Vec::new(), 1)))
+}
