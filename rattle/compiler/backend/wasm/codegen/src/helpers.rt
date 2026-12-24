@@ -1,0 +1,157 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Functions for what WebAssembly has no instruction for. The counterpart of `WasmBackend.Helpers`, which says
+//! how each works.
+
+use crate::syntax::{
+    BinaryOp, Code, Comparison, Conversion, Function, FunctionType, Instr, Sign, Ty, Value, WORD, Width,
+    plain, then,
+};
+
+pub const MULTIPLY_HIGH_FUNCTION: u64 = 6;
+
+pub const LONG_DIVISION_FUNCTION: u64 = 7;
+
+pub const COMPARE_BYTES_FUNCTION: u64 = 8;
+
+const LOW_32: u64 = 0xffff_ffff;
+
+const SHR: Instr = Instr::Binary(Ty::I64, BinaryOp::Shr(Sign::Unsigned));
+
+const WRAP: Instr = Instr::Change(Conversion::WrapI64);
+
+const EXTEND: Instr = Instr::Change(Conversion::ExtendI32(Sign::Unsigned));
+
+const LOAD_BYTE: Instr = Instr::Load(Ty::I64, Width::Bits8, Sign::Unsigned, 0);
+
+fn get(i: u64) -> Instr {
+    Instr::LocalGet(i)
+}
+
+fn put(i: u64) -> Instr {
+    Instr::LocalSet(i)
+}
+
+fn k(n: u64) -> Instr {
+    Instr::Const(Value::I64Of(n))
+}
+
+fn op(o: BinaryOp) -> Instr {
+    Instr::Binary(Ty::I64, o)
+}
+
+fn compare(c: Comparison) -> Instr {
+    Instr::Compare(Ty::I64, c)
+}
+
+fn helper(parameters: usize, locals: usize, body: Code) -> Function {
+    Function {
+        ty: FunctionType {
+            parameters: vec![WORD; parameters],
+            results: vec![WORD],
+        },
+        locals: vec![WORD; locals],
+        body,
+    }
+}
+
+/// From the four products of the 32-bit halves.
+fn multiply_high_body() -> Code {
+    vec![
+        get(0), k(LOW_32), op(BinaryOp::And), put(2), get(0), k(32), SHR, put(3), get(1),
+        k(LOW_32), op(BinaryOp::And), put(4), get(1), k(32), SHR, put(5), get(2), get(5),
+        op(BinaryOp::Mul), put(6), get(3), get(4), op(BinaryOp::Mul), put(7), get(2), get(4),
+        op(BinaryOp::Mul), k(32), SHR, get(6), k(LOW_32), op(BinaryOp::And), op(BinaryOp::Add),
+        get(7), k(LOW_32), op(BinaryOp::And), op(BinaryOp::Add), put(8), get(3), get(5),
+        op(BinaryOp::Mul), get(6), k(32), SHR, op(BinaryOp::Add), get(7), k(32), SHR,
+        op(BinaryOp::Add), get(8), k(32), SHR, op(BinaryOp::Add),
+    ]
+}
+
+/// One round of the division's loop, after its test.
+fn division_round() -> Code {
+    vec![
+        get(5), k(1), op(BinaryOp::Sub), put(5), get(7), k(63), SHR, put(10), get(7), k(1),
+        op(BinaryOp::Shl), get(6), k(63), SHR, op(BinaryOp::Add), put(7), get(6), k(1),
+        op(BinaryOp::Shl), get(1), k(63), SHR, op(BinaryOp::Add), put(6), get(1), k(1),
+        op(BinaryOp::Shl), get(0), k(63), SHR, op(BinaryOp::Add), put(1), get(0), k(1),
+        op(BinaryOp::Shl), put(0), get(10), WRAP, get(7), get(3),
+        compare(Comparison::Gt(Sign::Unsigned)), Instr::Binary(Ty::I32, BinaryOp::Add), get(7),
+        get(3), compare(Comparison::Eq), get(6), get(2), compare(Comparison::Ge(Sign::Unsigned)),
+        Instr::Binary(Ty::I32, BinaryOp::Mul), Instr::Binary(Ty::I32, BinaryOp::Add),
+        Instr::Eqz(Ty::I32), Instr::Eqz(Ty::I32), get(2), Instr::Eqz(Ty::I64), get(3),
+        Instr::Eqz(Ty::I64), Instr::Binary(Ty::I32, BinaryOp::Mul), Instr::Eqz(Ty::I32),
+        Instr::Binary(Ty::I32, BinaryOp::Mul), EXTEND, put(10), get(7), get(3), get(10),
+        op(BinaryOp::Mul), op(BinaryOp::Sub), get(6), get(2), get(10), op(BinaryOp::Mul),
+        compare(Comparison::Lt(Sign::Unsigned)), EXTEND, op(BinaryOp::Sub), put(7), get(6), get(2),
+        get(10), op(BinaryOp::Mul), op(BinaryOp::Sub), put(6), get(9), k(1), op(BinaryOp::Shl),
+        get(8), k(63), SHR, op(BinaryOp::Add), put(9), get(8), k(1), op(BinaryOp::Shl), get(10),
+        op(BinaryOp::Add), put(8),
+    ]
+}
+
+/// The division's answer, from the kind.
+fn division_choice() -> Code {
+    vec![
+        get(7), get(6), get(4), k(1), op(BinaryOp::And), WRAP, Instr::Select, get(9), get(8),
+        get(4), k(1), op(BinaryOp::And), WRAP, Instr::Select, get(4), k(2),
+        compare(Comparison::Ge(Sign::Unsigned)), Instr::Select,
+    ]
+}
+
+/// The two bytes, into locals 3 and 4.
+fn compare_round() -> Code {
+    vec![
+        get(0), WRAP, LOAD_BYTE, put(3), get(1), WRAP, LOAD_BYTE, put(4),
+    ]
+}
+
+/// On to the next two bytes.
+fn compare_next() -> Code {
+    vec![
+        get(0), k(1), op(BinaryOp::Add), put(0), get(1), k(1), op(BinaryOp::Add), put(1), get(2),
+        k(1), op(BinaryOp::Sub), put(2),
+    ]
+}
+
+/// 1 if the left byte is higher, 2^64 - 1 if lower, else 0.
+fn compare_answer() -> Code {
+    vec![
+        get(4), get(3), compare(Comparison::Lt(Sign::Unsigned)), EXTEND, get(3), get(4),
+        compare(Comparison::Lt(Sign::Unsigned)), EXTEND, op(BinaryOp::Sub),
+    ]
+}
+
+
+/// (a b) → a * b / 2^64.
+pub fn multiply_high_helper() -> Function {
+    helper(2, 7, multiply_high_body())
+}
+
+/// (a b c d kind) → a half of the quotient or remainder of a + 2^64 b by c + 2^64 d.
+pub fn long_division_helper() -> Function {
+    let round = then(
+        vec![get(5), Instr::Eqz(Ty::I64), Instr::BrIf(1)],
+        then(division_round(), vec![Instr::Br(0)]),
+    );
+    let looped = vec![Instr::Loop(plain(), round)];
+    let body = vec![k(128), put(5), Instr::Block(plain(), looped)];
+    helper(5, 6, then(body, division_choice()))
+}
+
+/// (left right count) → 2^64 - 1, 0 or 1, by the first byte that differs.
+pub fn compare_bytes_helper() -> Function {
+    let differs = vec![get(3), get(4), compare(Comparison::Ne), Instr::BrIf(1)];
+    let round = then(
+        then(vec![get(2), Instr::Eqz(Ty::I64), Instr::BrIf(1)], compare_round()),
+        then(differs, then(compare_next(), vec![Instr::Br(0)])),
+    );
+    let looped = vec![Instr::Loop(plain(), round)];
+    helper(3, 2, then(vec![Instr::Block(plain(), looped)], compare_answer()))
+}
+
+/// In the order of their numbers.
+pub fn helpers() -> Vec<Function> {
+    vec![multiply_high_helper(), long_division_helper(), compare_bytes_helper()]
+}
