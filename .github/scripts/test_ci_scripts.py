@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests what decides which compiler, tests and shared results CI takes: toolchain.py, affected.py, bazel-cache.sh,
-workflow_rules.py, known_failures.py, issues.py, train.py and the last job of ci.yml."""
+workflow_rules.py, known_failures.py, issues.py, train.py, release_check.py
+and the last jobs of ci.yml and release-check.yml."""
 
 import base64
 import contextlib
@@ -27,8 +28,8 @@ def load(name):
     return module
 
 
-toolchain, affected, rules, known, issues, train = (
-    load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures", "issues", "train"])
+toolchain, affected, rules, known, issues, train, release = (
+    load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures", "issues", "train", "release_check"])
 
 
 class Tree(unittest.TestCase):
@@ -235,6 +236,20 @@ class Affected(Tree):
         head = self.commit({"rattle/README.md": "", "rattle/tests/outside/BUILD.bazel": "new", "antt/lib.rs": ""})
         files = affected.changed(base, head, self.root)
         self.assertEqual(affected.packages(files, self.root / "rattle"), ["compiler/a", "compiler/b"])
+
+    def test_a_file_in_no_target_picks_nothing(self):
+        self.write({"rattle/compiler/BUILD.bazel": "", "rattle/compiler/a/BUILD.bazel": ""})
+        files = ["rattle/compiler/wasm/proofs/A.antt", "rattle/compiler/a/src/deep/b.rt"]
+        self.assertEqual(affected.packages(files, self.root / "rattle"), ["compiler/a"])
+        self.assertEqual(affected.packages(["rattle/compiler/BUILD.bazel"], self.root / "rattle"), ["compiler"])
+
+    def test_what_checks_proofs_picks_every_proof(self):
+        for path, wanted in [("antt/crates/antt-tactics/src/grind.rs", True), ("antt/lib/std/Bool.antt", True), ("rattle/logic/sep/src/A.antt", True),
+                             ("antt/crates/antt/tests/grind.rs", False), ("antt/crates/antt-cli/src/lib.rs", False),
+                             ("antt/tools/a.py", False), ("antt/crates/antt/README.md", False), ("rattle/compiler/a/src/lib.rt", False)]:
+            self.assertEqual(affected.is_proving([path]), wanted, path)
+        self.assertEqual(affected.query([], True), affected.query([]) + " union (tests(//compiler:proved) except set("
+                         "//compiler/cli/bootstrap:bootstrap_verdict_test //compiler/cli/rattle:rattle_verdict_test))")
 
     def test_the_query_has_the_suite_and_what_names_a_changed_crate(self):
         self.assertNotIn("rdeps", affected.query([]))
@@ -779,6 +794,71 @@ class Trial(Tree):
         self.assertEqual((self.root / "built").read_text(), "built\n", "one build for one compiler")
         with self.assertRaisesRegex(train.Stop, "time"):
             train.Machine(main, Path(outside.name), deadline=60, clock=lambda: 0)(riders[:1], None)
+
+
+class Releasing(unittest.TestCase):
+    COMMIT = "c" * 40
+
+    def gh(self, ends=("success",), status="behind", **build):
+        given = {"head_sha": self.COMMIT, "conclusion": "success", "name": "w", "head_repository": {"full_name": "o/r"}} | build
+
+        def run(address, *_):
+            if "/compare/" in address:
+                return status + "\n"
+            if "full.yml" in address:
+                return "".join(f"{it}\n" for it in range(len(ends)))
+            if address.endswith("/jobs"):
+                return ends[int(address.split("/")[-2])] + "\n"
+            return json.dumps(given)
+
+        return run
+
+    def test_a_full_run_at_the_same_commit_counts(self):
+        self.assertTrue(release.has_passed("o/r", self.COMMIT, self.gh(["failure", "success"])))
+        for ends in [(), ("failure",), ("", "skipped")]:
+            self.assertFalse(release.has_passed("o/r", self.COMMIT, self.gh(ends)))
+        for status, wanted in [("behind", True), ("identical", True), ("ahead", False), ("diverged", False)]:
+            self.assertEqual(release.is_on_main("o/r", self.COMMIT, self.gh(status=status)), wanted)
+
+    def test_the_builds_have_to_be_of_this_commit(self):
+        release.check_builds("o/r", self.COMMIT, ["1"], self.gh())
+        for build in [{"head_sha": "d" * 40}, {"conclusion": "failure"}, {"head_repository": {"full_name": "else/r"}}]:
+            with self.assertRaises(release.Wrong):
+                release.check_builds("o/r", self.COMMIT, ["1"], self.gh(**build))
+        with self.assertRaises(release.Wrong):
+            release.check_builds("o/r", self.COMMIT, ["1/../2"], self.gh())
+
+    def test_only_a_commit_of_a_branch_reaches_our_machines(self):
+        steps = rules.load(HERE.parent / "workflows/release-check.yml")["jobs"]["find"]["steps"]
+        script = next(it["run"] for it in steps if it["name"] == "Is it on a branch of this repository?")
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*words, at):
+                who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+                return subprocess.run(["git", "-C", f"{folder}/{at}", *who, *words], check=True, capture_output=True, text=True).stdout.strip()
+
+            subprocess.run(["git", "init", "--quiet", f"{folder}/a"], check=True)
+            git("commit", "--quiet", "--allow-empty", "--message", "ours", at="a")
+            subprocess.run(["git", "clone", "--quiet", f"{folder}/a", f"{folder}/b"], check=True)
+            ours = git("rev-parse", "HEAD", at="b")
+            git("checkout", "--quiet", "--detach", at="b")
+            git("commit", "--quiet", "--allow-empty", "--message", "a fork's", at="b")
+            for commit, wanted in [(ours, 0), (git("rev-parse", "HEAD", at="b"), 1), ("d" * 40, 1), ("main", 1), ("", 1)]:
+                own = {"PATH": os.environ["PATH"], "COMMIT": commit}
+                done = subprocess.run(["bash", "-c", script], cwd=f"{folder}/b", env=own, capture_output=True, check=False)
+                self.assertEqual(done.returncode, wanted, commit)
+
+    def test_only_a_pass_may_be_published(self):
+        script = rules.load(HERE.parent / "workflows/release-check.yml")["jobs"]["answer"]["steps"][0]["run"]
+        for found, passed, check, published, wanted in [
+            ("success", "true", "skipped", "success", 0), ("success", "false", "success", "skipped", 0),
+            ("success", "true", "skipped", "failure", 1), ("success", "false", "failure", "skipped", 1),
+            ("success", "false", "skipped", "skipped", 1), ("success", "", "skipped", "skipped", 1),
+            ("failure", "", "skipped", "skipped", 1), ("failure", "true", "success", "success", 1),
+        ]:
+            own = {"PATH": os.environ["PATH"], "COMMIT": "c", "FOUND": found, "PASSED": passed, "CHECK": check, "PUBLISHED": published,
+                   "GITHUB_STEP_SUMMARY": os.devnull}
+            done = subprocess.run(["bash", "-c", script], env=own, capture_output=True, check=False)
+            self.assertEqual(done.returncode, wanted, (found, passed, check))
 
 
 class Result(unittest.TestCase):

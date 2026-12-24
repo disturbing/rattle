@@ -1,0 +1,303 @@
+# Before a release is published: did a full build and every test and proof pass at its very commit?
+#
+# By hand, on main: give the commit's SHA, and the numbers of the runs that built the release, so that it checks that
+# they passed and built this commit. Publish only if `may-be-published` passes. It publishes nothing itself.
+#
+# From a release workflow, as a job that the others need:
+#
+#   tested:
+#     uses: ./.github/workflows/release-check.yml
+#     permissions: {contents: read, actions: read, attestations: read}
+#     with: {commit: "${{ github.sha }}"}
+#
+# Then the artifact `tested-compiler` of the same run has what passed, as tested-compiler.tar with `rattle` and
+# `call-table`, to be unpacked in rattle/build. A release that packs these packs the very bytes that were tested.
+#
+# If full.yml was good at this commit on main, that is the answer, in minutes, and the compiler is the one that it
+# published. Otherwise job `check` builds the compiler from the pinned seed to its fixed point and runs everything, in
+# about three hours. It only reads the shared cache, since a release may come from a branch, and only main may write
+# what others trust.
+#
+# As for full.yml, a run is good if nothing failed but what the commit's .github/known-failures.json lists.
+
+name: release-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit of the release, its whole SHA
+        type: string
+        required: true
+      runs:
+        description: The numbers of the runs that built it, with spaces between
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      runs:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ inputs.commit }}
+  cancel-in-progress: false
+
+jobs:
+  find:
+    name: find
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      passed: ${{ steps.find.outputs.passed }}
+      on_main: ${{ steps.find.outputs.on_main }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # All branches, for the next step.
+          fetch-depth: 0
+
+      # GitHub also hands out a fork's commits under this repository's name, and those must not reach battleship-16core.
+      - name: Is it on a branch of this repository?
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Give the commit's whole SHA, of 40 digits"; exit 1; }
+          branches=$(git branch --remotes --contains "$COMMIT") || { echo "::error::No branch here has $COMMIT"; exit 1; }
+          [ -n "$branches" ] || { echo "::error::No branch here has $COMMIT"; exit 1; }
+          echo "$branches"
+
+      - name: Has it passed on main, and did the release's builds pass?
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          set -euo pipefail
+          read -ra runs <<< "$RUNS"
+          python3 -I .github/scripts/release_check.py "$GITHUB_REPOSITORY" "$COMMIT" "${runs[@]}" > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found" >> "$GITHUB_OUTPUT"
+          grep --quiet on_main=true "$RUNNER_TEMP/found" || echo "::warning::This commit is not on main."
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  check:
+    name: check
+    needs: find
+    if: github.event_name != 'pull_request' && needs.find.outputs.passed != 'true'
+    runs-on: battleship-16core
+    # The compiler takes 45 minutes, and everything else 130 with nothing in the cache.
+    timeout-minutes: 350
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # Job find has made sure that a branch of this repository has it.
+          ref: ${{ inputs.commit }}
+
+      - name: Use the shared Bazel cache, without writing to it
+        env:
+          BATTLESHIP_BAZEL_CACHE: ${{ vars.BATTLESHIP_BAZEL_CACHE }}
+        run: .github/scripts/bazel-cache.sh read
+
+      - name: Build the compiler from the pinned seed, to its fixed point
+        run: |
+          set -euo pipefail
+          .github/scripts/build-rattle.sh
+          { echo "Compiler:"; echo '```'; sha256sum rattle/build/rattle; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          rm -rf rattle/build/stage{1..5} rattle/build/cargo
+          tar --create --file "$RUNNER_TEMP/tested-compiler.tar" --directory rattle/build rattle call-table
+
+      # The condition is for a commit from before the script.
+      - name: Check the ARM64 code that it makes
+        if: hashFiles('rattle/bootstrap/macos/check_frames.py') != ''
+        run: python3 -B rattle/bootstrap/macos/check_frames.py rattle/build/rattle
+
+      - name: Every test and proof
+        id: tests
+        run: |
+          .github/scripts/run-bazel.sh --all "Tests and proofs" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
+            --define checked=off //... //compiler:proved //compiler:verdicts
+
+      - name: Hand on the compiler that passed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-compiler
+          path: ${{ runner.temp }}/tested-compiler.tar
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Collect what failed tests and actions printed
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: |
+          job="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          python3 -I .github/scripts/keep-failures.py "${job}/events.json" "${job}/failures"
+          cp "${job}/report.json" "${job}/failures/report.json" || true
+
+      - name: Keep it for a month
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failures-release
+          path: ${{ runner.temp }}/d-rattle/${{ github.run_id }}/${{ github.job }}/failures
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        # Bazel leaves its outputs read-only.
+        run: |
+          rm -f rattle/user.bazelrc
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle"
+
+  # full.yml was good here, so it has published this commit's compiler, and that is what passed.
+  published:
+    name: published
+    needs: find
+    if: github.event_name != 'pull_request' && needs.find.outputs.passed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # Job find has made sure that a branch of this repository has it.
+          ref: ${{ inputs.commit }}
+
+      - name: Take the compiler, and make the table of system calls that goes with it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py find "$GITHUB_REPOSITORY" "$RUNNER_TEMP/published" > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          grep --quiet --line-regexp same=true "$RUNNER_TEMP/found"
+          value() { sed -n "s/^$1=//p" "$RUNNER_TEMP/found"; }
+          python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$(value tag)" "$(value manifest_sha256)" rattle/build/seed
+          (cd rattle && bootstrap/mounts/generate.sh)
+          install rattle/build/seed/rattle rattle/build/rattle
+          tar --create --file "$RUNNER_TEMP/tested-compiler.tar" --directory rattle/build rattle call-table
+
+      - name: Hand it on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-compiler
+          path: ${{ runner.temp }}/tested-compiler.tar
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  answer:
+    name: may-be-published
+    needs: [find, check, published]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Say so, or fail
+        env:
+          COMMIT: ${{ inputs.commit }}
+          FOUND: ${{ needs.find.result }}
+          PASSED: ${{ needs.find.outputs.passed }}
+          CHECK: ${{ needs.check.result }}
+          PUBLISHED: ${{ needs.published.result }}
+        run: |
+          set -euo pipefail
+          [ "$FOUND" = success ] || { echo "::error::Job find ended as $FOUND, so $COMMIT must not be published"; exit 1; }
+          if [ "$PASSED" = true ]; then
+            [ "$PUBLISHED" = success ] || { echo "::error::Its compiler could not be taken: $PUBLISHED"; exit 1; }
+          elif [ "$CHECK" != success ]; then
+            echo "::error::The full tests ended as $CHECK, so $COMMIT must not be published"
+            exit 1
+          fi
+          echo "A full build and every test and proof passed at $COMMIT, but for the known failures that it lists." |
+            tee -a "$GITHUB_STEP_SUMMARY"
