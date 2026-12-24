@@ -1,0 +1,421 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The longest gap between numbers that rise. A gap ends at the next number, and the last one wraps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Internal.Variants use gap_after, gap_score, steps_to
+from Rattle.layout.specs.Lemmas.Loops use item_read, to_slice_get
+from Rattle.layout.specs.Lemmas.Orders use distinct_by_index
+from RattleLanguage.Layout.Rules use largest, last_best, smallest
+from RattleLanguage.Proofs.Usable.Lists use
+    each_rest, largest_at, largest_is_least, last_best_is_member, map_at, map_found, smallest_at,
+    split_option
+from RattleLanguage.Proofs.Usable.Numbers use wraps
+from RattleLists.Elements use is_below
+from RattleUsable.Conditions use Each, In, are_distinct
+from native.Bool use ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from native.Nat use mul-le-mul_right
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An item that all others score less than is the best.
+pub sole_best : {A : Type 0} (score : A → ℕ) (list : List A) (best : A)
+    → In best list
+    → Each (λ a. (score a < score best) ⊎ (a ≡ best)) list
+    → last_best score list ≡ some best
+sole_best _ [] _ (_, found) _ = absurd cc
+sole_best score [ first ] best (zero, found) _ = found
+sole_best score [ first ] best (suc _, found) _ = absurd cc
+sole_best score (first ∷ second ∷ rest) best (suc index, found) each =
+    let later =
+      sole_best score (second ∷ rest) best (index, found)
+        (each_rest (λ a. (score a < score best) ⊎ (a ≡ best)) first (second ∷ rest) each) in
+    elim (each first (0, refl)) [
+      | inl less ↦
+          let no_better : ltb (score best) (score first) ≡ false = grind_qf only less in
+          grind_qf only (later, no_better)
+      | inr same ↦
+          let no_better : ltb (score best) (score first) ≡ false = grind_qf only (ap score same) in
+          grind_qf only (later, no_better)
+    ]
+sole_best score (first ∷ second ∷ rest) best (zero, found) each =
+    let same : first ≡ best = grind_qf only found in
+    elim (split_option (last_best score (second ∷ rest))) [
+      | inl empty ↦ rw empty (ap some same)
+      | inr (later, is) ↦
+          let member = last_best_is_member score (second ∷ rest) later is in
+          elim (each later (suc member.0, member.1)) [
+            | inl less ↦
+                let loses : ltb (score later) (score first) ≡ true =
+                  grind_qf only (less, ap score same) in
+                rw (is, loses) (ap some same)
+            | inr equal ↦
+                let still : ltb (score later) (score first) ≡ false =
+                  grind_qf only (ap score equal, ap score same) in
+                rw (is, still) (ap some equal)
+          ]
+    ]
+
+abbrev pub number_at : List ℕ → ℕ → ℕ
+number_at used index = get_or used index 0
+
+-- How many numbers lie between the item at `index` and the next one.
+abbrev pub free_at : List ℕ → ℕ → ℕ
+free_at used index = number_at used (index + 1) - number_at used index - 1
+
+abbrev pub Rises : List ℕ → (end : ℕ) → Type 0
+Rises used end = (i j : ℕ) → i < j → j < end → number_at used i < number_at used j
+
+-- `best` is the first of the longest gaps that end before the item at `end`. If all are empty, so is `best`.
+pub record IsLongest (used : List ℕ) (end : ℕ) (best : ℕ × ℕ) : Type 0 where
+  pub most : (i : ℕ) → i + 1 < end → free_at used i ≤ best.1
+  pub place : (0 < best.1)
+      → (k : ℕ) × (k + 1 < end) × (best.0 ≡ number_at used k) × (best.1 ≡ free_at used k)
+        × ((i : ℕ) → i < k → free_at used i < best.1)
+
+steps_ahead : (count from to : ℕ) → from < to → to < count → steps_to count from to ≡ to - from - 1
+steps_ahead count from to later small = grind_qf (wraps (to + count - from - 1) count omega)
+
+steps_around :
+    (count from to : ℕ) → to ≤ from → from < count → steps_to count from to ≡ to + count - from - 1
+steps_around count from to earlier small = grind_qf (wraps (to + count - from - 1) count omega)
+
+smallest_is_least : (f : ℕ → ℕ) (bound at_most : ℕ) (list : List ℕ)
+    → bound ≤ at_most
+    → Each (λ n. bound ≤ f n) list
+    → bound ≤ smallest f at_most list
+smallest_is_least _ _ _ [] below _ = below
+smallest_is_least f bound at_most (first ∷ rest) below each = omega only (each first (0, refl),
+    smallest_is_least f bound at_most rest below (each_rest (λ n. bound ≤ f n) first rest each))
+
+-- A longer gap scores more, whatever comes after it.
+longer_scores_more : (count a b x y : ℕ) → a < b → x < count → a * count + x < b * count + y
+longer_scores_more count a b x y less small =
+    let grown = mul-le-mul_right {m = suc a} {n = b} count (omega only less) in
+    let next : suc a * count ≡ a * count + count = grind_qf in
+    omega only (grown, next, small)
+
+mod _ (count : ℕ) (used : List ℕ) (last : ℕ) (long : length used ≡ last + 1)
+    (small : Each (λ n. n < count) used) (rises : Rises used (last + 1)) where
+  item_member : (i : ℕ) → i ≤ last → In (number_at used i) used
+  item_member i below = (item_read used i 0 (omega only (long, below))).member
+
+  item_small : (i : ℕ) → i ≤ last → number_at used i < count
+  item_small i below = small (number_at used i) (item_member i below)
+
+  each_item : (P : ℕ → Type 0) → ((i : ℕ) → i ≤ last → P (number_at used i)) → Each P used
+  each_item P holds n (index, found) =
+      let inside : index < length used = is_below used index {a = n} (to_slice_get used index found) in
+      let same : number_at used index ≡ n = grind_qf (item_read used index 0 inside).found in
+      subst P same (holds index (omega only (inside, long)))
+
+  not_before : (i j : ℕ) → i ≤ j → j ≤ last → number_at used i ≤ number_at used j
+  not_before i j order below = elim (dec_lt i j) [
+    | yes less ↦ omega only (rises i j less (omega only below))
+    | no more ↦
+        let same : i ≡ j = omega only (order, more) in
+        subst (λ it. number_at used i ≤ number_at used it) same omega
+  ]
+
+  pub rising_are_distinct : are_distinct used ≡ true
+  rising_are_distinct = distinct_by_index used λ i j n a b.
+    let i_below : i < length used = is_below used i {a = n} a in
+    let j_below : j < length used = is_below used j {a = n} b in
+    let first : number_at used i ≡ n = grind_qf only (a, (item_read used i 0 i_below).found) in
+    let second : number_at used j ≡ n = grind_qf only (b, (item_read used j 0 j_below).found) in
+    elim (dec_lt i j) [
+      | yes less ↦ absurd (omega only (rises i j less (omega only (j_below, long)), first, second))
+      | no more ↦ elim (dec_lt j i) [
+        | yes less ↦
+            absurd (omega only (rises j i less (omega only (i_below, long)), first, second))
+        | no neither ↦ omega only (more, neither)
+      ]
+    ]
+
+  greatest_is_last : largest (λ n. n) used ≡ number_at used last
+  greatest_is_last =
+      let bound =
+        each_item (λ n. n ≤ number_at used last) λ i below. not_before i last below omega in
+      omega only (largest_at (λ n. n) used (number_at used last) (item_member last omega),
+        largest_is_least (λ n. n) (number_at used last) used bound)
+
+  free_between : (i : ℕ) → i < last
+      → smallest (steps_to count (number_at used i)) count used ≡ free_at used i
+  free_between i below =
+      let from = number_at used i in
+      let next = number_at used (i + 1) in
+      let ahead = rises i (i + 1) omega (omega only below) in
+      let next_small = item_small (i + 1) (omega only below) in
+      let from_small = item_small i (omega only below) in
+      let least =
+        smallest_is_least (steps_to count from) (free_at used i) count used
+          (omega only (next_small, ahead))
+          (each_item (λ n. free_at used i ≤ steps_to count from n) λ j j_below.
+            elim (dec_lt i j) [
+              | yes later ↦
+                  omega only (
+                      steps_ahead count from (number_at used j) (rises i j later (omega only j_below))
+                        (item_small j j_below),
+                      not_before (i + 1) j (omega only later) j_below)
+              | no earlier ↦
+                  omega only (
+                      steps_around count from (number_at used j)
+                        (not_before j i (omega only earlier) (omega only below)) from_small,
+                      next_small, from_small)
+            ]) in
+      omega only (least, steps_ahead count from next ahead next_small,
+        smallest_at (steps_to count from) count used next (item_member (i + 1) (omega only below)))
+
+  -- The gap after the greatest number, which goes on at the start.
+  abbrev pub around : ℕ
+  around = count - number_at used last - 1 + number_at used 0
+
+  free_around : smallest (steps_to count (number_at used last)) count used ≡ around
+  free_around =
+      let from = number_at used last in
+      let from_small = item_small last omega in
+      let first_before = not_before 0 last omega omega in
+      let least =
+        smallest_is_least (steps_to count from) around count used
+          (omega only (from_small, first_before))
+          (each_item (λ n. around ≤ steps_to count from n) λ j j_below.
+            omega only (
+                steps_around count from (number_at used j) (not_before j last j_below omega)
+                  from_small,
+                not_before 0 j omega j_below, from_small)) in
+      omega only (least, from_small, steps_around count from (number_at used 0) first_before from_small,
+        smallest_at (steps_to count from) count used (number_at used 0) (item_member 0 omega))
+
+  pub around_is_short : around < count
+  around_is_short = omega only (item_small last omega, not_before 0 last omega omega)
+
+  abbrev scored : ℕ × ℕ → ℕ
+  scored = gap_score count (largest (λ n. n) used)
+
+  abbrev gaps : List (ℕ × ℕ)
+  gaps = map (gap_after count used) used
+
+  gap_between : (i : ℕ) → i < last
+      → gap_after count used (number_at used i) ≡ (number_at used i, free_at used i)
+  gap_between i below = ap (λ it. (number_at used i, it)) (free_between i below)
+
+  gap_around : gap_after count used (number_at used last) ≡ (number_at used last, around)
+  gap_around = ap (λ it. (number_at used last, it)) free_around
+
+  score_between : (i : ℕ) → i < last
+      → scored (number_at used i, free_at used i)
+        ≡ free_at used i * count + (number_at used last - number_at used i - 1)
+  score_between i below =
+      ap (λ it. free_at used i * count + steps_to count (number_at used i) it) greatest_is_last
+      ∙ ap (λ it. free_at used i * count + it)
+          (steps_ahead count (number_at used i) (number_at used last)
+            (rises i last below omega) (item_small last omega))
+
+  score_inside : (i : ℕ) → i < last
+      → scored (gap_after count used (number_at used i))
+        ≡ free_at used i * count + (number_at used last - number_at used i - 1)
+  score_inside i below = ap scored (gap_between i below) ∙ score_between i below
+
+  score_around : scored (number_at used last, around) ≡ around * count + (count - 1)
+  score_around =
+      let from_small = item_small last omega in
+      let steps : steps_to count (number_at used last) (number_at used last) ≡ count - 1 =
+        omega only (steps_around count (number_at used last) (number_at used last) omega from_small,
+          from_small) in
+      ap (λ it. around * count + steps_to count (number_at used last) it) greatest_is_last
+      ∙ ap (λ it. around * count + it) steps
+
+  best_from : (best : ℕ × ℕ)
+      → (i : ℕ) → i ≤ last → gap_after count used (number_at used i) ≡ best
+      → ((j : ℕ) → j ≤ last
+        → (scored (gap_after count used (number_at used j)) < scored best)
+          ⊎ (gap_after count used (number_at used j) ≡ best))
+      → last_best scored gaps ≡ some best
+  best_from best i below is each =
+      let member = item_member i below in
+      sole_best scored gaps best
+        (member.0,
+          map_at (gap_after count used) used member.0 (number_at used i) member.1 ∙ ap some is)
+        λ gap (index, found).
+          let source = map_found (gap_after count used) used index gap found in
+          subst (λ it. (scored it < scored best) ⊎ (it ≡ best)) source.2
+            (each_item
+              (λ n. (scored (gap_after count used n) < scored best) ⊎ (gap_after count used n ≡ best))
+              each source.0 (index, source.1))
+
+  pub around_is_best : (best : ℕ × ℕ)
+      → IsLongest used (last + 1) best
+      → best.1 ≤ around
+      → last_best scored gaps ≡ some (number_at used last, around)
+  around_is_best best longest wins =
+      best_from (number_at used last, around) last omega gap_around λ j below.
+        elim (dec_lt j last) [
+          | yes inside ↦
+              let free = longest.most j (omega only inside) in
+              let grown =
+                mul-le-mul_right {m = free_at used j} {n = around} count (omega only (free, wins)) in
+              let own = item_small last omega in
+              let less : free_at used j * count + (number_at used last - number_at used j - 1)
+                    < around * count + (count - 1) =
+                omega only (grown, own, rises j last inside omega) in
+              inl (rw (score_inside j inside, score_around) less)
+          | no end ↦
+              let same : j ≡ last = omega only (end, below) in
+              inr (subst (λ it. gap_after count used (number_at used it) ≡ (number_at used last, around))
+                (sym same) gap_around)
+        ]
+
+  pub between_is_best : (best : ℕ × ℕ)
+      → IsLongest used (last + 1) best
+      → around < best.1
+      → last_best scored gaps ≡ some best
+  between_is_best best longest wins =
+      let (k, inside, start, free, first) = longest.place (omega only wins) in
+      let k_below : k < last = omega only inside in
+      let is : (number_at used k, free_at used k) ≡ best = λ i. (sym start i, sym free i) in
+      let score : scored best
+            ≡ free_at used k * count + (number_at used last - number_at used k - 1) =
+        ap scored (sym is) ∙ score_between k k_below in
+      best_from best k (omega only k_below) (gap_between k k_below ∙ is) λ j below.
+        elim (dec_lt j last) [
+          | yes j_below ↦
+              let most = longest.most j (omega only j_below) in
+              let last_small = item_small last omega in
+              elim (dec_lt (free_at used j) (free_at used k)) [
+                | yes less ↦
+                    inl (rw (score_inside j j_below, score)
+                      (longer_scores_more count (free_at used j) (free_at used k)
+                        (number_at used last - number_at used j - 1)
+                        (number_at used last - number_at used k - 1) less (omega only last_small)))
+                | no more ↦
+                    let same_free : free_at used j ≡ free_at used k = omega only (more, most, free) in
+                    elim (ℕ_discrete j k) [
+                      | yes same ↦
+                          inr (subst (λ it. gap_after count used (number_at used it) ≡ best) (sym same)
+                            (gap_between k k_below ∙ is))
+                      | no other ↦
+                          let after : k < j = elim (dec_lt j k) [
+                            | yes before ↦ absurd (omega only (first j before, same_free, free))
+                            | no not_before ↦ omega only (not_before, other)
+                          ] in
+                          let less : free_at used k * count
+                                  + (number_at used last - number_at used j - 1)
+                                < free_at used k * count
+                                  + (number_at used last - number_at used k - 1) =
+                            omega only (rises k j after (omega only j_below),
+                              rises j last j_below omega) in
+                          inl (rw (score_inside j j_below, score, same_free)
+                            less)
+                    ]
+              ]
+          | no end ↦
+              let same : j ≡ last = omega only (end, below) in
+              let last_small = item_small last omega in
+              subst
+                (λ it.
+                  (scored (gap_after count used (number_at used it)) < scored best)
+                  ⊎ (gap_after count used (number_at used it) ≡ best))
+                (sym same)
+                (inl (rw (ap scored gap_around ∙ score_around, score)
+                  (longer_scores_more count around (free_at used k) (count - 1)
+                    (number_at used last - number_at used k - 1) (omega only (wins, free))
+                    (omega only last_small))))
+        ]
+
+-- Before the loop there is one item, and no gap has ended.
+pub none_has_ended : (used : List ℕ) (from : ℕ) → IsLongest used 1 (from, 0)
+none_has_ended _ _ = record {
+  most = λ i below. absurd omega;
+  place = λ some_free. absurd omega;
+}
+
+mod _ (used : List ℕ) (last : ℕ) (best : ℕ × ℕ) (longest : IsLongest used (last + 1) best) where
+  longer_gap :
+      best.1 < free_at used last → IsLongest used (last + 2) (number_at used last, free_at used last)
+  longer_gap wins = record {
+    most = λ i below. elim (dec_lt i last) [
+      | yes before ↦ omega only (longest.most i (omega only before), wins)
+      | no end ↦
+          let same : last ≡ i = omega only (end, below) in
+          subst (λ it. free_at used it ≤ free_at used last) same omega
+    ];
+    place = λ some_free.
+        (last, omega, refl, refl,
+          λ i before. omega only (longest.most i (omega only before), wins));
+  }
+
+  no_longer_gap : free_at used last ≤ best.1 → IsLongest used (last + 2) best
+  no_longer_gap loses = record {
+    most = λ i below. elim (dec_lt i last) [
+      | yes before ↦ longest.most i (omega only before)
+      | no end ↦
+          let same : last ≡ i = omega only (end, below) in
+          subst (λ it. free_at used it ≤ best.1) same loses
+    ];
+    place = λ some_free.
+        let (k, inside, start, free, first) = longest.place some_free in
+        (k, omega only inside, start, free, first);
+  }
+
+one_more_rises : (used : List ℕ) (last : ℕ)
+    → Rises used (last + 1)
+    → number_at used last < number_at used (last + 1)
+    → Rises used (last + 2)
+one_more_rises used last rises next i j order below = elim (dec_lt j (last + 1)) [
+  | yes old ↦ rises i j order old
+  | no new ↦
+      let same : j ≡ last + 1 = omega only (new, below) in
+      subst (λ it. number_at used i < number_at used it) (sym same) (elim (dec_lt i last) [
+        | yes before ↦ omega only (rises i last before omega, next)
+        | no end ↦
+            let at_last : last ≡ i = omega only (end, order, same) in
+            subst (λ it. number_at used it < number_at used (last + 1)) at_last next
+      ])
+]
+
+-- What a loop from 1 knows of its index, when there is an item.
+pub stays_inside :
+    (index end : ℕ) → 0 < end → (1 < index → index ≤ end) → index ≤ end
+stays_inside index end positive stays = elim (dec_lt 1 index) [
+  | yes later ↦ stays later
+  | no first ↦ omega only (first, positive)
+]
+
+pub one_rises : (used : List ℕ) → Rises used 1
+one_rises _ _ _ order below = absurd (omega only (order, below))
+
+-- A step of the loop, which reads the item at `index`.
+pub one_more : (used : List ℕ) (index : ℕ) (best new : ℕ × ℕ)
+    → 0 < index
+    → number_at used (index - 1) < number_at used index
+    → Rises used index
+    → IsLongest used index best
+    → let free = number_at used index - number_at used (index - 1) - 1 in
+      ((best.1 < free) × (new ≡ (number_at used (index - 1), free)))
+      ⊎ ((free ≤ best.1) × (new ≡ best))
+    → Rises used (index + 1) × IsLongest used (index + 1) new
+one_more used index best new positive next rises longest is =
+    let last = index - 1 in
+    let at : index ≡ last + 1 = omega only positive in
+    let past : last + 2 ≡ index + 1 = omega only positive in
+    let old_rises = subst (Rises used) at rises in
+    let old_longest = subst (λ end. IsLongest used end best) at longest in
+    let above = subst (λ it. number_at used last < number_at used it) at next in
+    let free_is : number_at used index - number_at used last - 1 ≡ free_at used last =
+      ap (λ it. number_at used it - number_at used last - 1) at in
+    (subst (Rises used) past (one_more_rises used last old_rises above),
+      subst (λ end. IsLongest used end new) past (elim is [
+        | inl (wins, same) ↦
+            subst (IsLongest used (last + 2))
+              (sym (same ∙ ap (λ it. (number_at used last, it)) free_is))
+              (longer_gap used last best old_longest (omega only (wins, free_is)))
+        | inr (loses, same) ↦
+            subst (IsLongest used (last + 2)) (sym same)
+              (no_longer_gap used last best old_longest (omega only (loses, free_is)))
+      ]))

@@ -30,14 +30,14 @@ refuses 'takes text or json' build --unproved --diagnostic-format xml "core=$cor
 refuses 'needs a single build' interface --diagnostic-format json "$core"
 refuses 'needs a single build' build --unproved --incremental --diagnostic-format json "core=$core" app=app.rt,core
 
-"$rattle" build --unproved --diagnostic-format json --crate-name app --output ok \
+"$rattle" build --unproved --library-crates core --diagnostic-format json --crate-name app --output ok \
     "core=$core" app=app.rt,core > ok.json 2> ok.err
 [[ "$(json_field '["error_count"]' < ok.json)" == 0 ]]
 [[ "$(json_field '["version"]' < ok.json)" == 1 ]]
 [[ "$(json_field '["diagnostics"]' < ok.json)" == [] ]]
 [[ -x ok ]]
 
-! "$rattle" build --unproved --diagnostic-format json --crate-name app --output broken \
+! "$rattle" build --unproved --library-crates core --diagnostic-format json --crate-name app --output broken \
     "core=$core" app=broken.rt,core > broken.json 2> broken.err
 [[ "$(json_field '["error_count"]' < broken.json)" != 0 ]]
 [[ "$(json_field '["diagnostics"][0]["severity"]' < broken.json)" == error ]]

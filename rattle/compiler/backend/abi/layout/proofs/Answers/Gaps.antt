@@ -3,7 +3,7 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod Gaps {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.goal_lemmas.specs.Loops as loops
@@ -11,6 +11,9 @@ use Rattle.layout.crate.needs {𝓁} as goal
 from Rattle.layout.specs.Internal.Variants use gap_after, gap_score, later_best
 from Rattle.layout.specs.Lemmas.Gaps use consecutive_are_distinct, consecutive_gap
 from Rattle.layout.specs.Lemmas.Loops use at_item, item_read, last_best_pair, past_item, rest_of
+from Rattle.layout.specs.Lemmas.OrderedGaps use
+    IsLongest, Rises, around, around_is_best, around_is_short, between_is_best, none_has_ended, number_at, one_more, one_rises,
+    rising_are_distinct, stays_inside
 from Rattle.layout.specs.Types.MemoEntry use view_fields as entry_fields
 from RattleLanguage.Bytes use range
 from RattleLanguage.Layout.Rules use last_best
@@ -18,7 +21,8 @@ from RattleLanguage.Layout.Scalars use niche
 from RattleLemmas.Proofs.Rules use common_steps
 from native.List use get_or, length
 from std.List use map, ◌∷◌
-from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub gaps-are_distinct-returns-then-has_number : goal.gaps-are_distinct-returns-then-has_number-goal
 gaps-are_distinct-returns-then-has_number known =
@@ -109,6 +113,138 @@ gaps-longest_gap-returns-then-is_consecutive known =
             ap₂ range first left
             ∙ sym (consecutive_gap count (length used - 1) used consecutive omega omega)),
       consecutive_are_distinct used consecutive)
+
+pub gaps-ordered_gaps-loop-index-init : goal.gaps-ordered_gaps-loop-index-init-goal
+gaps-ordered_gaps-loop-index-init known = record {
+  starts = omega;
+  stays = λ some_left. omega only some_left;
+  holds =
+      let first =
+        (item_read known.args.used.now 0 0 known.requires.some_used) in
+      let same : known.element-used.value ≡ number_at known.args.used.now 0 =
+        grind_qf only (known.element-used.is, first.found) in
+      (same, rw same (known.requires.used _ first.member), known.requires.positive,
+        one_rises known.args.used.now,
+        none_has_ended known.args.used.now known.element-used.value);
+}
+
+pub gaps-ordered_gaps-loop-index-preserved : goal.gaps-ordered_gaps-loop-index-preserved-goal
+gaps-ordered_gaps-loop-index-preserved known =
+    let used = known.args.used.now in
+    let index = known.loop-index.index in
+    let index-loop = known.loop-index.invariant in
+    let (previous, _, _, rises, longest) = index-loop.holds in
+    let starts : 0 < index = omega only index-loop.starts in
+    let inside : index < length used = rw known.len.ensures.value at known.loop-index-test.is in
+    let here = item_read used index 0 inside in
+    let before = item_read used (index - 1) 0 (omega only (inside, starts)) in
+    let next : known.element-used-2.value ≡ number_at used index =
+      grind_qf only (known.element-used-2.is, here.found) in
+    let rising : number_at used (index - 1) < number_at used index =
+      omega only (previous, next, known.if-next-previous.is) in
+    let free : known.free.result ≡ number_at used index - number_at used (index - 1) - 1 =
+      omega only (previous, next, known.free.is) in
+    let now_best : ℕ × ℕ = (known.if-free-best.best-field-0, known.if-free-best.best-field-1) in
+    let step =
+      one_more used index known.loop-index.best now_best starts rising rises longest
+        (elim known.if-free-best.branch [
+          | inl way ↦
+              inl (omega only (way.if-free-best.is, free),
+                λ i. ((way.best-field-0-is ∙ previous) i, (way.best-field-1-is ∙ free) i))
+          | inr way ↦
+              inr (omega only (way.if-free-best.is, free),
+                λ i. (way.best-field-0-is i, way.best-field-1-is i))
+        ]) in
+    let bounds : (now_best.0 < known.args.count) × (now_best.1 < known.args.count) =
+      let here_small = known.requires.used _ here.member in
+      let before_small = known.requires.used _ before.member in
+      elim known.if-free-best.branch [
+        | inl way ↦
+            (omega only (way.best-field-0-is, previous, before_small),
+              omega only (way.best-field-1-is, free, here_small))
+        | inr way ↦
+            (omega only (way.best-field-0-is, index-loop.holds.1),
+              omega only (way.best-field-1-is, index-loop.holds.2))
+      ] in
+    loops.ranged_at (index + 1) grind_qf (record {
+      starts = omega;
+      stays = grind_qf;
+      holds = (next ∙ ap (number_at used) omega, bounds.0, bounds.1, step.0, step.1);
+    })
+
+pub gaps-ordered_gaps-overflow_sub-wrapped : goal.gaps-ordered_gaps-overflow_sub-wrapped-goal
+gaps-ordered_gaps-overflow_sub-wrapped known =
+    let used = known.args.used.now in
+    let index-loop = known.loop-index.invariant in
+    let fits =
+      stays_inside known.loop-index.index known.len.result
+        (rw known.len.ensures.value known.requires.some_used) known.loop-index.is-between.1 in
+    let previous = index-loop.holds.0 in
+    let small =
+      known.requires.used _
+        (item_read used (known.loop-index.index - 1) 0
+          (omega only (fits, known.len.ensures.value, index-loop.starts))).member in
+    omega only (previous, small)
+
+pub gaps-ordered_gaps-overflow_sub-wrapped-2 : goal.gaps-ordered_gaps-overflow_sub-wrapped-2-goal
+gaps-ordered_gaps-overflow_sub-wrapped-2 known =
+    let used = known.args.used.now in
+    let index-loop = known.loop-index.invariant in
+    let fits =
+      stays_inside known.loop-index.index known.len.result
+        (rw known.len.ensures.value known.requires.some_used) known.loop-index.is-between.1 in
+    let previous = index-loop.holds.0 in
+    let small =
+      known.requires.used _
+        (item_read used (known.loop-index.index - 1) 0
+          (omega only (fits, known.len.ensures.value, index-loop.starts))).member in
+    omega only (previous, small)
+
+pub gaps-ordered_gaps-returns-clause-some : goal.gaps-ordered_gaps-returns-clause-some-goal
+gaps-ordered_gaps-returns-clause-some known =
+    let used = known.args.used.now in
+    let count = known.args.count in
+    let last = length used - 1 in
+    let index-loop = known.loop-index.invariant in
+    let fits =
+      stays_inside known.loop-index.index known.len.result
+        (rw known.len.ensures.value known.requires.some_used) known.loop-index.is-between.1 in
+    let end : known.loop-index.index ≡ last + 1 =
+      omega only (known.requires.some_used, known.len.ensures.value, fits,
+        known.loop-index-test.is) in
+    let previous : known.loop-index.previous ≡ number_at used last =
+      index-loop.holds.0 ∙ ap (number_at used) (omega only end) in
+    let (_, start_small, free_small, rises, longest) =
+      subst
+        (λ index.
+          (known.loop-index.previous ≡ number_at used (index - 1))
+          × (known.loop-index.best.0 < count)
+          × (known.loop-index.best.1 < count)
+          × Rises used index
+          × IsLongest used index known.loop-index.best)
+        end index-loop.holds in
+    let long : length used ≡ last + 1 = omega only known.requires.some_used in
+    let first = item_read used 0 0 known.requires.some_used in
+    let first_is : known.element-used.value ≡ number_at used 0 =
+      grind_qf only (known.element-used.is, first.found) in
+    let last_small =
+      known.requires.used _ (item_read used last 0 (omega only known.requires.some_used)).member in
+    let distinct = rising_are_distinct count used last long known.requires.used rises in
+    let wrapped : known.wrapped.result ≡ around count used last long known.requires.used rises =
+      omega only (known.wrapped.is, previous, first_is) in
+    let short = around_is_short count used last long known.requires.used rises in
+    elim known.if-wrapped-best.branch [
+      | inl way ↦
+          let best =
+            around_is_best count used last long known.requires.used rises known.loop-index.best
+              longest (omega only (way.if-wrapped-best.is, wrapped)) in
+          rw (way.value-is, wrapped, previous) (last_small, short, distinct, best)
+      | inr way ↦
+          let best =
+            between_is_best count used last long known.requires.used rises known.loop-index.best
+              longest (omega only (way.if-wrapped-best.is, wrapped)) in
+          rw way.value-is (start_small, free_small, distinct, best)
+    ]
 
 pub gaps-search_gaps-gap_after-best-requires-clause-from :
     goal.gaps-search_gaps-gap_after-best-requires-clause-from-goal

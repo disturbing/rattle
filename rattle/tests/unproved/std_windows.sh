@@ -6,8 +6,9 @@
 #  * for Linux, std's interface, codegen interface and object are the same as with those files and `os.windows.rt`
 #    deleted, so a Linux program or proof cannot see them;
 #  * `os.windows.rt` is `os.rt` and one more line;
-#  * the twins of the system calls (`os/linux.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
-#    from `os/linux.rt` and `intrinsics.rt`, and are those files but for the bodies of the calls;
+#  * the twins of the system calls (`os/linux.windows.rt`, `os/linux/unproved.windows.rt`, `intrinsics.windows.rt`) are
+#    what `std_windows/seam/gen.py` writes from `os/linux.rt`, `os/linux/unproved.rt` and `intrinsics.rt`, and are those
+#    files but for the bodies of the calls;
 #  * a part of `std::os::windows` that defines a call is bound by regenerating the twins, and a part whose function has
 #    another signature than the call's is refused;
 #  * for `--target x86_64-windows`, std compiles, and a program that uses `std::os::windows` compiles against it,
@@ -52,9 +53,9 @@ for copy in full pruned; do
     cp -rL "$library/std/src" "$copy/std/src"
 done
 rm -rf pruned/std/src/os/windows pruned/std/src/os/windows.rt pruned/std/src/os.windows.rt pruned/std/src/os/linux.windows.rt \
-    pruned/std/src/intrinsics.windows.rt
+    pruned/std/src/os/linux/unproved.windows.rt pruned/std/src/intrinsics.windows.rt
 [[ -e full/std/src/os/windows.rt && -e full/std/src/os.windows.rt && -e full/std/src/os/linux.windows.rt && \
-    -e full/std/src/intrinsics.windows.rt ]] || { echo "std has no Windows files"; exit 1; }
+    -e full/std/src/os/linux/unproved.windows.rt && -e full/std/src/intrinsics.windows.rt ]] || { echo "std has no Windows files"; exit 1; }
 
 # std() COPY NAME [OPTION...] builds std from COPY, and writes the files NAME.interface, NAME.codegen-interface and NAME.object.
 std() {
