@@ -58,6 +58,7 @@ mod libc {
     pub const PROT_READ: c_int = 0;
     pub const PROT_WRITE: c_int = 0;
     pub const MADV_FREE: c_int = 0;
+    pub const MADV_DONTNEED: c_int = 4;
     pub const RLIMIT_AS: c_int = 0;
     pub const RLIMIT_DATA: c_int = 0;
     pub const _SC_PAGESIZE: c_int = 0;
@@ -72,7 +73,7 @@ mod libc {
     const COMMIT: u32 = 0x1000;
     const RESERVE: u32 = 0x2000;
     const RELEASE: u32 = 0x8000;
-    const RESET: u32 = 0x8_0000;
+    const DECOMMIT: u32 = 0x4000;
     const READWRITE: u32 = 4;
     const NOACCESS: u32 = 1;
     const FREE: u32 = 0x1_0000;
@@ -221,11 +222,20 @@ mod libc {
         }
     }
 
-    /// Their content is as it was or zero from here on, as after MADV_FREE. The pages stay committed.
+    /// Whatever the advice, the pages are given back and taken again, so they read as zero as after Linux's MADV_DONTNEED.
+    /// -1 if the system does not take them, whose content is then as it was. (MEM_RESET would keep them committed, but
+    /// Microsoft says that it does not guarantee zeros.)
     pub unsafe fn madvise(at: *mut c_void, len: usize, _: c_int) -> c_int {
-        // SAFETY: the caller's.
-        let p = unsafe { VirtualAlloc(at, len, RESET, READWRITE) };
-        -c_int::from(p.is_null())
+        // SAFETY: the caller alone holds the pages, which lie in one reservation, and gives up their content.
+        if unsafe { VirtualFree(at, len, DECOMMIT) } == 0 {
+            return -1;
+        }
+        // SAFETY: the same pages, which the reservation still holds.
+        if unsafe { commit(at, len) } != 0 {
+            // Another took the memory in between, and no word of the pages may be touched any more.
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<Pages>());
+        }
+        0
     }
 
     pub unsafe fn getrlimit(_: c_int, limit: *mut rlimit) -> c_int {
@@ -277,8 +287,8 @@ fn roomy(k: usize) -> Option<usize> {
     usize::try_from((1u64 << 45) + ((k as u64 % 2048) << 35)).ok()
 }
 
-/// What Linux alone offers: a mapping at one address or none, pages that read as zero once they are given back, and
-/// pages asked for ahead.
+/// What Linux offers: a mapping at one address or none, pages that read as zero once they are given back, and pages
+/// asked for ahead.
 #[cfg(all(target_os = "linux", not(antt_any_unix)))]
 mod os {
     pub const THERE: i32 = libc::MAP_FIXED_NOREPLACE;
@@ -286,7 +296,15 @@ mod os {
     pub const AHEAD: Option<i32> = Some(libc::MADV_POPULATE_WRITE);
 }
 
-#[cfg(not(all(target_os = "linux", not(antt_any_unix))))]
+/// On Windows too the pages read as zero once they are given back (`libc::madvise` above).
+#[cfg(all(windows, not(miri)))]
+mod os {
+    pub const THERE: i32 = 0;
+    pub const ZEROED: Option<i32> = Some(super::libc::MADV_DONTNEED);
+    pub const AHEAD: Option<i32> = None;
+}
+
+#[cfg(not(any(all(target_os = "linux", not(antt_any_unix)), all(windows, not(miri)))))]
 mod os {
     pub const THERE: i32 = 0;
     pub const ZEROED: Option<i32> = None;
@@ -761,8 +779,8 @@ fn pages(from: usize, to: usize) -> Range<usize> {
     from.next_multiple_of(page).min(to)..(to / page * page).max(from.next_multiple_of(page).min(to))
 }
 
-/// Whether they were given back, of the memory to which `among` points. On Linux they then read as zero; elsewhere
-/// only if they were zero before.
+/// Whether they were given back, of the memory to which `among` points. On Linux and Windows they then read as zero;
+/// elsewhere only if they were zero before.
 fn give_back<T>(among: *const T, pages: Range<usize>) -> bool {
     let (from, how) = (
         among.with_addr(pages.start).cast_mut().cast(),
