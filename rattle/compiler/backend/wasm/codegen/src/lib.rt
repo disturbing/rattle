@@ -10,6 +10,7 @@
 
 mod bodies;
 mod calls;
+mod checks;
 mod encoder;
 mod helpers;
 mod leb;
@@ -18,6 +19,7 @@ mod loading;
 mod mini;
 mod program;
 mod selecting;
+mod sinking;
 mod survey;
 mod syntax;
 mod words;
@@ -51,8 +53,31 @@ pub struct Compiled {
     pub functions: usize,
 }
 
+/// Which of the backend's own rewrites run before it. The AnTT backend has a theorem for the first and the last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rewrites {
+    None,
+    Sinking,
+    SinkingAndChecks,
+}
+
+fn rewritten(function: &PackedFunction, rewrites: Rewrites) -> Option<PackedFunction> {
+    let sunk = if rewrites == Rewrites::None { None } else { sinking::sink_function(function) };
+    if rewrites != Rewrites::SinkingAndChecks {
+        return sunk;
+    }
+    let checked = match &sunk {
+        Some(it) => checks::check_function(it),
+        None => checks::check_function(function),
+    };
+    match checked {
+        Some(it) => Some(it),
+        None => sunk,
+    }
+}
+
 /// `with_layout`: whether to give the layout as an AnTT term too, for a comparison with the AnTT backend.
-pub fn compile(source: &Source<'_>, with_layout: bool) -> Result<(Compiled, String), Error> {
+pub fn compile(source: &Source<'_>, rewrites: Rewrites, with_layout: bool) -> Result<(Compiled, String), Error> {
     let inputs = loading::input_statics();
     let mut items = ItemMap::new(source.limits);
     let mut statics: HashMap<ItemId, &PackedDeclaration> = HashMap::new();
@@ -75,9 +100,13 @@ pub fn compile(source: &Source<'_>, with_layout: bool) -> Result<(Compiled, Stri
         statics.insert(*id, it);
         listed.push(*id);
     }
+    let mut own = Vec::new();
+    for (_, it) in &source.functions {
+        own.push(rewritten(*it, rewrites));
+    }
     let mut functions = HashMap::new();
-    for (id, it) in source.functions.iter().rev() {
-        functions.insert(*id, *it);
+    for (index, (id, it)) in source.functions.iter().enumerate().rev() {
+        functions.insert(*id, own[index].as_ref().unwrap_or(*it));
     }
 
     let types = Types::new(&items);
