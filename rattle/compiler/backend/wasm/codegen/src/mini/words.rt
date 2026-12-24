@@ -1,0 +1,150 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The language of 64-bit words, and what has an address. The counterpart of `RattleMini.Words`, `Numbers`
+//! and `Item`.
+//!
+//! A number there has any size. Here it is taken modulo 2^64, as `number_code` takes it.
+
+use base::ItemId;
+use layout::Concrete;
+use std::rc::Rc;
+
+pub use crate::syntax::Width;
+
+pub fn byte_count(w: Width) -> u64 {
+    match w {
+        Width::Bits8 => 1,
+        Width::Bits16 => 2,
+        Width::Bits32 => 4,
+        Width::Bits64 => 8,
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+pub struct Callee {
+    pub id: ItemId,
+    pub generic_args: Vec<Concrete>,
+}
+
+/// The runtime's routines aren't here, since a module has none.
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+pub enum Item {
+    Function(Callee),
+    /// One word, that names the function. A pointer to the function is just past it.
+    Descriptor(Callee),
+    /// Of a witness or a type.
+    Table(Concrete),
+    Static(ItemId),
+    Local(ItemId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unary {
+    ZeroExtend(Width),
+    SignExtendFrom(Width),
+    LeadingZeros,
+    TrailingZeros,
+    CountOnes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    Subtract,
+    Multiply,
+    MultiplyHigh,
+    Divide,
+    Remainder,
+    And,
+    Or,
+    Xor,
+    ShiftLeft,
+    ShiftRight,
+    ShiftRightSigned,
+    IsEqual,
+    IsBelow,
+    IsLess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Half {
+    Low,
+    High,
+}
+
+/// Its parts are shared, since a value that is used twice is there twice.
+#[derive(Clone, Drop)]
+pub enum Word {
+    Number(u64),
+    /// Addresses in the frame.
+    Below(u64),
+    Above(u64),
+    AddressOf(Rc<Item>),
+    ThreadPointer,
+    Load(Width, Rc<Word>),
+    Unary(Unary, Rc<Word>),
+    Binary(Binary, Rc<Word>, Rc<Word>),
+    /// The test, and its value if it isn't zero or is.
+    Choose(Rc<Word>, Rc<Word>, Rc<Word>),
+    LongQuotient(Half, Rc<Word>, Rc<Word>, Rc<Word>, Rc<Word>),
+    LongRemainder(Half, Rc<Word>, Rc<Word>, Rc<Word>, Rc<Word>),
+    CompareBytes(Rc<Word>, Rc<Word>, Rc<Word>),
+}
+
+pub fn load(w: Width, address: &Word) -> Word {
+    Word::Load(w, Rc::new(address.clone()))
+}
+
+pub fn unary(op: Unary, a: &Word) -> Word {
+    Word::Unary(op, Rc::new(a.clone()))
+}
+
+pub fn binary(op: Binary, a: &Word, b: &Word) -> Word {
+    Word::Binary(op, Rc::new(a.clone()), Rc::new(b.clone()))
+}
+
+pub fn choose(test: &Word, a: &Word, b: &Word) -> Word {
+    Word::Choose(Rc::new(test.clone()), Rc::new(a.clone()), Rc::new(b.clone()))
+}
+
+#[derive(Drop)]
+pub enum Command {
+    Skip,
+    Then(Box<Command>, Box<Command>),
+    Branch(Word, Box<Command>, Box<Command>),
+    Store(Width, Word, Word),
+    /// It computes all three before it stores.
+    StoreLong(Word, Word, Word),
+    /// Between places that are apart, or the same.
+    Copy(u64, Word, Word),
+    MoveBytes(Word, Word, Word),
+    FillBytes(Word, Word, Word),
+    /// The first bytes, of this size, are repeated until there are this many copies.
+    Spread(Word, u64, u64),
+}
+
+pub fn both(first: Command, rest: Command) -> Command {
+    Command::Then(Box::new(first), Box::new(rest))
+}
+
+/// An integer of any width, as two words.
+#[derive(Clone, Drop)]
+pub struct Number {
+    pub low: Word,
+    pub high: Word,
+}
+
+pub fn literal(n: u128) -> Number {
+    Number {
+        low: Word::Number(n as u64),
+        high: Word::Number((n >> 64) as u64),
+    }
+}
+
+pub fn of_word(word: Word) -> Number {
+    Number {
+        low: word,
+        high: Word::Number(0),
+    }
+}
