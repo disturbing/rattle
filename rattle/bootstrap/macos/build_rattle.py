@@ -46,12 +46,15 @@ def run_step(
     step: str,
     extra_args: list[str],
     deps: list[str] | None = None,
+    target: str = "arm64-macos",
 ) -> Path:
     cname = crate_name(crate)
     out_file = out_dir / f"{cname}.{step}"
     cmd = [
         str(compiler),
         step,
+        "--target",
+        target,
         "--library-crates",
         LIBRARY_CRATES,
         "--crate-name",
@@ -85,6 +88,7 @@ def compile_graph(
     out_dir: Path,
     jobs: int = 8,
     skip_existing: bool = False,
+    target: str = "arm64-macos",
 ) -> list[str]:
     """Compile interface, codegen-interface, and mir for `target_crate` and all its deps."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -113,6 +117,7 @@ def compile_graph(
                 "interface",
                 ["--codegen-output", str(ciface), root_map[c]],
                 dep_map[c],
+                target,
             )
             return c
 
@@ -121,7 +126,7 @@ def compile_graph(
             mir_file = out_dir / f"{cname}.mir"
             if skip_existing and mir_file.exists():
                 return c
-            run_step(compiler, out_dir, c, "mir", [root_map[c]], dep_map[c])
+            run_step(compiler, out_dir, c, "mir", [root_map[c]], dep_map[c], target)
             return c
 
         wave = 0
