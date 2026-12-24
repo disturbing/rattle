@@ -1,0 +1,40 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a program for every x86-64 processor, with no AVX, BMI, FMA, SSE4 or POPCNT. **Nothing here is proved.**
+//!
+//! The theorems are about x86-64-v3. This crate has none (its rule says `proved = False`), so no proved crate may
+//! depend on it, and no proved program may reach it. Only `compiler/cli/rattle_x64_v1` does. The proved crates are
+//! as they were, and so is what they make.
+//!
+//! It takes the objects that `object` writes, and changes them as it links:
+//!
+//! - `decode` reads every instruction of every function. It knows what the dev generator and the baseline generator
+//!   emit and nothing else, so code of `object -O3` or of an `asm fn` fails the link.
+//! - `lower` takes out each instruction that an older processor lacks, and lays out its function again. It finds
+//!   which registers nothing reads after the instruction, so that `replace` may use them.
+//! - `replace` writes what stands for the instruction: a few others, or a call of a routine.
+//! - `lanes` has the operations on vectors with SSE2, and `counts`, `quick`, `fused` and `routines` the routines.
+//! - `bytes` copies, fills and compares memory with SSE2, in place of the generator's AVX.
+//! - `program` links.
+//!
+//! LZCNT and TZCNT matter most: an older processor takes them for BSR and BSF, and gives other numbers with no error.
+//! `quick` and `fused` give the bits that a fused multiply-add gives, though it rounds only once. That is the slowest
+//! of all that stands here for one instruction.
+
+#![targets("x86_64-linux")]
+
+pub mod bytes;
+pub mod counts;
+pub mod decode;
+pub mod fused;
+pub mod lanes;
+pub mod lower;
+pub mod program;
+pub mod quick;
+pub mod replace;
+pub mod routines;
+pub mod writer;
+
+pub use lower::Error;
+pub use program::{LinkError, link_hosted, link_program};

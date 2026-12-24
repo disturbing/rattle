@@ -1,0 +1,350 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes every instruction that needs more than the first x86-64 processors out of a program's code, or fails.
+
+use crate::bytes;
+use crate::decode::{self, Flow, Instruction, Newer};
+use crate::replace::replace;
+use crate::routines::Routine;
+use crate::writer::{EVERYTHING, NOTHING, Set, Writer, word};
+use assembler::Register::{self, *};
+use assembler::Assembler;
+use base::Name;
+use object::{Batch, Code, Contents, Definition, Field, Object, Relocation, Runtime, Symbol};
+use pool::Pool;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// This function has an instruction that `decode` doesn't know, so many bytes in: of `object -O3`, of another
+    /// generator, or of an `asm fn`.
+    Unknown(Name, usize),
+    /// Nothing can take the place of an instruction in this function, so many bytes in: it keeps data below its
+    /// stack, or uses registers that no generator does.
+    NoRoom(Name, usize),
+    /// A jump of this function, or a distance in it, doesn't lead to an instruction.
+    Astray(Name, usize),
+}
+
+/// Adds bytes of an instruction that the assembler lacks.
+pub(crate) fn raw(asm: &mut Assembler, bytes: &[u8]) {
+    asm.append(&Code::new(bytes.to_vec(), Vec::new()));
+}
+
+/// The same objects for any x86-64 processor, and one more with the routines that they call.
+pub fn lower(objects: &[Object], pool: &Pool) -> Result<Vec<Object>, Error> {
+    let mut lowered = Vec::new();
+    let mut wanted = Vec::new();
+    for object in objects {
+        let mut batches = Vec::new();
+        for outcome in pool.map(object.batches(), |batch: &Batch| lower_batch(batch)) {
+            let (batch, more) = outcome?;
+            wanted.extend(more);
+            batches.push(batch);
+        }
+        lowered.push(Object::from_batches(batches, object.imports().to_vec()));
+    }
+
+    // A routine may call another.
+    let (mut routines, mut known) = (Vec::new(), BTreeSet::new());
+    while let Some(routine) = wanted.pop() {
+        if known.insert(routine) {
+            // `lower_code` has asked only for those that there are.
+            if let Some((definition, more)) = routine.define() {
+                routines.push(definition);
+                wanted.extend(more);
+            }
+        }
+    }
+    routines.sort_by_key(|it: &Definition| it.declaration().name().as_str().to_string());
+    lowered.push(Object::new(routines, Vec::new()));
+    Ok(lowered)
+}
+
+fn lower_batch(batch: &Batch) -> Result<(Batch, Vec<Routine>), Error> {
+    let (mut definitions, mut wanted, mut is_changed) = (Vec::new(), Vec::new(), false);
+    for definition in batch.definitions() {
+        let Contents::Code(code) = definition.contents() else {
+            definitions.push(definition.clone());
+            continue;
+        };
+        let name = definition.declaration().name();
+        let replaced = match definition.symbol() {
+            Symbol::Runtime(Runtime::Copy) => Some(bytes::copy_routine()),
+            Symbol::Runtime(Runtime::Fill) => Some(bytes::fill_routine()),
+            Symbol::Runtime(Runtime::Compare) => Some(bytes::compare_routine()),
+            // These are data, though they lie among the code.
+            Symbol::Runtime(Runtime::IgnoreAction) | Symbol::Recipe(_) | Symbol::Descriptors(_) => None,
+            // The runtime's own routines may have a convention of their own.
+            Symbol::Runtime(_) => lower_code(code, name, word(11), &mut wanted)?,
+            _ => lower_code(code, name, NOTHING, &mut wanted)?,
+        };
+        match replaced {
+            Some(code) => {
+                is_changed = true;
+                definitions.push(Definition::new(definition.declaration().clone(), Contents::Code(code)));
+            }
+            None => definitions.push(definition.clone()),
+        }
+    }
+    let batch = if is_changed { Batch::new(definitions) } else { batch.clone() };
+    Ok((batch, wanted))
+}
+
+/// An instruction and where it was.
+#[derive(Clone, Copy)]
+struct Line {
+    at: usize,
+    it: Instruction,
+    /// The instruction that it may jump to, or measures its distance to, or `NONE`.
+    target: usize,
+    is_below_stack: bool,
+}
+
+const NONE: usize = usize::MAX;
+
+/// Reads all of the function's code. Gives `None` if nothing has to change. What returns from it may leave
+/// `returned` to its caller besides the convention's registers.
+fn lower_code(code: &Code, name: &Name, returned: Set, wanted: &mut Vec<Routine>) -> Result<Option<Code>, Error> {
+    let bytes = code.bytes();
+    let (mut lines, mut at, mut is_below_stack, mut is_newer) = (Vec::new(), 0usize, false, false);
+    while at < bytes.len() {
+        let Some(it) = bytes.get(at..).and_then(|rest| decode::first(rest)) else {
+            return Err(Error::Unknown(name.clone(), at));
+        };
+        // A function of the baseline generator first saves `rbp` below its stack, and then takes room for that and
+        // for its frame.
+        is_below_stack = (is_below_stack || it.is_below_stack) && !it.moves_stack;
+        is_newer |= it.newer.is_some();
+        lines.push(Line { at, it, target: NONE, is_below_stack });
+        at = at.wrapping_add(it.len);
+    }
+    if !is_newer {
+        return Ok(None);
+    }
+
+    aim(&mut lines, code, name)?;
+    let live = live_after(&lines, returned);
+    let mut pieces = Vec::new();
+    for (line, &live) in lines.iter().zip(live.iter()) {
+        let Some(newer) = line.it.newer else {
+            pieces.push(None);
+            continue;
+        };
+        let spread = match newer {
+            Newer::Spread { is_wide, back, .. } => spread_constant(&lines, bytes, line, is_wide, back),
+            _ => Some(0),
+        };
+        let piece = spread.and_then(|spread| replace(newer, live, spread));
+        match piece {
+            Some(piece) if !(line.is_below_stack && piece.uses_stack) => pieces.push(Some(piece)),
+            _ => return Err(Error::NoRoom(name.clone(), line.at)),
+        }
+    }
+    match lay(&lines, &pieces, code) {
+        Some(code) => {
+            for piece in pieces.iter().flatten() {
+                for &(_, routine) in piece.calls.iter() {
+                    wanted.push(routine);
+                }
+            }
+            Ok(Some(code))
+        }
+        None => Err(Error::NoRoom(name.clone(), 0)),
+    }
+}
+
+/// The constant that ends just before the instruction, in one that puts it in a register.
+fn spread_constant(lines: &[Line], bytes: &[u8], line: &Line, is_wide: bool, back: usize) -> Option<u64> {
+    let size = if is_wide { 8 } else { 4 };
+    if back != line.it.len.wrapping_add(size) {
+        return None;
+    }
+    let before = lines.iter().rev().find(|it| it.at < line.at)?;
+    // `mov` to a register of a constant of that size.
+    let (rex, opcode) = (*bytes.get(before.at)?, bytes.get(before.at.wrapping_add(before.it.len - size - 1))?);
+    if before.it.len != size + 1 + (rex & 0xF0 == 0x40) as usize || opcode & 0xF8 != 0xB8 {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in bytes.get(line.at - size..line.at)?.iter().rev() {
+        value = value << 8 | byte as u64;
+    }
+    Some(value)
+}
+
+/// Finds where each jump goes, and each distance with no relocation.
+fn aim(lines: &mut Vec<Line>, code: &Code, name: &Name) -> Result<(), Error> {
+    let starts: Vec<usize> = lines.iter().map(|it| it.at).collect();
+    let mut fields = code.relocations().iter().peekable();
+    for line in lines.iter_mut() {
+        let end = line.at.wrapping_add(line.it.len);
+        let mut is_related = false;
+        while let Some(field) = fields.next_if(|it| (it.offset() as usize) < end) {
+            is_related = true;
+            // Any other kind of field would tie more than one instruction together.
+            let is_whole = field.end() as usize == end && field.offset() as usize >= line.at;
+            if !is_whole || !matches!(field.field(), Field::Near | Field::Address(_)) || line.it.newer.is_some() {
+                return Err(Error::Astray(name.clone(), line.at));
+            }
+        }
+        if line.it.flow == Flow::Call && !is_related {
+            return Err(Error::Astray(name.clone(), line.at));
+        }
+        let by = match line.it.flow {
+            Flow::Jump { by, .. } | Flow::JumpIf { by, .. } => by,
+            _ => match line.it.distance {
+                Some(by) => by,
+                None => continue,
+            },
+        };
+        if is_related {
+            // It leaves the function, or its distance is to a symbol.
+            continue;
+        }
+        let there = end.checked_add_signed(by as isize);
+        match there.and_then(|there| starts.binary_search(&there).ok()) {
+            Some(target) => line.target = target,
+            None => return Err(Error::Astray(name.clone(), line.at)),
+        }
+    }
+    Ok(())
+}
+
+/// What may be read after each instruction, before it is written.
+fn live_after(lines: &[Line], returned: Set) -> Vec<Set> {
+    let mut before = vec![NOTHING; lines.len().wrapping_add(1)];
+    let mut after = vec![NOTHING; lines.len()];
+    // Running off the end of the function isn't known to be harmless.
+    if let Some(last) = before.last_mut() {
+        *last = EVERYTHING;
+    }
+    let mut is_done = false;
+    while !is_done {
+        is_done = true;
+        for (index, line) in lines.iter().enumerate().rev() {
+            let next = before.get(index.wrapping_add(1)).copied().unwrap_or(EVERYTHING);
+            // A jump with no target is to another function.
+            let there = before.get(line.target).copied().unwrap_or(EVERYTHING);
+            let live = match line.it.flow {
+                Flow::Next | Flow::Call => next,
+                Flow::Jump { .. } => there,
+                Flow::JumpIf { .. } => next | there,
+                Flow::Away => returned,
+            };
+            let reads = line.it.reads | live & !line.it.writes;
+            if let Some(place) = after.get_mut(index) {
+                *place = live;
+            }
+            if let Some(place) = before.get_mut(index) {
+                if *place != reads {
+                    *place = reads;
+                    is_done = false;
+                }
+            }
+        }
+    }
+    after
+}
+
+/// Joins the pieces and the other instructions, whose jumps then have other distances. A jump that is short stays so
+/// if it can.
+fn lay(lines: &[Line], pieces: &[Option<Writer>], code: &Code) -> Option<Code> {
+    let mut sizes = Vec::new();
+    for (line, piece) in lines.iter().zip(pieces) {
+        sizes.push(piece.as_ref().map_or(line.it.len, |it| it.bytes.len()));
+    }
+    let mut starts = vec![0usize; lines.len().wrapping_add(1)];
+    let mut is_settled = false;
+    while !is_settled {
+        is_settled = true;
+        let mut at = 0usize;
+        for (start, size) in starts.iter_mut().zip(sizes.iter().chain([0].iter())) {
+            *start = at;
+            at = at.wrapping_add(*size);
+        }
+        for (index, line) in lines.iter().enumerate() {
+            let long = match line.it.flow {
+                Flow::Jump { is_short: true, .. } => 5,
+                Flow::JumpIf { is_short: true, .. } => 6,
+                _ => continue,
+            };
+            let size = sizes.get_mut(index)?;
+            if *size != 2 {
+                continue;
+            }
+            if i8::try_from(distance(&starts, index, line.target)?).is_err() {
+                *size = long;
+                is_settled = false;
+            }
+        }
+    }
+
+    let bytes = code.bytes();
+    let (mut out, mut relocations) = (Vec::new(), Vec::new());
+    let mut fields = code.relocations().iter().peekable();
+    for (index, (line, piece)) in lines.iter().zip(pieces).enumerate() {
+        let start = *starts.get(index)?;
+        let end = line.at.checked_add(line.it.len)?;
+        while let Some(field) = fields.next_if(|it| (it.offset() as usize) < end) {
+            let offset = start.checked_add((field.offset() as usize).checked_sub(line.at)?)?;
+            relocations.push(Relocation::new(u32::try_from(offset).ok()?, field.field(), field.target()));
+        }
+        if let Some(piece) = piece {
+            for &(at, routine) in piece.calls.iter() {
+                let offset = u32::try_from(start.checked_add(at)?).ok()?;
+                relocations.push(Relocation::new(offset, Field::Near, routine.symbol()));
+            }
+            out.extend_from_slice(&piece.bytes);
+            continue;
+        }
+
+        let own = bytes.get(line.at..end)?;
+        if line.target == NONE {
+            out.extend_from_slice(own);
+            continue;
+        }
+        let by = distance(&starts, index, line.target)?;
+        let is_two = *sizes.get(index)? == 2;
+        match line.it.flow {
+            Flow::Jump { .. } | Flow::JumpIf { .. } if is_two => {
+                out.extend_from_slice(&[*own.first()?, i8::try_from(by).ok()?.cast_unsigned()]);
+                continue;
+            }
+            Flow::Jump { .. } => out.push(0xE9),
+            Flow::JumpIf { condition, .. } => out.extend_from_slice(&[0x0F, 0x80 | condition]),
+            _ => out.extend_from_slice(own.get(..own.len().checked_sub(4)?)?),
+        }
+        out.extend_from_slice(&by.to_le_bytes());
+    }
+    Code::checked(&out, relocations)
+}
+
+/// From an instruction's end to the target's start.
+fn distance(starts: &[usize], from: usize, to: usize) -> Option<i32> {
+    let (from, to) = (*starts.get(from.wrapping_add(1))? as i64, *starts.get(to)? as i64);
+    i32::try_from(to.wrapping_sub(from)).ok()
+}
+
+/// The routines move the stack pointer, so none works on it.
+pub(crate) fn register(number: u8) -> Option<Register> {
+    Some(match number {
+        0 => Rax,
+        1 => Rcx,
+        2 => Rdx,
+        3 => Rbx,
+        5 => Rbp,
+        6 => Rsi,
+        7 => Rdi,
+        8 => R8,
+        9 => R9,
+        10 => R10,
+        11 => R11,
+        12 => R12,
+        13 => R13,
+        14 => R14,
+        15 => R15,
+        _ => return None,
+    })
+}

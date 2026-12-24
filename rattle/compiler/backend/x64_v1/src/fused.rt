@@ -1,0 +1,366 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A routine for `vfmadd231ss` and `vfmadd231sd`: `xmm0 = xmm1 * xmm2 + xmm0`, rounded once, to the nearest or to
+//! the even one between two, for any floats. It changes only `xmm0`, `xmm1`, `xmm2` and the flags. It works on whole
+//! numbers of 128 bits. A narrow float is widened first, which is exact, and only the last step knows how narrow the
+//! result is. `quick` is faster and does nearly all, and leaves the rest to this.
+
+use crate::counts::highest_one;
+use assembler::AluOp::{Adc, Add, And, Cmp, Or, Sbb, Sub, Xor};
+use assembler::Condition::{self, Above, Below, Equal, NotEqual};
+use assembler::Instruction::{Alu, Float, FloatToFloat, FromXmm, Lea, Load, Mov, MovAbs, Mul, Ret, Shift, ShiftImm, Store, ToXmm, Ucomis};
+use assembler::Register::{self, *};
+use assembler::ShiftOp::{Shl, Shr};
+use assembler::Source::{self, Imm, Reg};
+use assembler::Xmm::{Xmm0, Xmm1, Xmm2};
+use assembler::{Assembler, FloatOp, Label, Precision, RelativeOp, Width};
+use object::Code;
+use runtime::at;
+
+const SAVED: [Register; 11] = [Rax, Rcx, Rdx, Rbx, Rsi, Rdi, R8, R9, R10, R11, R12];
+const PRODUCT_SIGN: i32 = 104;
+const TERM_SIGN: i32 = 112;
+const FRAME: i32 = 120;
+
+const SIGN: u64 = 1 << 63;
+const INFINITY: u64 = 0x7FF0_0000_0000_0000;
+
+fn mov(asm: &mut Assembler, to: Register, from: Register) {
+    asm.emit(Mov(to, Reg(from)));
+}
+
+fn jump_if(asm: &mut Assembler, left: Register, condition: Condition, right: Source, to: Label) {
+    asm.emit(Alu(Cmp, left, right));
+    asm.jump(RelativeOp::JumpIf(condition), to);
+}
+
+pub fn mul_add(precision: Precision) -> Code {
+    let mut asm = Assembler::new();
+    let asm = &mut asm;
+    let is_double = matches!(precision, Precision::Double);
+
+    asm.emit(Lea(Rsp, at(Rsp, FRAME.wrapping_neg())));
+    for (index, register) in SAVED.into_iter().enumerate() {
+        asm.emit(Store(Width::Bits64, at(Rsp, 8 * index as i32), register));
+    }
+    if !is_double {
+        for it in [Xmm0, Xmm1, Xmm2] {
+            asm.emit(FloatToFloat(Precision::Double, it, it));
+        }
+    }
+    asm.emit(FromXmm(Precision::Double, R8, Xmm1));
+    asm.emit(FromXmm(Precision::Double, R9, Xmm2));
+    asm.emit(FromXmm(Precision::Double, R10, Xmm0));
+
+    let done = asm.new_label();
+    let to_done = done.label();
+    let pack = asm.new_label();
+    let to_pack = pack.label();
+    let product_only = asm.new_label();
+    let to_product_only = product_only.label();
+    let term_only = asm.new_label();
+    let to_term_only = term_only.label();
+    let inexact = asm.new_label();
+    let to_inexact = inexact.label();
+
+    // With a factor that is 0, infinite or no number, nothing is rounded.
+    asm.emit(MovAbs(Rcx, INFINITY));
+    asm.emit(MovAbs(Rdx, SIGN.wrapping_sub(1)));
+    for factor in [R8, R9] {
+        mov(asm, Rax, factor);
+        asm.emit(Alu(And, Rax, Reg(Rdx)));
+        jump_if(asm, Rax, Equal, Imm(0), to_inexact);
+        jump_if(asm, Rax, Condition::AboveOrEqual, Reg(Rcx), to_inexact);
+    }
+    mov(asm, Rax, R10);
+    asm.emit(Alu(And, Rax, Reg(Rdx)));
+    jump_if(asm, Rax, Equal, Imm(0), to_product_only);
+    jump_if(asm, Rax, Condition::AboveOrEqual, Reg(Rcx), to_term_only);
+
+    asm.emit(MovAbs(Rdx, SIGN));
+    mov(asm, Rax, R8);
+    asm.emit(Alu(Xor, Rax, Reg(R9)));
+    asm.emit(Alu(And, Rax, Reg(Rdx)));
+    asm.emit(Store(Width::Bits64, at(Rsp, PRODUCT_SIGN), Rax));
+    mov(asm, Rax, R10);
+    asm.emit(Alu(And, Rax, Reg(Rdx)));
+    asm.emit(Store(Width::Bits64, at(Rsp, TERM_SIGN), Rax));
+
+    unpack(asm, R8, Rsi);
+    unpack(asm, R9, Rdi);
+    unpack(asm, R10, R11);
+
+    // The number with the larger exponent is `rdx:rax * 2^rsi` with its sign in `rdi`, and the other is `r10:r9`
+    // with its sign in `r8`. Both are below 2^127, so that a sum fits. The product ends in 22 zeros.
+    mov(asm, Rax, R8);
+    asm.emit(Mul(R9));
+    asm.emit(Alu(Add, Rsi, Reg(Rdi)));
+    asm.emit(Alu(Add, Rsi, Imm(1)));
+    asm.emit(ShiftImm(Shr, Rax, 1));
+    mov(asm, Rcx, Rdx);
+    asm.emit(ShiftImm(Shl, Rcx, 63));
+    asm.emit(Alu(Or, Rax, Reg(Rcx)));
+    asm.emit(ShiftImm(Shr, Rdx, 1));
+    mov(asm, R9, R10);
+    asm.emit(ShiftImm(Shl, R9, 63));
+    asm.emit(ShiftImm(Shr, R10, 1));
+    asm.emit(Alu(Sub, R11, Imm(64)));
+    asm.emit(Alu(Add, R11, Imm(1)));
+    asm.emit(Load(Rdi, Width::Bits64, at(Rsp, PRODUCT_SIGN)));
+    asm.emit(Load(R8, Width::Bits64, at(Rsp, TERM_SIGN)));
+
+    let ordered = asm.new_label();
+    mov(asm, Rcx, Rsi);
+    asm.emit(Alu(Sub, Rcx, Reg(R11)));
+    jump_if(asm, Rcx, Condition::GreaterOrEqual, Imm(0), ordered.label());
+    mov(asm, Rcx, R11);
+    asm.emit(Alu(Sub, Rcx, Reg(Rsi)));
+    mov(asm, Rsi, R11);
+    for (one, other) in [(Rax, R9), (Rdx, R10), (Rdi, R8)] {
+        mov(asm, R11, one);
+        mov(asm, one, other);
+        mov(asm, other, R11);
+    }
+    asm.bind(ordered);
+
+    align(asm);
+    add(asm);
+
+    let is_some = asm.new_label();
+    mov(asm, Rcx, Rax);
+    asm.emit(Alu(Or, Rcx, Reg(Rdx)));
+    asm.jump(RelativeOp::JumpIf(NotEqual), is_some.label());
+    // They cancel, which gives a positive 0.
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.jump(RelativeOp::Jump, to_pack);
+    asm.bind(is_some);
+    normalize(asm);
+    round(asm, precision);
+    asm.bind(pack);
+    asm.emit(ToXmm(Xmm0, Rdx));
+    asm.jump(RelativeOp::Jump, to_done);
+
+    let widened = asm.new_label();
+    asm.bind(inexact);
+    // The factors' NaN comes first, then the term's, and only then that of 0 times infinity.
+    let is_factor = asm.new_label();
+    asm.emit(Ucomis(Precision::Double, Xmm1, Xmm2));
+    asm.jump(RelativeOp::JumpIf(Condition::Parity), is_factor.label());
+    asm.emit(Ucomis(Precision::Double, Xmm0, Xmm0));
+    asm.jump(RelativeOp::JumpIf(Condition::Parity), to_term_only);
+    asm.bind(is_factor);
+    asm.emit(Float(FloatOp::Mul, Precision::Double, Xmm1, Xmm2));
+    asm.emit(Float(FloatOp::Add, Precision::Double, Xmm1, Xmm0));
+    asm.emit(FromXmm(Precision::Double, Rax, Xmm1));
+    asm.emit(ToXmm(Xmm0, Rax));
+    asm.jump(RelativeOp::Jump, widened.label());
+    asm.bind(product_only);
+    asm.emit(Float(FloatOp::Mul, Precision::Double, Xmm1, Xmm2));
+    asm.emit(FromXmm(Precision::Double, Rax, Xmm1));
+    asm.emit(ToXmm(Xmm0, Rax));
+    asm.jump(RelativeOp::Jump, widened.label());
+    asm.bind(term_only);
+    // This makes a signaling one quiet.
+    asm.emit(Float(FloatOp::Add, Precision::Double, Xmm0, Xmm0));
+    asm.bind(widened);
+    if !is_double {
+        asm.emit(FloatToFloat(Precision::Single, Xmm0, Xmm0));
+    }
+
+    asm.bind(done);
+    for (index, register) in SAVED.into_iter().enumerate() {
+        asm.emit(Load(register, Width::Bits64, at(Rsp, 8 * index as i32)));
+    }
+    asm.emit(Lea(Rsp, at(Rsp, FRAME)));
+    asm.emit(Ret);
+    std::mem::replace(asm, Assembler::new()).finish_short()
+}
+
+/// Takes a finite float's bits, which aren't 0. Leaves a number from 2^63 on, and the power of two that it is times.
+/// It changes `rcx`.
+fn unpack(asm: &mut Assembler, bits: Register, exponent: Register) {
+    let small = asm.new_label();
+    let done = asm.new_label();
+    mov(asm, exponent, bits);
+    asm.emit(ShiftImm(Shl, exponent, 1));
+    asm.emit(ShiftImm(Shr, exponent, 53));
+    jump_if(asm, exponent, Equal, Imm(0), small.label());
+    asm.emit(ShiftImm(Shl, bits, 11));
+    asm.emit(MovAbs(Rcx, SIGN));
+    asm.emit(Alu(Or, bits, Reg(Rcx)));
+    asm.jump(RelativeOp::Jump, done.label());
+
+    asm.bind(small);
+    asm.emit(ShiftImm(Shl, bits, 12));
+    highest_one(asm, exponent, bits);
+    asm.emit(Mov(Rcx, Imm(63)));
+    asm.emit(Alu(Sub, Rcx, Reg(exponent)));
+    asm.emit(Shift(Shl, bits));
+    asm.emit(Mov(exponent, Imm(0)));
+    asm.emit(Alu(Sub, exponent, Reg(Rcx)));
+    asm.bind(done);
+    asm.emit(Alu(Sub, exponent, Imm(1086)));
+}
+
+/// Divides `r10:r9` by 2^`rcx`. The last bit tells whether anything was lost.
+fn align(asm: &mut Assembler) {
+    let near = asm.new_label();
+    let aligned = asm.new_label();
+    let to_aligned = aligned.label();
+    let some = asm.new_label();
+    jump_if(asm, Rcx, Below, Imm(128), some.label());
+    asm.emit(Mov(R10, Imm(0)));
+    asm.emit(Mov(R9, Imm(1)));
+    asm.jump(RelativeOp::Jump, to_aligned);
+
+    asm.bind(some);
+    asm.emit(Mov(Rbx, Imm(0)));
+    jump_if(asm, Rcx, Below, Imm(64), near.label());
+    mov(asm, Rbx, R9);
+    mov(asm, R9, R10);
+    asm.emit(Mov(R10, Imm(0)));
+    asm.emit(Alu(Sub, Rcx, Imm(64)));
+    asm.bind(near);
+    let exact = asm.new_label();
+    let shifted = asm.new_label();
+    jump_if(asm, Rcx, Equal, Imm(0), shifted.label());
+    mov(asm, R11, R9);
+    mov(asm, R12, R10);
+    asm.emit(Shift(Shr, R9));
+    asm.emit(Shift(Shr, R10));
+    complement(asm);
+    asm.emit(Shift(Shl, R11));
+    asm.emit(Shift(Shl, R12));
+    asm.emit(Alu(Or, R9, Reg(R12)));
+    asm.emit(Alu(Or, Rbx, Reg(R11)));
+    asm.bind(shifted);
+    jump_if(asm, Rbx, Equal, Imm(0), exact.label());
+    asm.emit(Alu(Or, R9, Imm(1)));
+    asm.bind(exact);
+    asm.bind(aligned);
+}
+
+/// Takes `rcx` from 64.
+fn complement(asm: &mut Assembler) {
+    asm.emit(Alu(Sub, Rcx, Imm(64)));
+    asm.emit(Alu(Xor, Rcx, Imm(-1)));
+    asm.emit(Alu(Add, Rcx, Imm(1)));
+}
+
+/// Leaves the sum's size in `rdx:rax` and its sign in `rdi`.
+fn add(asm: &mut Assembler) {
+    let differ = asm.new_label();
+    let done = asm.new_label();
+    let to_done = done.label();
+    jump_if(asm, Rdi, NotEqual, Reg(R8), differ.label());
+    asm.emit(Alu(Add, Rax, Reg(R9)));
+    asm.emit(Alu(Adc, Rdx, Reg(R10)));
+    asm.jump(RelativeOp::Jump, to_done);
+
+    asm.bind(differ);
+    asm.emit(Alu(Sub, Rax, Reg(R9)));
+    asm.emit(Alu(Sbb, Rdx, Reg(R10)));
+    asm.jump(RelativeOp::JumpIf(Condition::AboveOrEqual), to_done);
+    asm.emit(Mov(R9, Imm(0)));
+    asm.emit(Mov(R10, Imm(0)));
+    asm.emit(Alu(Sub, R9, Reg(Rax)));
+    asm.emit(Alu(Sbb, R10, Reg(Rdx)));
+    mov(asm, Rax, R9);
+    mov(asm, Rdx, R10);
+    mov(asm, Rdi, R8);
+    asm.bind(done);
+}
+
+/// Makes `rdx:rax * 2^rsi` into `rdx * 2^(rsi + 64)` with the highest bit of `rdx` set. The last bit tells whether
+/// anything was lost.
+fn normalize(asm: &mut Assembler) {
+    let high = asm.new_label();
+    let shifted = asm.new_label();
+    let exact = asm.new_label();
+    jump_if(asm, Rdx, NotEqual, Imm(0), high.label());
+    mov(asm, Rdx, Rax);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Sub, Rsi, Imm(64)));
+    asm.bind(high);
+    highest_one(asm, R11, Rdx);
+    asm.emit(Mov(Rcx, Imm(63)));
+    asm.emit(Alu(Sub, Rcx, Reg(R11)));
+    jump_if(asm, Rcx, Equal, Imm(0), shifted.label());
+    asm.emit(Alu(Sub, Rsi, Reg(Rcx)));
+    mov(asm, R11, Rax);
+    asm.emit(Shift(Shl, Rdx));
+    asm.emit(Shift(Shl, Rax));
+    complement(asm);
+    asm.emit(Shift(Shr, R11));
+    asm.emit(Alu(Or, Rdx, Reg(R11)));
+    asm.bind(shifted);
+    jump_if(asm, Rax, Equal, Imm(0), exact.label());
+    asm.emit(Alu(Or, Rdx, Imm(1)));
+    asm.bind(exact);
+}
+
+/// Leaves in `rdx` the bits of the float nearest to `rdx * 2^(rsi + 64)` with the sign in `rdi`.
+fn round(asm: &mut Assembler, precision: Precision) {
+    // How many bits of 64 there is no room for, how many hold the fraction, and the largest exponent.
+    let (extra, fraction, bias, last) = match precision {
+        Precision::Double => (11u8, 52u8, 1023i32, 0x7FFi32),
+        Precision::Single => (40, 23, 127, 0xFF),
+    };
+    let signed = asm.new_label();
+    let to_signed = signed.label();
+    let fits = asm.new_label();
+    let large = asm.new_label();
+    let to_large = large.label();
+    let up = asm.new_label();
+    let to_up = up.label();
+
+    asm.emit(Alu(Add, Rsi, Imm(bias.wrapping_add(127))));
+    jump_if(asm, Rsi, Condition::Less, Imm(last), fits.label());
+    asm.emit(Mov(Rdx, Imm(last)));
+    asm.emit(ShiftImm(Shl, Rdx, fraction));
+    asm.jump(RelativeOp::Jump, to_signed);
+    asm.bind(fits);
+
+    // Below the least exponent, a float has fewer bits.
+    jump_if(asm, Rsi, Condition::Greater, Imm(0), to_large);
+    let some = asm.new_label();
+    let shifted = asm.new_label();
+    asm.emit(Mov(Rcx, Imm(1)));
+    asm.emit(Alu(Sub, Rcx, Reg(Rsi)));
+    asm.emit(Mov(Rsi, Imm(1)));
+    jump_if(asm, Rcx, Below, Imm(64), some.label());
+    asm.emit(Mov(Rdx, Imm(1)));
+    asm.jump(RelativeOp::Jump, shifted.label());
+    asm.bind(some);
+    mov(asm, R11, Rdx);
+    asm.emit(Shift(Shr, Rdx));
+    complement(asm);
+    asm.emit(Shift(Shl, R11));
+    jump_if(asm, R11, Equal, Imm(0), shifted.label());
+    asm.emit(Alu(Or, Rdx, Imm(1)));
+    asm.bind(shifted);
+    asm.bind(large);
+
+    mov(asm, Rcx, Rdx);
+    asm.emit(ShiftImm(Shr, Rdx, extra));
+    asm.emit(MovAbs(R11, (1u64 << extra).wrapping_sub(1)));
+    asm.emit(Alu(And, Rcx, Reg(R11)));
+    asm.emit(Alu(Sub, Rsi, Imm(1)));
+    asm.emit(ShiftImm(Shl, Rsi, fraction));
+    asm.emit(Alu(Add, Rdx, Reg(Rsi)));
+    asm.emit(MovAbs(R11, 1u64 << extra.wrapping_sub(1)));
+    jump_if(asm, Rcx, Below, Reg(R11), to_signed);
+    asm.jump(RelativeOp::JumpIf(Above), to_up);
+    mov(asm, Rcx, Rdx);
+    asm.emit(Alu(And, Rcx, Imm(1)));
+    asm.jump(RelativeOp::JumpIf(Equal), to_signed);
+    asm.bind(up);
+    asm.emit(Alu(Add, Rdx, Imm(1)));
+
+    asm.bind(signed);
+    if matches!(precision, Precision::Single) {
+        asm.emit(ShiftImm(Shr, Rdi, 32));
+    }
+    asm.emit(Alu(Or, Rdx, Reg(Rdi)));
+}

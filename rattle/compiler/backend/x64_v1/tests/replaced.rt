@@ -1,0 +1,210 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Uses each instruction that `x64_v1` replaces, and prints hashes of what they give. Built by `rattle build`
+//! and run on a processor with AVX2, it prints what a build by `rattle_x64_v1` has to print on any: `qemu-x86_64 -cpu Nehalem`.
+
+use std::process::ExitCode;
+
+fn mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let x = *state;
+    (x ^ (x >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn add(sum: &mut u64, value: u64) {
+    *sum = (*sum ^ value).wrapping_mul(0x100_0000_01B3).rotate_left(5);
+}
+
+fn counts(sum: &mut u64, x: u64) {
+    add(sum, x.leading_zeros() as u64);
+    add(sum, x.trailing_zeros() as u64);
+    add(sum, x.count_ones() as u64);
+    let y = (x & 0xFFFF_FFFF) as u32;
+    add(sum, y.leading_zeros() as u64);
+    add(sum, y.trailing_zeros() as u64);
+    add(sum, y.count_ones() as u64);
+    let z = (x & 0xFFFF) as u16;
+    add(sum, z.leading_zeros() as u64);
+    add(sum, z.trailing_zeros() as u64);
+    let b = (x & 0xFF) as u8;
+    add(sum, b.leading_zeros() as u64);
+    add(sum, b.trailing_zeros() as u64);
+    add(sum, b.count_ones() as u64);
+    let w = ((x >> 1) as u128) << 40 | (x >> 7) as u128;
+    add(sum, w.leading_zeros() as u64);
+    add(sum, w.trailing_zeros() as u64);
+    add(sum, w.count_ones() as u64);
+}
+
+fn rounds(sum: &mut u64, bits: u64) {
+    let d = f64::from_bits(bits);
+    for r in [d.floor(), d.ceil(), d.trunc(), d.round(), d.round_ties_even()] {
+        add(sum, if r != r { 1 } else { r.to_bits() });
+    }
+    let f = f32::from_bits((bits & 0xFFFF_FFFF) as u32);
+    for r in [f.floor(), f.ceil(), f.trunc(), f.round(), f.round_ties_even()] {
+        add(sum, if r != r { 1 } else { r.to_bits() as u64 });
+    }
+}
+
+fn nan64(r: f64) -> u64 { if r != r { 1 } else { r.to_bits() } }
+fn nan32(r: f32) -> u64 { if r != r { 1 } else { r.to_bits() as u64 } }
+
+fn fuse(sum: &mut u64, a: u64, b: u64, c: u64) {
+    add(sum, nan64(f64::from_bits(a).mul_add(f64::from_bits(b), f64::from_bits(c))));
+    add(sum, nan32(f32::from_bits((a & 0xFFFF_FFFF) as u32).mul_add(f32::from_bits((b & 0xFFFF_FFFF) as u32), f32::from_bits((c & 0xFFFF_FFFF) as u32))));
+}
+
+fn fuses(state: &mut u64) -> u64 {
+    let mut sum = 0u64;
+    let hard = [0u64, 1 << 63, 1, 0x8000_0000_0000_0001, 0x000F_FFFF_FFFF_FFFF, 0x0010_0000_0000_0000, 0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000,
+        0x3FF0_0000_0000_0001, 0x3FEF_FFFF_FFFF_FFFF, 0x7FEF_FFFF_FFFF_FFFF, 0xFFEF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x3CA0_0000_0000_0000,
+        0x3C90_0000_0000_0001, 0x1FF0_0000_0000_0000, 0x2000_0000_0000_0001, 0x5FE0_0000_0000_0000];
+    let narrow = [0u32, 1 << 31, 1, 0x8000_0001, 0x007F_FFFF, 0x0080_0000, 0x3F80_0000, 0xBF80_0000, 0x3F80_0001, 0x3F7F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x3380_0000, 0x3300_0001, 0x1F80_0000, 0x2000_0001, 0x5F00_0000];
+    for i in 0..20usize {
+        for j in 0..20usize {
+            for k in 0..20usize {
+                fuse(&mut sum, hard[i], hard[j], hard[k]);
+                fuse(&mut sum, narrow[i] as u64, narrow[j] as u64, narrow[k] as u64);
+            }
+        }
+    }
+    for _ in 0..60000usize {
+        let (a, b, c) = (mix(state), mix(state), mix(state));
+        fuse(&mut sum, a, b, c);
+        // Near one another, so that much cancels.
+        let (x, y) = (a & 0x800F_FFFF_FFFF_FFFF | (1000 + (a >> 52 & 63)) << 52, b & 0x800F_FFFF_FFFF_FFFF | (1000 + (b >> 52 & 63)) << 52);
+        let p = f64::from_bits(x) * f64::from_bits(y);
+        fuse(&mut sum, x, y, (-p).to_bits().wrapping_add(c & 3));
+        fuse(&mut sum, x, y, (-p).to_bits() ^ (c & 0x03F0_0000_0000_0000));
+        // Results with few bits, below the least exponent.
+        let (s, t) = (a & 0x800F_FFFF_FFFF_FFFF | (480 + (a >> 52 & 63)) << 52, b & 0x800F_FFFF_FFFF_FFFF | (490 + (b >> 52 & 63)) << 52);
+        fuse(&mut sum, s, t, c & 0x801F_FFFF_FFFF_FFFF);
+        // The same for narrow floats.
+        let (x, y) = (a & 0x807F_FFFF | (110 + (a >> 40 & 31)) << 23, b & 0x807F_FFFF | (110 + (b >> 40 & 31)) << 23);
+        let p = f32::from_bits((x & 0xFFFF_FFFF) as u32) * f32::from_bits((y & 0xFFFF_FFFF) as u32);
+        fuse(&mut sum, x, y, (-p).to_bits() as u64 + (c & 3));
+        fuse(&mut sum, x, y, ((-p).to_bits() ^ ((c & 0x0F80_0000) as u32)) as u64);
+        let (s, t) = (a & 0x807F_FFFF | (50 + (a >> 40 & 15)) << 23, b & 0x807F_FFFF | (55 + (b >> 40 & 15)) << 23);
+        fuse(&mut sum, s, t, c & 0x80FF_FFFF);
+    }
+    sum
+}
+
+fn elementary(sum: &mut u64) {
+    let mut i = 1i64;
+    while i < 1500 {
+        let x = i as f64 / 37.0;
+        for r in [x.exp(), x.ln(), x.sin(), x.cos(), x.tan(), x.powf(1.7), x.sqrt(), x.atan(), x % 0.7, -x % 3.1] {
+            add(sum, nan64(r));
+        }
+        let y = x as f32;
+        for r in [y.exp(), y.ln(), y.sin(), y.cos(), y.powf(1.7), y % 0.7] {
+            add(sum, nan32(r));
+        }
+        i += 1;
+    }
+}
+
+fn copies(sum: &mut u64, state: &mut u64) -> bool {
+    let mut data: Vec<u8> = Vec::new();
+    for _ in 0..700usize {
+        data.push((mix(state) & 0xFF) as u8);
+    }
+    let mut ok = true;
+    for len in 0..300usize {
+        for (from, to) in [(0usize, 0usize), (0, 1), (1, 0), (0, 15), (17, 0), (3, 40), (64, 3), (0, 300), (311, 2)] {
+            let mut a = data.clone();
+            let mut b = data.clone();
+            a.copy_within(from..from + len, to);
+            let mut i = 0usize;
+            while i < len {
+                b[to + i] = data[from + i];
+                i += 1;
+            }
+            let mut j = 0usize;
+            while j < 700 {
+                if a[j] != b[j] {
+                    ok = false;
+                }
+                j += 1;
+            }
+            if a.as_slice() != b.as_slice() {
+                ok = false;
+            }
+        }
+        let filled = vec![(len & 0xFF) as u8 ^ 0x5A; len];
+        for x in &filled {
+            if *x != (len & 0xFF) as u8 ^ 0x5A {
+                ok = false;
+            }
+        }
+        add(sum, filled.len() as u64);
+
+        // One byte differs, at each place.
+        let whole = &data[5..5 + len];
+        for at in 0..len {
+            let mut other = whole.to_vec();
+            other[at] = other[at].wrapping_add(1);
+            let expected = whole[at] < other[at];
+            if (whole < other.as_slice()) != expected || whole == other.as_slice() {
+                ok = false;
+            }
+            if (other.as_slice() < whole) == expected {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+fn main() -> ExitCode {
+    let mut state = 12345u64;
+    let mut c = 0u64;
+    counts(&mut c, 0);
+    for shift in 0..64u32 {
+        counts(&mut c, 1u64 << shift);
+        counts(&mut c, u64::MAX >> shift);
+        counts(&mut c, u64::MAX << shift);
+    }
+    for _ in 0..20000usize {
+        counts(&mut c, mix(&mut state));
+    }
+    println!("lz0 {} tz0 {} lz1 {} tz1 {} ones {}", 0u64.leading_zeros(), 0u64.trailing_zeros(), 1u64.leading_zeros(), 1u64.trailing_zeros(), u64::MAX.count_ones());
+    println!("counts {c:x}");
+
+    let mut r = 0u64;
+    for bits in [0u64, 1 << 63, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7F80_0000, 0xFF80_0000, 0x8000_0000, 1, 0x8000_0000_0000_0001] {
+        rounds(&mut r, bits);
+    }
+    let mut i = -4000i64;
+    while i < 4000 {
+        let d = i as f64 / 8.0;
+        rounds(&mut r, d.to_bits());
+        rounds(&mut r, (d as f32).to_bits() as u64);
+        rounds(&mut r, (d + 4503599627370496.0).to_bits());
+        rounds(&mut r, (d as f32 + 8388608.0f32).to_bits() as u64);
+        i += 1;
+    }
+    for _ in 0..20000usize {
+        let x = mix(&mut state);
+        rounds(&mut r, x);
+        // An exponent near 0, so that there is a fraction.
+        rounds(&mut r, x & 0x800F_FFFF_FFFF_FFFF | (1000 + (x >> 52 & 63)) << 52);
+        rounds(&mut r, x & 0x807F_FFFF | (120 + (x >> 40 & 31)) << 23);
+    }
+    println!("floor {} ceil {} trunc {} round {} even {}", (-2.5f64).floor(), (-2.5f64).ceil(), (-2.5f64).trunc(), (-2.5f64).round(), (-2.5f64).round_ties_even());
+    println!("rounds {r:x}");
+
+    println!("fuse {:e} {:e}", 0.1f64.mul_add(10.0, -1.0), 0.1f32.mul_add(10.0, -1.0));
+    println!("fuses {:x}", fuses(&mut state));
+    let mut e = 0u64;
+    elementary(&mut e);
+    println!("elementary {e:x}");
+
+    let mut b = 0u64;
+    let ok = copies(&mut b, &mut state);
+    println!("bytes {ok} {b:x}");
+    if ok { ExitCode::SUCCESS } else { ExitCode::from(3) }
+}

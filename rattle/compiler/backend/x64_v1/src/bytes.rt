@@ -1,0 +1,215 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `Runtime::Copy`, `Runtime::Fill` and `Runtime::Compare` with SSE2, which every x86-64 processor has. They take
+//! and change the same registers as the generator's: `rdx` bytes at `rdi`, and only `rax`, `rcx`, `rdx`, `rsi`,
+//! `rdi` and vector registers change.
+
+use crate::lower::raw;
+use assembler::Instruction::{Alu, Cmov, Imul, Lea, Load, Mov, MovAbs, Ret, Set, Store, ToXmm, ZeroExtend};
+use assembler::Register::{self, Rax, Rcx, Rdi, Rdx, Rsi};
+use assembler::RelativeOp::{Jump, JumpIf};
+use assembler::Source::{Imm, Reg};
+use assembler::{AluOp, Assembler, Condition, Label, Width, Xmm};
+use object::Code;
+use runtime::at;
+
+/// `movups` between a register `xmm0` to `xmm7` and 16 bytes at `base + offset`. `base` is `rsi` or `rdi`.
+fn move_block(asm: &mut Assembler, opcode: u8, lanes: u8, base: Register, offset: i32) {
+    raw(asm, &[0x0F, opcode, 0x80 | lanes << 3 | base as u8 & 7]);
+    raw(asm, &offset.to_le_bytes());
+}
+
+fn load_block(asm: &mut Assembler, lanes: u8, base: Register, offset: i32) {
+    move_block(asm, 0x10, lanes, base, offset);
+}
+
+fn store_block(asm: &mut Assembler, lanes: u8, base: Register, offset: i32) {
+    move_block(asm, 0x11, lanes, base, offset);
+}
+
+fn unless_at_least(asm: &mut Assembler, bytes: i32, fewer: Label) {
+    asm.emit(Alu(AluOp::Cmp, Rdx, Imm(bytes)));
+    asm.jump(JumpIf(Condition::Below), fewer);
+}
+
+/// Copies from `rsi`. It goes downward if the target starts inside the source.
+pub fn copy_routine() -> Code {
+    let mut asm = Assembler::new();
+    let many = asm.new_label();
+    let down = asm.new_label();
+
+    // A piece at each end. Both are read first, so they may overlap.
+    asm.emit(Alu(AluOp::Cmp, Rdx, Imm(17)));
+    asm.jump(JumpIf(Condition::AboveOrEqual), many.label());
+    for (width, bytes) in [(Width::Bits64, 8), (Width::Bits32, 4), (Width::Bits16, 2), (Width::Bits8, 1)] {
+        let fewer = asm.new_label();
+        unless_at_least(&mut asm, bytes, fewer.label());
+        asm.emit(Load(Rax, width, at(Rsi, 0)));
+        asm.emit(Alu(AluOp::Add, Rsi, Reg(Rdx)));
+        asm.emit(Load(Rcx, width, at(Rsi, bytes.wrapping_neg())));
+        asm.emit(Store(width, at(Rdi, 0), Rax));
+        asm.emit(Alu(AluOp::Add, Rdi, Reg(Rdx)));
+        asm.emit(Store(width, at(Rdi, bytes.wrapping_neg()), Rcx));
+        asm.emit(Ret);
+        asm.bind(fewer);
+    }
+    asm.emit(Ret);
+
+    asm.bind(many);
+    asm.emit(Mov(Rax, Reg(Rdi)));
+    asm.emit(Alu(AluOp::Sub, Rax, Reg(Rsi)));
+    asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rdx)));
+    asm.jump(JumpIf(Condition::Below), down.label());
+    copy_blocks(&mut asm, true);
+    asm.bind(down);
+    copy_blocks(&mut asm, false);
+    asm.finish_short()
+}
+
+/// Copies more than 16 bytes and returns. The last block may overlap the one before, and the loop may write where
+/// the source had it, so it is read before the loop, into `xmm4`, and written after.
+fn copy_blocks(asm: &mut Assembler, is_up: bool) {
+    let sign = if is_up { 1i32 } else { -1 };
+    // `rax` and `rcx` hold where the last block comes from and goes.
+    if is_up {
+        asm.emit(Mov(Rcx, Reg(Rdi)));
+        asm.emit(Alu(AluOp::Add, Rcx, Reg(Rdx)));
+        asm.emit(Mov(Rax, Reg(Rsi)));
+        asm.emit(Alu(AluOp::Add, Rax, Reg(Rdx)));
+        raw(asm, &[0x0F, 0x10, 0x60, 0xF0]); // movups xmm4, [rax - 16]
+    } else {
+        load_block(asm, 4, Rsi, 0);
+        asm.emit(Mov(Rcx, Reg(Rdi)));
+        asm.emit(Alu(AluOp::Add, Rdi, Reg(Rdx)));
+        asm.emit(Alu(AluOp::Add, Rsi, Reg(Rdx)));
+    }
+    for count in [4i32, 1] {
+        let done = asm.new_label();
+        let size = count.wrapping_mul(16);
+        let again = asm.label_here();
+        // One block is left for the end.
+        asm.emit(Alu(AluOp::Cmp, Rdx, Imm(size.wrapping_add(16))));
+        asm.jump(JumpIf(Condition::Below), done.label());
+        for index in 0..count {
+            let start = if is_up { index.wrapping_mul(16) } else { index.wrapping_add(1).wrapping_mul(-16) };
+            load_block(asm, 0, Rsi, start);
+            store_block(asm, 0, Rdi, start);
+        }
+        asm.emit(Lea(Rsi, at(Rsi, sign.wrapping_mul(size))));
+        asm.emit(Lea(Rdi, at(Rdi, sign.wrapping_mul(size))));
+        asm.emit(Lea(Rdx, at(Rdx, size.wrapping_neg())));
+        asm.jump(Jump, again);
+        asm.bind(done);
+    }
+    // From 16 to 31 bytes are left. If there are more than 16, one more block meets the last.
+    let last = asm.new_label();
+    asm.emit(Alu(AluOp::Cmp, Rdx, Imm(16)));
+    asm.jump(JumpIf(Condition::Equal), last.label());
+    let start = if is_up { 0 } else { -16 };
+    load_block(asm, 0, Rsi, start);
+    store_block(asm, 0, Rdi, start);
+    asm.bind(last);
+    if is_up {
+        raw(asm, &[0x0F, 0x11, 0x61, 0xF0]); // movups [rcx - 16], xmm4
+    } else {
+        raw(asm, &[0x0F, 0x11, 0x21]); // movups [rcx], xmm4
+    }
+    asm.emit(Ret);
+}
+
+/// The byte is in `rsi`.
+pub fn fill_routine() -> Code {
+    let mut asm = Assembler::new();
+    let few = asm.new_label();
+    asm.emit(MovAbs(Rax, 0x0101_0101_0101_0101));
+    asm.emit(Imul(Rax, Reg(Rsi)));
+    unless_at_least(&mut asm, 16, few.label());
+
+    asm.emit(ToXmm(Xmm::Xmm0, Rax));
+    raw(&mut asm, &[0x66, 0x0F, 0x6C, 0xC0]); // punpcklqdq xmm0, xmm0
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Alu(AluOp::Add, Rcx, Reg(Rdx)));
+    for count in [4i32, 1] {
+        let done = asm.new_label();
+        let size = count.wrapping_mul(16);
+        let again = asm.label_here();
+        unless_at_least(&mut asm, size, done.label());
+        for index in 0..count {
+            store_block(&mut asm, 0, Rdi, index.wrapping_mul(16));
+        }
+        asm.emit(Lea(Rdi, at(Rdi, size)));
+        asm.emit(Lea(Rdx, at(Rdx, size.wrapping_neg())));
+        asm.jump(Jump, again);
+        asm.bind(done);
+    }
+    raw(&mut asm, &[0x0F, 0x11, 0x41, 0xF0]); // movups [rcx - 16], xmm0
+    asm.emit(Ret);
+
+    asm.bind(few);
+    for (width, bytes) in [(Width::Bits64, 8), (Width::Bits32, 4), (Width::Bits16, 2), (Width::Bits8, 1)] {
+        let fewer = asm.new_label();
+        unless_at_least(&mut asm, bytes, fewer.label());
+        asm.emit(Store(width, at(Rdi, 0), Rax));
+        asm.emit(Alu(AluOp::Add, Rdi, Reg(Rdx)));
+        asm.emit(Store(width, at(Rdi, bytes.wrapping_neg()), Rax));
+        asm.emit(Ret);
+        asm.bind(fewer);
+    }
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// Compares with the bytes at `rsi`. It leaves in `rax` 0, 1 or -1.
+pub fn compare_routine() -> Code {
+    let mut asm = Assembler::new();
+    let words = asm.new_label();
+    let differ = asm.new_label();
+    let to_differ = differ.label();
+
+    let blocks = asm.label_here();
+    unless_at_least(&mut asm, 16, words.label());
+    load_block(&mut asm, 0, Rdi, 0);
+    load_block(&mut asm, 1, Rsi, 0);
+    raw(&mut asm, &[0x66, 0x0F, 0x74, 0xC1]); // pcmpeqb xmm0, xmm1
+    raw(&mut asm, &[0x66, 0x0F, 0xD7, 0xC0]); // pmovmskb eax, xmm0
+    asm.emit(Alu(AluOp::Cmp, Rax, Imm(0xFFFF)));
+    asm.jump(JumpIf(Condition::NotEqual), words.label());
+    pass(&mut asm, 16);
+    asm.jump(Jump, blocks);
+
+    // The difference, if there was one, is in the next two words.
+    asm.bind(words);
+    for (width, bytes) in [(Width::Bits64, 8), (Width::Bits32, 4), (Width::Bits8, 1)] {
+        let fewer = asm.new_label();
+        let again = asm.label_here();
+        unless_at_least(&mut asm, bytes, fewer.label());
+        asm.emit(Load(Rax, width, at(Rdi, 0)));
+        asm.emit(Load(Rcx, width, at(Rsi, 0)));
+        asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));
+        asm.jump(JumpIf(Condition::NotEqual), to_differ);
+        pass(&mut asm, bytes);
+        asm.jump(Jump, again);
+        asm.bind(fewer);
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Ret);
+
+    // With their first byte on top, words are ordered as their bytes are.
+    asm.bind(differ);
+    raw(&mut asm, &[0x48, 0x0F, 0xC8]); // bswap rax
+    raw(&mut asm, &[0x48, 0x0F, 0xC9]); // bswap rcx
+    asm.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));
+    asm.emit(Set(Condition::NotEqual, Rax));
+    asm.emit(ZeroExtend(Rax, Width::Bits8));
+    asm.emit(Mov(Rcx, Imm(-1)));
+    asm.emit(Cmov(Condition::Below, Rax, Rcx));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+fn pass(asm: &mut Assembler, bytes: i32) {
+    asm.emit(Lea(Rdi, at(Rdi, bytes)));
+    asm.emit(Lea(Rsi, at(Rsi, bytes)));
+    asm.emit(Lea(Rdx, at(Rdx, bytes.wrapping_neg())));
+}

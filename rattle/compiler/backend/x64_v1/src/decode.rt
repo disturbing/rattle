@@ -1,0 +1,517 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads machine code one instruction at a time. It knows the forms that the baseline generator and the dev generator
+//! write (`assembler::encode` and `codegen/quick/src/encode`). Any other byte is an error, so that nothing slips
+//! through.
+//!
+//! What it says of an instruction errs to one side: it may read more than it does, but never less, and write less but
+//! never more.
+
+use crate::writer::{EVERYTHING, FLAGS, NOTHING, Operand, RAX, RCX, RDX, RSP, Set, float, word};
+
+/// What an older processor lacks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Newer {
+    CountOnes { is_wide: bool, to: u8, from: Operand },
+    LeadingZeros { is_wide: bool, to: u8, from: Operand },
+    TrailingZeros { is_wide: bool, to: u8, from: Operand },
+    /// `shlx`, `shrx` and `sarx`. `way` is the digit of the older instruction.
+    ShiftBy { way: u8, is_wide: bool, to: u8, from: Operand, count: u8 },
+    /// `mode` is the instruction's last byte.
+    Round { is_double: bool, to: u8, from: u8, mode: u8 },
+    /// Arithmetic on one float, with the result in a third register.
+    Apart { prefix: u8, opcode: u8, to: u8, left: u8, right: Operand },
+    /// `to = left * right + to`, rounded once, on one float or on each lane.
+    Fused { is_double: bool, is_packed: bool, to: u8, left: u8, right: Operand },
+    /// An operation on two vectors, or on `from` alone, by its prefix and its opcode with the escape bytes. `by` is
+    /// the last byte of those that have one, or 0.
+    Lanes { prefix: u8, opcode: u32, is_wide: bool, to: u8, from: u8, by: u8 },
+    /// Every lane shifted by the same constant.
+    ShiftLanes { opcode: u8, way: u8, to: u8, from: u8, count: u8 },
+    /// Every lane gets the constant that lies this far before the instruction's end.
+    Spread { is_wide: bool, to: u8, back: usize },
+}
+
+/// Where a run goes next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    Next,
+    /// So far past its end. The distance takes the last byte, or the last four.
+    Jump { by: i32, is_short: bool },
+    JumpIf { condition: u8, by: i32, is_short: bool },
+    /// A call, which comes back.
+    Call,
+    /// Out of the function for good, or to where the code doesn't say.
+    Away,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Instruction {
+    pub len: usize,
+    /// `None` if every x86-64 processor has it.
+    pub newer: Option<Newer>,
+    pub reads: Set,
+    pub writes: Set,
+    pub flow: Flow,
+    /// The last four bytes are a distance from the instruction's end, to data or to an instruction.
+    pub distance: Option<i32>,
+    /// It reads or writes memory below the stack pointer, where a call would write.
+    pub is_below_stack: bool,
+    /// It gives the stack pointer another value.
+    pub moves_stack: bool,
+}
+
+const fn plain(len: usize, reads: Set, writes: Set) -> Instruction {
+    Instruction {
+        len,
+        newer: None,
+        reads,
+        writes,
+        flow: Flow::Next,
+        distance: None,
+        is_below_stack: false,
+        moves_stack: false,
+    }
+}
+
+const fn newer(newer: Newer, len: usize, reads: Set, writes: Set) -> Option<Instruction> {
+    Some(Instruction { newer: Some(newer), ..plain(len, reads, writes) })
+}
+
+/// What a call may read: all but the scratch registers that no convention names. `r11` may hold the address for a
+/// result.
+const CALL_READS: Set = EVERYTHING & !(FLAGS | float(14) | float(15));
+/// What a caller may read of a function that is done.
+const RETURN_READS: Set = CALL_READS & !word(11);
+
+/// The bytes before an instruction's operands.
+#[derive(Clone, Copy)]
+struct Head<'a> {
+    code: &'a [u8],
+    /// Where the operands start.
+    at: usize,
+    prefix: u8,
+    rex: u8,
+}
+
+/// A ModRM byte and what belongs to it.
+#[derive(Clone, Copy)]
+struct Operands {
+    /// The middle field, with its bit of REX.
+    register: u8,
+    operand: Operand,
+    end: usize,
+    /// The operand is memory so far from the instruction's end, if no more bytes follow.
+    distance: Option<i32>,
+}
+
+/// The first instruction of `code`, or `None` if it isn't a known one.
+pub fn first(code: &[u8]) -> Option<Instruction> {
+    let mut at = 0usize;
+    let mut byte = *code.get(at)?;
+
+    let is_locked = byte == 0xF0;
+    let mut prefix = 0u8;
+    if is_locked {
+        at = at.wrapping_add(1);
+        byte = *code.get(at)?;
+    }
+    if byte == 0x66 || byte == 0xF2 || byte == 0xF3 {
+        prefix = byte;
+        at = at.wrapping_add(1);
+        byte = *code.get(at)?;
+    }
+    let mut rex = 0u8;
+    if byte & 0xF0 == 0x40 {
+        rex = byte;
+        at = at.wrapping_add(1);
+        byte = *code.get(at)?;
+    }
+    at = at.wrapping_add(1);
+
+    if matches!(byte, 0xC4 | 0xC5) {
+        return if !is_locked && prefix == 0 && rex == 0 { vex(code, byte == 0xC5) } else { None };
+    }
+    if byte == 0x0F {
+        let second = *code.get(at)?;
+        let head = Head { code, at: at.wrapping_add(1), prefix, rex };
+        return if is_locked { locked(head, second) } else { two_bytes(head, second) };
+    }
+    if is_locked {
+        return None;
+    }
+    one_byte(Head { code, at, prefix, rex }, byte)
+}
+
+fn four(code: &[u8], at: usize) -> Option<i32> {
+    let &[a, b, c, d] = code.get(at..at.wrapping_add(4))? else {
+        return None;
+    };
+    Some(i32::from_le_bytes([a, b, c, d]))
+}
+
+/// The middle field of a ModRM byte.
+const fn field(operands: u8) -> u8 {
+    operands >> 3 & 7
+}
+
+fn operands(head: Head<'_>) -> Option<Operands> {
+    let Head { code, at, rex, .. } = head;
+    let first = *code.get(at)?;
+    let (mode, low) = (first >> 6, first & 7);
+    let mut end = at.wrapping_add(1);
+    let mut is_far = mode == 2;
+    if mode != 3 && low == 4 {
+        is_far |= mode == 0 && *code.get(end)? & 7 == 5;
+        end = end.wrapping_add(1);
+    }
+    let is_distance = mode == 0 && low == 5;
+    is_far |= is_distance;
+    let distance = if is_distance { Some(four(code, end)?) } else { None };
+    if mode == 1 {
+        end = end.wrapping_add(1);
+    } else if is_far {
+        end = end.wrapping_add(4);
+    }
+    Some(Operands {
+        register: field(first) | (rex & 4) << 1,
+        operand: Operand::new(code.get(at..end)?, rex & 3),
+        end,
+        distance,
+    })
+}
+
+impl Operands {
+    /// An instruction with this operand and so many bytes after it.
+    fn with(&self, head: Head<'_>, more: usize, reads: Set, writes: Set) -> Option<Instruction> {
+        let len = self.end.wrapping_add(more);
+        if len > head.code.len() || self.distance.is_some() && more != 0 {
+            return None;
+        }
+        Some(Instruction {
+            distance: self.distance,
+            is_below_stack: self.operand.is_below_stack(),
+            ..plain(len, reads | self.operand.address_uses(), writes)
+        })
+    }
+
+    /// What reading or changing the operand reads, if it is a general register.
+    fn word(&self) -> Set {
+        self.operand.as_register().map_or(NOTHING, word)
+    }
+
+    /// With no REX, the numbers from 4 to 7 are other bytes, and no generator names those.
+    fn has_plain_bytes(&self, head: Head<'_>) -> bool {
+        head.rex != 0 || !matches!(self.operand.as_register(), Some(4..=7))
+    }
+
+    fn float(&self) -> Set {
+        self.operand.as_register().map_or(NOTHING, float)
+    }
+}
+
+const fn setting_flags(it: Instruction) -> Option<Instruction> {
+    Some(Instruction { writes: it.writes | FLAGS, ..it })
+}
+
+const fn reading_flags(it: Instruction) -> Option<Instruction> {
+    Some(Instruction { reads: it.reads | FLAGS, ..it })
+}
+
+const fn moving_stack(it: Instruction, moves: bool) -> Option<Instruction> {
+    Some(Instruction { moves_stack: moves, ..it })
+}
+
+fn whole(code: &[u8], len: usize, it: Instruction) -> Option<Instruction> {
+    if len > code.len() { None } else { Some(it) }
+}
+
+fn one_byte(head: Head<'_>, opcode: u8) -> Option<Instruction> {
+    let Head { code, at, prefix, rex } = head;
+    let is_wide = rex & 8 != 0;
+    let in_opcode = opcode & 7 | (rex & 1) << 3;
+    match (prefix, opcode) {
+        (0, 0x50..=0x57) => return Some(plain(at, word(in_opcode), NOTHING)),
+        (0, 0x58..=0x5F) if in_opcode != RSP => return Some(plain(at, NOTHING, word(in_opcode))),
+        (0, 0xB8..=0xBF) => {
+            let len = at.wrapping_add(if is_wide { 8 } else { 4 });
+            return whole(code, len, plain(len, NOTHING, word(in_opcode)));
+        }
+        // Calls, which leave no flags. The linker may send this one through a stub, which overwrites `rax`.
+        (0, 0xE8) if rex == 0 => {
+            let len = at.wrapping_add(4);
+            let it = plain(len, CALL_READS & !word(RAX), FLAGS | word(RAX));
+            return whole(code, len, Instruction { flow: Flow::Call, ..it });
+        }
+        (0, 0xE9) if rex == 0 => {
+            let flow = Flow::Jump { by: four(code, at)?, is_short: false };
+            return Some(Instruction { flow, ..plain(at.wrapping_add(4), NOTHING, NOTHING) });
+        }
+        (0, 0xEB) if rex == 0 => {
+            let flow = Flow::Jump { by: code.get(at)?.cast_signed() as i32, is_short: true };
+            return Some(Instruction { flow, ..plain(at.wrapping_add(1), NOTHING, NOTHING) });
+        }
+        (0, 0x70..=0x7F) if rex == 0 => {
+            let flow = Flow::JumpIf { condition: opcode & 15, by: code.get(at)?.cast_signed() as i32, is_short: true };
+            return Some(Instruction { flow, ..plain(at.wrapping_add(1), FLAGS, NOTHING) });
+        }
+        (0, 0xC3) => return Some(Instruction { flow: Flow::Away, ..plain(at, RETURN_READS, NOTHING) }),
+        (0, 0xCC) => return Some(Instruction { flow: Flow::Away, ..plain(at, NOTHING, NOTHING) }),
+        // `cqo`.
+        (0, 0x99) => return Some(plain(at, word(RAX), word(RDX))),
+        // `pause`, which older processors take for a `nop`.
+        (0xF3, 0x90) if rex == 0 => return Some(plain(at, NOTHING, NOTHING)),
+        _ => {}
+    }
+
+    let it = operands(head)?;
+    let digit = it.register & 7;
+    let (register, operand) = (word(it.register), it.word());
+    let to_stack = it.register == RSP;
+    let on_stack = it.operand.as_register() == Some(RSP);
+    let is_on_bytes = matches!(opcode, 0x80 | 0x84 | 0x86 | 0x88);
+    if is_on_bytes && !(it.has_plain_bytes(head) && (rex != 0 || it.register < 4 || opcode == 0x80)) {
+        return None;
+    }
+    match (prefix, opcode) {
+        // `adc` and `sbb`, then the rest of arithmetic.
+        (0, 0x13 | 0x1B) => reading_flags(it.with(head, 0, register | operand, FLAGS)?),
+        (0, 0x03 | 0x0B | 0x23 | 0x2B | 0x33 | 0x3B) => {
+            moving_stack(setting_flags(it.with(head, 0, register | operand, NOTHING)?)?, to_stack)
+        }
+        (0, 0x80 | 0x81 | 0x83) => {
+            let more = if opcode == 0x81 { 4 } else { 1 };
+            let own = setting_flags(it.with(head, more, operand, NOTHING)?)?;
+            if matches!(digit, 2 | 3) { reading_flags(own) } else { moving_stack(own, on_stack) }
+        }
+        // `cmp` the other way round, and `test`.
+        (0, 0x39) => setting_flags(it.with(head, 0, register | operand, NOTHING)?),
+        (0, 0x84 | 0x85) => setting_flags(it.with(head, 0, register | operand, NOTHING)?),
+        // Loads and `lea`. The latter only computes an address, so that may be below the stack.
+        (0, 0x63 | 0x8B) => moving_stack(it.with(head, 0, operand, register)?, to_stack),
+        (0, 0x8D) if operand == NOTHING => {
+            Some(Instruction { is_below_stack: false, moves_stack: to_stack, ..it.with(head, 0, NOTHING, register)? })
+        }
+        // `xchg` and stores.
+        (0, 0x86 | 0x87 | 0x88) | (0x66, 0x87) => it.with(head, 0, register | operand, NOTHING),
+        (0 | 0x66, 0x89) => moving_stack(it.with(head, 0, register | operand, NOTHING)?, on_stack),
+        (0, 0xC6) if digit == 0 => it.with(head, 1, operand, NOTHING),
+        (0, 0xC7) if digit == 0 => it.with(head, 4, NOTHING, operand),
+        (0x66, 0xC7) if digit == 0 => it.with(head, 2, operand, NOTHING),
+        // `imul`.
+        (0, 0x69) => it.with(head, 4, operand, register),
+        (0, 0x6B) => it.with(head, 1, operand, register),
+        // Shifts, which leave the flags if the count is 0.
+        (0, 0xC1) if matches!(digit, 0 | 4 | 5 | 7) => it.with(head, 1, operand, NOTHING),
+        (0, 0xD3) if matches!(digit, 4 | 5 | 7) => it.with(head, 0, operand | word(RCX), NOTHING),
+        // `mul`, `imul`, `div` and `idiv`.
+        (0, 0xF7) if digit >= 4 => it.with(head, 0, operand | word(RAX) | word(RDX), NOTHING),
+        // Indirect calls and jumps.
+        (0, 0xFF) if digit == 2 => it.with(head, 0, operand | CALL_READS, FLAGS),
+        (0, 0xFF) if digit == 4 => {
+            Some(Instruction { flow: Flow::Away, ..it.with(head, 0, operand | EVERYTHING, NOTHING)? })
+        }
+        _ => None,
+    }
+}
+
+fn locked(head: Head<'_>, opcode: u8) -> Option<Instruction> {
+    let it = operands(head)?;
+    if it.operand.as_register().is_some() {
+        return None;
+    }
+    match (head.prefix, opcode) {
+        (0, 0xB0 | 0xB1 | 0xC0 | 0xC1) | (0x66, 0xB1 | 0xC1) => {
+            it.with(head, 0, word(it.register) | word(RAX), NOTHING)
+        }
+        _ => None,
+    }
+}
+
+fn two_bytes(head: Head<'_>, opcode: u8) -> Option<Instruction> {
+    let Head { code, at, prefix, rex } = head;
+    match (prefix, opcode) {
+        // `syscall` and `ud2`.
+        (0, 0x05) => return Some(plain(at, CALL_READS, FLAGS)),
+        (0, 0x0B) => return Some(Instruction { flow: Flow::Away, ..plain(at, NOTHING, NOTHING) }),
+        (0, 0x80..=0x8F) if rex == 0 => {
+            let flow = Flow::JumpIf { condition: opcode & 15, by: four(code, at)?, is_short: false };
+            return Some(Instruction { flow, ..plain(at.wrapping_add(4), FLAGS, NOTHING) });
+        }
+        // `bswap`.
+        (0, 0xC8..=0xCF) => return Some(plain(at, word(opcode & 7 | (rex & 1) << 3), NOTHING)),
+        (0x66, 0x3A) => return round(head),
+        _ => {}
+    }
+
+    let it = operands(head)?;
+    let (as_word, as_float) = (word(it.register), float(it.register));
+    let (from_word, from_float) = (it.word(), it.float());
+    let is_register = it.operand.as_register().is_some();
+    if matches!((prefix, opcode), (0, 0x90..=0x9F | 0xB6 | 0xBE)) && !it.has_plain_bytes(head) {
+        return None;
+    }
+    match (prefix, opcode) {
+        // `cmovcc` and `setcc`.
+        (0, 0x40..=0x4F) => reading_flags(it.with(head, 0, as_word | from_word, NOTHING)?),
+        (0, 0x90..=0x9F) => reading_flags(it.with(head, 0, from_word, NOTHING)?),
+        // `imul`, then loads that extend.
+        (0, 0xAF) => it.with(head, 0, as_word | from_word, NOTHING),
+        (0, 0xB6 | 0xB7 | 0xBE | 0xBF) => it.with(head, 0, from_word, as_word),
+        // The rest is of SSE and SSE2, but for the counts. `ucomiss` and `ucomisd`.
+        (0 | 0x66, 0x2E) => setting_flags(it.with(head, 0, as_float | from_float, NOTHING)?),
+        // Moves of a whole vector. The load of one float clears the rest.
+        (0, 0x10 | 0x28) => it.with(head, 0, from_float, as_float),
+        (0xF2 | 0xF3, 0x10) if !is_register => it.with(head, 0, NOTHING, as_float),
+        (0 | 0xF2 | 0xF3, 0x11) if !is_register => it.with(head, 0, as_float, NOTHING),
+        // Moves between the register files.
+        (0x66, 0x6E) => it.with(head, 0, from_word, as_float),
+        (0x66, 0x7E) => it.with(head, 0, as_float, from_word),
+        (0 | 0x66, 0x50) | (0x66, 0xD7) if is_register => it.with(head, 0, from_float, as_word),
+        // `xorps`, by which a register is cleared, and `pshufd`.
+        (0, 0x57) if from_float == as_float => it.with(head, 0, NOTHING, as_float),
+        (0, 0x57) => it.with(head, 0, as_float | from_float, NOTHING),
+        (0x66, 0x70) => it.with(head, 1, from_float, as_float),
+        // Conversions, then `sqrt`, `add`, `mul`, `sub` and `div`.
+        (0xF2 | 0xF3, 0x2A) => it.with(head, 0, as_float | from_word, NOTHING),
+        (0xF2 | 0xF3, 0x2C) => it.with(head, 0, from_float, as_word),
+        (0xF2 | 0xF3, 0x51 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5E) => {
+            it.with(head, 0, as_float | from_float, NOTHING)
+        }
+        (0xF3, 0xB8 | 0xBC | 0xBD) => {
+            let (is_wide, to, from) = (rex & 8 != 0, it.register, it.operand);
+            let newer = match opcode {
+                0xB8 => Newer::CountOnes { is_wide, to, from },
+                0xBC => Newer::TrailingZeros { is_wide, to, from },
+                _ => Newer::LeadingZeros { is_wide, to, from },
+            };
+            // It sets some flags, and no generator reads them.
+            Some(Instruction { newer: Some(newer), ..it.with(head, 0, from_word, as_word)? })
+        }
+        _ => None,
+    }
+}
+
+/// `roundss` and `roundsd` on registers.
+fn round(head: Head<'_>) -> Option<Instruction> {
+    let opcode = *head.code.get(head.at)?;
+    let head = Head { at: head.at.wrapping_add(1), ..head };
+    let it = operands(head)?;
+    let (from, &mode) = (it.operand.as_register()?, head.code.get(it.end)?);
+    if !matches!(opcode, 0x0A | 0x0B) {
+        return None;
+    }
+    let newer = Newer::Round { is_double: opcode == 0x0B, to: it.register, from, mode };
+    Some(Instruction { newer: Some(newer), ..it.with(head, 1, float(it.register) | float(from), NOTHING)? })
+}
+
+/// All of these are newer, and none of those here has 256 bits.
+fn vex(code: &[u8], is_short: bool) -> Option<Instruction> {
+    let second = *code.get(1)?;
+    let (map, rex, last, at) = if is_short {
+        (1u8, (second >> 7 ^ 1) << 2, second & 0x7F, 2usize)
+    } else {
+        let last = *code.get(2)?;
+        (second & 31, second >> 5 ^ 7 | last >> 7 << 3, last & 0x7F, 3)
+    };
+    if last & 4 != 0 {
+        return None;
+    }
+    let (is_wide, other) = (rex & 8 != 0, last >> 3 & 15 ^ 15);
+    let prefix = match last & 3 {
+        0 => 0u8,
+        1 => 0x66,
+        2 => 0xF3,
+        _ => 0xF2,
+    };
+    let opcode = *code.get(at)?;
+    let head = Head { code, at: at.wrapping_add(1), prefix, rex };
+    let it = operands(head)?;
+    let (to, from) = (it.register, it.operand);
+
+    if let (2, 0xF7) = (map, opcode) {
+        let way = match prefix {
+            0x66 => 4,
+            0xF3 => 7,
+            0xF2 => 5,
+            _ => return None,
+        };
+        let newer = Newer::ShiftBy { way, is_wide, to, from, count: other };
+        if it.distance.is_some() {
+            return None;
+        }
+        return Some(Instruction { newer: Some(newer), ..it.with(head, 0, it.word() | word(other), word(to))? });
+    }
+    if let (2, 0x66, 0x58 | 0x59, Some(distance)) = (map, prefix, opcode, it.distance) {
+        // The constant is in the instruction before.
+        if other != 0 || is_wide || distance >= 0 {
+            return None;
+        }
+        let back = distance.unsigned_abs() as usize;
+        return newer(Newer::Spread { is_wide: opcode == 0x59, to, back }, it.end, NOTHING, float(to));
+    }
+    if it.distance.is_some() {
+        return None;
+    }
+    if let (1, 0xF2 | 0xF3, 0x58 | 0x59 | 0x5C | 0x5E) = (map, prefix, opcode) {
+        let newer = Newer::Apart { prefix, opcode, to, left: other, right: from };
+        return Some(Instruction { newer: Some(newer), ..it.with(head, 0, float(other) | it.float(), float(to))? });
+    }
+    if let (2, 0x66, 0xB8 | 0xB9) = (map, prefix, opcode) {
+        let newer = Newer::Fused { is_double: is_wide, is_packed: opcode == 0xB8, to, left: other, right: from };
+        let reads = float(to) | float(other) | it.float();
+        return Some(Instruction { newer: Some(newer), ..it.with(head, 0, reads, NOTHING)? });
+    }
+
+    // The rest is on whole vectors in registers.
+    let from = from.as_register()?;
+    let by = code.get(it.end).copied();
+    if let (1, 0x66, 0x71..=0x73) = (map, prefix, opcode) {
+        let (way, count) = (to & 7, by?);
+        if !matches!(way, 2 | 4 | 6) || opcode == 0x73 && way == 4 || is_wide {
+            return None;
+        }
+        let newer_ = Newer::ShiftLanes { opcode, way, to: other, from, count };
+        return newer(newer_, it.end.wrapping_add(1), float(from), float(other));
+    }
+    let (has_byte, is_alone) = match (map, prefix, opcode) {
+        // Arithmetic, logic, and comparisons of floats.
+        (1, 0 | 0x66, 0x58 | 0x59 | 0x5C..=0x5F) | (1, 0, 0x54..=0x57) => (false, false),
+        (1, 0 | 0x66, 0xC2) if matches!(by?, 0 | 1 | 2 | 4) => (true, false),
+        // `sqrt` and conversions.
+        (1, 0 | 0x66, 0x51 | 0x5A) | (1, 0 | 0xF3, 0x5B) | (1, 0x66 | 0xF3, 0xE6) => (false, true),
+        // Whole numbers of SSE2.
+        (1, 0x66, 0x60..=0x6D | 0x74..=0x76 | 0xD1..=0xD5 | 0xD8..=0xDA | 0xDC..=0xDE | 0xE1 | 0xE2 | 0xE4) => {
+            (false, false)
+        }
+        (1, 0x66, 0xE5 | 0xE8..=0xEA | 0xEC..=0xEE | 0xF1..=0xF4 | 0xF6 | 0xF8..=0xFE) => (false, false),
+        // Of SSSE3 and SSE4.
+        (2, 0x66, 0x00 | 0x28 | 0x29 | 0x2B | 0x37..=0x40) => (false, false),
+        (2, 0x66, 0x1C..=0x1E | 0x20 | 0x23 | 0x25) => (false, true),
+        (3, 0x66, 0x0F) => (true, false),
+        (3, 0x66, 0x08 | 0x09) => (true, true),
+        // Of AVX2: a shift of each lane by its own count, and one lane for all.
+        (2, 0x66, 0x45..=0x47) => (false, false),
+        (2, 0x66, 0x58 | 0x59 | 0x78 | 0x79) => (false, true),
+        _ => return None,
+    };
+    let may_be_wide = matches!((map, opcode), (2, 0x45 | 0x47));
+    if is_wide && !may_be_wide || other != if is_alone { 0 } else { to } {
+        return None;
+    }
+    let newer_ = Newer::Lanes {
+        prefix,
+        opcode: match map {
+            1 => 0x0F00,
+            2 => 0x0F_3800,
+            _ => 0x0F_3A00,
+        } | opcode as u32,
+        is_wide,
+        to,
+        from,
+        by: if has_byte { by? } else { 0 },
+    };
+    let reads = float(from) | if is_alone { NOTHING } else { float(to) };
+    newer(newer_, it.end.wrapping_add(has_byte as usize), reads, if is_alone { float(to) } else { NOTHING })
+}
