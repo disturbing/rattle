@@ -90,7 +90,8 @@ options:
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
   --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
                             or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
-                            is about MIR only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
+                            is about MIR only. For ARM64, NAME.aarch64-linux.rt or NAME.arm64-macos.rt takes the
+                            place of NAME.rt, and for Windows NAME.windows.rt does. A step that
                             makes or checks a proof refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
@@ -488,6 +489,16 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
         }
         Ok(())
+    }
+
+    /// What stands before `.rt` in the names of the files that only this target reads.
+    pub fn twins(&self) -> Option<&'static str> {
+        match self.target {
+            Target::Arm64Macos => Some("arm64-macos"),
+            Target::Arm64Linux => Some("aarch64-linux"),
+            Target::X86_64Linux => None,
+            Target::X86_64Windows => Some("windows"),
+        }
     }
 
     /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
