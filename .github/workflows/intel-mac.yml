@@ -1,0 +1,155 @@
+# Builds the compiler for Intel Macs, has it build itself on a GitHub-hosted Intel Mac, and runs the tests that need such
+# a Mac. Started by hand. It publishes nothing.
+#
+#   seed          battleship-16core  the tree's compiler for x86-64 Linux, as ci.yml builds it from its pinned seed
+#                                    (.github/scripts/build-rattle.sh), and an Intel Mac's compiler made by that one
+#   self-host     macos-15-intel     that one builds stage 1, stage 1 builds stage 2, and the two must be equal. Then
+#                                    stage 2 builds hello from source and the programs of tests/unproved/x86_64_macos
+#
+# No theorem covers a program for macOS, so none covers this compiler. It follows the rules at the top of ci.yml:
+# contents: read, actions pinned to full SHAs, no persisted credentials, no cache kept or shared.
+
+name: intel-mac
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seed:
+    name: seed
+    # The same gate as every job on this runner has. No pull request starts this workflow.
+    if: |
+      github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: battleship-16core
+    timeout-minutes: 240
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - name: Isolate AnTT's cache
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "${JOB_CACHE_ROOT}/antt" "${JOB_CACHE_ROOT}/xdg"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build rattle/build/rattle from the pinned seed
+        run: .github/scripts/build-rattle.sh
+
+      - name: Cross-build a compiler for Intel Macs
+        id: build
+        run: |
+          set -euo pipefail
+          # It can't run here, so the next job checks it.
+          python3 -B rattle/bootstrap/macos/build_rattle_intel.py cross \
+            --compiler rattle/build/rattle --antt rattle/build/cargo/release/antt --jobs 8 out
+          mkdir seed
+          cp out/rattle out/antt.shims seed
+          sha256=$(sha256sum < seed/rattle | cut -d ' ' -f 1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Cross-built seed: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand it to job self-host
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intel-mac-seed
+          path: seed
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  self-host:
+    name: self-host
+    needs: seed
+    runs-on: macos-15-intel
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the seed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: intel-mac-seed
+          path: seed
+
+      - name: Check that this is an Intel Mac with AVX2
+        env:
+          SEED_SHA256: ${{ needs.seed.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          sw_vers; uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          test "$(uname -m)" = x86_64
+          test "$(sysctl -n hw.optional.avx2_0)" = 1
+          echo "$SEED_SHA256  seed/rattle" | shasum -a 256 --check --strict -
+          chmod +x seed/rattle
+
+      - name: Build AnTT's library
+        run: python3 -B rattle/bootstrap/macos/build_rattle_intel.py facade --shims seed/antt.shims seed
+
+      - name: Run the programs of the tests with the seed
+        run: |
+          set -euo pipefail
+          seed/rattle --help > /dev/null
+          mkdir tried
+          RATTLE=$PWD/seed/rattle LINK_MACOS=$PWD/seed/rattle rattle/tests/unproved/x86_64_macos/run.sh tried
+
+      - name: Build two stages, which must be equal
+        env:
+          ANTT_CACHE_DIR: ${{ runner.temp }}/antt-cache
+        run: |
+          set -euo pipefail
+          (cd antt && cargo build --release --locked)
+          python3 -B rattle/bootstrap/macos/build_rattle_intel.py self-host --compiler seed/rattle \
+            --antt antt/target/release/antt --dylib seed/libantt_facade.dylib --jobs 3 out
+          echo "Stage 1 = stage 2: \`$(shasum -a 256 < out/rattle | cut -d ' ' -f 1)\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build hello from source, for this system
+        run: |
+          set -euo pipefail
+          library=rattle/library
+          out/rattle build --unproved --crate-name hello --output hello \
+            --library-crates core,os,access,global,alloc,heap,std \
+            "core=$library/core/src/lib.rt" "os=$library/os/src/lib.rt,core" \
+            "access=$library/access/src/lib.rt,core,os" "global=$library/global/src/lib.rt,core" \
+            "alloc=$library/alloc/src/lib.rt,core,global" "heap=$library/heap/src/lib.rt,core,os,access,alloc" \
+            "std=$library/std/src/lib.rt,core,os,access,heap,global,alloc" \
+            "hello=rattle/tests/programs/hello/src/main.rt,core,os,std"
+          test "$(./hello)" = hello
+
+      - name: Run the repository's tests with it
+        run: |
+          set -euo pipefail
+          python3 -B rattle/bootstrap/macos/check_programs.py --target x86_64-macos --compiler out/rattle --jobs 3 \
+            library/... tests/programs/...
+
+      - name: Keep the compiler
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-x86_64-macos
+          path: |
+            out/rattle
+            out/libantt_facade.dylib
+          if-no-files-found: error
+          retention-days: 14
