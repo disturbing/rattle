@@ -10,7 +10,7 @@
 # The seed was built by mikamika06/rattleup, not by us or by Anthropic. It is
 # checked against both sums before it runs, and it is never cached.
 #
-# To replace it with one that we build: start ci.yml on main by hand with run_bootstrap,
+# To replace it with one that we build: start full.yml on main by hand with from_antt,
 # which builds a compiler from AnTT with no seed. Its artifact rattle-from-antt has the
 # compiler and SHA256SUMS. Publish both as a release, and put its address and the two sums
 # here. That compiler knows this tree's lang items, so then delete the bridge too.
