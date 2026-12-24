@@ -51,15 +51,14 @@ jobs:
       # rustup reads antt/rust-toolchain.toml. The dev profile is optimized (antt/Cargo.toml).
       - name: Build the tests
         working-directory: antt
-        run: cargo test --locked --package antt-text --package antt-elab --no-run
+        run: >-
+          python3 tools/par-tests/par_tests.py build "$RUNNER_TEMP/tests.json"
+          -- --locked --package antt-text --package antt-elab
 
-      - name: Test antt-text
+      # antt-elab bounds the time of some tests, which this machine may exceed. The tool runs those again alone, and that decides.
+      - name: Test antt-text and antt-elab
         working-directory: antt
-        run: cargo test --locked --package antt-text
-
-      - name: Test antt-elab
-        working-directory: antt
-        run: cargo test --locked --package antt-elab
+        run: python3 tools/par-tests/par_tests.py run "$RUNNER_TEMP/tests.json"
 
       - name: Discard job caches
         if: always()
