@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests what decides which compiler, tests and shared results CI takes: toolchain.py, affected.py, bazel-cache.sh,
-workflow_rules.py, known_failures.py, issues.py and the last job of ci.yml."""
+workflow_rules.py, known_failures.py, issues.py, train.py and the last job of ci.yml."""
 
 import base64
+import contextlib
 import copy
 import gzip
 import http.server
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -25,8 +27,8 @@ def load(name):
     return module
 
 
-toolchain, affected, rules, known, issues = (
-    load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures", "issues"])
+toolchain, affected, rules, known, issues, train = (
+    load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures", "issues", "train"])
 
 
 class Tree(unittest.TestCase):
@@ -341,7 +343,7 @@ class Rules(unittest.TestCase):
     def broken(self, name, change):
         workflow = copy.deepcopy(rules.load(self.WORKFLOWS / name))
         change(workflow, workflow["jobs"])
-        return " ".join((rules.full if name == rules.FULL else rules.others)(name, workflow))
+        return " ".join({rules.FULL: rules.full, rules.TRAIN: rules.train}.get(name, rules.others)(name, workflow))
 
     def test_a_pull_request_cannot_take_what_main_has(self):
         secret = {"env": {"X": "${{ secrets.BATTLESHIP_BAZEL_CACHE_WRITER }}"}}
@@ -356,6 +358,19 @@ class Rules(unittest.TestCase):
         ]:
             with self.subTest(message):
                 self.assertIn(message, self.broken("ci.yml", change))
+
+    def test_only_the_trains_last_job_may_write(self):
+        for message, change in [
+            ("job ride must not have a right", lambda _, jobs: jobs["ride"].update(permissions={"contents": "write"})),
+            ("job ride must not take a secret", lambda _, jobs: jobs["ride"].update(environment="main-cache")),
+            ("job land must need vars.TRAIN_LANDS", lambda _, jobs: jobs["land"].update({"if": rules.ON_MAIN})),
+            ("job land must need vars.TRAIN_LANDS", lambda _, jobs: jobs["land"].update({"runs-on": "battleship-16core"})),
+            ("must run nothing of the pull requests", lambda _, jobs: jobs["land"]["steps"].append({"run": "train.py ride"})),
+            ("only by its schedule", lambda it, _: it["on"].update(pull_request=None)),
+            ("job board must need", lambda _, jobs: jobs["board"].pop("if")),
+        ]:
+            with self.subTest(message):
+                self.assertIn(message, self.broken("train.yml", change))
 
     def test_full_runs_only_on_main_and_parts_its_rights(self):
         for message, change in [
@@ -553,6 +568,217 @@ class Issues(unittest.TestCase):
                   for n, body, by in [(1, mark, issues.BOT), (2, mark, "someone"), (3, "text\n" + mark, issues.BOT), (4, None, issues.BOT)]]
         found = issues.existing("o/r", lambda *words: "\n".join(json.dumps(it) for it in listed))
         self.assertEqual({name: it["number"] for name, it in found.items()}, {"x": 1})
+
+
+class Riding(unittest.TestCase):
+    """Who has to leave, with a made-up world in place of Bazel."""
+
+    def ride(self, count, breaks, alone=None, flaky=(), stop_at=None):
+        """breaks(numbers) gives the failures of main with these on it."""
+        self.trials = []
+
+        def trial(riders, names):
+            numbers = [it["number"] for it in riders]
+            self.trials.append((numbers, names))
+            if len(self.trials) == stop_at:
+                raise train.Stop("no time")
+            found = dict(alone or {}) | breaks(numbers)
+            if len(self.trials) <= len(flaky):
+                found |= flaky[len(self.trials) - 1]
+            return {name: errors for name, errors in found.items() if names is None or name in names}
+
+        result = train.ride([{"number": it, "title": "", "head": f"h{it}"} for it in range(1, count + 1)], trial)
+        return [it["number"] for it in result["landing"]], [it["number"] for it in result["left"]], result
+
+    def test_a_good_group_lands_after_one_trial(self):
+        self.assertEqual(self.ride(5, lambda _: {})[:2], ([1, 2, 3, 4, 5], []))
+        self.assertEqual(len(self.trials), 1)
+        self.assertEqual(self.ride(0, lambda _: {})[:2], ([], []))
+
+    def test_each_culprit_leaves_and_the_others_land(self):
+        for count in (1, 2, 5, 8):
+            for culprit in range(1, count + 1):
+                with self.subTest(count=count, culprit=culprit):
+                    landing, left, result = self.ride(count, lambda them: {"t": {"e"}} if culprit in them else {})
+                    self.assertEqual((left, culprit in landing, len(landing)), ([culprit], False, count - 1))
+                    self.assertEqual(result["left"][0]["failures"], {"t": ["e"]})
+        landing, left, _ = self.ride(6, lambda them: {f"t{it}": {"e"} for it in (2, 5) if it in them})
+        self.assertEqual((landing, sorted(left)), ([1, 3, 4, 6], [2, 5]))
+
+    def test_of_two_that_do_not_go_together_the_later_leaves(self):
+        landing, left, result = self.ride(4, lambda them: {"t": {"e"}} if {2, 4} <= set(them) else {})
+        self.assertEqual((landing, left), ([1, 2, 3], [4]))
+        self.assertEqual(result["left"][0]["after"], [1, 2, 3])
+
+    def test_only_the_same_test_failing_again_counts(self):
+        landing, left, result = self.ride(3, lambda _: {}, flaky=[{"a": {"e"}}, {"b": {"e"}}])
+        self.assertEqual((landing, left), ([1, 2, 3], []))
+        self.assertIn("a failed once", result["notes"][0])
+
+    def test_nobody_is_blamed_for_what_main_fails(self):
+        landing, left, result = self.ride(3, lambda _: {}, alone={"t": {"e"}})
+        self.assertEqual((landing, left), ([1, 2, 3], []))
+        self.assertIn("on main too", result["notes"][0])
+        worse = self.ride(3, lambda them: {"t": {"e", "f"}} if 2 in them else {}, alone={"t": {"e"}})
+        self.assertEqual((worse[:2], worse[2]["left"][0]["failures"]), (([1, 3], [2]), {"t": ["f"]}))
+
+    def test_without_an_answer_nothing_lands(self):
+        landing, left, result = self.ride(4, lambda them: {"t": {"e"}} if 3 in them else {}, stop_at=4)
+        self.assertEqual((landing, left, result["stopped"]), ([], [], "no time"))
+
+    def test_the_window_grows_by_two_and_halves(self):
+        self.assertEqual([train.next_window(it, True) for it in (1, 4, 15, 16)], [3, 6, 16, 16])
+        self.assertEqual([train.next_window(it, False) for it in (16, 3, 1)], [8, 1, 1])
+        self.assertEqual(train.window_of(["board", "next: up to ", "next: up to 6", "next: up to 8"]), 6)
+        self.assertEqual(train.window_of(["next: up to 99"]), train.MOST)
+        self.assertEqual(train.window_of([]), train.FIRST)
+
+    def pull(self, number, **other):
+        return {"number": number, "title": "", "head": "c0ffee", "draft": False, "base": "main", "from": "o/r", "labels": ["train"],
+                "files": ["rattle/a.rt"], "check": "success"} | other
+
+    def test_who_may_ride(self):
+        pulls = [self.pull(9), self.pull(1), self.pull(2, draft=True), self.pull(3, **{"from": "else/r"}), self.pull(4, **{"from": None}),
+                 self.pull(5, check="failure"), self.pull(6, files=[".github/workflows/ci.yml"]), self.pull(7, files=[train.LIST]),
+                 self.pull(8, base="other"), self.pull(10, labels=["train", train.FIXES])]
+        riders, waiting = train.board(pulls, "o/r", 3, True)
+        self.assertEqual([it["number"] for it in riders], [1, 7, 9])
+        self.assertEqual([it["number"] for it in waiting], [2, 3, 4, 5, 6, 8, 10])
+        self.assertEqual([it["number"] for it in train.board(pulls, "o/r", 3, False)[0]], [10])
+
+    def test_what_ci_said_last_counts(self):
+        def gh(*words):
+            if "check-runs" in words[1]:
+                return "\n".join(json.dumps(it) for it in [{"at": "2", "is": "failure"}, {"at": "1", "is": "success"}])
+            if "/files" in words[1]:
+                return '"a"\n"b"'
+            if "/issues" in words[1]:
+                return "7"
+            return json.dumps({"head": {"sha": "h", "repo": None}, "title": "t", "draft": False, "base": {"ref": "main"}, "labels": []})
+
+        found = list(train.ready("o/r", lambda *words: gh(*(words if words[0] == "--paginate" else ("", *words)))))
+        self.assertEqual((found[0]["check"], found[0]["files"], found[0]["from"]), ("failure", ["a", "b"], None))
+
+
+class Landing(Tree):
+    def setUp(self):
+        super().setUp()
+        self.git("branch", "-M", "main")
+        self.main = self.commit({"a": "1\n", "b": "1\n", "c": "1\n"})
+        self.riders = [self.rider(1, {"a": "2\n"}), self.rider(2, {"b": "2\n"}), self.rider(3, {"a": "3\n"})]
+        self.git("checkout", "--quiet", "main")
+        self.calls, self.at = [], self.main
+
+    def rider(self, number, files):
+        self.git("checkout", "--quiet", "-B", f"p{number}", self.main)
+        return {"number": number, "title": f"t{number}", "head": self.commit(files)}
+
+    def gh(self, *words, body=None):
+        self.calls.append((words, body))
+        address = words[-1]
+        if address.endswith("/git/ref/heads/main"):
+            return json.dumps({"object": {"sha": self.at}})
+        if address.endswith("/merge"):
+            rider = next(it for it in self.riders if it["head"] == body["sha"])
+            self.at, conflicts = train.combine(self.at, [rider], self.root)
+            self.assertEqual(conflicts, [])
+            return json.dumps({"sha": self.at})
+        if "/git/commits/" in address:
+            return json.dumps({"tree": {"sha": self.tree(address.rpartition("/")[2])}})
+        if "/pulls/" in address:
+            rider = next(it for it in self.riders if address.endswith(f"/{it['number']}"))
+            return json.dumps({"head": {"sha": rider.get("now", rider["head"])}, "state": "open", "title": rider["title"], "labels": [{"name": "train"}]})
+        return ""
+
+    def tree(self, commit):
+        return self.git("rev-parse", f"{commit}^{{tree}}")
+
+    def land(self, numbers, left=(), tree=None):
+        riders = [it for it in self.riders if it["number"] in numbers]
+        tree = tree or self.tree(train.combine(self.main, riders, self.root)[0])
+        plan = {"main": self.main, "riders": self.riders}
+        return train.land("o/r", plan, {"landing": riders, "left": list(left), "tree": tree}, "https://run", self.gh, self.root)
+
+    def merges(self):
+        return [body["commit_title"] for words, body in self.calls if words[-1].endswith("/merge")]
+
+    def test_a_conflict_is_left_out(self):
+        commit, conflicts = train.combine(self.main, self.riders, self.root)
+        self.assertEqual([it["number"] for it in conflicts], [3])
+        self.assertEqual(self.git("show", f"{commit}:a") + self.git("show", f"{commit}:b") + self.git("show", f"{commit}:c"), "221")
+
+    def test_it_merges_in_turn_and_tells_who_left(self):
+        left = {"number": 3, "failures": {"//t:t (test)": ["bad @someone"]}, "after": [1, 2]}
+        self.assertEqual(self.land([1, 2], [left]), [1, 2])
+        self.assertEqual(self.merges(), ["t1 (#1)", "t2 (#2)"])
+        text = next(body["body"] for words, body in self.calls if words[-1].endswith("/issues/3/comments"))
+        self.assertIn("together with #1, #2", text)
+        self.assertIn("```\nbad @someone\n```", text)
+        self.assertTrue(any(words[-1].endswith("/issues/3/labels/train") for words, _ in self.calls))
+
+    def test_it_lands_nothing_else_than_what_passed(self):
+        with self.assertRaisesRegex(train.Stop, "not what this would land"):
+            self.land([1, 2], tree="0" * 40)
+        self.at = self.riders[0]["head"]
+        with self.assertRaisesRegex(train.Stop, "main moved"):
+            self.land([1, 2])
+        self.at, self.riders[1]["now"] = self.main, "pushed since"
+        with self.assertRaisesRegex(train.Stop, "#2 changed"):
+            self.land([2])
+        self.assertEqual(self.merges(), [])
+
+
+class Trial(Tree):
+    """A trial with stand-ins for the compiler and for Bazel."""
+
+    def test_it_picks_the_compiler_and_the_tests(self):
+        script = "#!/bin/bash\nset -e\n"
+        self.write({
+            ".gitignore": "rattle/build\n",
+            "source": "old",
+            ".github/scripts/toolchain.py": "print(open('source').read())",
+            ".github/scripts/affected.py": "import sys; print('the query')",
+            ".github/scripts/build-from-published.sh": script + "[ \"$(cat source)\" != bad ]; echo built >> built; cp source rattle/build/rattle\n",
+            ".github/scripts/list-tests.sh": script + "grep -q 'the query' \"$1\"; echo //picked:test\n",
+            ".github/scripts/run-bazel.sh": script + "echo \"$(cat rattle/build/rattle): $*\" >> rattle/build/ran\n"
+            "[ \"$1\" != --all ] || shift\ncp rattle/build/report.json \"$(dirname \"$2\")/report.json\"\n",
+        })
+        for path in (self.root / ".github/scripts").glob("*.sh"):
+            path.chmod(0o755)
+        self.write({"repo": ""})
+        main = self.commit({})
+        riders = [{"number": it, "head": None} for it in (1, 2, 3)]
+        for rider, files in zip(riders, [{"text": "new"}, {"source": "new"}, {"source": "bad"}]):
+            self.git("checkout", "--quiet", "-B", "p", main)
+            rider["head"] = self.commit(files)
+        self.write({"rattle/build/seed/manifest.json": '{"compiler_key": "old"}', "rattle/build/seed/rattle": "published"})
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        ran, report = self.root / "rattle/build/ran", self.root / "rattle/build/report.json"
+        bad = {"target": "//a:a", "step": "RattleTheorem", "new": True, "errors": ["x"], "new_errors": [], "seen_by": "//a:a_test"}
+        report.write_text(json.dumps({"complete": True, "failures": [bad, bad | {"target": "//old:old", "new": False}]}))
+
+        here = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, here)
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        machine = train.Machine(main, Path(outside.name), deadline=1e9, clock=lambda: 0)
+        found = {"//a:a (RattleTheorem)": {"x"}}
+        self.assertEqual(machine(riders[:1], None), found)
+        self.assertEqual(machine(riders[:2], None), found)
+        self.assertEqual(machine(riders[:2], sorted(found)), found)
+        self.assertEqual(machine(riders[2:], None), {"the compiler (build)": {"it can't be built"}})
+        self.assertEqual(machine([], ["the compiler (build)"]), {})
+        lines = ran.read_text().splitlines()
+        self.assertRegex(lines[0], "^published: --all .* //\\.\\.\\. //compiler:proved //compiler:verdicts$")
+        self.assertRegex(lines[1], "^new: Trial 2 .*--target_pattern_file=")
+        self.assertRegex(lines[2], "^new: Trial 3 .*checked=off //a:a_test$")
+        self.assertEqual(len(lines), 3)
+        self.assertEqual((self.root / "built").read_text(), "built\n", "one build for one compiler")
+        with self.assertRaisesRegex(train.Stop, "time"):
+            train.Machine(main, Path(outside.name), deadline=60, clock=lambda: 0)(riders[:1], None)
 
 
 class Result(unittest.TestCase):

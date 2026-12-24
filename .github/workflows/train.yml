@@ -1,0 +1,262 @@
+# The train: lands the pull requests that are ready, as a group that was tested together (.github/scripts/train.py).
+#
+#   board  picks the open pull requests with the label `train` whose check `ci` passed, up to the size of this train
+#   ride   puts them together on main and runs what the group reaches, as ci.yml does for one. If it fails, it finds
+#          who breaks it, and tests the rest again
+#   next   has the size of the next train in its name, where the next `board` reads it
+#   land   merges what passed, each as a squash, and tells who had to leave
+#
+# It is dry until the repository variable TRAIN_LANDS is `on`: then `land` is skipped, and the summary of `ride` says
+# what would land. A person who can label a pull request decides that it is ready, so the label is the approval.
+#
+# Who may do what:
+# - `ride` runs the pull requests' code, so it has no right to write, no secret and only reads the shared cache.
+#   Pull requests from forks never get there.
+# - `land` can write to main. It runs none of their code, on GitHub's own machine, and it takes from `ride` only who
+#   passed and the hash of the tree that passed. It makes that tree again itself, and stops if it differs.
+# - Nothing that `ride` builds or proves goes into the shared cache or a release. Only full.yml writes those.
+#   It runs on what landed within the hour, with every test.
+
+name: train
+
+on:
+  schedule:
+    - cron: '8,38 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: train
+  cancel-in-progress: false
+
+jobs:
+  board:
+    name: board
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      checks: read
+      issues: read
+      pull-requests: read
+    outputs:
+      riders: ${{ steps.board.outputs.riders }}
+      tag: ${{ steps.find.outputs.tag }}
+      manifest_sha256: ${{ steps.find.outputs.manifest_sha256 }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # For the merge bases.
+          fetch-depth: 0
+
+      - name: Pick who rides
+        id: board
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/train.py board "$GITHUB_REPOSITORY" "$RUNNER_TEMP/plan.json"
+          python3 -I .github/scripts/train.py show "$RUNNER_TEMP/plan.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Find the compiler that main published for its sources, or else its newest
+        id: find
+        if: steps.board.outputs.riders != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py find "$GITHUB_REPOSITORY" "$RUNNER_TEMP/published" > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found" >> "$GITHUB_OUTPUT"
+
+      - name: Hand on who rides
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  ride:
+    name: ride
+    needs: board
+    if: github.ref == 'refs/heads/main' && needs.board.outputs.riders != '0'
+    runs-on: battleship-16core
+    timeout-minutes: 350
+    outputs:
+      next: ${{ steps.ride.outputs.next }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # For the merge bases.
+          fetch-depth: 0
+
+      - name: Fetch who rides
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Use the shared Bazel cache, without writing to it
+        env:
+          BATTLESHIP_BAZEL_CACHE: ${{ vars.BATTLESHIP_BAZEL_CACHE }}
+        run: .github/scripts/bazel-cache.sh read
+
+      - name: Fetch the published compiler
+        env:
+          TAG: ${{ needs.board.outputs.tag }}
+          SHA256: ${{ needs.board.outputs.manifest_sha256 }}
+        run: python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
+
+      - name: Test the group, and find who breaks it
+        id: ride
+        env:
+          TRAIN_SECONDS: 19800 # 330 minutes
+        run: python3 -I .github/scripts/train.py ride "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/result.json"
+
+      - name: Say what would land
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/train.py show "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand on the result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        # Bazel leaves its outputs read-only.
+        run: |
+          rm -f rattle/user.bazelrc
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle"
+
+  next:
+    name: "next: up to ${{ needs.ride.outputs.next }}"
+    needs: ride
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Nothing to do
+        run: echo "The name of this job is what the next train reads."
+
+  land:
+    name: land
+    needs: [board, ride]
+    if: github.ref == 'refs/heads/main' && vars.TRAIN_LANDS == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # For the merge bases.
+          fetch-depth: 0
+
+      - name: Fetch who rode
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Fetch who passed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: result
+          path: ${{ runner.temp }}/result
+
+      - name: Land them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/train.py land "$GITHUB_REPOSITORY" "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/result/result.json" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
