@@ -41,7 +41,7 @@ Such a library can't share a name with one that our logic uses, which [`bazel/BU
 
 A build proves a crate afresh after any edit. While you work on a large one, `bazel run //PACKAGE:NAME.dev` rechecks only what changed. It gives no verdict. Add `-- --only PREFIX` to check just some functions, and run `NAME.tests.dev` for its tests.
 
-Before it proves anything, `.dev` also warns where AnTT proves that an `ensures` holds of any result or of none, or that no arguments meet a `requires`, and says how many questions it asked. `RATTLE_DEV_WEAK_CONTRACTS=off` leaves that out, `only` does only that, and `explain` writes each question into a file, which `RATTLE_DEV_ASK=FILE` asks again. `-- --deny-weak-contracts` stops at a warning.
+With `RATTLE_DEV_WEAK_CONTRACTS=on`, `.dev` first warns where AnTT proves that an `ensures` holds of any result or of none, or that no arguments meet a `requires`, and says how many questions it asked. Without it, `.dev` asks none, which keeps it fast, and says so. `off` doesn't say so, `only` asks and proves nothing, and `explain` also writes each question into a file, which `RATTLE_DEV_ASK=FILE` asks again. `-- --deny-weak-contracts` asks too, and stops at a warning.
 
 `bazel test //PACKAGE:NAME.weak_contracts_test` asks too, without any proof, and fails on a warning that the rule's `weak_contracts` doesn't accept with a reason. `bazel build //PACKAGE:NAME.weak_contracts` makes only its report, which no other target reads. By hand, the step is `rattle questions`, which takes what `rattle contracts` takes, and `--only PREFIX`, `--deny-weak-contracts`, `--explain-weak-contracts FOLDER` and `--ask FILE`. Silence says little, as [the threat model](THREAT_MODEL_DETAILS.md) explains.
 

@@ -2,8 +2,8 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# check.sh SCRIPT SOURCE: the cache that a crate's .dev target keeps must not hide an edit. The target also warns
-# of a contract that says nothing, from the contracts alone, before the trial.
+# check.sh SCRIPT SOURCE: the cache that a crate's .dev target keeps must not hide an edit. Asked to, the
+# target also warns of a contract that says nothing, from the contracts alone, before the trial.
 set -eu
 script=$1 source=$2
 export RATTLE_DEV_STATE=$TEST_TMPDIR/state
@@ -84,6 +84,7 @@ fails() {
 
 mkdir -p "$RATTLE_DEV_STATE"
 echo 'an earlier theorem' > "$RATTLE_DEV_STATE/theorem"
+export RATTLE_DEV_WEAK_CONTRACTS=on
 passes 'the source as it is' ''
 trial yes
 asked '4 questions' '2 functions' 0 4
@@ -148,6 +149,24 @@ options='--only one --deny-weak-contracts'
 passes 'nothing to deny' "$loose"
 trial yes
 
+# Unasked, it runs no question, so an edit waits only for its trial. It says so, since silence would look like a
+# contract that is fine. To deny weak contracts is to ask.
+unset RATTLE_DEV_WEAK_CONTRACTS
+rm -f "$RATTLE_DEV_STATE/questions" "$RATTLE_DEV_STATE/questions.log"
+options=
+passes 'nothing asked' "$loose"
+warns no 'nothing is asked'
+said 'weak-contracts: not asked, which RATTLE_DEV_WEAK_CONTRACTS=on does'
+trial yes
+if [ -e "$RATTLE_DEV_STATE/questions" ] || [ -e "$RATTLE_DEV_STATE/questions.log" ]; then
+  echo 'the questions ran, and nothing asked for them'
+  exit 1
+fi
+options=--deny-weak-contracts
+fails 'a denied warning, with no setting' "$loose" 'a contract is weak or a question failed'
+warns yes 'it is denied, with no setting'
+trial no
+
 export RATTLE_DEV_WEAK_CONTRACTS=explain
 options='--only loose'
 # Twice, since the second run has the first run's files to clear away.
@@ -179,7 +198,7 @@ if grep -q '^weak-contracts:' "$TEST_TMPDIR/log"; then
   exit 1
 fi
 export RATTLE_DEV_WEAK_CONTRACTS=nonsense
-fails 'a mode that there is not' "$loose" 'is off, explain or only, not nonsense'
+fails 'a mode that there is not' "$loose" 'is off, on, explain or only, not nonsense'
 unset RATTLE_DEV_WEAK_CONTRACTS
 
 # One question's file, asked again. The path may be relative to where `bazel run` was.

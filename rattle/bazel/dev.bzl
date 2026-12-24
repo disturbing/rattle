@@ -8,10 +8,12 @@ what hasn't changed. No build reads what it writes, so no verdict rests on that 
 It is a trial, so it doesn't link the proofs, check the starts of statics or assemble machine code.
 Its arguments go to the theorem step, such as `--only PREFIX`.
 
-It first runs the `questions` step, which warns of a contract that says nothing. That step asks the contracts
-alone, so a body and its proof can wait. `--only` chooses its functions too, and `--deny-weak-contracts` stops
-before the trial if a contract is weak or a question failed. `RATTLE_DEV_WEAK_CONTRACTS` may be `off`, `explain`,
-which writes each question into a file, or `only`, which runs no trial. `RATTLE_DEV_ASK=FILE` asks one such file.
+Asked to, it first runs the `questions` step, which warns of a contract that says nothing. That step asks the
+contracts alone, so a body and its proof can wait. It isn't run unasked, since it would slow each edit of a body,
+which can't change its answers. `RATTLE_DEV_WEAK_CONTRACTS` may be `on`, `only`, which runs no trial, `explain`,
+which also writes each question into a file, or `off`, which doesn't say that nothing was asked.
+`--deny-weak-contracts` asks too, and stops before the trial if a contract is weak or a question failed. `--only`
+chooses the questions' functions as well. `RATTLE_DEV_ASK=FILE` asks one such file.
 """
 
 load(":proofs.bzl", "ProofInfo", "antt_name", "axiom_words", "contracts_below", "crate_name", "crate_words", "limits_for", "logic_for", "questions_words", "read_by_contracts", "selection")
@@ -41,8 +43,8 @@ fi
 
 mode=${{RATTLE_DEV_WEAK_CONTRACTS:-}}
 case $mode in
-  "" | off | explain | only) ;;
-  *) echo "RATTLE_DEV_WEAK_CONTRACTS is off, explain or only, not $mode" >&2 && exit 1 ;;
+  "" | off | on | explain | only) ;;
+  *) echo "RATTLE_DEV_WEAK_CONTRACTS is off, on, explain or only, not $mode" >&2 && exit 1 ;;
 esac
 
 # `--only` chooses the questions' functions as it does the theorem's. Only the questions can be denied.
@@ -59,7 +61,9 @@ for word in "$@"; do
 done
 
 summary= unasked=
-if [ "$mode" != off ]; then
+if [ -z "$mode" ] && [ -z "$deny" ]; then
+  echo "weak-contracts: not asked, which RATTLE_DEV_WEAK_CONTRACTS=on does" >&2
+elif [ "$mode" != off ]; then
   if [ "$mode" = explain ]; then
     rm -rf "$state/explain"
     mkdir "$state/explain"
