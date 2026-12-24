@@ -1,0 +1,25 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Casts between floats, and between floats and integers of 8 to 64 bits, in plain Rattle. `as` there is a cast that has to
+//! be exact (`cast`), unlike that of the Rust dialect, which `casts` has.
+
+use std::hint::black_box as b;
+
+macro_rules! ints { ($($t:ident $low:literal)*) => { $(
+    for x in [$low, 0, 1, 2, 77, 100, 127] {
+        let x: $t = b(x);
+        let (single, double) = (x as f32, x as f64);
+        println!("{} {} {:x} {:x}", stringify!($t), x, single.to_bits(), double.to_bits());
+        println!("{} {}", b(single) as $t, b(double) as $t);
+    }
+)* } }
+
+#[unconfined]
+fn main() {
+    ints!(u8 0 i8 -128 u16 65535 i16 -32768 u32 16777216 i32 -16777216 u64 16777216 i64 -16777216 usize 0 isize -16777216);
+    for x in [0.0f64, -0.0, 0.5, -1.5, 16777216.0, -1099511627776.0] {
+        let x = b(x);
+        println!("{:x} {:x}", (x as f32).to_bits(), (b(x as f32) as f64).to_bits());
+    }
+}

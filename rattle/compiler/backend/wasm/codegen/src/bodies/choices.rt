@@ -1,0 +1,406 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which homes stay in locals. The counterpart of the part of `WasmBackend.Bodies` called "Promoted homes",
+//! which says why it chooses as it does.
+
+use crate::bodies::uses::Uses;
+use crate::bodies::{FIRST_TEMPORARY, Homes, RESULT_LOCAL, fits_two_words};
+use crate::mini::frames::{Home, RESULT_DEPTH};
+use crate::mini::objects::width_for;
+use crate::mini::program::{Inside, Program};
+use crate::mini::words::Width;
+use crate::syntax::{Code, Instr};
+use crate::words::{Promoted, apart_all, indexed_below, inside_homes, valid};
+use layout::Concrete;
+use mir::{Body, Format, Intrinsic, Rvalue, Statement, Ty};
+
+pub fn is_f64(program: &Program<'_>, ty: Concrete) -> bool {
+    matches!(
+        program.scalar(ty),
+        Some(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64))
+    )
+}
+
+/// The place in the frame of the result's address: its local is a parameter.
+pub const RESULT_HOME: Promoted = Promoted {
+    depth: RESULT_DEPTH,
+    index: RESULT_LOCAL,
+    width: Width::Bits64,
+    float: false,
+};
+
+/// How many times code reads or writes each local.
+#[derive(Drop)]
+struct Counts {
+    counts: Vec<u32>,
+}
+
+impl Counts {
+    fn new() -> Self {
+        Counts { counts: Vec::new() }
+    }
+
+    fn of(&self, local: u64) -> u32 {
+        self.counts.get(local as usize).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, local: u64) {
+        let index = local as usize;
+        if index >= self.counts.len() {
+            self.counts.resize(index.saturating_add(1), 0);
+        }
+        if let Some(count) = self.counts.get_mut(index) {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    #[partial]
+    fn code_locals(&mut self, code: &Code) {
+        for it in code {
+            match it {
+                Instr::LocalGet(i) | Instr::LocalSet(i) | Instr::LocalTee(i) => self.add(*i),
+                Instr::Block(_, body) | Instr::Loop(_, body) => self.code_locals(body),
+                Instr::If(_, on_true, on_false) => {
+                    self.code_locals(on_true);
+                    self.code_locals(on_false);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The parts of a home that can each have a local: the home, or, if `split`, the two of a pair.
+fn home_slots(program: &Program<'_>, found: &mut Vec<Promoted>, split: bool, it: Home) {
+    if let Some(width) = width_for(it.size) {
+        found.push(Promoted { depth: it.depth, index: 0, width, float: is_f64(program, it.ty) });
+    } else if split && 9 <= it.size && it.size <= 16 {
+        found.push(Promoted { depth: it.depth, index: 0, width: Width::Bits64, float: false });
+        found.push(Promoted { depth: it.depth.saturating_sub(8), index: 0, width: Width::Bits8, float: false });
+    }
+}
+
+/// The parts apart from each other, numbered from `index` on. Homes are apart, and so are the parts of one, so
+/// each part only needs a look at the ones before it with the same depth: `number_apart` looks at all.
+fn number_apart(index: u64, slots: Vec<Promoted>) -> Vec<Promoted> {
+    let mut found: Vec<Promoted> = Vec::new();
+    for p in slots {
+        let q = Promoted { index: index.saturating_add(found.len() as u64), ..p };
+        // Homes go deeper and deeper, so the last ones say whether this is apart from all.
+        let near = found.len().saturating_sub(2);
+        if apart_all(&q, &found[near..]) {
+            found.push(q);
+        }
+    }
+    found
+}
+
+/// A body is on its way to a trap.
+fn is_cold(body: &Body<'_>) -> bool {
+    matches!(body.clone().next(), Some(Statement::Unreachable | Statement::Abort(_)))
+}
+
+/// How deep a body's loops go: 0 if it has none.
+#[partial]
+fn depth_body(body: &Body<'_>) -> u64 {
+    let mut found = 0;
+    for statement in body.clone() {
+        found = found.max(match &statement {
+            Statement::WithStorage(_, _, body) | Statement::Block(body) => depth_body(body),
+            Statement::Loop(body) => depth_body(body).saturating_add(1),
+            Statement::Cond(_, on_true, on_false) => depth_body(on_true).max(depth_body(on_false)),
+            Statement::Switch(_, arms, otherwise) => {
+                let mut deepest = depth_body(otherwise);
+                for arm in arms.clone() {
+                    deepest = deepest.max(depth_body(&arm.body));
+                }
+                deepest
+            }
+            _ => 0,
+        });
+    }
+    found
+}
+
+/// Which statements a walk looks at. `left` counts the loops still to enter to be in a deepest one.
+#[derive(Clone, Copy)]
+enum Part {
+    Deepest(u64),
+    /// Or outside every loop.
+    DeepestOrOutside(u64),
+    Loops,
+    All,
+}
+
+impl Part {
+    fn has(self) -> bool {
+        matches!(self, Part::Deepest(0) | Part::DeepestOrOutside(_) | Part::All)
+    }
+
+    /// In a loop of this part.
+    fn inside(self) -> Part {
+        match self {
+            Part::Deepest(left) | Part::DeepestOrOutside(left) => Part::Deepest(left.saturating_sub(1)),
+            Part::Loops | Part::All => Part::All,
+        }
+    }
+}
+
+fn is_system_call(statement: &Statement<'_>) -> bool {
+    matches!(statement, Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(_), _)))
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    /// The code of a statement that has no body in it, if that code keeps the promoted homes in their locals.
+    fn is_direct(&mut self, h: Homes<'_>, statement: &Statement<'_>) -> bool {
+        match statement {
+            Statement::WithWitness(..)
+            | Statement::Exit(_)
+            | Statement::Return(_)
+            | Statement::Label(_)
+            | Statement::Abort(_)
+            | Statement::Unreachable => true,
+            _ => {
+                let mut code = Vec::new();
+                self.direct_code(&mut code, h, statement).is_some()
+            }
+        }
+    }
+
+    /// Whether this part of the body has a statement that is not direct, not on its way to a trap and no system
+    /// call: `costly_body` and `loops_costly` there.
+    #[partial]
+    fn is_costly(&mut self, h: Homes<'_>, part: Part, body: &Body<'_>) -> bool {
+        let mut rest = body.clone();
+        while let Some(statement) = rest.next() {
+            let found = match &statement {
+                Statement::WithStorage(_, _, body) | Statement::Block(body) => {
+                    self.is_costly(h, part, body)
+                }
+                Statement::Loop(body) => self.is_costly(h, part.inside(), body),
+                Statement::Cond(_, on_true, on_false) => {
+                    self.is_costly(h, part, on_true) || self.is_costly(h, part, on_false)
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    let mut found = false;
+                    for arm in arms.clone() {
+                        found = found || self.is_costly(h, part, &arm.body);
+                    }
+                    found || self.is_costly(h, part, otherwise)
+                }
+                _ => {
+                    part.has()
+                        && !is_system_call(&statement)
+                        && !is_cold(&rest)
+                        && !self.is_direct(h, &statement)
+                }
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The locals that the direct statements of this part of the body use: `loop_locals` and `inner_locals`
+    /// there.
+    #[partial]
+    fn part_locals(&mut self, counts: &mut Counts, h: Homes<'_>, part: Part, body: &Body<'_>) {
+        for statement in body.clone() {
+            match &statement {
+                Statement::WithStorage(_, _, body) | Statement::Block(body) => {
+                    self.part_locals(counts, h, part, body)
+                }
+                Statement::Loop(body) => self.part_locals(counts, h, part.inside(), body),
+                Statement::Cond(_, on_true, on_false) => {
+                    self.part_locals(counts, h, part, on_true);
+                    self.part_locals(counts, h, part, on_false);
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for arm in arms.clone() {
+                        self.part_locals(counts, h, part, &arm.body);
+                    }
+                    self.part_locals(counts, h, part, otherwise);
+                }
+                _ => {
+                    if part.has() {
+                        let mut code = Vec::new();
+                        if self.direct_code(&mut code, h, &statement).is_some() {
+                            counts.code_locals(&code);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn kept_among(
+        &mut self,
+        deepest: u64,
+        body: &Body<'_>,
+        every: bool,
+        found: &[Promoted],
+    ) -> Vec<Promoted> {
+        let h = Homes { promoted: found, temporary: (found.len() as u64).saturating_add(FIRST_TEMPORARY) };
+        if self.is_costly(h, Part::Deepest(deepest), body) {
+            return Vec::new();
+        }
+        let mut counts = Counts::new();
+        if deepest == 0 {
+            self.part_locals(&mut counts, h, Part::DeepestOrOutside(0), body);
+            return keep_used(&counts, 3, found);
+        }
+        self.part_locals(&mut counts, h, Part::Deepest(deepest), body);
+        if every && !self.is_costly(h, Part::Loops, body) {
+            self.part_locals(&mut counts, h, Part::Loops, body);
+        }
+        keep_used(&counts, 1, found)
+    }
+
+    fn chosen_among(&mut self, body: &Body<'_>, split: bool) -> Vec<Promoted> {
+        let mut slots = Vec::new();
+        for home in &self.plan.homes {
+            home_slots(self.program, &mut slots, split, *home);
+        }
+        let found = number_apart(FIRST_TEMPORARY, slots);
+        let deepest = depth_body(body);
+        let all = self.kept_among(deepest, body, true, &found);
+        if all.len() <= FEW {
+            return all;
+        }
+        let deep = self.kept_among(deepest, body, false, &found);
+        if deep.len() <= FEW {
+            return deep;
+        }
+        let h = Homes { promoted: &found, temporary: (found.len() as u64).saturating_add(FIRST_TEMPORARY) };
+        let mut counts = Counts::new();
+        self.part_locals(&mut counts, h, Part::Deepest(deepest), body);
+        let fewer = self.kept_among(deepest, body, true, &hottest(&counts, &found));
+        if fewer.is_empty() { deep } else { fewer }
+    }
+
+    /// If they are apart and in the frame; else none.
+    pub fn promoted_for(&self, found: Vec<Promoted>) -> Vec<Promoted> {
+        if valid(&found)
+            && inside_homes(self.plan.homes_end, &found)
+            && indexed_below((found.len() as u64).saturating_add(FIRST_TEMPORARY), &found)
+        {
+            found
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn has_code_with(&mut self, result: Concrete, body: &Body<'_>, own: &[Promoted]) -> bool {
+        if own.is_empty() {
+            return false;
+        }
+        let h = Homes { promoted: own, temporary: (own.len() as u64).saturating_add(FIRST_TEMPORARY) };
+        let (mut code, mut exits) = (Vec::new(), Vec::new());
+        let top = self.plan.homes_end;
+        self.run_body(&mut code, h, result, body, top, 0, &mut exits).is_some()
+    }
+
+    /// Pairs split in two only if the whole body has code with them; else whole homes only.
+    fn chosen_homes(&mut self, result: Concrete, body: &Body<'_>) -> Vec<Promoted> {
+        let split = self.chosen_among(body, true);
+        let own = self.promoted_for(split.clone());
+        if self.has_code_with(result, body, &own) { split } else { self.chosen_among(body, false) }
+    }
+
+    /// Whether every statement of a body has code with the promoted homes in their locals.
+    #[partial]
+    fn all_direct(&mut self, h: Homes<'_>, body: &Body<'_>) -> bool {
+        for statement in body.clone() {
+            let found = match &statement {
+                Statement::WithStorage(_, _, body)
+                | Statement::Block(body)
+                | Statement::Loop(body) => self.all_direct(h, body),
+                Statement::Cond(_, on_true, on_false) => {
+                    self.all_direct(h, on_true) && self.all_direct(h, on_false)
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    let mut found = self.all_direct(h, otherwise);
+                    for arm in arms.clone() {
+                        found = found && self.all_direct(h, &arm.body);
+                    }
+                    found
+                }
+                _ => self.is_direct(h, &statement),
+            };
+            if !found {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Every part of a home that is only ever used whole, if the whole body has code with them in their locals;
+    /// else `chosen_homes`.
+    pub fn best_homes(
+        &mut self,
+        count: u64,
+        result: Concrete,
+        bytes: u64,
+        body: &Body<'_>,
+    ) -> Vec<Promoted> {
+        let mut uses = Uses { parts: Vec::new(), ranges: Vec::new() };
+        self.body_uses(&mut uses, bytes, body);
+        self.parameter_uses(&mut uses, count);
+        let all = self.kept_parts(uses, FIRST_TEMPORARY);
+        let homes = with_address(!fits_two_words(bytes), &all);
+        let h = Homes { promoted: &homes, temporary: FIRST_TEMPORARY + all.len() as u64 };
+        if self.all_direct(h, body) { all } else { self.chosen_homes(result, body) }
+    }
+
+    /// Whether the result's address stays in its local: when it is needed, and no statement of the body puts the
+    /// homes back in the frame around it.
+    pub fn keeps_address(&mut self, bytes: u64, body: &Body<'_>, own: &[Promoted]) -> bool {
+        if fits_two_words(bytes) {
+            return false;
+        }
+        let homes = with_address(true, own);
+        let h = Homes { promoted: &homes, temporary: (own.len() as u64).saturating_add(FIRST_TEMPORARY) };
+        !self.is_costly(h, Part::All, body)
+    }
+}
+
+/// A choice of more homes than this is made again among fewer.
+const FEW: usize = 32;
+
+/// With the result's address's place, if it is kept in its local.
+pub fn with_address(kept: bool, homes: &[Promoted]) -> Vec<Promoted> {
+    let mut found = Vec::new();
+    if kept {
+        found.push(RESULT_HOME);
+    }
+    found.extend_from_slice(homes);
+    found
+}
+
+/// The homes whose locals are used at least `least` times, numbered again.
+fn keep_used(counts: &Counts, least: u32, found: &[Promoted]) -> Vec<Promoted> {
+    let mut kept: Vec<Promoted> = Vec::new();
+    for p in found {
+        if counts.of(p.index) >= least {
+            kept.push(Promoted { index: FIRST_TEMPORARY + kept.len() as u64, ..*p });
+        }
+    }
+    kept
+}
+
+/// The eight homes used most often, of those used at all, numbered again. The first of equals goes first.
+fn hottest(counts: &Counts, found: &[Promoted]) -> Vec<Promoted> {
+    let mut order: Vec<Promoted> =
+        found.iter().copied().filter(|p| counts.of(p.index) != 0).collect();
+    order.sort_by(|a, b| counts.of(b.index).cmp(&counts.of(a.index)));
+    order.truncate(8);
+    order.sort_by(|a, b| a.index.cmp(&b.index));
+    let mut index = FIRST_TEMPORARY;
+    for p in order.iter_mut() {
+        p.index = index;
+        index = index.saturating_add(1);
+    }
+    order
+}

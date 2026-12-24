@@ -1,0 +1,196 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! An `if` whose arms only compute, as `select`. The counterpart of `WasmBackend.Selecting`, which says why.
+
+use crate::syntax::{
+    BinaryOp, Code, Conversion, FloatTy, Instr, Sign, Ty, Value, ValueTy, WORD, plain,
+};
+use crate::words::{FRAME_POINTER, Promoted};
+
+const F64: ValueTy = ValueTy::Float(FloatTy::F64);
+
+const I32: ValueTy = ValueTy::Int(Ty::I32);
+
+/// The type of a local that the code of a body may use between statements.
+fn local_type(promoted: &[Promoted], x: u64) -> Option<ValueTy> {
+    for p in promoted {
+        if p.index == x {
+            return Some(if p.float { F64 } else { WORD });
+        }
+    }
+    if x == FRAME_POINTER { Some(WORD) } else { None }
+}
+
+/// A value, as its type and code that pushes it.
+type Pushed = (ValueTy, Code);
+
+/// What some locals hold, the latest last.
+type Setting = Vec<(u64, Code)>;
+
+fn value_in(setting: &Setting, x: u64) -> Code {
+    for (y, code) in setting.iter().rev() {
+        if *y == x {
+            return code.clone();
+        }
+    }
+    vec![Instr::LocalGet(x)]
+}
+
+/// Code that pushes a number other than 0.
+fn is_divisor(code: &Code) -> bool {
+    match code.as_slice() {
+        [Instr::Const(Value::I64Of(n))] => *n != 0,
+        _ => false,
+    }
+}
+
+/// The operation never traps with what `b` pushes on the right.
+fn never_traps(op: BinaryOp, b: &Code) -> bool {
+    match op {
+        BinaryOp::Div(Sign::Unsigned) | BinaryOp::Rem(Sign::Unsigned) => is_divisor(b),
+        BinaryOp::Div(Sign::Signed) | BinaryOp::Rem(Sign::Signed) => false,
+        _ => true,
+    }
+}
+
+fn on_one(stack: &mut Vec<Pushed>, from: ValueTy, to: ValueTy, it: &Instr) -> Option<()> {
+    let (ty, mut a) = stack.pop()?;
+    if ty != from {
+        return None;
+    }
+    a.push(it.clone());
+    stack.push((to, a));
+    Some(())
+}
+
+fn on_two(stack: &mut Vec<Pushed>, to: ValueTy, it: &Instr) -> Option<()> {
+    let (right, mut b) = stack.pop()?;
+    let (left, mut a) = stack.pop()?;
+    if right != WORD || left != WORD {
+        return None;
+    }
+    if let Instr::Binary(_, op) = it {
+        if !never_traps(*op, &b) {
+            return None;
+        }
+    }
+    a.append(&mut b);
+    a.push(it.clone());
+    stack.push((to, a));
+    Some(())
+}
+
+/// One instruction, on code in place of values; `None` if it does anything but compute, or could trap.
+fn effect(
+    promoted: &[Promoted],
+    it: &Instr,
+    stack: &mut Vec<Pushed>,
+    now: &mut Setting,
+) -> Option<()> {
+    match it {
+        Instr::Const(Value::I64Of(_)) => stack.push((WORD, vec![it.clone()])),
+        Instr::Const(Value::I32Of(_)) => stack.push((I32, vec![it.clone()])),
+        Instr::LocalGet(x) => stack.push((local_type(promoted, *x)?, value_in(now, *x))),
+        Instr::LocalSet(x) => {
+            let (ty, a) = stack.pop()?;
+            if local_type(promoted, *x)? != ty {
+                return None;
+            }
+            now.push((*x, a));
+        }
+        Instr::Unary(Ty::I64, _) => on_one(stack, WORD, WORD, it)?,
+        Instr::Binary(Ty::I64, _) => on_two(stack, WORD, it)?,
+        Instr::Compare(Ty::I64, _) => on_two(stack, I32, it)?,
+        Instr::Eqz(Ty::I64) => on_one(stack, WORD, I32, it)?,
+        Instr::Change(Conversion::ExtendI32(_)) => on_one(stack, I32, WORD, it)?,
+        Instr::Change(Conversion::ExtendLow(Ty::I64, _)) => on_one(stack, WORD, WORD, it)?,
+        Instr::Change(Conversion::ToInt(FloatTy::F64)) => on_one(stack, F64, WORD, it)?,
+        Instr::Change(Conversion::ToFloat(FloatTy::F64)) => on_one(stack, WORD, F64, it)?,
+        _ => return None,
+    }
+    Some(())
+}
+
+/// What the code leaves in each local that it sets, if it leaves the stack empty.
+fn effects(promoted: &[Promoted], code: &[Instr]) -> Option<Setting> {
+    let (mut stack, mut now) = (Vec::new(), Vec::new());
+    for it in code {
+        effect(promoted, it, &mut stack, &mut now)?;
+    }
+    if stack.is_empty() { Some(now) } else { None }
+}
+
+/// The locals that are set, each once, after those `seen`. The last is the first there.
+fn all_set(setting: &Setting, seen: &mut Vec<u64>) {
+    for (x, _) in setting.iter().rev() {
+        if !seen.contains(x) {
+            seen.push(*x);
+        }
+    }
+}
+
+/// How many operations the code does. A constant or a local costs next to nothing.
+fn cost(code: &[Instr]) -> usize {
+    code.iter().filter(|it| !matches!(it, Instr::Const(_) | Instr::LocalGet(_))).count()
+}
+
+/// An arm with more instructions than this is not tried.
+const LONGEST_ARM: usize = 24;
+
+/// The most operations that are worth it.
+const MOST_COST: usize = 10;
+
+fn select_code(
+    promoted: &[Promoted],
+    test: &[Instr],
+    on_true: &[Instr],
+    on_false: &[Instr],
+) -> Option<Code> {
+    let [Instr::LocalGet(_)] = test else {
+        return None;
+    };
+    if on_true.len() > LONGEST_ARM || on_false.len() > LONGEST_ARM {
+        return None;
+    }
+    let a = effects(promoted, on_true)?;
+    let b = effects(promoted, on_false)?;
+    let mut order = Vec::new();
+    all_set(&b, &mut order);
+    all_set(&a, &mut order);
+
+    // For each local, its value after either arm and the pick; then, once all are on the stack, the sets.
+    let mut code = Vec::new();
+    for x in order.iter().rev() {
+        code.append(&mut value_in(&b, *x));
+        code.append(&mut value_in(&a, *x));
+        code.extend_from_slice(test);
+        code.push(Instr::Eqz(Ty::I64));
+        code.push(Instr::Select);
+    }
+    for x in &order {
+        code.push(Instr::LocalSet(*x));
+    }
+    if cost(&code) <= MOST_COST && on_true.len() <= code.len() && on_false.len() <= code.len() {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+/// With the test's code in `test`: a branch on it, if it is not 0 for `on_true`.
+pub fn branch_code(
+    out: &mut Code,
+    promoted: &[Promoted],
+    test: &mut Code,
+    on_true: Code,
+    on_false: Code,
+) {
+    if let Some(mut code) = select_code(promoted, test, &on_true, &on_false) {
+        out.append(&mut code);
+        return;
+    }
+    out.append(test);
+    out.push(Instr::Eqz(Ty::I64));
+    out.push(Instr::If(plain(), on_false, on_true));
+}

@@ -32,17 +32,30 @@ pub fn interface(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
         }
         None => open(arguments, pool)?,
     };
-    let outcome = session.interface(pool);
-    check_layouts(arguments, &session)?;
-    let interface = outcome.map_err(|errors| render::errors(&session, &errors))?;
-    let file = file_of_interface(&interface)?;
-    if let Some(path) = arguments.codegen_output {
-        write_layouts(arguments, &mut session, path, Some(&file), pool)?;
-    }
+    write_interfaces(arguments, &mut session, arguments.output, arguments.codegen_output, pool)?;
 
     // The process is about to exit, so freeing this would only waste time.
     std::mem::forget(session);
-    disk::write_interface(arguments.output, &interface, file)
+    Ok(())
+}
+
+/// Writes the interface, and with a second path the codegen interface.
+#[unconfined]
+pub fn write_interfaces(
+    arguments: &Arguments<'_>,
+    session: &mut Session,
+    path: &str,
+    codegen_path: Option<&str>,
+    pool: &Pool,
+) -> Result<(), String> {
+    let outcome = session.interface(pool);
+    check_layouts(arguments, session)?;
+    let interface = outcome.map_err(|errors| render::errors(session, &errors))?;
+    let file = file_of_interface(&interface)?;
+    if let Some(path) = codegen_path {
+        write_layouts(arguments, session, path, Some(&file), pool)?;
+    }
+    disk::write_interface(path, &interface, file)
 }
 
 #[unconfined]

@@ -1,0 +1,209 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Values in memory. The counterpart of `RattleMini.Objects`.
+
+use crate::mini::arithmetic::with_sign;
+use crate::mini::program::Program;
+use crate::mini::words::{
+    Binary, Command, Number, Unary, Width, Word, binary, both, choose, load, of_word, unary,
+};
+use layout::Concrete;
+use mir::{Format, IntTy, Ty};
+
+#[partial]
+#[derive(Clone, Drop)]
+pub struct Object {
+    pub address: Word,
+    pub ty: Concrete,
+}
+
+pub fn plus(address: &Word, offset: u64) -> Word {
+    if offset == 0 {
+        return address.clone();
+    }
+    match address {
+        Word::Below(depth) if offset <= *depth => Word::Below(*depth - offset),
+        Word::Above(height) if height.saturating_add(offset) < 1 << 31 => {
+            Word::Above(*height + offset)
+        }
+        _ => binary(Binary::Add, address, &Word::Number(offset)),
+    }
+}
+
+fn times(word: &Word, factor: u64) -> Word {
+    if factor == 1 {
+        word.clone()
+    } else {
+        binary(Binary::Multiply, word, &Word::Number(factor))
+    }
+}
+
+pub fn width_for(size: u64) -> Option<Width> {
+    match size {
+        1 => Some(Width::Bits8),
+        2 => Some(Width::Bits16),
+        4 => Some(Width::Bits32),
+        8 => Some(Width::Bits64),
+        _ => None,
+    }
+}
+
+/// The integer type of a float's bits.
+pub fn bits_type(format: Format) -> IntTy {
+    match format {
+        Format::Binary32 => IntTy::U32,
+        Format::Binary64 => IntTy::U64,
+    }
+}
+
+pub fn load_integer(ty: IntTy, address: &Word) -> Number {
+    let Some(w) = width_for((ty.width() / 8) as u64) else {
+        return Number {
+            low: load(Width::Bits64, address),
+            high: load(Width::Bits64, &plus(address, 8)),
+        };
+    };
+    let word = load(w, address);
+    if !ty.is_signed() {
+        of_word(word)
+    } else if w == Width::Bits64 {
+        with_sign(word)
+    } else {
+        with_sign(unary(Unary::SignExtendFrom(w), &word))
+    }
+}
+
+pub fn store_integer(ty: IntTy, address: &Word, it: &Number) -> Command {
+    match width_for((ty.width() / 8) as u64) {
+        Some(w) => Command::Store(w, address.clone(), it.low.clone()),
+        None => Command::StoreLong(address.clone(), it.low.clone(), it.high.clone()),
+    }
+}
+
+/// A key, its answer, and how many entries count up from them.
+type Run = (u64, u64, u64);
+
+fn minus(word: &Word, n: u64) -> Word {
+    if n == 0 {
+        word.clone()
+    } else {
+        binary(Binary::Subtract, word, &Word::Number(n))
+    }
+}
+
+fn look_up(word: &Word, runs: &[Run], default: u64) -> Word {
+    let mut found = Word::Number(default);
+    for (key, answer, count) in runs.iter().rev() {
+        let index = minus(word, *key);
+        found = choose(
+            &binary(Binary::IsBelow, &index, &Word::Number(*count)),
+            &plus(&index, *answer),
+            &found,
+        );
+    }
+    found
+}
+
+impl<'a> Program<'a> {
+    /// Booleans, pointers and floats count as unsigned integers.
+    pub fn as_integer(&self, ty: Concrete) -> Option<IntTy> {
+        match self.scalar(ty)? {
+            Ty::Int(own) => Some(own),
+            Ty::Bool => Some(IntTy::U8),
+            Ty::RawPointer | Ty::NonNull => Some(IntTy::U64),
+            Ty::Float(format) | Ty::MaybeNan(format) => Some(bits_type(format)),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, from: &Object) -> Option<Number> {
+        Some(load_integer(self.as_integer(from.ty)?, &from.address))
+    }
+
+    pub fn set(&self, to: &Object, it: &Number) -> Option<Command> {
+        Some(store_integer(self.as_integer(to.ty)?, &to.address, it))
+    }
+
+    pub fn move_object(&mut self, to: &Object, from: &Object) -> Option<Command> {
+        let bytes = self.size(to.ty)?;
+        Some(Command::Copy(bytes, to.address.clone(), from.address.clone()))
+    }
+
+    pub fn field(&mut self, it: &Object, variant: u32, index: u64) -> Option<Object> {
+        self.size(it.ty)?;
+        let (offset, ty) = self.find_field(it.ty, variant, index)?;
+        Some(Object { address: plus(&it.address, offset), ty })
+    }
+
+    /// The place of the same type that is this many of them further on.
+    pub fn advance(&mut self, it: &Object, count: &Word) -> Option<Object> {
+        let bytes = self.size(it.ty)?;
+        let address = binary(Binary::Add, &it.address, &times(count, bytes));
+        Some(Object { address, ty: it.ty })
+    }
+
+    pub fn element(&mut self, it: &Object, index: &Word) -> Option<Object> {
+        self.size(it.ty)?;
+        let (ty, _) = self.as_elements(it.ty)?;
+        self.advance(&Object { address: it.address.clone(), ty }, index)
+    }
+
+    /// Entries that count up from one another, with `runs` and `add_entry` there.
+    fn runs(&self, ty: Concrete) -> Option<(Vec<Run>, u64)> {
+        let shape = self.types.try_shape(ty)?;
+        let mut found: Vec<Run> = Vec::new();
+        for variant in 0..shape.variant_count() {
+            let Some(tag) = shape.tag_of_variant(variant) else {
+                continue;
+            };
+            if let Some(last) = found.last_mut() {
+                if last.0.checked_add(last.2) == Some(tag) && last.1.saturating_add(last.2) == variant as u64 {
+                    last.2 = last.2.saturating_add(1);
+                    continue;
+                }
+            }
+            found.push((tag, variant as u64, 1));
+        }
+        Some((found, shape.untagged().unwrap_or(0) as u64))
+    }
+
+    pub fn get_variant(&mut self, it: &Object) -> Option<Word> {
+        self.size(it.ty)?;
+        if self.as_elements(it.ty).is_some() {
+            return Some(Word::Number(0));
+        }
+        let (runs, default) = self.runs(it.ty)?;
+        let tag = self.types.try_shape(it.ty)?.tag();
+        let word = if tag.size() == 0 {
+            Word::Number(0)
+        } else {
+            load(width_for(tag.size())?, &plus(&it.address, tag.offset()))
+        };
+        Some(look_up(&word, &runs, default))
+    }
+
+    pub fn set_tag(&mut self, it: &Object, variant: u32) -> Option<Command> {
+        if self.as_elements(it.ty).is_some() {
+            return Some(Command::Skip);
+        }
+        self.size(it.ty)?;
+        let shape = self.types.try_shape(it.ty)?;
+        let (Some(number), tag) = (shape.tag_of_variant(variant), shape.tag()) else {
+            return Some(Command::Skip);
+        };
+        if tag.size() == 0 {
+            return Some(Command::Skip);
+        }
+        let w = width_for(tag.size())?;
+        Some(Command::Store(w, plus(&it.address, tag.offset()), Word::Number(number)))
+    }
+}
+
+pub fn all(commands: Vec<Command>) -> Command {
+    let mut found = Command::Skip;
+    for it in commands.into_iter().rev() {
+        found = both(it, found);
+    }
+    found
+}

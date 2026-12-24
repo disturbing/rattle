@@ -1,0 +1,48 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A future that is polled by hand: each poll has to go on where the last one stopped (`resume.rt`).
+
+#![dialect(Rust)]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Later(u32);
+
+impl Future for Later {
+    type Output = u32;
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+        if self.0 == 0 {
+            return Poll::Ready(5);
+        }
+        self.0 -= 1;
+        Poll::Pending
+    }
+}
+
+async fn sum(count: u32) -> u32 {
+    let mut total = Later(1).await;
+    for i in 0..count {
+        if i % 2 == 0 {
+            total += Later(i).await;
+        }
+        total += i;
+    }
+    total
+}
+
+fn main() {
+    let mut future = Box::pin(sum(5));
+    let mut context = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    loop {
+        polls += 1;
+        if let Poll::Ready(total) = future.as_mut().poll(&mut context) {
+            println!("{total} after {polls} polls");
+            break;
+        }
+    }
+}

@@ -1,0 +1,257 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A value that only one branch reads is built in that branch. The counterpart of `WasmBackend.Sinking`, which
+//! says when it applies.
+
+use mir::{
+    ArmBuf, Body, BodyBuf, FunctionRef, GenericArg, List, Local, Operand, PackedFunction, Place, Projection,
+    Rvalue, Statement, Ty,
+};
+use std::collections::HashSet;
+
+/// The locals that sink.
+#[derive(Drop)]
+struct Dead<'d> {
+    locals: &'d HashSet<Local>,
+}
+
+impl<'d> Dead<'d> {
+    fn has(&self, local: Local) -> bool {
+        self.locals.contains(&local)
+    }
+
+    fn operand_ok(&self, a: Operand) -> bool {
+        match a {
+            Operand::Copy(z) => !self.has(z),
+            _ => true,
+        }
+    }
+
+    fn operands_ok(&self, all: &List<'_, Operand>) -> bool {
+        all.clone().all(|a| self.operand_ok(a))
+    }
+
+    fn place_ok(&self, p: &Place<'_>) -> bool {
+        self.operand_ok(p.pointer)
+            && p.projections.clone().all(|it| match it {
+                Projection::Element(a) | Projection::Further(a) => self.operand_ok(a),
+                Projection::Field(..) | Projection::Unaligned => true,
+            })
+    }
+
+    fn argument_ok(&self, it: GenericArg) -> bool {
+        match it {
+            GenericArg::Known(_) => true,
+            GenericArg::FromTable(a) | GenericArg::TablePart(a, _) => self.operand_ok(a),
+        }
+    }
+
+    fn arguments_ok(&self, all: &List<'_, GenericArg>) -> bool {
+        all.clone().all(|a| self.argument_ok(a))
+    }
+
+    fn callee_ok(&self, it: &FunctionRef<'_>) -> bool {
+        match it {
+            FunctionRef::Function(_, arguments) => self.arguments_ok(arguments),
+            FunctionRef::Method(witness, _, _, arguments) => {
+                self.argument_ok(*witness) && self.arguments_ok(arguments)
+            }
+            FunctionRef::Indirect(a) | FunctionRef::IndirectC(a) => self.operand_ok(*a),
+        }
+    }
+
+    fn rvalue_ok(&self, it: &Rvalue<'_>) -> bool {
+        match it {
+            Rvalue::Operand(a)
+            | Rvalue::Unary(_, _, a)
+            | Rvalue::Cast(_, _, a)
+            | Rvalue::TruncatingCast(_, _, a)
+            | Rvalue::SaturatingCast(_, _, a)
+            | Rvalue::BitCast(_, _, a)
+            | Rvalue::RoundingCast(_, _, _, a)
+            | Rvalue::ChooseBits(_, a)
+            | Rvalue::Extract(a, _, _)
+            | Rvalue::VariantOf(a) => self.operand_ok(*a),
+            Rvalue::Binary(_, _, a, b) => self.operand_ok(*a) && self.operand_ok(*b),
+            Rvalue::MulAdd(_, _, a, b, c) => {
+                self.operand_ok(*a) && self.operand_ok(*b) && self.operand_ok(*c)
+            }
+            Rvalue::Construct(_, _, all) | Rvalue::Intrinsic(_, all) => self.operands_ok(all),
+            Rvalue::Load(p) | Rvalue::AddressOf(p) | Rvalue::VariantAt(p) => self.place_ok(p),
+            Rvalue::SizeFrom(g) | Rvalue::AlignFrom(g) => self.argument_ok(*g),
+            Rvalue::IsSame(g, h) => self.argument_ok(*g) && self.argument_ok(*h),
+            Rvalue::FunctionPointer(f) => self.callee_ok(f),
+            _ => true,
+        }
+    }
+}
+
+/// `x = construct(…)`.
+#[derive(Drop)]
+struct Built<'b, 'm> {
+    local: Local,
+    ty: Ty,
+    variant: u32,
+    fields: &'b List<'m, Operand>,
+}
+
+/// A branch as it is, if it can be; else with the value built first. (`prefixed`.)
+#[partial]
+fn prefixed(dead: &Dead<'_>, built: &Built<'_, '_>, branch: &Body<'_>) -> Option<BodyBuf> {
+    if let Some(same) = sink_body(dead, branch) {
+        return Some(same);
+    }
+    let mut fewer = dead.locals.clone();
+    fewer.remove(&built.local);
+    let mut moved = sink_body(&Dead { locals: &fewer }, branch)?;
+    let mut found = BodyBuf::new();
+    let construct = Rvalue::Construct(built.ty, built.variant, built.fields.clone());
+    found.push(&Statement::Assign(built.local, construct));
+    found.append(&mut moved);
+    Some(found)
+}
+
+/// What follows where a dead local is built: assignments that don't change its fields, then the branch. It gives
+/// what is left after the branch, which `sink_body` goes on with.
+#[partial]
+fn window<'m>(dead: &Dead<'_>, built: &Built<'_, '_>, mut rest: Body<'m>, out: &mut BodyBuf) -> Option<Body<'m>> {
+    loop {
+        match rest.next()? {
+            Statement::Assign(y, e) => {
+                let changes = built.fields.clone().any(|a| a == Operand::Copy(y));
+                if dead.has(y) || !dead.rvalue_ok(&e) || changes {
+                    return None;
+                }
+                out.push(&Statement::Assign(y, e));
+            }
+            Statement::Cond(a, on_true, on_false) => {
+                if !dead.operand_ok(a) {
+                    return None;
+                }
+                let mut first = prefixed(dead, built, &on_true)?;
+                let mut second = prefixed(dead, built, &on_false)?;
+                out.push_cond(a, &mut first, &mut second);
+                return Some(rest);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `None` if the body reads a dead local anywhere but in such a branch.
+#[partial]
+fn sink_body(dead: &Dead<'_>, body: &Body<'_>) -> Option<BodyBuf> {
+    let mut out = BodyBuf::new();
+    let mut rest = body.clone();
+    while let Some(first) = rest.next() {
+        if let Statement::Assign(local, Rvalue::Construct(ty, variant, fields)) = &first {
+            if dead.has(*local) && dead.operands_ok(fields) {
+                let built = Built { local: *local, ty: *ty, variant: *variant, fields };
+                let mut own = BodyBuf::new();
+                if let Some(after) = window(dead, &built, rest.clone(), &mut own) {
+                    out.append(&mut own);
+                    rest = after;
+                    continue;
+                }
+            }
+        }
+        sink_statement(dead, &first, &mut out)?;
+    }
+    Some(out)
+}
+
+#[partial]
+fn sink_statement(dead: &Dead<'_>, it: &Statement<'_>, out: &mut BodyBuf) -> Option<()> {
+    let is_ok = match it {
+        Statement::Assign(_, e) => dead.rvalue_ok(e),
+        Statement::Store(p, a) => dead.place_ok(p) && dead.operand_ok(*a),
+        Statement::Bulk(_, _, sources) => dead.operands_ok(sources),
+        Statement::Call(_, f, arguments) => dead.callee_ok(f) && dead.operands_ok(arguments),
+        Statement::ReadConstant(_, witness, _, _) => dead.argument_ok(*witness),
+        Statement::Vector(..) | Statement::WithWitness(..) => false,
+        Statement::Return(a) => dead.operand_ok(*a),
+        Statement::Exit(_) | Statement::Label(_) | Statement::Abort(_) | Statement::Unreachable => true,
+        Statement::WithStorage(x, ty, body) => {
+            out.push_storage(*x, *ty, &mut sink_body(dead, body)?);
+            return Some(());
+        }
+        Statement::Cond(a, on_true, on_false) => {
+            if !dead.operand_ok(*a) {
+                return None;
+            }
+            out.push_cond(*a, &mut sink_body(dead, on_true)?, &mut sink_body(dead, on_false)?);
+            return Some(());
+        }
+        Statement::Switch(a, arms, otherwise) => {
+            if !dead.operand_ok(*a) {
+                return None;
+            }
+            let mut sunk = ArmBuf::new();
+            for arm in arms.clone() {
+                sunk.push_arm(arm.keys.clone(), &mut sink_body(dead, &arm.body)?);
+            }
+            out.push_switch(*a, &mut sunk, &mut sink_body(dead, otherwise)?);
+            return Some(());
+        }
+        Statement::Block(body) => {
+            out.push_block(&mut sink_body(dead, body)?);
+            return Some(());
+        }
+        Statement::Loop(body) => {
+            out.push_loop(&mut sink_body(dead, body)?);
+            return Some(());
+        }
+    };
+    if !is_ok {
+        return None;
+    }
+    out.push(it);
+    Some(())
+}
+
+/// The locals that a body builds from operands.
+#[partial]
+fn built_in(body: &Body<'_>, found: &mut HashSet<Local>) {
+    for it in body.clone() {
+        match it {
+            Statement::Assign(x, Rvalue::Construct(..)) => {
+                found.insert(x);
+            }
+            Statement::WithStorage(_, _, own) | Statement::Block(own) | Statement::Loop(own) => {
+                built_in(&own, found);
+            }
+            Statement::Cond(_, on_true, on_false) => {
+                built_in(&on_true, found);
+                built_in(&on_false, found);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms {
+                    built_in(&arm.body, found);
+                }
+                built_in(&otherwise, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The function with those locals sunk that sink on their own, or `None` if it stays as it is.
+pub fn sink_function(packed: &PackedFunction) -> Option<PackedFunction> {
+    let f = packed.get();
+    let mut built = HashSet::new();
+    built_in(&f.body, &mut built);
+    let mut alone = HashSet::new();
+    for x in &built {
+        let mut one = HashSet::new();
+        one.insert(*x);
+        if sink_body(&Dead { locals: &one }, &f.body).is_some() {
+            alone.insert(*x);
+        }
+    }
+    if alone.is_empty() {
+        return None;
+    }
+    let body = sink_body(&Dead { locals: &alone }, &f.body)?;
+    Some(crate::checks::with_body(packed, &body))
+}

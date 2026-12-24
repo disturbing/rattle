@@ -92,9 +92,10 @@ options:
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
   --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
-                            or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
-                            is about MIR only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
-                            makes or checks a proof refuses `--target x86_64-windows`
+                            x86_64-windows, or wasm32, which only `build --unproved` takes. No machine-code theorem
+                            covers ARM64 yet: a verdict for these targets is about MIR only. For Windows,
+                            NAME.windows.rt takes the place of NAME.rt; a step that makes or checks a proof
+                            refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -199,6 +200,8 @@ pub enum Target {
     X86_64Linux,
     /// Unverified. `NAME.windows.rt` replaces `NAME.rt`; proof steps refuse it.
     X86_64Windows,
+    /// A module for a host with the imports of `backend/wasm`, with no threads.
+    Wasm32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -416,6 +419,7 @@ impl<'a> Arguments<'a> {
         }
         arguments.check_image()?;
         arguments.check_target()?;
+        arguments.check_wasm32()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
         arguments.check_cpu()?;
@@ -561,6 +565,34 @@ impl<'a> Arguments<'a> {
         ))
     }
 
+    /// A module of WebAssembly is one program with nothing beside it: no other code, no threads, and a host that
+    /// gives it its memory. No theorem covers its code yet, so no step that makes or checks a proof writes one.
+    fn check_wasm32(&self) -> Result<(), String> {
+        if !matches!(self.target, Target::Wasm32) {
+            return Ok(());
+        }
+        if !matches!(self.step, Step::Build) {
+            return Err(String::from(
+                "error: only `build --unproved` takes `--target wasm32`: no theorem covers its code yet",
+            ));
+        }
+        let unused = [
+            ("--image", self.image.is_some()),
+            ("--incremental", self.is_incremental),
+            ("--profile", self.profile.is_some()),
+            ("--fuel", self.fuel.is_some()),
+            ("--stack-size", self.stack_size != limits::DEFAULT_STACK_BYTES),
+            ("--table-space", self.table_space != limits::DEFAULT_TABLE_SPACE_BYTES),
+            ("--foreign-stack", self.foreign_stack != limits::DEFAULT_FOREIGN_STACK_BYTES),
+        ];
+        for &(option, is_given) in &unused {
+            if is_given {
+                return Err(format!("error: `--target wasm32` doesn't take `{option}`"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_processor(&self) -> Result<(), String> {
         let is_used = matches!(self.step, Step::Theorem | Step::Verdict) && self.image.is_none();
         if self.uses_avx512 && !is_used {
@@ -582,7 +614,10 @@ impl<'a> Arguments<'a> {
         if self.cpu.is_none() {
             return Ok(());
         }
-        if matches!(self.target, Target::X86_64Linux | Target::X86_64Windows) {
+        if matches!(
+            self.target,
+            Target::X86_64Linux | Target::X86_64Windows | Target::Wasm32
+        ) {
             return Err(String::from(
                 "error: `--cpu` is only supported on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
             ));
@@ -1025,8 +1060,9 @@ fn parse_target(word: &str) -> Result<Target, String> {
         "aarch64-linux" | "arm64-linux" => Ok(Target::Arm64Linux),
         "x86_64-linux" => Ok(Target::X86_64Linux),
         "x86_64-windows" => Ok(Target::X86_64Windows),
+        "wasm32" => Ok(Target::Wasm32),
         _ => Err(format!(
-            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, `x86_64-linux`, or `x86_64-windows`)"
+            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, or `wasm32`)"
         )),
     }
 }

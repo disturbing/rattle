@@ -10,6 +10,7 @@ use base::ItemId;
 use codegen::{Named, Unit};
 pub use generated::generated;
 use mir_library::Bodies;
+use std::collections::HashSet;
 pub use written::{
     cold, deep, exposed, fetches, fixed, larger, pointing, uncalled, with_kernel,
     with_large_copies, with_many_parts, with_scopes, with_thread_locals, without_core, written,
@@ -20,7 +21,10 @@ pub const STANDARD: [&str; 7] = [
     "core::", "os::", "access::", "heap::", "global::", "alloc::", "std::",
 ];
 
-/// The same for `fixed`'s programs.
+/// How the names of those functions of `std` begin that no program with a theorem can reach.
+const UNMODELED: &str = "std::os::linux::unproved::";
+
+/// The same as `STANDARD` for `fixed`'s programs.
 pub const CORE: [&str; 1] = ["core::"];
 
 /// The crate that has `main` is called `app` and comes first. Each crate comes before those below it.
@@ -45,11 +49,33 @@ impl Program {
     }
 
     fn add_below(&mut self, name: &str, bodies: Bodies) -> Option<()> {
+        let bodies = without_unmodeled(bodies);
         self.crates.push(ItemId::root(name));
         self.units.push(unit_of(&bodies)?);
         self.bodies.push(bodies);
         Some(())
     }
+}
+
+/// Leaves out `std`'s wrappers of the system calls that the logic has no model of. No program here calls one,
+/// and a link with a theorem has no code for those calls, so it fails if a crate that was compiled apart
+/// brings a wrapper.
+fn without_unmodeled(bodies: Bodies) -> Bodies {
+    let mut dropped = HashSet::new();
+    for it in bodies.functions() {
+        if it.name.as_str().starts_with(UNMODELED) {
+            dropped.insert(it.id);
+        }
+    }
+    if dropped.is_empty() {
+        return bodies;
+    }
+
+    let mut roots = bodies.roots().to_vec();
+    roots.retain(|it| !dropped.contains(it));
+    let (mut functions, declarations) = bodies.into_items();
+    functions.retain(|it| !dropped.contains(&it.id));
+    Bodies::new(functions, declarations, roots)
 }
 
 fn unit_of(bodies: &Bodies) -> Option<Unit> {

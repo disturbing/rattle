@@ -201,9 +201,11 @@ fn every_project_is_held_to_something() {
     let mut here: Vec<String> = Vec::new();
     for file in &files {
         let folder = file.parent().expect("a file lies in a folder");
+        // (the entries of ELSEWHERE and STEP_LIMITS are written with `/`, which Windows does not print)
         let shown = (folder.strip_prefix(&root).expect("found below it"))
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         let listed = ELSEWHERE.iter().position(|(entry, _, _)| {
             *entry == shown || (entry.ends_with('/') && shown.starts_with(entry))
         });

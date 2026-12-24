@@ -1,0 +1,359 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A test that earlier tests decide is dropped. The counterpart of `WasmBackend.Checks`, which says what the facts
+//! mean and how far they go. Here facts are a set, since nothing there depends on their order.
+
+use mir::{
+    ArmBuf, BinaryOp, Body, BodyBuf, Function, Local, Operand, PackedFunction, Rvalue, Statement, Ty,
+};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    /// It holds a word that fits.
+    Small(Local),
+    /// The first is less than the second.
+    Ordered(Local, Local),
+    /// It isn't 0.
+    Positive(Local),
+    Holds(Local, bool),
+    /// If the first holds the boolean, the second is less than the third.
+    GivenOrdered(Local, bool, Local, Local),
+    GivenPositive(Local, bool, Local),
+}
+
+impl Fact {
+    /// The locals that it says something of, one of them maybe more than once.
+    fn locals(self) -> [Local; 3] {
+        match self {
+            Fact::Small(z) | Fact::Positive(z) | Fact::Holds(z, _) => [z, z, z],
+            Fact::Ordered(a, b) => [a, b, b],
+            Fact::GivenOrdered(c, _, a, b) => [c, a, b],
+            Fact::GivenPositive(c, _, z) => [c, z, z],
+        }
+    }
+}
+
+type Facts = Vec<Fact>;
+
+fn learn(facts: &mut Facts, it: Fact) {
+    if !facts.contains(&it) {
+        facts.push(it);
+    }
+}
+
+fn kill(facts: &mut Facts, x: Local) {
+    facts.retain(|it| !it.locals().contains(&x));
+}
+
+/// The locals that a body changes.
+#[partial]
+fn changed_in(body: &Body<'_>, found: &mut HashSet<Local>) {
+    for it in body.clone() {
+        match it {
+            Statement::Assign(x, _)
+            | Statement::Vector(x, _)
+            | Statement::Bulk(x, _, _)
+            | Statement::Call(x, _, _)
+            | Statement::ReadConstant(x, _, _, _) => {
+                found.insert(x);
+            }
+            Statement::WithStorage(x, _, own) => {
+                found.insert(x);
+                changed_in(&own, found);
+            }
+            Statement::Block(own) | Statement::Loop(own) => changed_in(&own, found),
+            Statement::Cond(_, on_true, on_false) => {
+                changed_in(&on_true, found);
+                changed_in(&on_false, found);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms {
+                    changed_in(&arm.body, found);
+                }
+                changed_in(&otherwise, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The facts that hold however the bodies are left. (`keep`.)
+fn keep(facts: &Facts, bodies: &[&Body<'_>]) -> Facts {
+    if facts.len() == 0 {
+        return Vec::new();
+    }
+    let mut changed = HashSet::new();
+    for body in bodies {
+        changed_in(*body, &mut changed);
+    }
+    let mut kept = facts.clone();
+    kept.retain(|it| !it.locals().iter().any(|z| changed.contains(z)));
+    kept
+}
+
+/// What this pass handles.
+#[partial]
+fn is_plain(body: &Body<'_>) -> bool {
+    body.clone().all(|it| match it {
+        Statement::Vector(..) | Statement::WithWitness(..) => false,
+        Statement::WithStorage(_, _, own) | Statement::Block(own) | Statement::Loop(own) => is_plain(&own),
+        Statement::Cond(_, on_true, on_false) => is_plain(&on_true) && is_plain(&on_false),
+        Statement::Switch(_, arms, otherwise) => {
+            arms.clone().all(|arm| is_plain(&arm.body)) && is_plain(&otherwise)
+        }
+        _ => true,
+    })
+}
+
+/// `left < right`, `left >= right` and `left > right` on words.
+#[derive(Clone, Copy)]
+enum Compare {
+    LessThan(Operand, Operand),
+    AtLeast(Operand, Operand),
+    MoreThan(Operand, Operand),
+}
+
+fn compare_of(it: &Rvalue<'_>) -> Option<Compare> {
+    match it {
+        Rvalue::Binary(BinaryOp::Lt, Ty::Usize, a, b) => Some(Compare::LessThan(*a, *b)),
+        Rvalue::Binary(BinaryOp::Ge, Ty::Usize, a, b) => Some(Compare::AtLeast(*a, *b)),
+        Rvalue::Binary(BinaryOp::Gt, Ty::Usize, a, b) => Some(Compare::MoreThan(*a, *b)),
+        _ => None,
+    }
+}
+
+const MAX_LESS_ONE: u64 = 0xffff_ffff_ffff_fffe;
+
+fn by_order(facts: &Facts, x: Local, y: Local, if_less: bool) -> Option<bool> {
+    if facts.contains(&Fact::Ordered(x, y)) {
+        Some(if_less)
+    } else if facts.contains(&Fact::Ordered(y, x)) {
+        Some(!if_less)
+    } else {
+        None
+    }
+}
+
+/// `x` is less than a local that fits a word.
+fn is_bounded(facts: &Facts, x: Local) -> bool {
+    facts.iter().any(|it| match *it {
+        Fact::Ordered(a, b) => a == x && facts.contains(&Fact::Small(b)),
+        _ => false,
+    })
+}
+
+fn decide_on(facts: &Facts, it: Compare) -> Option<bool> {
+    match it {
+        Compare::LessThan(Operand::Copy(x), Operand::Copy(y)) => by_order(facts, x, y, true),
+        Compare::LessThan(Operand::Copy(y), Operand::Constant(Ty::Usize, 1)) if facts.contains(&Fact::Positive(y)) => {
+            Some(false)
+        }
+        Compare::AtLeast(Operand::Copy(x), Operand::Copy(y)) => by_order(facts, x, y, false),
+        Compare::MoreThan(Operand::Copy(x), Operand::Constant(Ty::Usize, k))
+            if k == MAX_LESS_ONE && is_bounded(facts, x) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// If `c` is `v`, the left operand is less than `y`.
+fn less_if(facts: &mut Facts, c: Local, v: bool, left: Operand, y: Local) {
+    if c == y {
+        return;
+    }
+    if let Operand::Copy(x) = left {
+        if c == x {
+            return;
+        }
+        learn(facts, Fact::GivenOrdered(c, v, x, y));
+    }
+    learn(facts, Fact::GivenPositive(c, v, y));
+}
+
+fn learned_on(facts: &mut Facts, c: Local, it: Compare) {
+    let (left, less) = match it {
+        Compare::LessThan(a, Operand::Copy(y)) => (a, Some((true, y))),
+        Compare::AtLeast(a, Operand::Copy(y)) => (a, Some((false, y))),
+        Compare::LessThan(a, _) | Compare::AtLeast(a, _) | Compare::MoreThan(a, _) => (a, None),
+    };
+    if let Operand::Copy(x) = left {
+        if x != c {
+            learn(facts, Fact::Small(x));
+        }
+    }
+    if let Some((v, y)) = less {
+        less_if(facts, c, v, left, y);
+    }
+}
+
+/// In a branch, where the condition is `v`.
+fn inside(facts: &Facts, a: Operand, v: bool) -> Facts {
+    let mut found = facts.clone();
+    if let Operand::Copy(c) = a {
+        for it in facts {
+            match *it {
+                Fact::GivenOrdered(d, w, x, y) if d == c && w == v => learn(&mut found, Fact::Ordered(x, y)),
+                Fact::GivenPositive(d, w, y) if d == c && w == v => learn(&mut found, Fact::Positive(y)),
+                _ => {}
+            }
+        }
+        learn(&mut found, Fact::Holds(c, v));
+    }
+    found
+}
+
+fn known(facts: &Facts, a: Operand) -> Option<bool> {
+    let Operand::Copy(c) = a else {
+        return None;
+    };
+    if facts.contains(&Fact::Holds(c, true)) {
+        Some(true)
+    } else if facts.contains(&Fact::Holds(c, false)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[derive(Drop)]
+struct Checking {
+    /// The locals that are words, by number.
+    words: Vec<bool>,
+}
+
+impl Checking {
+    fn written(&self, facts: &mut Facts, x: Local) {
+        kill(facts, x);
+        if self.words.get(x as usize).copied() == Some(true) {
+            learn(facts, Fact::Small(x));
+        }
+    }
+
+    fn assigned(&self, facts: &mut Facts, c: Local, e: &Rvalue<'_>) {
+        let compare = compare_of(e);
+        let decided = match compare {
+            Some(it) => decide_on(facts, it),
+            None => None,
+        };
+        self.written(facts, c);
+        if let Some(it) = compare {
+            learned_on(facts, c, it);
+        }
+        if let Some(v) = decided {
+            learn(facts, Fact::Holds(c, v));
+        }
+    }
+
+    /// The facts after the body, if it can go on.
+    #[partial]
+    fn check_body(&self, mut facts: Facts, body: &Body<'_>, out: &mut BodyBuf) -> Option<Facts> {
+        let mut rest = body.clone();
+        while let Some(first) = rest.next() {
+            match self.check_statement(facts, &first, out) {
+                Some(after) => facts = after,
+                None => {
+                    for it in rest {
+                        out.push(&it);
+                    }
+                    return None;
+                }
+            }
+        }
+        Some(facts)
+    }
+
+    #[partial]
+    fn check_statement(&self, mut facts: Facts, it: &Statement<'_>, out: &mut BodyBuf) -> Option<Facts> {
+        match it {
+            Statement::Assign(x, e) => {
+                out.push(it);
+                self.assigned(&mut facts, *x, e);
+                Some(facts)
+            }
+            Statement::Bulk(x, _, _) | Statement::Call(x, _, _) | Statement::ReadConstant(x, _, _, _) => {
+                out.push(it);
+                self.written(&mut facts, *x);
+                Some(facts)
+            }
+            Statement::WithStorage(x, ty, body) => {
+                kill(&mut facts, *x);
+                let mut inner = BodyBuf::new();
+                let after = self.check_body(facts, body, &mut inner);
+                out.push_storage(*x, *ty, &mut inner);
+                after
+            }
+            Statement::Cond(a, on_true, on_false) => match known(&facts, *a) {
+                Some(true) => self.check_body(facts, on_true, out),
+                Some(false) => self.check_body(facts, on_false, out),
+                None => {
+                    let (mut first, mut second) = (BodyBuf::new(), BodyBuf::new());
+                    let t = self.check_body(inside(&facts, *a, true), on_true, &mut first);
+                    let f = self.check_body(inside(&facts, *a, false), on_false, &mut second);
+                    out.push_cond(*a, &mut first, &mut second);
+                    match (t, f) {
+                        (None, other) => other,
+                        (some, None) => some,
+                        (Some(_), Some(_)) => Some(keep(&facts, &[on_true, on_false])),
+                    }
+                }
+            },
+            Statement::Switch(a, arms, otherwise) => {
+                let (mut checked, mut last) = (ArmBuf::new(), BodyBuf::new());
+                let mut kept = keep(&facts, &[otherwise]);
+                for arm in arms.clone() {
+                    let mut own = BodyBuf::new();
+                    self.check_body(facts.clone(), &arm.body, &mut own);
+                    checked.push_arm(arm.keys.clone(), &mut own);
+                    kept = keep(&kept, &[&arm.body]);
+                }
+                self.check_body(facts, otherwise, &mut last);
+                out.push_switch(*a, &mut checked, &mut last);
+                Some(kept)
+            }
+            Statement::Block(body) => {
+                let kept = keep(&facts, &[body]);
+                let mut inner = BodyBuf::new();
+                self.check_body(facts, body, &mut inner);
+                out.push_block(&mut inner);
+                Some(kept)
+            }
+            Statement::Loop(body) => {
+                let mut inner = BodyBuf::new();
+                self.check_body(keep(&facts, &[body]), body, &mut inner);
+                out.push_loop(&mut inner);
+                None
+            }
+            Statement::Exit(_) | Statement::Return(_) | Statement::Abort(_) | Statement::Unreachable => {
+                out.push(it);
+                None
+            }
+            _ => {
+                out.push(it);
+                Some(facts)
+            }
+        }
+    }
+}
+
+pub fn with_body(f: &PackedFunction, body: &BodyBuf) -> PackedFunction {
+    PackedFunction::new(&Function { body: body.as_body(), ..f.get() })
+}
+
+/// `None` if the function stays as it is.
+pub fn check_function(packed: &PackedFunction) -> Option<PackedFunction> {
+    let f = packed.get();
+    if !is_plain(&f.body) {
+        return None;
+    }
+    let mut words = Vec::new();
+    for ty in f.parameters.clone().chain(f.variables.clone()) {
+        words.push(ty == Ty::Usize);
+    }
+    let mut out = BodyBuf::new();
+    Checking { words }.check_body(Vec::new(), &f.body, &mut out);
+    Some(with_body(packed, &out))
+}

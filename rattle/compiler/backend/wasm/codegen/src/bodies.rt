@@ -1,0 +1,1345 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! WebAssembly for a function's body, with its generic arguments known. The counterpart of
+//! `WasmBackend.Bodies`, which says how a call passes its words, how results come back, and which homes stay
+//! in locals.
+//!
+//! Each method that takes `out` appends to it, and gives `None` where its counterpart has no code.
+
+use crate::calls::call_number;
+use crate::mini::calls::{Passed, incoming, is_one_of};
+use crate::mini::frames::{Home, RESULT_DEPTH, spare_depth, storage_at};
+use crate::mini::objects::{Object, load_integer, store_integer, width_for};
+use crate::mini::operands::{constant_of, is_among};
+use crate::mini::program::Inside;
+use crate::mini::words::{
+    Binary, Command, Item, Number, Width, Word, binary, both, byte_count, high_word, load,
+    low_word, of_word,
+};
+use crate::selecting::branch_code;
+use crate::syntax::{
+    BinaryOp, Code, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FunctionType, Instr,
+    Sign, Ty, Value, WORD, plain,
+};
+use crate::words::{
+    ADD, AND, AS_ADDRESS, Access, EXTEND, FRAME_POINTER, Frame, Promoted, SMALL_COPY, below_code,
+    fill_code, flush_code, framed_command, home_access, indexed_below, load_word, low_part, low_store,
+    misses, misses_all, number_code, of_word as home_of_word, store_word, to_word,
+};
+use layout::Concrete;
+use mir::{
+    AbortKind, Arm, Body, FunctionRef, IntTy, Intrinsic, List, Mode, Operand, Rvalue, Statement,
+    Ty as MirTy,
+};
+
+pub mod choices;
+pub mod functions;
+pub mod uses;
+
+/// What the host supplies, by its number.
+const OVERFLOWS: u64 = 0;
+
+const PANICS: u64 = 1;
+
+pub const CALLS_SYSTEM: u64 = 2;
+
+const MAPS: u64 = 3;
+
+const UNMAPS: u64 = 4;
+
+const REMAPS: u64 = 5;
+
+/// The first function of the program's own.
+pub const FIRST_OWN: u64 = 9;
+
+fn words(n: usize) -> Vec<crate::syntax::ValueTy> {
+    vec![WORD; n]
+}
+
+fn takes(parameters: usize, results: usize) -> FunctionType {
+    FunctionType { parameters: words(parameters), results: words(results) }
+}
+
+pub fn host_types() -> Vec<FunctionType> {
+    vec![plain(), plain(), takes(7, 1), takes(1, 1), takes(2, 1), takes(3, 1)]
+}
+
+/// The host's function doesn't return.
+fn stops(out: &mut Code, host: u64) {
+    out.push(Instr::Call(host));
+    out.push(Instr::Unreachable);
+}
+
+fn trap_host(kind: AbortKind) -> u64 {
+    match kind {
+        AbortKind::UserAbort => PANICS,
+        _ => OVERFLOWS,
+    }
+}
+
+/// Every function takes the frame pointer, the result's address and four words, and gives two words.
+pub fn function_type() -> FunctionType {
+    takes(6, 2)
+}
+
+pub const FIRST_TEMPORARY: u64 = 6;
+
+const RESULT_LOCAL: u64 = 1;
+
+/// How a result comes back: in the function's two words, or at the address that the caller gives.
+pub fn fits_two_words(bytes: u64) -> bool {
+    bytes <= 16
+}
+
+/// The first 8 bytes of a home of at most 16.
+pub fn first_half(home: Home) -> Home {
+    Home { depth: home.depth, size: home.size.min(8), ty: home.ty }
+}
+
+/// The rest.
+pub fn second_half(home: Home) -> Home {
+    Home { depth: home.depth.saturating_sub(8), size: home.size.saturating_sub(8), ty: home.ty }
+}
+
+/// The width that a part of a home is read with: its own, or the 8 bytes that it is padded to.
+pub fn part_width(bytes: u64) -> Width {
+    width_for(bytes).unwrap_or(Width::Bits64)
+}
+
+/// At most 8 bytes of a home, as one word.
+fn part_of(depth: u64, bytes: u64) -> Word {
+    if bytes == 0 { Word::Number(0) } else { load(part_width(bytes), &Word::Below(depth)) }
+}
+
+fn spill_place(size: u64, index: u64) -> u64 {
+    size.saturating_sub(index.saturating_mul(8))
+}
+
+fn spare_place(size: u64, index: u64) -> u64 {
+    size.saturating_add(16).saturating_add(spare_depth(index))
+}
+
+/// Room below a frame for the callee's spare slots that a call fills.
+const MARGIN: u64 = 80;
+
+/// The promoted homes, whose locals come before `temporary`.
+#[derive(Clone, Copy)]
+pub struct Homes<'h> {
+    pub promoted: &'h [Promoted],
+    pub temporary: u64,
+}
+
+impl<'h> Homes<'h> {
+    /// With every home in the frame.
+    fn none(self) -> Homes<'h> {
+        Homes { promoted: &[], temporary: self.temporary }
+    }
+}
+
+// ---- Floats, which a word holds as their bits
+
+fn to_float(out: &mut Code, f: FloatTy) {
+    if let FloatTy::F32 = f {
+        out.push(Instr::Change(Conversion::WrapI64));
+    }
+    out.push(Instr::Change(Conversion::ToFloat(f)));
+}
+
+fn from_float(out: &mut Code, f: FloatTy) {
+    out.push(Instr::Change(Conversion::ToInt(f)));
+    if let FloatTy::F32 = f {
+        out.push(EXTEND);
+    }
+}
+
+fn float_arithmetic(op: mir::BinaryOp) -> Option<FloatBinaryOp> {
+    match op {
+        mir::BinaryOp::Add(_) => Some(FloatBinaryOp::Plus),
+        mir::BinaryOp::Sub(_) => Some(FloatBinaryOp::Minus),
+        mir::BinaryOp::Mul(_) => Some(FloatBinaryOp::Times),
+        mir::BinaryOp::Div(_) => Some(FloatBinaryOp::Over),
+        _ => None,
+    }
+}
+
+fn float_comparison(op: mir::BinaryOp) -> Option<FloatComparison> {
+    match op {
+        mir::BinaryOp::Eq => Some(FloatComparison::Equal),
+        mir::BinaryOp::Ne => Some(FloatComparison::Unequal),
+        mir::BinaryOp::Lt => Some(FloatComparison::Less),
+        mir::BinaryOp::Gt => Some(FloatComparison::Greater),
+        mir::BinaryOp::Le => Some(FloatComparison::AtMost),
+        mir::BinaryOp::Ge => Some(FloatComparison::AtLeast),
+        _ => None,
+    }
+}
+
+/// With both operands on the stack. It leaves a word.
+fn float_operation(out: &mut Code, op: mir::BinaryOp, f: FloatTy) -> Option<()> {
+    if let Some(own) = float_arithmetic(op) {
+        out.push(Instr::FloatBinary(f, own));
+        from_float(out, f);
+    } else {
+        out.push(Instr::FloatCompare(f, float_comparison(op)?));
+        out.push(EXTEND);
+    }
+    Some(())
+}
+
+fn float_change(out: &mut Code, from: FloatTy, to: FloatTy) {
+    match (from, to) {
+        (FloatTy::F32, FloatTy::F64) => out.push(Instr::Change(Conversion::Promote)),
+        (FloatTy::F64, FloatTy::F32) => out.push(Instr::Change(Conversion::Demote)),
+        _ => {}
+    }
+}
+
+// ---- Casts between numbers, of at most 64 bits
+
+fn sign_of(ty: IntTy) -> Sign {
+    if ty.is_signed() { Sign::Signed } else { Sign::Unsigned }
+}
+
+/// With an integer's word on the stack, whose bits past the type's own may be anything: they become the
+/// sign's, or zeros. `None` for a type that no word holds.
+fn whole_code(out: &mut Code, ty: IntTy) -> Option<()> {
+    let w = match ty {
+        IntTy::U64 | IntTy::I64 => return Some(()),
+        IntTy::U8 | IntTy::I8 => Width::Bits8,
+        IntTy::U16 | IntTy::I16 => Width::Bits16,
+        IntTy::U32 | IntTy::I32 => Width::Bits32,
+        _ => return None,
+    };
+    if ty.is_signed() {
+        out.push(Instr::Change(Conversion::ExtendLow(Ty::I64, w)));
+    } else {
+        low_part(out, w);
+    }
+    Some(())
+}
+
+/// The nearest float, with ties to even.
+fn int_to_float(out: &mut Code, ty: IntTy, f: FloatTy) -> Option<()> {
+    whole_code(out, ty)?;
+    out.push(Instr::Change(Conversion::Convert(f, Ty::I64, sign_of(ty))));
+    Some(())
+}
+
+/// The smaller or the larger of the float on the stack and the one with these bits.
+fn bounded(out: &mut Code, f: FloatTy, op: FloatBinaryOp, of_f32: u64, of_f64: u64) {
+    let bits = if let FloatTy::F32 = f { of_f32 } else { of_f64 };
+    out.push(Instr::Const(Value::FloatOf(f, bits)));
+    out.push(Instr::FloatBinary(f, op));
+}
+
+/// Rounds toward zero, stops at the ends of the type's range, and gives 0 for a NaN. A type that is narrower than
+/// 32 bits has its ends set on the float, where a NaN stays one.
+fn float_to_int(out: &mut Code, f: FloatTy, ty: IntTy) -> Option<()> {
+    let (most, least) = (FloatBinaryOp::Minimum, FloatBinaryOp::Maximum);
+    let to = match ty {
+        IntTy::U64 | IntTy::I64 => Ty::I64,
+        IntTy::U32 | IntTy::I32 => Ty::I32,
+        IntTy::U8 => {
+            bounded(out, f, most, 0x437f_0000, 0x406f_e000_0000_0000);
+            Ty::I32
+        }
+        IntTy::U16 => {
+            bounded(out, f, most, 0x477f_ff00, 0x40ef_ffe0_0000_0000);
+            Ty::I32
+        }
+        IntTy::I8 => {
+            bounded(out, f, most, 0x42fe_0000, 0x405f_c000_0000_0000);
+            bounded(out, f, least, 0xc300_0000, 0xc060_0000_0000_0000);
+            Ty::I32
+        }
+        IntTy::I16 => {
+            bounded(out, f, most, 0x46ff_fe00, 0x40df_ffc0_0000_0000);
+            bounded(out, f, least, 0xc700_0000, 0xc0e0_0000_0000_0000);
+            Ty::I32
+        }
+        _ => return None,
+    };
+    out.push(Instr::Change(Conversion::TruncateSaturating(to, f, sign_of(ty))));
+    if let Ty::I32 = to {
+        out.push(Instr::Change(Conversion::ExtendI32(sign_of(ty))));
+    }
+    Some(())
+}
+
+/// How a cast's code finds its operand on the stack, and leaves its result there.
+#[derive(Clone, Copy)]
+enum Form {
+    AsAWord(IntTy),
+    AsAFloat(FloatTy),
+}
+
+/// The code of a cast between these, one of them a float. Every kind of cast has the same: where MIR's strict
+/// ones need a number that fits, this gives that number.
+fn cast_code(out: &mut Code, from: Form, into: Form) -> Option<()> {
+    match (from, into) {
+        (Form::AsAWord(_), Form::AsAWord(_)) => return None,
+        (Form::AsAWord(ty), Form::AsAFloat(f)) => int_to_float(out, ty, f)?,
+        (Form::AsAFloat(f), Form::AsAWord(ty)) => float_to_int(out, f, ty)?,
+        (Form::AsAFloat(f), Form::AsAFloat(g)) => float_change(out, f, g),
+    }
+    Some(())
+}
+
+/// The modulus that widens a system call's operand of this type with zeros, or 0 if it needs none.
+fn call_modulus(ty: MirTy) -> Option<u64> {
+    match ty {
+        MirTy::Bool | MirTy::Int(IntTy::U8 | IntTy::I8) => Some(1 << 8),
+        MirTy::Int(IntTy::U16 | IntTy::I16) => Some(1 << 16),
+        MirTy::Int(IntTy::U32 | IntTy::I32) => Some(1 << 32),
+        MirTy::Int(IntTy::U64 | IntTy::I64) => Some(0),
+        MirTy::RawPointer | MirTy::NonNull => Some(0),
+        _ => None,
+    }
+}
+
+/// The statements whose accesses at addresses that are not in the frame miss the promoted homes.
+fn is_access(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::Assign(_, rvalue) => matches!(
+            rvalue,
+            Rvalue::Load(_)
+                | Rvalue::VariantAt(_)
+                | Rvalue::SizeFrom(_)
+                | Rvalue::AlignFrom(_)
+                | Rvalue::IsSame(..)
+                | Rvalue::FunctionPointer(_)
+                | Rvalue::TablePointer(_)
+        ),
+        Statement::Store(..) | Statement::ReadConstant(..) | Statement::Bulk(..) => true,
+        _ => false,
+    }
+}
+
+// ---- Words that a call passes, with every home in the frame
+
+fn passed_code(out: &mut Code, it: Passed) {
+    match it {
+        Passed::WordAt(depth) => {
+            below_code(out, depth);
+            out.push(AS_ADDRESS);
+            out.push(load_word(Width::Bits64, 0));
+        }
+        Passed::AddressAt(depth) => below_code(out, depth),
+        Passed::ANumber(n) => number_code(out, n),
+    }
+}
+
+fn passed_to(out: &mut Code, depth: u64, it: Passed) {
+    below_code(out, depth);
+    out.push(AS_ADDRESS);
+    passed_code(out, it);
+    out.push(store_word(Width::Bits64));
+}
+
+pub fn keep(out: &mut Code, temporary: u64, home: Home) {
+    if home.size == 0 {
+        out.push(Instr::Drop);
+        return;
+    }
+    out.push(Instr::LocalSet(temporary));
+    below_code(out, home.depth);
+    out.push(AS_ADDRESS);
+    out.push(Instr::LocalGet(temporary));
+    out.push(store_word(Width::Bits64));
+}
+
+/// The address that a call passes for its result.
+fn place_code(out: &mut Code, home: Home) {
+    if fits_two_words(home.size) {
+        number_code(out, 0);
+    } else {
+        below_code(out, home.depth);
+    }
+}
+
+/// Where a call's two words go once it is back.
+fn keep_words(out: &mut Code, temporary: u64, home: Home) {
+    if fits_two_words(home.size) {
+        keep(out, temporary, second_half(home));
+        keep(out, temporary, first_half(home));
+    } else {
+        out.push(Instr::Drop);
+        out.push(Instr::Drop);
+    }
+}
+
+fn flush_for_around(out: &mut Code, h: Homes<'_>) -> Option<()> {
+    if !indexed_below(h.temporary, h.promoted) {
+        return None;
+    }
+    flush_code(out, h.promoted);
+    Some(())
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    fn frame<'f>(&'f self, h: Homes<'f>) -> Frame<'f> {
+        Frame { places: &self.program.places, promoted: h.promoted }
+    }
+
+    pub fn word_code(&self, out: &mut Code, h: Homes<'_>, word: &Word) -> Option<()> {
+        self.frame(h).word_code(out, word)
+    }
+
+    pub fn command_code(&self, out: &mut Code, h: Homes<'_>, command: &Command) -> Option<()> {
+        self.frame(h).command_code(out, h.temporary, command)
+    }
+
+    fn float_type(&self, ty: MirTy) -> Option<FloatTy> {
+        match self.program.scalar(self.concrete(ty)?)? {
+            MirTy::Float(mir::Format::Binary32) | MirTy::MaybeNan(mir::Format::Binary32) => {
+                Some(FloatTy::F32)
+            }
+            MirTy::Float(mir::Format::Binary64) | MirTy::MaybeNan(mir::Format::Binary64) => {
+                Some(FloatTy::F64)
+            }
+            _ => None,
+        }
+    }
+
+    fn number_form(&self, ty: MirTy) -> Option<Form> {
+        if let MirTy::Int(own) = self.program.scalar(self.concrete(ty)?)? {
+            return Some(Form::AsAWord(own));
+        }
+        Some(Form::AsAFloat(self.float_type(ty)?))
+    }
+
+    /// The two words of an operand of at most 16 bytes.
+    fn halves_of(&self, a: &Operand) -> Option<(Word, Word)> {
+        if let Operand::Copy(local) = a {
+            let home = self.plan.home(*local)?;
+            let (first, second) = (first_half(home), second_half(home));
+            return Some((part_of(first.depth, first.size), part_of(second.depth, second.size)));
+        }
+        let (_, bits) = constant_of(a)?;
+        Some((Word::Number(low_word(bits)), Word::Number(high_word(bits))))
+    }
+
+    fn argument_word(&self, a: &Operand) -> Option<Word> {
+        self.as_word(a)?;
+        Some(self.halves_of(a)?.0)
+    }
+
+    fn words_to_pass(&self, arguments: &[Operand], passed: &[Passed]) -> Option<Vec<Word>> {
+        if arguments.len() != passed.len() {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (a, it) in arguments.iter().zip(passed) {
+            found.push(match it {
+                Passed::AddressAt(depth) => Word::Below(*depth),
+                _ => self.argument_word(a)?,
+            });
+        }
+        Some(found)
+    }
+
+    /// Whether an argument that goes by its address has a byte of the promoted home.
+    fn is_passed(&self, arguments: &[Operand], p: &Promoted) -> bool {
+        arguments.iter().any(|a| {
+            let Operand::Copy(local) = a else {
+                return false;
+            };
+            match self.plan.home(*local) {
+                Some(home) => !self.program.is_word(home.ty) && !misses(p, home.depth, home.size),
+                None => false,
+            }
+        })
+    }
+
+    /// The promoted homes that the callee reads in the frame.
+    fn passed_homes(&self, arguments: &[Operand], promoted: &[Promoted]) -> Vec<Promoted> {
+        promoted.iter().copied().filter(|p| self.is_passed(arguments, p)).collect()
+    }
+
+    /// Where a call's words go, but the first four.
+    fn other_words(&self, given: &[Word]) -> Command {
+        let mut commands = Vec::new();
+        for (index, word) in given.iter().enumerate().skip(6) {
+            let place = spill_place(self.plan.size, (index as u64).saturating_sub(6));
+            commands.push(Command::Store(Width::Bits64, Word::Below(place), word.clone()));
+        }
+        for (index, word) in given.iter().enumerate().skip(4).take(2) {
+            let place = spare_place(self.plan.size, index as u64);
+            commands.push(Command::Store(Width::Bits64, Word::Below(place), word.clone()));
+        }
+        crate::mini::objects::all(commands)
+    }
+
+    fn has_room_for(&self, passed: usize) -> Option<()> {
+        let needed = self.plan.limit.saturating_add((passed as u64).saturating_sub(6).saturating_mul(8));
+        if needed <= self.plan.size { Some(()) } else { None }
+    }
+
+    /// How the call is made, once its words are on the stack.
+    fn call_target(&self, out: &mut Code, h: Homes<'_>, target: &Word) -> Option<()> {
+        if let Word::AddressOf(item) = target {
+            if let Item::Function(_) = &**item {
+                let index = self.program.places.find(item)?;
+                out.push(Instr::Call(index.saturating_add(FIRST_OWN)));
+                return Some(());
+            }
+        }
+        self.word_code(out, h, target)?;
+        out.push(Instr::Change(Conversion::WrapI64));
+        out.push(Instr::CallIndirect(function_type()));
+        Some(())
+    }
+
+    fn function_call(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        target: &Word,
+        arguments: &[Operand],
+        result: Home,
+        top: u64,
+    ) -> Option<()> {
+        let laid = self.lay(arguments, top)?;
+        self.command_code(out, h.none(), &laid.command)?;
+        self.has_room_for(laid.passed.len())?;
+        for (index, it) in laid.passed.iter().enumerate().skip(6) {
+            passed_to(out, spill_place(self.plan.size, (index as u64).saturating_sub(6)), *it);
+        }
+        for (index, it) in laid.passed.iter().enumerate().skip(4).take(2) {
+            passed_to(out, spare_place(self.plan.size, index as u64), *it);
+        }
+        below_code(out, self.plan.size.saturating_add(16));
+        place_code(out, result);
+        for index in 0..4 {
+            passed_code(out, laid.passed.get(index).copied().unwrap_or(Passed::ANumber(0)));
+        }
+        self.call_target(out, h.none(), target)?;
+        keep_words(out, h.temporary, result);
+        Some(())
+    }
+
+    fn host_call(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        host: u64,
+        operands: &[Operand],
+        result: Home,
+    ) -> Option<()> {
+        for a in operands {
+            passed_code(out, self.as_word(a)?);
+        }
+        out.push(Instr::Call(host));
+        keep(out, h.temporary, result);
+        Some(())
+    }
+
+    /// A system call's word, extended with zeros from its own width.
+    fn call_word(&mut self, out: &mut Code, a: &Operand) -> Option<()> {
+        let passed = self.as_word(a)?;
+        let own = self.type_of(a)?;
+        let modulus = call_modulus(self.program.scalar(own)?)?;
+        passed_code(out, passed);
+        if modulus != 0 {
+            number_code(out, modulus);
+            out.push(Instr::Binary(Ty::I64, BinaryOp::Rem(Sign::Unsigned)));
+        }
+        Some(())
+    }
+
+    /// `result` is the function's result type.
+    fn return_code(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        result: Concrete,
+        a: &Operand,
+    ) -> Option<()> {
+        if fits_two_words(self.program.size(result)?) {
+            let (first, second) = self.halves_of(a)?;
+            self.word_code(out, h, &first)?;
+            self.word_code(out, h, &second)?;
+        } else {
+            let address = load(Width::Bits64, &Word::Below(RESULT_DEPTH));
+            let writes = self.write(a, &Object { address, ty: result })?;
+            self.command_code(out, h, &writes)?;
+            number_code(out, 0);
+            number_code(out, 0);
+        }
+        out.push(Instr::Return);
+        Some(())
+    }
+
+    // ---- Entering
+
+    /// The widest part of at most `left` bytes that goes whole to a promoted home's local or to memory.
+    fn widest_part(&self, h: Homes<'_>, depth: u64, left: u64) -> Option<Width> {
+        for w in [Width::Bits64, Width::Bits32, Width::Bits16, Width::Bits8] {
+            if byte_count(w) <= left {
+                match home_access(h.promoted, depth, w) {
+                    Access::Refused => {}
+                    _ => return Some(w),
+                }
+            }
+        }
+        None
+    }
+
+    /// An argument, a part at a time, from the caller's place to its home.
+    fn receive_parts(
+        &self,
+        out: &mut Code,
+        h: Homes<'_>,
+        from: &Word,
+        depth: u64,
+        size: u64,
+    ) -> Option<()> {
+        let mut at = 0;
+        while at < size {
+            let place = depth.saturating_sub(at);
+            let w = self.widest_part(h, place, size - at)?;
+            let word = load(w, &binary(Binary::Add, from, &Word::Number(at)));
+            self.frame(h).store_in(out, w, &Word::Below(place), &word)?;
+            at = at.saturating_add(byte_count(w));
+        }
+        Some(())
+    }
+
+    /// Bytes from the caller's place, which is above this frame, go to the argument's home.
+    fn receive_copy(
+        &self,
+        out: &mut Code,
+        h: Homes<'_>,
+        from: &Word,
+        depth: u64,
+        size: u64,
+    ) -> Option<()> {
+        if size == 0 {
+            return Some(());
+        }
+        let mark = out.len();
+        let to = Word::Below(depth);
+        let frame = self.frame(h);
+        if frame.copy_code(out, h.temporary, size, &to, from).is_some() {
+            return Some(());
+        }
+        out.truncate(mark);
+        if misses_all(h.promoted, depth, size) {
+            return frame.bulk_copy(out, size, &to, from);
+        }
+        if size <= SMALL_COPY { self.receive_parts(out, h, from, depth, size) } else { None }
+    }
+
+    fn receive_argument(
+        &self,
+        out: &mut Code,
+        h: Homes<'_>,
+        index: u64,
+        home: Home,
+    ) -> Option<()> {
+        if !self.program.is_word(home.ty) {
+            let from = load(Width::Bits64, &incoming(index));
+            return self.receive_copy(out, h, &from, home.depth, home.size);
+        }
+        if index >= 6 {
+            return self.receive_copy(out, h, &incoming(index), home.depth, home.size);
+        }
+        if home.size == 0 {
+            return Some(());
+        }
+        let w = width_for(home.size)?;
+        let from = load(Width::Bits64, &Word::Below(spare_depth(index)));
+        self.frame(h).store_in(out, w, &Word::Below(home.depth), &from)
+    }
+
+    /// It overflows unless the frame, the words it passes and the margin fit above the stack's limit.
+    /// `stored`: whether the result's address goes to its place in the frame.
+    pub fn prologue(
+        &self,
+        out: &mut Code,
+        h: Homes<'_>,
+        stored: bool,
+        parameters: u64,
+    ) -> Option<()> {
+        out.push(Instr::LocalGet(FRAME_POINTER));
+        number_code(out, self.plan.size.saturating_add(MARGIN + crate::program::STACK_BOTTOM));
+        out.push(Instr::Compare(Ty::I64, Comparison::Lt(Sign::Unsigned)));
+        let mut overflow = Vec::new();
+        stops(&mut overflow, OVERFLOWS);
+        out.push(Instr::If(plain(), overflow, Vec::new()));
+        if stored {
+            below_code(out, RESULT_DEPTH);
+            out.push(AS_ADDRESS);
+            out.push(Instr::LocalGet(RESULT_LOCAL));
+            out.push(store_word(Width::Bits64));
+        }
+        for index in 0..parameters {
+            let home = self.plan.home(u32::try_from(index).ok()?)?;
+            self.receive_argument(out, h, index, home)?;
+        }
+        Some(())
+    }
+
+    /// The code that sets the pointer, and the depth that the storage reaches.
+    fn begin_storage(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        pointer: u32,
+        ty: MirTy,
+        top: u64,
+    ) -> Option<u64> {
+        let home = self.plan.home(pointer)?;
+        let own = self.concrete(ty)?;
+        let bytes = self.program.size(own)?;
+        let align = self.program.alignment(own)?;
+        let (end, address) = storage_at(top, bytes, align);
+        if end > self.plan.limit || align == 0 {
+            return None;
+        }
+        let to = Object { address: Word::Below(home.depth), ty: home.ty };
+        let command = self.program.set(&to, &of_word(address))?;
+        self.command_code(out, h, &command)?;
+        Some(end)
+    }
+
+    /// A simple statement's command, with the promoted homes in their locals.
+    pub fn placed_code(
+        &self,
+        out: &mut Code,
+        h: Homes<'_>,
+        statement: &Statement<'_>,
+        command: &Command,
+    ) -> Option<()> {
+        if !is_access(statement) && !framed_command(command) {
+            return None;
+        }
+        self.command_code(out, h, command)
+    }
+
+    /// With the promoted homes in their locals if it has code so, else with every home in the frame.
+    fn simply(&mut self, out: &mut Code, h: Homes<'_>, statement: &Statement<'_>) -> Option<()> {
+        let command = self.simple(statement)?;
+        let mark = out.len();
+        if self.placed_code(out, h, statement, &command).is_some() {
+            return Some(());
+        }
+        out.truncate(mark);
+        flush_for_around(out, h)?;
+        self.command_code(out, h.none(), &command)?;
+        fill_code(out, h.promoted);
+        Some(())
+    }
+
+    fn call_statement(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        name: &FunctionRef<'_>,
+        arguments: &[Operand],
+        top: u64,
+    ) -> Option<()> {
+        let home = self.plan.home(to)?;
+        let target = self.callee_code(name)?;
+        self.function_call(out, h, &target, arguments, home, top)
+    }
+
+    // ---- Atomics. There is one thread, so each is a load and a store.
+
+    fn atomic_type(&self, ty: MirTy) -> Option<IntTy> {
+        self.program.as_integer(self.concrete(ty)?)
+    }
+
+    fn fetch_with(
+        &mut self,
+        op: Binary,
+        ty: MirTy,
+        pointer: &Operand,
+        amount: &Operand,
+        to: u32,
+    ) -> Option<Command> {
+        let own = self.atomic_type(ty)?;
+        let address = self.read_word(pointer)?;
+        let value = self.read(amount)?;
+        let home = self.local(to)?;
+        let old = self.program.set(&home, &load_integer(own, &address))?;
+        let now = self.program.get(&home)?;
+        let new = of_word(binary(op, &now.low, &value.low));
+        Some(both(old, store_integer(own, &address, &new)))
+    }
+
+    /// The old value goes to `to` first, so nothing may read `to` after that.
+    pub fn atomic(&mut self, name: &Intrinsic<'_>, operands: &[Operand], to: u32) -> Option<Command> {
+        match (name, operands) {
+            (Intrinsic::AtomicLoad(_, ty), [pointer]) => {
+                let own = self.atomic_type(*ty)?;
+                let address = self.read_word(pointer)?;
+                let home = self.local(to)?;
+                self.program.set(&home, &load_integer(own, &address))
+            }
+            (Intrinsic::AtomicStore(_, ty), [pointer, new]) => {
+                let own = self.atomic_type(*ty)?;
+                let address = self.read_word(pointer)?;
+                Some(store_integer(own, &address, &self.read(new)?))
+            }
+            (Intrinsic::Fence, []) => Some(Command::Skip),
+            _ if is_among(to, operands) => None,
+            (Intrinsic::Swap(_, ty), [pointer, new]) => {
+                let own = self.atomic_type(*ty)?;
+                let address = self.read_word(pointer)?;
+                let value = self.read(new)?;
+                let home = self.local(to)?;
+                let old = self.program.set(&home, &load_integer(own, &address))?;
+                Some(both(old, store_integer(own, &address, &value)))
+            }
+            (Intrinsic::CompareExchange(_, ty), [pointer, expected, new]) => {
+                let own = self.atomic_type(*ty)?;
+                let address = self.read_word(pointer)?;
+                let wanted = self.read(expected)?;
+                let value = self.read(new)?;
+                let home = self.local(to)?;
+                let old = self.program.set(&home, &load_integer(own, &address))?;
+                let now = self.program.get(&home)?;
+                let test = binary(Binary::IsEqual, &now.low, &wanted.low);
+                let store = store_integer(own, &address, &value);
+                Some(both(old, Command::Branch(test, Box::new(store), Box::new(Command::Skip))))
+            }
+            (Intrinsic::Fetch(mir::BinaryOp::Add(Mode::Wrapping), _, ty), [pointer, amount]) => {
+                self.fetch_with(Binary::Add, *ty, pointer, amount, to)
+            }
+            (Intrinsic::Fetch(mir::BinaryOp::Sub(Mode::Wrapping), _, ty), [pointer, amount]) => {
+                self.fetch_with(Binary::Subtract, *ty, pointer, amount, to)
+            }
+            _ => None,
+        }
+    }
+
+    fn atomic_code(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        rvalue: &Rvalue<'_>,
+    ) -> Option<()> {
+        let Rvalue::Intrinsic(name, operands) = rvalue else {
+            return None;
+        };
+        let operands: Vec<Operand> = operands.clone().collect();
+        let command = self.atomic(name, &operands, to)?;
+        self.command_code(out, h, &command)
+    }
+
+    fn special_intrinsic(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        name: &Intrinsic<'_>,
+        operands: &[Operand],
+    ) -> Option<()> {
+        match (name, operands) {
+            (Intrinsic::MapPages, [_]) => {
+                let home = self.plan.home(to)?;
+                self.host_call(out, h, MAPS, operands, home)
+            }
+            (Intrinsic::UnmapPages, [_, _]) => {
+                let home = self.plan.home(to)?;
+                self.host_call(out, h, UNMAPS, operands, home)
+            }
+            (Intrinsic::RemapPages, [_, _, _]) => {
+                let home = self.plan.home(to)?;
+                self.host_call(out, h, REMAPS, operands, home)
+            }
+            (Intrinsic::SystemCall(call), _) => {
+                let home = self.plan.home(to)?;
+                number_code(out, call_number(call.name())?);
+                let mut count = 0u64;
+                for a in operands.iter().take(6) {
+                    self.call_word(out, a)?;
+                    count = count.saturating_add(1);
+                }
+                for _ in count..6 {
+                    number_code(out, 0);
+                }
+                out.push(Instr::Call(CALLS_SYSTEM));
+                keep(out, h.temporary, home);
+                Some(())
+            }
+            // There is one thread: a wait may end at once, a wake finds no one, and none can start.
+            (Intrinsic::Wait | Intrinsic::Wake | Intrinsic::Spawn, _) => {
+                let home = self.plan.home(to)?;
+                number_code(out, 0);
+                keep(out, h.temporary, home);
+                Some(())
+            }
+            _ => {
+                let command = self.atomic(name, operands, to)?;
+                self.command_code(out, h.none(), &command)
+            }
+        }
+    }
+
+    fn number_cast(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        types: (MirTy, MirTy),
+        a: &Operand,
+    ) -> Option<()> {
+        let home = self.plan.home(to)?;
+        let from = self.number_form(types.0)?;
+        let into = self.number_form(types.1)?;
+        passed_code(out, self.as_word(a)?);
+        if let Form::AsAFloat(f) = from {
+            to_float(out, f);
+        }
+        cast_code(out, from, into)?;
+        if let Form::AsAFloat(f) = into {
+            from_float(out, f);
+        }
+        keep(out, h.temporary, home);
+        Some(())
+    }
+
+    /// With every home in the frame.
+    fn special(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        rvalue: &Rvalue<'_>,
+    ) -> Option<()> {
+        match rvalue {
+            Rvalue::Intrinsic(name, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.special_intrinsic(out, h, to, name, &operands)
+            }
+            Rvalue::Binary(op, ty, a, b) => {
+                let home = self.plan.home(to)?;
+                let f = self.float_type(*ty)?;
+                let first = self.as_word(a)?;
+                let second = self.as_word(b)?;
+                passed_code(out, first);
+                to_float(out, f);
+                passed_code(out, second);
+                to_float(out, f);
+                float_operation(out, *op, f)?;
+                keep(out, h.temporary, home);
+                Some(())
+            }
+            Rvalue::Cast(old, new, a)
+            | Rvalue::TruncatingCast(old, new, a)
+            | Rvalue::SaturatingCast(old, new, a)
+            | Rvalue::RoundingCast(_, old, new, a) => {
+                self.number_cast(out, h, to, (*old, *new), a)
+            }
+            _ => None,
+        }
+    }
+
+    // ---- With the promoted homes in their locals
+
+    fn keep_mem(&self, out: &mut Code, h: Homes<'_>, home: Home) -> Option<()> {
+        match home_access(h.promoted, home.depth, Width::Bits64) {
+            Access::InMemory if indexed_below(h.temporary, h.promoted) => {
+                keep(out, h.temporary, home);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// Where the word on the stack goes, for the home.
+    fn keep_in(&self, out: &mut Code, h: Homes<'_>, home: Home) -> Option<()> {
+        if home.size == 0 {
+            out.push(Instr::Drop);
+            return Some(());
+        }
+        if let Some(w) = width_for(home.size) {
+            match home_access(h.promoted, home.depth, w) {
+                Access::InLocal(index, float) => {
+                    low_part(out, w);
+                    home_of_word(out, float);
+                    out.push(Instr::LocalSet(index));
+                    return Some(());
+                }
+                Access::InLow(index) => {
+                    low_store(out, w, index);
+                    return Some(());
+                }
+                _ => {}
+            }
+        }
+        self.keep_mem(out, h, home)
+    }
+
+    fn passed_word(&self, out: &mut Code, h: Homes<'_>, it: Passed) -> Option<()> {
+        match it {
+            Passed::WordAt(depth) => self.frame(h).load_below(out, depth, Width::Bits64)?,
+            Passed::AddressAt(_) => {
+                if !h.promoted.is_empty() {
+                    return None;
+                }
+                passed_code(out, it);
+            }
+            Passed::ANumber(n) => number_code(out, n),
+        }
+        Some(())
+    }
+
+    /// An operand as a float: from its `f64` local, or its word, reinterpreted.
+    fn float_pushed(&self, out: &mut Code, h: Homes<'_>, f: FloatTy, it: Passed) -> Option<()> {
+        if let (Passed::WordAt(depth), FloatTy::F64) = (it, f) {
+            if let Access::InLocal(index, true) = home_access(h.promoted, depth, Width::Bits64) {
+                out.push(Instr::LocalGet(index));
+                return Some(());
+            }
+        }
+        self.passed_word(out, h, it)?;
+        to_float(out, f);
+        Some(())
+    }
+
+    /// Where an `f64` on the stack goes.
+    fn keep_float(&self, out: &mut Code, h: Homes<'_>, home: Home) -> Option<()> {
+        if home.size == 8 {
+            if let Access::InLocal(index, true) =
+                home_access(h.promoted, home.depth, Width::Bits64)
+            {
+                out.push(Instr::LocalSet(index));
+                return Some(());
+            }
+        }
+        to_word(out, true);
+        self.keep_in(out, h, home)
+    }
+
+    /// An `f64` result stays a float until it is kept.
+    fn number_cast_in(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        types: (MirTy, MirTy),
+        a: &Operand,
+    ) -> Option<()> {
+        let home = self.plan.home(to)?;
+        let from = self.number_form(types.0)?;
+        let into = self.number_form(types.1)?;
+        let it = self.as_word(a)?;
+        match from {
+            Form::AsAWord(_) => self.passed_word(out, h, it)?,
+            Form::AsAFloat(f) => self.float_pushed(out, h, f, it)?,
+        }
+        cast_code(out, from, into)?;
+        match into {
+            Form::AsAWord(_) => {}
+            Form::AsAFloat(FloatTy::F64) => return self.keep_float(out, h, home),
+            Form::AsAFloat(FloatTy::F32) => from_float(out, FloatTy::F32),
+        }
+        self.keep_in(out, h, home)
+    }
+
+    /// A float operation or a cast. An `f64` result stays a float until it is kept.
+    fn float_code(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        rvalue: &Rvalue<'_>,
+    ) -> Option<()> {
+        match rvalue {
+            Rvalue::Binary(op, ty, a, b) => {
+                let home = self.plan.home(to)?;
+                let f = self.float_type(*ty)?;
+                let first = self.as_word(a)?;
+                let second = self.as_word(b)?;
+                self.float_pushed(out, h, f, first)?;
+                self.float_pushed(out, h, f, second)?;
+                if let (FloatTy::F64, Some(own)) = (f, float_arithmetic(*op)) {
+                    out.push(Instr::FloatBinary(f, own));
+                    return self.keep_float(out, h, home);
+                }
+                float_operation(out, *op, f)?;
+                self.keep_in(out, h, home)
+            }
+            Rvalue::Cast(old, new, a)
+            | Rvalue::TruncatingCast(old, new, a)
+            | Rvalue::SaturatingCast(old, new, a)
+            | Rvalue::RoundingCast(_, old, new, a) => {
+                self.number_cast_in(out, h, to, (*old, *new), a)
+            }
+            _ => None,
+        }
+    }
+
+    /// After a call, with its two words on the stack.
+    fn keep_pair(&self, out: &mut Code, h: Homes<'_>, home: Home) -> Option<()> {
+        if fits_two_words(home.size) {
+            self.keep_in(out, h, second_half(home))?;
+            return self.keep_in(out, h, first_half(home));
+        }
+        if !misses_all(h.promoted, home.depth, crate::mini::frames::padded(home.size)) {
+            return None;
+        }
+        out.push(Instr::Drop);
+        out.push(Instr::Drop);
+        Some(())
+    }
+
+    /// A call with the promoted homes in their locals, which the callee keeps. `None` if there are none.
+    fn kept_call(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        name: &FunctionRef<'_>,
+        arguments: &[Operand],
+        top: u64,
+    ) -> Option<()> {
+        if h.promoted.is_empty() {
+            return None;
+        }
+        let home = self.plan.home(to)?;
+        let target = self.callee_code(name)?;
+        let laid = self.lay(arguments, top)?;
+        let given = self.words_to_pass(arguments, &laid.passed)?;
+        self.has_room_for(given.len())?;
+        self.command_code(out, h, &laid.command)?;
+        self.command_code(out, h, &self.other_words(&given))?;
+        flush_code(out, &self.passed_homes(arguments, h.promoted));
+        below_code(out, self.plan.size.saturating_add(16));
+        place_code(out, home);
+        for index in 0..4 {
+            match given.get(index) {
+                Some(word) => self.word_code(out, h, word)?,
+                None => number_code(out, 0),
+            }
+        }
+        self.call_target(out, h, &target)?;
+        self.keep_pair(out, h, home)
+    }
+
+    /// The code of a statement that keeps the promoted homes in their locals, if it has any so.
+    pub fn direct_code(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        statement: &Statement<'_>,
+    ) -> Option<()> {
+        let mark = out.len();
+        match statement {
+            Statement::Call(to, name, arguments) => {
+                let arguments: Vec<Operand> = arguments.clone().collect();
+                self.kept_call(out, h, *to, name, &arguments, self.plan.homes_end)
+            }
+            Statement::Assign(to, rvalue) => {
+                if let Some(command) = self.simple(statement) {
+                    if self.placed_code(out, h, statement, &command).is_some() {
+                        return Some(());
+                    }
+                    out.truncate(mark);
+                }
+                if self.float_code(out, h, *to, rvalue).is_some() {
+                    return Some(());
+                }
+                out.truncate(mark);
+                self.atomic_code(out, h, *to, rvalue)
+            }
+            _ => {
+                let command = self.simple(statement)?;
+                self.placed_code(out, h, statement, &command)
+            }
+        }
+    }
+
+    fn assign_code(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        rvalue: &Rvalue<'_>,
+        statement: &Statement<'_>,
+    ) -> Option<()> {
+        let mark = out.len();
+        if self.simply(out, h, statement).is_some() {
+            return Some(());
+        }
+        out.truncate(mark);
+        if self.float_code(out, h, to, rvalue).is_some() {
+            return Some(());
+        }
+        out.truncate(mark);
+        if self.atomic_code(out, h, to, rvalue).is_some() {
+            return Some(());
+        }
+        out.truncate(mark);
+        flush_for_around(out, h)?;
+        self.special(out, h, to, rvalue)?;
+        fill_code(out, h.promoted);
+        Some(())
+    }
+
+    /// `depth` counts the WebAssembly labels around the code, and `exits` has the depth of each of MIR's,
+    /// the innermost last.
+    #[partial]
+    fn run_statement(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        result: Concrete,
+        statement: &Statement<'_>,
+        top: u64,
+        depth: u64,
+        exits: &mut Vec<u64>,
+    ) -> Option<()> {
+        match statement {
+            Statement::Assign(to, rvalue) => self.assign_code(out, h, *to, rvalue, statement),
+            Statement::Call(to, name, arguments) => {
+                let arguments: Vec<Operand> = arguments.clone().collect();
+                let mark = out.len();
+                if self.kept_call(out, h, *to, name, &arguments, top).is_some() {
+                    return Some(());
+                }
+                out.truncate(mark);
+                flush_for_around(out, h)?;
+                self.call_statement(out, h, *to, name, &arguments, top)?;
+                fill_code(out, h.promoted);
+                Some(())
+            }
+            Statement::WithStorage(pointer, ty, body) => {
+                let end = self.begin_storage(out, h, *pointer, *ty, top)?;
+                self.run_body(out, h, result, body, end, depth, exits)
+            }
+            Statement::WithWitness(..) => {
+                stops(out, OVERFLOWS);
+                Some(())
+            }
+            Statement::Cond(condition, on_true, on_false) => {
+                let word = self.read_word(condition)?;
+                let (mut test, mut first, mut second) = (Vec::new(), Vec::new(), Vec::new());
+                self.word_code(&mut test, h, &word)?;
+                self.run_body(&mut first, h, result, on_true, top, depth.saturating_add(1), exits)?;
+                self.run_body(&mut second, h, result, on_false, top, depth.saturating_add(1), exits)?;
+                branch_code(out, h.promoted, &mut test, first, second);
+                Some(())
+            }
+            Statement::Switch(a, arms, otherwise) => {
+                let (is_long, bits) = self.bits_of(a)?;
+                self.run_arms(out, h, result, arms.clone(), otherwise, is_long, &bits, top, depth, exits)
+            }
+            Statement::Block(body) => {
+                let mut inner = Vec::new();
+                exits.push(depth);
+                self.run_body(&mut inner, h, result, body, top, depth.saturating_add(1), exits)?;
+                exits.pop();
+                out.push(Instr::Block(plain(), inner));
+                Some(())
+            }
+            Statement::Loop(body) => {
+                let mut inner = Vec::new();
+                exits.push(depth);
+                self.run_body(&mut inner, h, result, body, top, depth.saturating_add(1), exits)?;
+                exits.pop();
+                inner.push(Instr::Br(0));
+                out.push(Instr::Loop(plain(), inner));
+                Some(())
+            }
+            Statement::Exit(index) => {
+                let target = *exits.iter().rev().nth(*index as usize)?;
+                if target >= depth {
+                    return None;
+                }
+                out.push(Instr::Br(depth - 1 - target));
+                Some(())
+            }
+            Statement::Return(a) => self.return_code(out, h, result, a),
+            Statement::Label(_) => Some(()),
+            Statement::Abort(kind) => {
+                stops(out, trap_host(*kind));
+                Some(())
+            }
+            Statement::Unreachable => {
+                out.push(Instr::Unreachable);
+                Some(())
+            }
+            _ => self.simply(out, h, statement),
+        }
+    }
+
+    #[partial]
+    pub fn run_body(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        result: Concrete,
+        body: &Body<'_>,
+        top: u64,
+        depth: u64,
+        exits: &mut Vec<u64>,
+    ) -> Option<()> {
+        for statement in body.clone() {
+            if is_late(&statement) {
+                stops(out, OVERFLOWS);
+                return Some(());
+            }
+            self.run_statement(out, h, result, &statement, top, depth, exits)?;
+        }
+        Some(())
+    }
+
+    #[partial]
+    fn run_arms<'m>(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        result: Concrete,
+        mut arms: List<'m, Arm<'m>>,
+        otherwise: &Body<'_>,
+        is_long: bool,
+        bits: &Number,
+        top: u64,
+        depth: u64,
+        exits: &mut Vec<u64>,
+    ) -> Option<()> {
+        let Some(arm) = arms.next() else {
+            return self.run_body(out, h, result, otherwise, top, depth, exits);
+        };
+        let keys: Vec<u128> = arm.keys.clone().collect();
+        self.word_code(out, h, &is_one_of(is_long, bits, &keys))?;
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        self.run_body(&mut first, h, result, &arm.body, top, depth.saturating_add(1), exits)?;
+        self.run_arms(
+            &mut second,
+            h,
+            result,
+            arms,
+            otherwise,
+            is_long,
+            bits,
+            top,
+            depth.saturating_add(1),
+            exits,
+        )?;
+        out.push(Instr::Eqz(Ty::I64));
+        out.push(Instr::If(plain(), second, first));
+        Some(())
+    }
+}
+
+/// Whether it names a `dyn`'s generic method, whose table would be built as it runs: `late_method`.
+pub fn is_late(statement: &Statement<'_>) -> bool {
+    let name = match statement {
+        Statement::Assign(_, Rvalue::FunctionPointer(name)) => name,
+        Statement::Call(_, name, _) => name,
+        _ => return false,
+    };
+    match name {
+        FunctionRef::Method(mir::GenericArg::Known(_), ..) => false,
+        FunctionRef::Method(_, _, _, more) => more.len() != 0,
+        _ => false,
+    }
+}
