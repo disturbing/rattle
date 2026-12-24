@@ -39,7 +39,7 @@ pub fn words(words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>>
     {
         return None;
     }
-    let listed = crates::parse(&arguments.inputs, arguments).ok()?;
+    let listed = crates::parse(&arguments.inputs, arguments, &[]).ok()?;
     let library = library_among(&listed)?;
     let folder = folder()?;
     let key = key_of(&library, arguments)?;
@@ -126,9 +126,10 @@ fn key_of(library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<String> {
         feed(&mut hasher, name.as_bytes());
     }
     for it in library {
-        // The code has the root's path in its messages.
+        // The code has this path in its messages.
+        let written = it.written.as_ref().map_or_else(|| String::from(it.path), |written| written.path(it.path));
         feed(&mut hasher, it.name.as_bytes());
-        feed(&mut hasher, it.path.as_bytes());
+        feed(&mut hasher, written.as_bytes());
         for name in &it.dependencies {
             feed(&mut hasher, name.as_bytes());
         }
@@ -235,7 +236,8 @@ fn fill(own: &str, library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<
             words.push(format!("{own}/{below}.rtc"));
         }
         words.push(String::from(it.path));
-        let step = Arguments::parse(&words).ok()?;
+        let mut step = Arguments::parse(&words).ok()?;
+        step.written = it.written.clone();
         let beside = (format!("{stem}.rti"), format!("{stem}.rtc"));
         bodies::bodies_beside(&step, Some((beside.0.as_str(), beside.1.as_str())), &pool).ok()?;
     }

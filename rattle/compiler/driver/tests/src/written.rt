@@ -1,0 +1,65 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The paths that a program has in it.
+
+use driver::Written;
+
+/// That of `file`, in a crate `app` with this root, built from `/home/me/work`.
+fn of(root: &str, file: &str) -> String {
+    let starts = [String::from("/home/me/work"), String::from("C:\\Users\\me\\work")];
+    match Written::of_root(root, "app", false, &starts) {
+        Some(written) => written.path(file),
+        None => String::from("as it is"),
+    }
+}
+
+fn of_library(root: &str, file: &str) -> String {
+    match Written::of_root(root, "core", true, &[String::from("/home/me")]) {
+        Some(written) => written.path(file),
+        None => String::from("as it is"),
+    }
+}
+
+#[test]
+fn a_relative_root_stays() {
+    assert_eq!(of("src/main.rt", "src/main.rt"), "as it is");
+    assert_eq!(of("../app/src/main.rt", "../app/src/main.rt"), "as it is");
+    assert_eq!(of("main.rt", "main.rt"), "as it is");
+    assert_eq!(of_library("library/core/src/lib.rt", "library/core/src/lib.rt"), "as it is");
+}
+
+#[test]
+fn below_the_start() {
+    assert_eq!(of("/home/me/work/src/main.rt", "/home/me/work/src/main.rt"), "src/main.rt");
+    assert_eq!(of("/home/me/work/main.rt", "/home/me/work/a/b.rt"), "a/b.rt");
+    assert_eq!(of("/home/me/work/app/src/main.rt", "/home/me/work/app/src/../more.rt"), "app/src/../more.rt");
+}
+
+#[test]
+fn elsewhere() {
+    assert_eq!(of("/opt/app/src/main.rt", "/opt/app/src/main.rt"), "app/main.rt");
+    assert_eq!(of("/opt/app/src/main.rt", "/opt/app/src/a/b.rt"), "app/a/b.rt");
+    assert_eq!(of("/home/me/workshop/main.rt", "/home/me/workshop/main.rt"), "app/main.rt");
+    assert_eq!(of("/opt/app/src/main.rt", "/home/me/secret/shared.rt"), "app/shared.rt");
+}
+
+#[test]
+fn the_library() {
+    assert_eq!(of_library("/home/me/rattle/library/core/src/lib.rt", "/home/me/rattle/library/core/src/num/fused.rt"), "library/core/src/num/fused.rt");
+    assert_eq!(of_library("/usr/lib/rattle/core/src/lib.rt", "/usr/lib/rattle/core/src/lib.rt"), "library/core/src/lib.rt");
+}
+
+#[test]
+fn from_the_top() {
+    let top = Written::of_root("/home/me/app/main.rt", "app", false, &[String::from("/")]);
+    assert_eq!(top.map(|it| it.path("/home/me/app/main.rt")), Some(String::from("app/main.rt")));
+}
+
+#[test]
+fn on_windows() {
+    assert_eq!(of("C:\\Users\\me\\work\\src\\main.rt", "C:\\Users\\me\\work\\src\\a\\b.rt"), "src/a/b.rt");
+    assert_eq!(of("D:/app/src/main.rt", "D:/app/src/a/b.rt"), "app/a/b.rt");
+    assert_eq!(of("\\\\host\\share\\app\\main.rt", "\\\\host\\share\\app\\main.rt"), "app/main.rt");
+    assert_eq!(of("/opt/a\\b/main.rt", "/opt/a\\b/c\\d.rt"), "app/c\\d.rt");
+}
