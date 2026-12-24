@@ -26,8 +26,9 @@ specialize() {
 }
 
 # front CRATE ROOT DEPENDENCY...
+# `build` makes `as` keep the low bits, so these steps have to be told so to give what it gives.
 front() {
-    local name kind words=()
+    local name kind words=(--lossy-casts "$1")
     for name in "${@:3}"; do
         words+=(--interface "$name.interface" --codegen-interface "$name.codegen-interface")
     done

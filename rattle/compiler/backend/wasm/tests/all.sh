@@ -5,9 +5,10 @@
 # all.sh RATTLE DUMP ANTT WORK [PROGRAM...]: tests the wasm32 backend on the programs of tests/wasm (or on those named).
 #
 # For each program, without -O3 and with it:
-# - `rattle build --unproved --target wasm32` and DUMP (tests/dump) have to write the same module;
+# - `rattle build --unproved --target wasm32` and DUMP (tests/dump) have to write the same module, except for
+#   `plain_casts`: its exact casts are those of a proof, which `rattle build --unproved` makes none of;
 # - the AnTT backend has to compute the same bytes and find the same layout (compare.py --survey);
-#   The survey asks the bootstrap's x86 backend what a function names. That one refuses the casts of `casts` and `plain_casts`,
+#   The survey asks the bootstrap's x86 backend what a function names. That one refuses the casts of each program named `*casts`,
 #   so only their bytes are compared, with our layout: the theorem holds for each.
 # - in Node, the module has to print what the interpreter prints for the same MIR, and end the same way.
 #   `clocks` and `channel` are left out of that: the interpreter has no such calls. workerd.mjs runs `channel`.
@@ -34,9 +35,12 @@ bash "$here/calls.sh"
 
 used=() bodies=() mir=() listed=()
 below=
-# step STEP CRATE ENDING ROOT
+# step STEP CRATE ENDING ROOT: with the casts of `rattle build`, but in `plain_casts` with those that a proof is about.
 step() {
-    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "$2.$3" ${used[@]+"${used[@]}"} "$4"
+    local casts=(--lossy-casts "$2")
+    [[ $2 != plain_casts ]] || casts=()
+    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "$2.$3" ${casts[@]+"${casts[@]}"} \
+        ${used[@]+"${used[@]}"} "$4"
 }
 for crate in "${crates[@]}"; do
     root=$library/$crate/src/lib.rt
@@ -64,7 +68,7 @@ for program; do
         "$rattle" build --unproved --target wasm32 ${level[@]+"${level[@]}"} --library-crates "$names" \
             --crate-name "$program" --output "$at.built" "${listed[@]}" "$program=$root$below" 2> "$at.notes" ||
             { cat "$at.notes"; fail "$at: build"; continue; }
-        cmp "$at.built" "$at.wasm" || fail "$at: the build's module isn't the dump's"
+        [[ $program == plain_casts ]] || cmp "$at.built" "$at.wasm" || fail "$at: the build's module isn't the dump's"
         survey=(--survey)
         [[ $program != *casts ]] || survey=()
         python3 "$here/compare.py" ${survey[@]+"${survey[@]}"} --path "$path" --main "$main" --depth "$depth" \
