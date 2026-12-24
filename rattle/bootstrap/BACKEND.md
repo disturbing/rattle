@@ -11,6 +11,7 @@ The backend is proved. Plain AnTT checks the proof, so it rests on no Rattle bin
 | `mounts/` | Lets plain AnTT load the compiler's theory of x86-64, Linux and the runtime. |
 | `assemble.sh`, `modules.sh` | Run the backend in many AnTT processes. |
 | `steps.sh`, `image/` | The steps of `../bootstrap.sh`, and the foreign code that it links into the compiler. |
+| `x64_v1.sh` | Makes the compiler for x86-64 processors without AVX2, from what `../bootstrap.sh` left. |
 | `skipped`, `uncompiled` | The headers, impls, constants and statics that the reference may leave out of stage 1, and the functions that the backend may. Anything else of these kinds stops the build at the end of that stage, which prints the lines to read and add. |
 | `check-steps.sh` | Checks that a stage's files stay in its folder. |
 
