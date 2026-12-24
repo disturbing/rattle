@@ -232,10 +232,12 @@ def compile_library(compiler, target, folder):
         for dep in deps:
             flags += ["--interface", folder / f"{dep}.rti", "--codegen-interface", folder / f"{dep}.rtc"]
         root = f"library/{name}/src/lib.rt"
+        # In an unproved build, `as` keeps the low bits of a number that doesn't fit, so here too. The codegen interface
+        # says which casts a crate has, and the others have to agree with it.
+        flags += ["--lossy-casts", name]
         run(compiler, "interface", *flags, "--codegen-output", folder / f"{name}.rtc",
             "--output", folder / f"{name}.rti", root, cwd=RATTLE)
-        # In an unproved build, `as` keeps the low bits of a number that doesn't fit, so here too.
-        run(compiler, "bodies", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rtb",
+        run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb",
             "--export-output", folder / f"{name}.rtg", root, cwd=RATTLE)
         if target.startswith(("arm64-", "aarch64-")):
             (folder / f"{name}.rtg").unlink()
@@ -244,7 +246,7 @@ def compile_library(compiler, target, folder):
         named = () if target == "x86_64-windows" else ("--target", target)
         run(compiler, "object", *named, "--crate-name", name, "--output", folder / f"{name}.rts",
             folder / f"{name}.rtb", *(folder / f"{dep}.rtg" for dep in deps), cwd=RATTLE)
-        run(compiler, "object", "--baseline", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rto", root,
+        run(compiler, "object", "--baseline", *flags, "--output", folder / f"{name}.rto", root,
             cwd=RATTLE)
 
 
