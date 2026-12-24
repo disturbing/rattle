@@ -3779,10 +3779,19 @@ fn front_ends<'a>(
 /// were installed without a check and how many elsewhere, and the native extensions enabled
 /// (`antt_elab::session::trust_over`); which modules' elaboration was taken from the cache; and
 /// the step and memory limits, when they are not the defaults.
+/// The text of `file` for a check or a report. A surface file reached through a symbolic link is read as a module's file is
+/// ([`antt_elab::project::module_text`]): if its text does not parse, it is refused with none of it quoted (issue #1517).
+fn read_source(file: &str) -> std::io::Result<String> {
+    match antt_elab::ide::is_surface(file) {
+        true => antt_elab::project::module_text(std::path::Path::new(file)),
+        false => std::fs::read_to_string(file),
+    }
+}
+
 fn report(file: &str, opts: CheckOptions) -> ExitCode {
     use antt_elab::report::span_json;
     use serde_json::json;
-    let src = match std::fs::read_to_string(file) {
+    let src = match read_source(file) {
         Ok(s) => s,
         Err(e) => {
             say(format_args!("antt report: cannot read {file}: {e}"));
@@ -6502,7 +6511,7 @@ fn command(kernel: Option<kernel::Given>) -> ExitCode {
             print_artifact(&file, bytes, out)
         };
     }
-    let src = match std::fs::read_to_string(&file) {
+    let src = match read_source(&file) {
         Ok(s) => s,
         Err(e) => {
             say(format_args!("antt: cannot read {file}: {e}"));
