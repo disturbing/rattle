@@ -20,6 +20,7 @@ rattle=$(realpath "$1") dump=$(realpath "$2") antt=$(realpath "$3")
 mkdir "$4"
 cd "$4"
 shift 4
+export RATTLE_CACHE=$PWD/kept
 export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/cache}
 library=$here/../../../../library
 crates=(core os access heap global alloc std)
