@@ -191,7 +191,7 @@ mir, bodies, expand, test-list, and object with --baseline), and of link:
                     Without it, see --target above. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
                     a proof refuses it, since nothing models Windows yet. build takes it only in a
-                    rattle that runs on Windows, with --unproved and --baseline, and says that no proof
+                    rattle that runs on Windows, with --unproved and without -O3, and says that no proof
                     covers the program. `link` takes it only through the program `link_windows`
                     (compiler/cli/link_windows), which writes a PE executable with no theorem. With
                     an `--image` it is a DLL, whose functions the program calls in C's convention.
@@ -883,17 +883,17 @@ impl<'a> Arguments<'a> {
     }
 
     /// `build` makes a Windows program only with `--unproved` (which `check_unproved` has seen), in a `rattle` that
-    /// runs on Windows, and with the one generator that makes code for Windows. A program with a verdict never
-    /// links for Windows, and the others write ELF files.
+    /// runs on Windows, and not at O3, whose code uses the red zone that Windows doesn't have (the link would refuse it).
+    /// A program with a verdict never links for Windows, and the others write ELF files.
     fn check_windows_build(&self, links_windows: bool) -> Result<(), String> {
         if !links_windows {
             return Err(String::from(
                 "error: `build --target x86_64-windows` is done only by a `rattle` that runs on Windows. Here `object --baseline --target x86_64-windows` compiles a crate, and the program `link_windows` (compiler/cli/link_windows) links them",
             ));
         }
-        if !matches!(self.level(), Level::Baseline) {
+        if matches!(self.level(), Level::O3) {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet. It is the default target of a `rattle` that runs on Windows, and `--target x86_64-linux` asks for the other",
+                "error: `build --target x86_64-windows` takes no `-O3` yet: its code keeps data below the stack pointer, which Windows may overwrite. Leave `-O3` out, or give `--target x86_64-linux`",
             ));
         }
         if self.is_incremental {
