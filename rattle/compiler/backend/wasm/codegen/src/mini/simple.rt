@@ -1,0 +1,315 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The statements that compile to a command. The counterpart of `RattleMini.Simple`.
+
+use crate::mini::arithmetic;
+use crate::mini::objects::{Object, all};
+use crate::mini::operands::{is_among, word_at};
+use crate::mini::program::{Inside, Program};
+use crate::mini::scalars::Reader;
+use crate::mini::words::{Binary, Command, Item, Number, Word, binary, both, literal, of_word};
+use base::ItemId;
+use layout::{Concrete, View};
+use mir::{BulkOp, GenericArg, ImplConstant, Intrinsic, Local, Operand, Place, Rvalue, Statement};
+
+/// What fills in one field.
+#[derive(Drop)]
+pub enum Part {
+    Operand(Operand),
+    Number(Number),
+}
+
+/// Where a witness's constant is.
+enum Held {
+    ByStatic(ItemId),
+    ByTable(u64),
+}
+
+impl<'a> Program<'a> {
+    fn as_const(&self, it: Concrete) -> Option<u64> {
+        match self.types.view(it) {
+            View::Const(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    #[partial]
+    fn constant_of(&self, witness: Concrete, trait_id: ItemId, index: u32) -> Option<Held> {
+        let (mut witness, mut trait_id, mut index) = (witness, trait_id, index);
+        loop {
+            let found = self.impl_of(witness)?;
+            if found.trait_id != trait_id {
+                return None;
+            }
+            match found.constants.clone().nth(index as usize)? {
+                ImplConstant::InStatic(id) => return Some(Held::ByStatic(id)),
+                ImplConstant::Forwarded(parameter, own, which) => {
+                    witness = self.types.argument(witness, parameter).ok()?;
+                    trait_id = own;
+                    index = which;
+                }
+                ImplConstant::ConstParameter(parameter) => {
+                    let it = self.types.argument(witness, parameter).ok()?;
+                    return Some(Held::ByTable(self.as_const(it)?));
+                }
+            }
+        }
+    }
+}
+
+fn run_bulk(op: BulkOp, a: &Word, b: &Word, count: &Word) -> Option<Command> {
+    let (a, b, count) = (a.clone(), b.clone(), count.clone());
+    match op {
+        BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => Some(Command::MoveBytes(a, b, count)),
+        BulkOp::FillBytes => Some(Command::FillBytes(a, b, count)),
+        BulkOp::CompareBytes => None,
+    }
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    fn set_word(&self, to: &Object, word: Word) -> Option<Command> {
+        self.program.set(to, &of_word(word))
+    }
+
+    fn set_number(&self, to: &Object, n: u64) -> Option<Command> {
+        self.program.set(to, &literal(n as u128))
+    }
+
+    /// An access to a type with no layout aborts.
+    fn sized_place(&mut self, name: &Place<'_>) -> Option<Object> {
+        let it = self.place(name)?;
+        self.program.size(it.ty)?;
+        Some(it)
+    }
+
+    /// Each part goes in one field.
+    pub fn build(&mut self, variant: u32, parts: &[Part], it: &Object) -> Option<Command> {
+        self.program.size(it.ty)?;
+        let mut commands = Vec::new();
+        let mut index = 0;
+        for part in parts {
+            let to = self.program.field(it, variant, index)?;
+            commands.push(match part {
+                Part::Operand(a) => self.write(a, &to)?,
+                Part::Number(number) => self.program.set(&to, number)?,
+            });
+            index += 1;
+        }
+        let tag = self.program.set_tag(it, variant)?;
+        Some(both(all(commands), tag))
+    }
+
+    /// The first element is copied to the others.
+    fn fill_array(&mut self, a: &Operand, it: &Object) -> Option<Command> {
+        let total = self.program.size(it.ty)?;
+        let View::Array(ty, count) = self.program.types.view(it.ty) else {
+            return None;
+        };
+        if total == 0 {
+            return Some(Command::Skip);
+        }
+        let first = self.write(a, &Object { address: it.address.clone(), ty })?;
+        let bytes = self.program.size(ty)?;
+        Some(both(first, Command::Spread(it.address.clone(), bytes, count)))
+    }
+
+    fn run_intrinsic(
+        &mut self,
+        index: Local,
+        to: &Object,
+        name: &Intrinsic<'_>,
+        operands: &[Operand],
+    ) -> Option<Command> {
+        match (name, operands) {
+            (Intrinsic::Wide(op, _), [a, ..]) => {
+                if is_among(index, operands) {
+                    return None;
+                }
+                let own = self.type_of(a)?;
+                let ty = self.program.as_int(own)?;
+                let mut numbers = Vec::new();
+                for it in operands {
+                    numbers.push(self.read(it)?);
+                }
+                let (first, second) = arithmetic::wide(ty, *op, &numbers)?;
+                self.build(0, &[Part::Number(first), Part::Number(second)], to)
+            }
+            (Intrinsic::Select(_), [test, a, b]) => {
+                let word = self.read_word(test)?;
+                let first = self.write(a, to)?;
+                let second = self.write(b, to)?;
+                Some(Command::Branch(word, Box::new(first), Box::new(second)))
+            }
+            (Intrinsic::Repeat(_), [a]) => {
+                if is_among(index, operands) {
+                    return None;
+                }
+                self.fill_array(a, to)
+            }
+            (Intrinsic::BlackBox(_), [a]) => self.write(a, to),
+            (Intrinsic::Transmute(from, _), [a]) => {
+                let old = self.concrete(*from)?;
+                if self.program.size(old)? != self.program.size(to.ty)? {
+                    return None;
+                }
+                self.write(a, &Object { address: to.address.clone(), ty: old })
+            }
+            (Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance, [a]) => {
+                let it = self.read(a)?;
+                self.program.set(to, &it)
+            }
+            (Intrinsic::Prefetch | Intrinsic::SpinLoop, _) => Some(Command::Skip),
+            _ => {
+                let it = self.computed_intrinsic(Reader::Whole, name, operands)?;
+                self.program.set(to, &it)
+            }
+        }
+    }
+
+    fn evaluate(&mut self, index: Local, to: &Object, rvalue: &Rvalue<'_>) -> Option<Command> {
+        match rvalue {
+            Rvalue::Operand(a) => self.write(a, to),
+            Rvalue::ChooseBits(_, a) => {
+                let from = self.source(a)?;
+                self.program.move_object(to, &from)
+            }
+            Rvalue::Construct(_, variant, operands) => {
+                let parts: Vec<Operand> = operands.clone().collect();
+                if is_among(index, &parts) {
+                    return None;
+                }
+                let parts: Vec<Part> = parts.into_iter().map(|it| Part::Operand(it)).collect();
+                self.build(*variant, &parts, to)
+            }
+            Rvalue::Extract(a, variant, part) => {
+                if is_among(index, &[*a]) {
+                    return None;
+                }
+                let whole = self.source(a)?;
+                let from = self.program.field(&whole, *variant, *part as u64)?;
+                self.program.move_object(to, &from)
+            }
+            Rvalue::VariantOf(a) => {
+                let from = self.source(a)?;
+                let word = self.program.get_variant(&from)?;
+                self.set_word(to, word)
+            }
+            Rvalue::Load(from) => {
+                let from = self.sized_place(from)?;
+                self.program.move_object(to, &from)
+            }
+            Rvalue::AddressOf(it) => {
+                let found = self.place(it)?;
+                self.set_word(to, found.address.clone())
+            }
+            Rvalue::VariantAt(it) => {
+                let from = self.place(it)?;
+                let word = self.program.get_variant(&from)?;
+                self.set_word(to, word)
+            }
+            Rvalue::SizeOf(ty) => {
+                let own = self.concrete(*ty)?;
+                let n = self.program.size(own)?;
+                self.set_number(to, n)
+            }
+            Rvalue::AlignOf(ty) => {
+                let own = self.concrete(*ty)?;
+                let n = self.program.alignment(own)?;
+                self.set_number(to, n)
+            }
+            Rvalue::SizeFrom(of) => {
+                let it = self.table(*of)?;
+                self.set_word(to, word_at(&it, 0))
+            }
+            Rvalue::AlignFrom(of) => {
+                let it = self.table(*of)?;
+                self.set_word(to, word_at(&it, 8))
+            }
+            Rvalue::ConstValue(term) => {
+                let it = self.environment.lookup(*term).ok()?;
+                let n = self.program.as_const(it)?;
+                self.set_number(to, n)
+            }
+            Rvalue::IsSame(a, b) => {
+                let first = self.table(*a)?;
+                let second = self.table(*b)?;
+                self.set_word(to, binary(Binary::IsEqual, &first, &second))
+            }
+            Rvalue::FunctionPointer(name) => {
+                let word = self.callee_pointer(name)?;
+                self.set_word(to, word)
+            }
+            Rvalue::TablePointer(term) => {
+                let word = self.table(GenericArg::Known(*term))?;
+                self.set_word(to, word)
+            }
+            Rvalue::StaticPointer(id) => {
+                let word = self.program.item_address(Item::Static(*id))?;
+                self.set_word(to, word)
+            }
+            Rvalue::ThreadLocalPointer(id) => {
+                let it = self.program.item_address(Item::Local(*id))?;
+                self.set_word(to, binary(Binary::Add, &Word::ThreadPointer, &it))
+            }
+            Rvalue::Intrinsic(name, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.run_intrinsic(index, to, name, &operands)
+            }
+            _ => {
+                let it = self.computed(Reader::Whole, rvalue)?;
+                self.program.set(to, &it)
+            }
+        }
+    }
+
+    pub fn simple(&mut self, statement: &Statement<'_>) -> Option<Command> {
+        match statement {
+            Statement::Assign(index, rvalue) => {
+                let to = self.local(*index)?;
+                self.evaluate(*index, &to, rvalue)
+            }
+            Statement::Store(to, a) => {
+                let to = self.sized_place(to)?;
+                self.write(a, &to)
+            }
+            Statement::Vector(index, op) => {
+                let to = self.local(*index)?;
+                self.vector(*index, &to, op)
+            }
+            Statement::Bulk(index, op, operands) => {
+                let to = self.local(*index)?;
+                let mut words = Vec::new();
+                for it in operands.clone() {
+                    words.push(self.read_word(&it)?);
+                }
+                let [a, b, count] = words.as_slice() else {
+                    return None;
+                };
+                if let BulkOp::CompareBytes = op {
+                    use std::rc::Rc;
+                    let word = Word::CompareBytes(
+                        Rc::new(a.clone()),
+                        Rc::new(b.clone()),
+                        Rc::new(count.clone()),
+                    );
+                    return self.set_word(&to, word);
+                }
+                run_bulk(*op, a, b, count)
+            }
+            Statement::ReadConstant(index, GenericArg::Known(witness), trait_id, which) => {
+                let to = self.local(*index)?;
+                let it = self.environment.lookup(*witness).ok()?;
+                match self.program.constant_of(it, *trait_id, *which)? {
+                    Held::ByStatic(id) => {
+                        let address = self.program.item_address(Item::Static(id))?;
+                        let ty = to.ty;
+                        self.program.move_object(&to, &Object { address, ty })
+                    }
+                    Held::ByTable(n) => self.set_number(&to, n),
+                }
+            }
+            _ => None,
+        }
+    }
+}

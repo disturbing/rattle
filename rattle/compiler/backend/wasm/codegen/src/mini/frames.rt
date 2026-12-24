@@ -1,0 +1,160 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is where in a function's frame. The counterpart of `RattleMini.Frames` and of the frame's part of
+//! `RattleMini.Control`. A depth counts bytes below the frame pointer.
+
+use crate::mini::program::{Program, concrete};
+use crate::mini::words::{Binary, Word, binary};
+use layout::{Concrete, Environment};
+use mir::{Body, Function, Local, Operand, Statement, Ty};
+
+pub const RESULT_DEPTH: u64 = 16;
+
+pub const FIRST_HOME: u64 = 64;
+
+pub fn spare_depth(index: u64) -> u64 {
+    24 + 8 * index
+}
+
+#[derive(Clone, Copy)]
+pub struct Home {
+    /// Of its first byte.
+    pub depth: u64,
+    /// With no padding.
+    pub size: u64,
+    pub ty: Concrete,
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    pub homes: Vec<Home>,
+    pub homes_end: u64,
+    pub limit: u64,
+    pub size: u64,
+}
+
+impl Plan {
+    pub fn home(&self, local: Local) -> Option<Home> {
+        self.homes.get(local as usize).copied()
+    }
+}
+
+pub fn padded(size: u64) -> u64 {
+    size.saturating_add(7) / 8 * 8
+}
+
+/// The unit isn't 0.
+pub fn round_up(n: u64, unit: u64) -> u64 {
+    n.saturating_add(unit - 1) / unit * unit
+}
+
+/// How deep storage goes, and its address.
+pub fn storage_at(top: u64, bytes: u64, align: u64) -> (u64, Word) {
+    let end = top.saturating_add(bytes);
+    if align != 0 && 16 % align == 0 {
+        let depth = round_up(end, align);
+        return (depth, Word::Below(depth));
+    }
+    let highest = Word::Below(end);
+    let above = binary(Binary::Remainder, &highest, &Word::Number(align));
+    (end.saturating_add(align), binary(Binary::Subtract, &highest, &above))
+}
+
+/// The depth that it needs, and the most arguments that it passes.
+type Needs = (u64, u64);
+
+fn most(a: Needs, b: Needs) -> Needs {
+    (a.0.max(b.0), a.1.max(b.1))
+}
+
+impl<'a> Program<'a> {
+    fn homes_from(
+        &mut self,
+        environment: &Environment,
+        types: &mut dyn Iterator<Item = Ty>,
+    ) -> Option<(Vec<Home>, u64)> {
+        let mut homes = Vec::new();
+        let mut depth = FIRST_HOME;
+        while let Some(ty) = types.next() {
+            let own = concrete(environment, ty)?;
+            let size = self.size(own)?;
+            depth = depth.saturating_add(padded(size));
+            homes.push(Home { depth, size, ty: own });
+        }
+        Some((homes, depth))
+    }
+
+    fn size_or_zero(&mut self, environment: &Environment, ty: Ty) -> u64 {
+        match concrete(environment, ty) {
+            Some(own) => self.size(own).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    fn alignment_or_zero(&mut self, environment: &Environment, ty: Ty) -> u64 {
+        match concrete(environment, ty) {
+            Some(own) => self.alignment(own).unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    #[partial]
+    fn needs(&mut self, environment: &Environment, statement: &Statement<'_>, top: u64) -> Needs {
+        match statement {
+            Statement::Call(_, _, arguments) => {
+                let mut end = top;
+                let mut count = 0;
+                for it in arguments.clone() {
+                    count += 1;
+                    if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = it {
+                        end = end.saturating_add(padded(self.size_or_zero(environment, ty)));
+                    }
+                }
+                (end, count)
+            }
+            Statement::WithStorage(_, ty, body) => {
+                let align = self.alignment_or_zero(environment, *ty);
+                let bytes = self.size_or_zero(environment, *ty);
+                self.body_needs(environment, body, storage_at(top, bytes, align).0)
+            }
+            Statement::Cond(_, on_true, on_false) => most(
+                self.body_needs(environment, on_true, top),
+                self.body_needs(environment, on_false, top),
+            ),
+            Statement::Switch(_, arms, otherwise) => {
+                let mut found = self.body_needs(environment, otherwise, top);
+                for arm in arms.clone() {
+                    found = most(found, self.body_needs(environment, &arm.body, top));
+                }
+                found
+            }
+            Statement::Block(body) | Statement::Loop(body) => {
+                self.body_needs(environment, body, top)
+            }
+            _ => (top, 0),
+        }
+    }
+
+    #[partial]
+    fn body_needs(&mut self, environment: &Environment, body: &Body<'_>, top: u64) -> Needs {
+        let mut found = (top, 0);
+        for statement in body.clone() {
+            found = most(found, self.needs(environment, &statement, top));
+        }
+        found
+    }
+
+    pub fn plan_for(&mut self, environment: &Environment, f: &Function<'_>) -> Option<Plan> {
+        let mut types = f.parameters.clone().chain(f.variables.clone());
+        let (homes, homes_end) = self.homes_from(environment, &mut types)?;
+        let (limit, most_passed) = self.body_needs(environment, &f.body, homes_end);
+        let size = round_up(limit.saturating_add(8 * most_passed.saturating_sub(6)), 16);
+        if homes_end <= limit && limit <= size && size < 1 << 30 {
+            Some(Plan { homes, homes_end, limit, size })
+        } else {
+            None
+        }
+    }
+}
+

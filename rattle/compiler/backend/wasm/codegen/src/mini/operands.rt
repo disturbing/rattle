@@ -1,0 +1,212 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Locals, operands, places and callees, in a function whose generic arguments are known. The counterpart
+//! of `RattleMini.Operands`.
+
+use crate::mini::arithmetic::extended_bits;
+use crate::mini::objects::{Object, bits_type, plus};
+use crate::mini::program::{Inside, Program, concrete};
+use crate::mini::words::{Binary, Callee, Command, Item, Number, Width, Word, binary, literal, load};
+use layout::Concrete;
+use mir::{Format, FunctionRef, GenericArg, Local, Operand, Place, Projection, Ty};
+use std::rc::Rc;
+
+pub fn constant_of(it: &Operand) -> Option<(Ty, u128)> {
+    match it {
+        Operand::Copy(_) => None,
+        Operand::Constant(ty, bits) => Some((*ty, *bits as u128)),
+        Operand::WideConstant(ty, bits) => Some((*ty, *bits)),
+    }
+}
+
+/// For a value that is written in several steps, which may not change what they read.
+pub fn is_among(it: Local, operands: &[Operand]) -> bool {
+    operands.iter().any(|a| *a == Operand::Copy(it))
+}
+
+fn nan_bits(format: Format, bits: u128) -> bool {
+    let (digits, ones) = match format {
+        Format::Binary32 => (23, 0xff),
+        Format::Binary64 => (52, 0x7ff),
+    };
+    bits >> digits & ones == ones && bits & ((1u128 << digits) - 1) != 0
+}
+
+pub fn word_at(table: &Word, offset: u64) -> Word {
+    load(Width::Bits64, &plus(table, offset))
+}
+
+fn code_behind(pointer: &Word) -> Word {
+    load(Width::Bits64, &binary(Binary::Subtract, pointer, &Word::Number(8)))
+}
+
+impl<'a> Program<'a> {
+    /// A NaN with no bits is no number.
+    fn constant_number(&self, ty: Concrete, bits: u128) -> Option<Number> {
+        match self.scalar(ty)? {
+            Ty::Int(own) => Some(literal(extended_bits(own, bits))),
+            Ty::MaybeNan(format) => {
+                if nan_bits(format, bits) {
+                    None
+                } else {
+                    Some(literal(bits))
+                }
+            }
+            _ => {
+                self.as_integer(ty)?;
+                Some(literal(bits))
+            }
+        }
+    }
+
+    pub fn item_address(&mut self, item: Item) -> Option<Word> {
+        self.places.find(&item)?;
+        self.places.note(&item);
+        Some(Word::AddressOf(Rc::new(item)))
+    }
+
+    pub fn method_of(
+        &mut self,
+        witness: Concrete,
+        trait_id: base::ItemId,
+        index: u32,
+    ) -> Option<Callee> {
+        let (id, generic_args) = self.types.method(witness, trait_id, index).ok()?;
+        Some(Callee { id, generic_args })
+    }
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    pub fn concrete(&self, ty: Ty) -> Option<Concrete> {
+        concrete(self.environment, ty)
+    }
+
+    pub fn local(&self, index: Local) -> Option<Object> {
+        let it = self.plan.home(index)?;
+        Some(Object { address: Word::Below(it.depth), ty: it.ty })
+    }
+
+    pub fn source(&self, it: &Operand) -> Option<Object> {
+        match it {
+            Operand::Copy(index) => self.local(*index),
+            _ => None,
+        }
+    }
+
+    pub fn type_of(&self, it: &Operand) -> Option<Concrete> {
+        match it {
+            Operand::Copy(index) => Some(self.plan.home(*index)?.ty),
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.concrete(*ty),
+        }
+    }
+
+    pub fn read(&self, it: &Operand) -> Option<Number> {
+        match constant_of(it) {
+            None => self.program.get(&self.source(it)?),
+            Some((ty, bits)) => self.program.constant_number(self.concrete(ty)?, bits),
+        }
+    }
+
+    pub fn read_word(&self, it: &Operand) -> Option<Word> {
+        Some(self.read(it)?.low)
+    }
+
+    /// A constant that is no number has no bytes to write.
+    pub fn write(&mut self, it: &Operand, to: &Object) -> Option<Command> {
+        if let Operand::Copy(index) = it {
+            let from = self.local(*index)?;
+            return self.program.move_object(to, &from);
+        }
+        if self.program.as_integer(to.ty).is_none() {
+            return Some(Command::Skip);
+        }
+        let number = self.read(it)?;
+        self.program.set(to, &number)
+    }
+
+    pub fn place(&mut self, it: &Place<'_>) -> Option<Object> {
+        let address = self.read_word(&it.pointer)?;
+        let mut found = Object { address, ty: self.concrete(it.ty)? };
+        for projection in it.projections.clone() {
+            found = match projection {
+                Projection::Field(variant, index) => {
+                    self.program.field(&found, variant, index as u64)?
+                }
+                Projection::Element(index) => {
+                    let word = self.read_word(&index)?;
+                    self.program.element(&found, &word)?
+                }
+                Projection::Further(count) => {
+                    let word = self.read_word(&count)?;
+                    self.program.advance(&found, &word)?
+                }
+                Projection::Unaligned => found,
+            };
+        }
+        Some(found)
+    }
+
+    pub fn table(&mut self, it: GenericArg) -> Option<Word> {
+        match it {
+            GenericArg::Known(index) => {
+                let ty = self.environment.lookup(index).ok()?;
+                self.program.item_address(Item::Table(ty))
+            }
+            GenericArg::FromTable(pointer) => self.read_word(&pointer),
+            GenericArg::TablePart(pointer, index) => {
+                Some(word_at(&self.read_word(&pointer)?, 16 * index as u64 + 8))
+            }
+        }
+    }
+
+    /// The callee, if the name alone says which.
+    pub fn known_callee(&mut self, name: &FunctionRef<'_>) -> Option<Callee> {
+        match name {
+            FunctionRef::Function(id, arguments) => {
+                let mut generic_args = Vec::new();
+                self.read_known(&mut generic_args, arguments)?;
+                Some(Callee { id: *id, generic_args })
+            }
+            FunctionRef::Method(GenericArg::Known(witness), trait_id, index, more) => {
+                let own = self.environment.lookup(*witness).ok()?;
+                let mut found = self.program.method_of(own, *trait_id, *index)?;
+                self.read_known(&mut found.generic_args, more)?;
+                Some(found)
+            }
+            _ => None,
+        }
+    }
+
+    fn read_known(&self, to: &mut Vec<Concrete>, all: &mir::List<'_, GenericArg>) -> Option<()> {
+        for it in all.clone() {
+            let GenericArg::Known(index) = it else {
+                return None;
+            };
+            to.push(self.environment.lookup(index).ok()?);
+        }
+        Some(())
+    }
+
+    pub fn callee_pointer(&mut self, name: &FunctionRef<'_>) -> Option<Word> {
+        match name {
+            FunctionRef::Function(..) | FunctionRef::Method(GenericArg::Known(_), ..) => {
+                let callee = self.known_callee(name)?;
+                Some(plus(&self.program.item_address(Item::Descriptor(callee))?, 8))
+            }
+            FunctionRef::Method(witness, _, index, more) if more.len() == 0 => {
+                Some(word_at(&self.table(*witness)?, 16 * *index as u64))
+            }
+            FunctionRef::Indirect(pointer) => self.read_word(pointer),
+            _ => None,
+        }
+    }
+
+    pub fn callee_code(&mut self, name: &FunctionRef<'_>) -> Option<Word> {
+        if let FunctionRef::Function(..) | FunctionRef::Method(GenericArg::Known(_), ..) = name {
+            let callee = self.known_callee(name)?;
+            return self.program.item_address(Item::Function(callee));
+        }
+        Some(code_behind(&self.callee_pointer(name)?))
+    }
+}
