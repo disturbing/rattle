@@ -4,6 +4,10 @@
 
 # Copies the licenses and notices of everything in build/rattle and build/checked.tar.gz to build/notices,
 # which has to go wherever those go. It needs a network, but no build.
+#
+#     notices.sh [TARGET]    # x86_64-unknown-linux-musl, or aarch64-unknown-linux-musl for linux-arm64's executable
+#
+# Both executables link the same crates of AnTT's lock file, and this lists those for the target.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -18,7 +22,7 @@ scratch=$work/fetch/Cargo.toml
 
 # antt's folder chooses the toolchain, and has the lock file.
 cd ../antt
-musl=x86_64-unknown-linux-musl
+musl=${1:-x86_64-unknown-linux-musl}
 toolchain=$(rustc --print sysroot)
 
 fail() {

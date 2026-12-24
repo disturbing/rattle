@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packs a compiler as a release archive, and writes the installer and checksums of the archives.
 
-    package.py notices build/notices            # for macOS; Linux has bootstrap/notices.sh
+    package.py notices build/notices            # for macOS; Linux has bootstrap/notices.sh [TARGET]
     package.py pack --system arm64-macos --compiler build/rattle --notices build/notices dist
     package.py pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
     package.py finish dist                      # when the archives of all systems are there
@@ -60,6 +60,7 @@ CRATES = {
 # The systems that an archive can be for. install.sh chooses among them.
 SYSTEMS = {
     "arm64-macos": ("rattle", "libantt_facade.dylib"),
+    "arm64-linux": ("rattle",),
     "x86_64-linux": ("rattle",),
     "x86_64-linux-baseline": ("rattle",),  # for processors without AVX2 and what came with it
 }
@@ -171,10 +172,10 @@ def check_macos(files):
         run("codesign", "--verify", "--strict", file)
 
 
-def compile_library(compiler, target):
+def compile_library(compiler, system, target):
     """The paths are relative, since the compiler may keep them for its messages."""
     for name, deps in CRATES.items():
-        flags = ["--crate-name", name, "--library-crates", ",".join(CRATES)]
+        flags = ["--target", system.removesuffix("-baseline"), "--crate-name", name, "--library-crates", ",".join(CRATES)]
         for dep in deps:
             flags += ["--interface", target / f"{dep}.rti", "--codegen-interface", target / f"{dep}.rtc"]
         root = f"library/{name}/src/lib.rt"
@@ -250,7 +251,7 @@ def pack(system, compiler, given_notices, output, allow_dirty):
             file.chmod(0o755)
         if system.endswith("-macos"):
             check_macos(binaries)
-        compile_library(binaries[0], root / "lib")
+        compile_library(binaries[0], system, root / "lib")
         copy_sources(root / "library")
         copy_logic(root)
         shutil.copytree(given_notices, root / "notices")

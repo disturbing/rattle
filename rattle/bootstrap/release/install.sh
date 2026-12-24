@@ -168,7 +168,7 @@ main() {
     *) echo "Add it to your PATH:  export PATH=\"$bin:\$PATH\"" ;;
   esac
   echo "To build hello.rt with the standard library:"
-  echo "  rattle build --unproved $(host_target "$system")--crate-name hello --output hello \\"
+  echo "  rattle build --unproved --crate-name hello --output hello \\"
   echo "    \$(cat $folder/std.crates) hello=hello.rt,core,std"
 }
 
@@ -186,14 +186,6 @@ write_words() {
     words="$words --logic $library=$2/logic/$library"
   done < "$1/logic.hashes"
   echo "$words" > "$1/logic.words"
-}
-
-# The compiler's default target is x86_64-linux on every system.
-host_target() {
-  case $1 in
-    x86_64-linux*) ;;
-    *) echo "--target $1 " ;;
-  esac
 }
 
 main "$@"
