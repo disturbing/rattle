@@ -236,6 +236,20 @@ class Affected(Tree):
         files = affected.changed(base, head, self.root)
         self.assertEqual(affected.packages(files, self.root / "rattle"), ["compiler/a", "compiler/b"])
 
+    def test_a_file_in_no_target_picks_nothing(self):
+        self.write({"rattle/compiler/BUILD.bazel": "", "rattle/compiler/a/BUILD.bazel": ""})
+        files = ["rattle/compiler/wasm/proofs/A.antt", "rattle/compiler/a/src/deep/b.rt"]
+        self.assertEqual(affected.packages(files, self.root / "rattle"), ["compiler/a"])
+        self.assertEqual(affected.packages(["rattle/compiler/BUILD.bazel"], self.root / "rattle"), ["compiler"])
+
+    def test_what_checks_proofs_picks_every_proof(self):
+        for path, wanted in [("antt/crates/antt-tactics/src/grind.rs", True), ("antt/lib/std/Bool.antt", True), ("rattle/logic/sep/src/A.antt", True),
+                             ("antt/crates/antt/tests/grind.rs", False), ("antt/crates/antt-cli/src/lib.rs", False),
+                             ("antt/tools/a.py", False), ("antt/crates/antt/README.md", False), ("rattle/compiler/a/src/lib.rt", False)]:
+            self.assertEqual(affected.is_proving([path]), wanted, path)
+        self.assertEqual(affected.query([], True), affected.query([]) + " union (tests(//compiler:proved) except set("
+                         "//compiler/cli/bootstrap:bootstrap_verdict_test //compiler/cli/rattle:rattle_verdict_test))")
+
     def test_the_query_has_the_suite_and_what_names_a_changed_crate(self):
         self.assertNotIn("rdeps", affected.query([]))
         self.assertNotIn("rdeps", affected.query(["tests/files"]))
