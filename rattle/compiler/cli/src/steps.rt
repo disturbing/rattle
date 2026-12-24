@@ -241,6 +241,11 @@ pub fn link_inputs(
     inputs: Vec<Input>,
     pool: &Pool,
 ) -> Result<(), String> {
+    if arguments.is_windows {
+        return Err(String::from(
+            "error: `link --target x86_64-windows` is done by the program `link_windows` (compiler/cli/link_windows), not by this one",
+        ));
+    }
     if let Some(path) = arguments.image {
         return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
     }
@@ -367,7 +372,7 @@ fn read_objects(
 }
 
 #[unconfined]
-fn open_objects(
+pub fn open_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Input>), String> {
@@ -478,6 +483,7 @@ fn load(
     session.set_debug_assertions(arguments.has_debug_assertions(arguments.crate_name));
     session.set_edition(arguments.edition_of(arguments.crate_name));
     session.set_variables(arguments.variables_of(arguments.crate_name));
+    session.set_windows(arguments.is_windows);
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
     let mut outcome = session.load(&Disk, root, pool);
     if outcome.is_ok() {

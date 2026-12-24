@@ -88,8 +88,10 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
-  --target TARGET           executable target: x86_64-linux (default), arm64-macos, or aarch64-linux (or arm64-linux).
-                            No machine-code theorem covers ARM64 yet: a verdict for these targets is about MIR only.
+  --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
+                            or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
+                            is about MIR only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
+                            makes or checks a proof refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -144,6 +146,15 @@ options of link and verdict:
   --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
 
+option of the steps that read source and write no proof (interface, codegen-interface, shims,
+mir, bodies, expand, test-list, and object with --baseline), and of link:
+  --target NAME     x86_64-linux (default), or x86_64-windows, for which a file NAME.windows.rt
+                    takes the place of NAME.rt where both are there. A step that makes or checks
+                    a proof refuses it, since nothing models Windows yet, and so does build, which
+                    writes only ELF files. `link` takes it only through the program `link_windows`
+                    (compiler/cli/link_windows), which writes a PE executable with no theorem, and
+                    takes no `--image`: the other programs refuse it
+
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
                     too. A theorem has the code of each `asm fn` that runs on it, and a verdict
@@ -183,7 +194,7 @@ pub enum Target {
     Arm64Macos,
     Arm64Linux,
     X86_64Linux,
-    /// Present so ARM64 match arms stay exhaustive with upstream. This tree does not parse or wire it.
+    /// Unverified. `NAME.windows.rt` replaces `NAME.rt`; proof steps refuse it.
     X86_64Windows,
 }
 
@@ -250,6 +261,8 @@ pub struct Arguments<'a> {
     table_space: u64,
     pub uses_avx512: bool,
     pub foreign_stack: u64,
+    /// Whether a `.windows.rt` file stands in for its `.rt` file.
+    pub is_windows: bool,
     search_depth: u32,
     effort: EffortConfig,
     pub tests: Tests,
@@ -310,6 +323,7 @@ impl<'a> Arguments<'a> {
             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
+            is_windows: false,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
             tests: Tests::Erased,
@@ -385,6 +399,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
         arguments.check_image()?;
+        arguments.check_target()?;
         arguments.check_processor()?;
         arguments.check_mir()?;
         arguments.check_cpu()?;
@@ -473,6 +488,58 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
         }
         Ok(())
+    }
+
+    /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
+    /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
+    /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), and not with an
+    /// `--image`, since Windows has no foreign code yet.
+    fn check_target(&self) -> Result<(), String> {
+        let reads_source = match self.step {
+            Step::Build
+            | Step::Interface
+            | Step::CodegenInterface
+            | Step::Shims
+            | Step::Mir
+            | Step::Bodies
+            | Step::Expand
+            | Step::TestList => true,
+            Step::Object => matches!(self.level(), Level::Baseline),
+            Step::Export
+            | Step::Imports
+            | Step::Link
+            | Step::Arm64Link
+            | Step::Interpret
+            | Step::Logic
+            | Step::Contracts
+            | Step::Theorem
+            | Step::Typing
+            | Step::Verdict => false,
+        };
+        if self.is_windows && matches!(self.step, Step::Build) {
+            return Err(String::from(
+                "error: `build` writes only ELF files, so it can't make a program for `--target x86_64-windows` yet: `object --baseline --target x86_64-windows` compiles a crate for it",
+            ));
+        }
+        if self.is_windows && matches!(self.step, Step::Link) && self.image.is_some() {
+            return Err(String::from(
+                "error: `link` with an `--image` takes no `--target x86_64-windows`",
+            ));
+        }
+        if !self.is_windows || reads_source || matches!(self.step, Step::Link) {
+            return Ok(());
+        }
+        if matches!(
+            self.step,
+            Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
+        ) {
+            return Err(String::from(
+                "error: this step makes or checks a proof, and no model of Windows or proof of how it relates to Rattle exists yet, so it refuses `--target x86_64-windows`",
+            ));
+        }
+        Err(String::from(
+            "error: this step reads no source, so it takes no `--target x86_64-windows`",
+        ))
     }
 
     fn check_processor(&self) -> Result<(), String> {
@@ -704,9 +771,12 @@ impl<'a> Arguments<'a> {
             "--table-space" => self.table_space = parse_size(value)?,
             "--processor" => self.uses_avx512 = parse_processor(value)?,
             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+            "--target" => {
+                self.target = parse_target(value)?;
+                self.is_windows = matches!(self.target, Target::X86_64Windows);
+            }
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
-            "--target" => self.target = parse_target(value)?,
             "--cpu" => self.cpu = Some(parse_cpu(value)?),
             "--dynamic-linker" => self.dynamic_linker = Some(value),
             _ => set_effort(&mut self.effort, option, value)?,
@@ -930,8 +1000,9 @@ fn parse_target(word: &str) -> Result<Target, String> {
         "arm64-macos" => Ok(Target::Arm64Macos),
         "aarch64-linux" | "arm64-linux" => Ok(Target::Arm64Linux),
         "x86_64-linux" => Ok(Target::X86_64Linux),
+        "x86_64-windows" => Ok(Target::X86_64Windows),
         _ => Err(format!(
-            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, or `x86_64-linux`)"
+            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, `x86_64-linux`, or `x86_64-windows`)"
         )),
     }
 }
