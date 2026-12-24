@@ -1,0 +1,53 @@
+---
+name: couplet
+description: Check that a Rattle contract pins down its result. Use after writing or changing any `ensures` in a .rt file: run `couplet check --json`, tighten a COUPLET, and never call a DRAFT tight.
+license: Apache-2.0
+---
+
+# Checking Rattle contracts with Couplet
+
+A proved contract can still say too little. If two different results both satisfy a function's `ensures`
+for the same input, the proof tells you less than it seems. Couplet asks that question of every function,
+and answers it with AnTT: a proof that the result is unique, or an input with two results that both pass.
+
+Couplet lives in `rattle/third_party/couplet` and runs on a built Rattle checkout. A mistake, like a wrong
+path, stops it with one line that says what to type instead.
+
+## The loop
+
+1. Write or change the contract, then get `bazel build` to pass. Couplet checks proved contracts only.
+2. From Couplet's folder, run `./couplet check --json CRATE...` for each crate you touched. A path can
+   start at the current folder, at Couplet's folder or at `rattle/`, such as `playground/my_crate`.
+3. Read each entry under `crates[].functions[]`. `verdict` is the plain key and `name` the verdict:
+
+| `verdict` | `name` | Meaning | What you do |
+|---|---|---|---|
+| `tight` | ONE-LINER | AnTT proved one result per input. | Say it is tight. Quote `strategy`. |
+| `loose` | COUPLET | Two results pass for one input. | Show them, then tighten (below). |
+| `unknown` | DRAFT | Couplet couldn't decide. | Say DRAFT and quote `why`. Don't call it tight. |
+| `impossible` | WRITER'S BLOCK | Some allowed input has no result, or `requires` contradicts itself. | Say so. Fix the contract or the `requires`. |
+| `accepted` | FREE VERSE | The user accepted this contract as loose. | Leave it. |
+| `changed` | REVISED | An accepted contract changed since. | Tell the user. It needs their review again. |
+
+4. Rerun after every contract change, until each function you touched is ONE-LINER, or the user has decided.
+
+## A COUPLET
+
+`counterexample.inputs` is the input, and `counterexample.r` and `counterexample.s` are two different
+results that both satisfy the contract. `witness` says whether Rattle verified a body returning each. Show
+the user all three, in words:
+
+> `bigger(x: 0, y: 0)`: both 1 and 0 satisfy `x ≤ result × y ≤ result`, and Rattle verified a body
+> returning each.
+
+Then tighten: make the `ensures` say which result the body returns, so only it passes. Keep the body as it
+is. Build, then run Couplet again. If the user says the looseness is on purpose, they record it themselves
+with `./couplet accept FUNCTION --reason "..."`.
+
+## Rules
+
+- Call a contract tight only on a ONE-LINER from Couplet, never from reading it.
+- A DRAFT is not tight. Say "Couplet couldn't decide", give `why`, and stop there.
+- Never tighten by changing the body, or by adding to `requires`, unless asked.
+- Never run `./couplet accept` yourself. Accepting a loose contract is the user's call.
+- Report the verdict for every function in the run, not only the ones that changed.

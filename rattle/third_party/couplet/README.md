@@ -1,0 +1,385 @@
+# Couplet
+
+**Is your Rattle contract a one-liner, or a couplet?**
+
+[Rattle](https://github.com/anthropics/rattle) proves that a function meets its `ensures` contract. But a
+contract can be proved and still say very little. Couplet asks one question of every function:
+
+> For the same input, can two different results both satisfy the contract?
+
+If not, at most one result passes for each input, and AnTT, Rattle's proof assistant, has checked a proof of it.
+If so, Couplet shows one input and the two results AnTT checked. It also tries to build a body
+returning each answer.
+
+## 30-second demo
+
+A first try at "the bigger of two numbers", in `examples/bigger_weak`:
+
+```
+pub fn bigger(x: u8, y: u8) -> u8
+    ensures { specs.is_max x y result }
+{
+    if x < y { y } else { x }
+}
+```
+
+```
+-- specs/Lib.antt: r is at least x and at least y.
+is_max x y r = (x ≤ r) × (y ≤ r)
+```
+
+The body is right and Rattle proves it. But the contract would also accept 255 every time.
+`examples/bigger_fixed` adds that r is one of the two:
+
+```
+is_max x y r = (x ≤ r) × (y ≤ r) × ((r ≡ x) ⊎ (r ≡ y))
+```
+
+```
+$ ./couplet check examples/bigger_weak examples/bigger_fixed
+...
+couplet 0.6.0: 2 functions in 2 crates
+
+  bigger_weak::bigger   COUPLET         x=0 y=0 → both 1 and 0 pass; Rattle verified bodies returning 1 and 0
+  bigger_fixed::bigger  ONE-LINER       proved by omega
+
+1 couplet, 1 one-liner
+```
+
+## Install
+
+Couplet runs on top of a built Rattle checkout. Building Rattle takes hours the first time; see
+[Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source).
+Couplet also needs Python 3.11 or newer and `bazel` on the PATH (bazelisk works if it runs as `bazel`).
+
+In [d-rattle](https://github.com/disturbing/rattle), Couplet is already in `rattle/third_party/couplet`. From
+the top of the checkout, this runs the demo:
+
+```
+rattle/third_party/couplet/couplet check examples/bigger_weak examples/bigger_fixed
+```
+
+This copy is [notrabbits/rattle-couplet](https://github.com/notrabbits/rattle-couplet) at `6fb12d3`, plus seven
+fixes. Its `evidence/`, `notes/`, `reports/` and `experiments/` folders aren't here, so links to them go to
+that repository. `rattle/REPO.bazel` keeps `cases/` and `examples/` out of `bazel test //...`, since some
+fail on purpose. `work/` isn't kept out, because Couplet builds there: delete it before you run `//...`.
+
+On a built checkout it takes about 10 seconds and ends with a COUPLET and a ONE-LINER. Couplet doesn't
+change Rattle or your crates. It checks a copy of each crate in `work/`.
+
+## Usage
+
+```
+./couplet check <crate folder>...       # from here, from Couplet's folder, from rattle/, or absolute
+./couplet check --plain ...             # plain verdict names: tight, loose, unknown...
+./couplet check --private ...           # include private functions and methods
+./couplet check --json ...              # machine-readable output
+./couplet check --no-fail ...           # report verdicts without failing on them
+./couplet check --no-witness ...        # hide witness details in the report
+./couplet strengthen <crate> <function> --ensures '<extra condition>'
+./couplet accept <function> --reason "loose on purpose: any bound will do"
+./couplet accept <function> --reason "..." --keep 'min result most'
+```
+
+`check` exits 1 for COUPLET or REVISED, 2 for DRAFT, WRITER'S BLOCK, a public function it didn't read, a skipped
+crate or an error, and 0 otherwise. The highest code wins. See [JSON and exit codes](docs/json.md)
+for a [working CI example](examples/ci.sh), and read
+[As a gate](docs/json.md#as-a-gate-for-other-peoples-crates) before you check crates you didn't write.
+
+Only one run uses `work/` at a time: a second `check`, `strengthen` or `accept --keep` says so and waits. One crate
+gets 10 minutes for all its builds, and no new crate starts 25 minutes into a run. On a slow host, set
+`COUPLET_CRATE_LIMIT` or `COUPLET_BATCH_LIMIT` to a whole number of seconds.
+
+`accept` records the contract in `couplet.ledger.json` (or the path in `COUPLET_LEDGER`). The function
+shows as FREE VERSE until its contract changes, then as REVISED if it still comes out COUPLET. If it is now
+ONE-LINER, DRAFT or WRITER'S BLOCK, it shows that. Write `crate/path:inner::name` when a name is in more
+than one crate.
+
+The hash covers the full contract, the types in the signature, and every file in the crate that can change
+what the contract means: `src/`, `specs/`, `lemmas/`, `proofs/Impls`, any AnTT library inside the crate, and
+the build file. So an edit to any of those shows REVISED, even one inside a function body, and the line says
+whether the contract's own text changed. The hash doesn't cover definitions in other crates, AnTT libraries
+outside the crate, Rattle's own libraries or Rattle itself. Entries saved by an older Couplet show as REVISED
+until you accept them again.
+
+A mistake, like a wrong path or a folder that isn't a crate, stops Couplet with one line that says what to
+type instead. Colors turn off when the output isn't a terminal or when `NO_COLOR` is set. A
+`couplet.toml` in the current folder or beside the script can set them:
+
+```toml
+plain = false            # true: plain verdict names
+[colors]                 # by poetic or plain name, as "#rrggbb"
+COUPLET = "#e0a030"
+```
+
+### Keep one part fixed
+
+Pass `--keep` to `accept` with one line of AnTT using the parameters and `result` to name the part of
+the answer that must stay fixed:
+
+```
+./couplet accept match_about --reason "past most, any valid match works" --keep 'min result most'
+```
+
+This `match_about` is zlib's with the promise [PR 1060](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/pr1060/README.md) adds. Without that promise
+Couplet refuses, because the part isn't fixed: at `most = 64`, both 0 and 64 pass.
+
+Couplet checks the crate again and accepts only if AnTT proves that any two allowed answers give the
+same value for that part, and confirms one allowed input and two in-range results where the part
+differs. Constants and expressions like `0` or `result - result` are refused. Common names (`min`, `+`,
+`-`, `*`, and with a byte slice `length`, `take`, `drop`) and `s.now` work without imports.
+
+The ledger stores the expression under `"keep"`, and every `check` proves it again while the contract
+hash matches. If that proof fails, times out, or the text in the ledger is refused, the function stays
+COUPLET instead of FREE VERSE.
+
+`--keep` proves only that the named part is the same for any two answers the contract allows. It does
+not prove that value is the right one, and Couplet may fail to prove a part that really is fixed.
+
+## What it checks
+
+- **Results and parameters:** unsigned integers (`u8` to `u64`, `usize`), `bool`, and plain structs of those.
+- **Byte slices** can be parameters or results. For `&[u8]`, Couplet compares the bytes in order.
+  It uses length bounds in `requires` to try uniform and mixed bytes up to 96 bytes long.
+  A uniqueness proof covers every length.
+- **Where:** public functions at the top level of each module file, and methods that take `self` by value.
+  Use `--private` to include helpers inside the crate.
+- **Generics:** functions generic over a level (`<level l>`). Functions generic over a type are DRAFT.
+- **Existence:** for every input `requires` allows, at least one result should meet `ensures`. Rattle guarantees
+  that only for `#[total]` functions. For the rest, Couplet tries sample inputs, so a contract no result can meet at
+  some other input can still show ONE-LINER. It matters most when a contract is written before its code:
+  `cases/impossible` builds and still fails it. Sample inputs say little unless `omega` and `grind` can reason about
+  all of `ensures`: the inputs and the result, numbers, comparisons, `==`, `×`, `⊎`, `→`, `+`, `-`, a `*`, `/` or
+  `%` that stays linear in the result, a power with a number as exponent, `length`, and `take`, `drop`, `∷` and `++`
+  of inputs. With anything else, such as a spec that isn't `abbrev`, another function or a `(x : T) →`, ONE-LINER
+  also needs AnTT to check that the value the contract names meets it and fits its type, or that the function always
+  returns and never panics, as in a `#![total]` crate. A contract that AnTT cuts short in its first print is held to
+  the same. Without it the function is DRAFT: see `cases/result_exists`, `cases/hidden_def` and `cases/hidden_spec`.
+- **An allowed input:** if `requires` rules out every input, any promise is tight. So a ONE-LINER with a
+  `requires` also needs one input AnTT confirms is allowed. If Couplet finds none, it says DRAFT.
+
+## Verdicts
+
+| Verdict | Plain name | Meaning |
+|---|---|---|
+| WRITER'S BLOCK | impossible | Some allowed input has no result that meets the contract, or `requires` contradicts itself. |
+| COUPLET | loose | Two different results pass for one input. Rattle verifies both witness bodies. |
+| REVISED | changed | You accepted this one as loose, and its contract has changed since. |
+| DRAFT | unknown | Couplet couldn't decide, and says why. Not a pass. |
+| FREE VERSE | accepted | Loose on purpose: you accepted it, with a reason. |
+| ONE-LINER | tight | At most one result passes for each input. AnTT checked the proof. |
+
+The report is sorted worst first, in that order.
+
+## What it found
+
+In the [milestone 6 run](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/reports/MILESTONE6.md), Couplet could read 26 of 339 public
+functions in Rattle's tests and examples. Checked again on 2026-12-22, 22 of those are ONE-LINER,
+including 10 in zlib. Two are loose and two are DRAFT.
+`tests/programs/by_hand/clauses::small` promises only `result < 5` to demo ghost parameters.
+The other loose contract was zlib's [`equal_bytes`](https://github.com/anthropics/rattle/issues/1505).
+At `a = 0`, `b = 256`, both 0 and 1 pass.
+
+**Loose, and probably fine: the zlib match helpers.** The compressor needs a valid match.
+Choosing a shorter one can change the compressed size. Decompression still gives you the same bytes.
+A Rattle author explains this for `equal_bytes` in a reply on X.
+
+The [zlib ledger](examples/zlib.ledger.json) accepts `equal_bytes` as FREE VERSE.
+In our reading, the same reasoning applies to `match8`, `match16`, `match32`, `match_about`,
+`extend_match` and `header::same_run`.
+
+```bash
+COUPLET_LEDGER=examples/zlib.ledger.json ./couplet check --private --no-fail examples/zlib/bytes examples/zlib/blocks
+```
+
+All seven show as FREE VERSE. A changed contract that still allows two answers shows as REVISED.
+
+With byte slices, Couplet finds five more COUPLETs in zlib's `bytes` crate. Give `match8` eight
+zeroes and compare position 0 with itself. Both 0 and 1 pass. `match16`, `match32`, `match_about`
+and `extend_match` also allow both answers on sample inputs.
+
+Give `match_about` 96 zeroes, both offsets 0 and `most = 64`. For that input, the doc line
+says it may stop at 64 or a little later. The contract also accepts 0 and 1.
+
+`./couplet check --private examples/zlib/blocks` reaches `header::same_run` too.
+Ask for one zero at the start of `[0]`. Both 0 and 1 pass.
+
+[Open Rattle PR 1060](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/pr1060/README.md) adds one promise to each match helper. With it, `equal_bytes`,
+`match8`, `match16`, `match32`, `extend_match` and `header::same_run` are ONE-LINER. `match_about` stays a COUPLET.
+Five of those ONE-LINERs need the saved proof attempts (`COUPLET_ATTEMPTS`). Without them only `match8`
+and `match_about` get a verdict.
+
+See [the adder run](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/reports/DOGFOOD.md) for a full adder and a 4-bit adder.
+
+## Try a stronger contract
+
+What if a caller needed the [longest match](https://github.com/anthropics/rattle/issues/1505#issuecomment-7908240148)?
+Try adding one condition. Every matching prefix within the limit must be at most as long as the answer.
+
+```bash
+./couplet strengthen examples/zlib/bytes match8 \
+  --ensures '(n : ℕ) → n ≤ 8 → take n (drop a s.now) ≡ take n (drop b s.now) → n ≤ result'
+./couplet strengthen examples/zlib/bytes extend_match \
+  --ensures '(n : ℕ) → n ≤ most → take n (drop a s.now) ≡ take n (drop b s.now) → n ≤ result'
+```
+
+For `match8`, the original contract allows 0 and 1 on eight zeroes at equal offsets.
+With the extra clause, 8 passes there. AnTT proves that at most one answer passes
+for any allowed input. Use 16 or 32 for the other two widths.
+
+`strengthen` checks the extra condition alongside the original contract. It tells you
+separately whether the old pair is gone and whether uniqueness holds. A clause can
+rule out both answers by ruling out every answer. Couplet also looks for a result
+that still passes at the old input.
+
+Give `--ensures` one line of AnTT using the parameter names and `result`. It supports
+basic arithmetic, comparisons and list operations such as `take`, `drop` and `length`.
+Use `--private` for a private helper. The crate stays untouched. Proving the body
+meets the new contract and checking existence on other inputs are separate work.
+
+## Contracts an AI wrote
+
+Six runs, 20 small functions each, contracts written by an AI in a fresh session that used no tools
+and had no word of Couplet ([experiments/ai_contracts](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/README.md)).
+Runs 5 and 6 took three answers per function, 60 in all:
+
+| Run | Writer | The writer saw | ONE-LINER | COUPLET | Didn't build | Other DRAFT | Unusable | Repairs |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Claude Sonnet 5.5 | each signature and body | 20 | 0 | 0 | 0 | 0 | 1 |
+| 2 | Claude Sonnet 5.5 | each signature and a one-line description | 20 | 0 | 0 | 0 | 0 | 0 |
+| 3 | Claude Sonnet 5.5 | each signature and a description of properties: 10 pinned to one answer, 10 open | 10 | 10 | 0 | 0 | 0 | 0 |
+| 4 | Claude Sonnet 5.5 | the same, with two or more conditions in each description: 10 pinned, 10 open | 10 | 10 | 0 | 0 | 0 | 0 |
+| [5](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/run5/README.md) | Codex (gpt-6.3-astra) | the same kind of description, on slices and structs: 10 pinned, 10 open | 30 | 27 | 3 | 0 | 0 | 0 |
+| [6](https://github.com/notrabbits/rattle-couplet/blob/6fb12d3ccbc1bd6d171da8b5afe4981f018fb091/experiments/ai_contracts/run6/README.md) | Claude Sonnet 5.5 | the same 20 prompts as run 5 | 24 | 27 | 0 | 4 | 5 | 0 |
+
+In runs 1 and 2 the writer pinned the result with `≡` to a formula taken from the body or the description.
+A contract like that is tight by design, and the example in Rattle's guide is in the same style:
+`result ≡ specs.larger x y`. Run 3 described properties instead. All 10 pinned contracts came out tight,
+and all 10 open ones came out loose, which is what those descriptions allow. One word apart:
+"the largest even number that is at most `x`" is a ONE-LINER, "any even number that is at most `x`" is
+a COUPLET at x=2, where 2 and 0 both pass. Run 4 asked for two or more things at once and came out the
+same: all 10 pinned tight, all 10 open loose.
+
+Runs 5 and 6 used two different models on the same 20 functions. In both, every answer Couplet settled matched
+its label: pinned ones came out ONE-LINER, open ones COUPLET. They part ways elsewhere.
+In run 5, the three `some_byte` contracts don't build. In run 6, five answers hold more than one contract, so
+there is nothing to check. Two `some_byte` answers have no `ensures`, and two `divide` answers stay DRAFT.
+Four answers miss their description, and two of those still come out COUPLET: a contract can allow two
+answers and still allow the wrong ones. Two models, small functions: this says nothing about larger code.
+
+## With Claude Code
+
+[skills/couplet/SKILL.md](skills/couplet/SKILL.md) tells Claude to run `couplet check --json` after it writes
+or changes any `ensures`, to show the two answers and tighten the contract on a COUPLET, and never to call a
+DRAFT tight. To add it for all your projects:
+
+```
+mkdir -p ~/.claude/skills && cp -r rattle/third_party/couplet/skills/couplet ~/.claude/skills/
+```
+
+Or copy it into `.claude/skills/` of your Rattle checkout for that checkout only. Tested on
+`examples/bigger_weak`: an agent following it got COUPLET, tightened the spec and got ONE-LINER.
+
+## What it can't do yet
+
+On Rattle's tests and examples, `python3 scan.py` reads 39 of 352 public functions.
+The scan counts signatures. Run `couplet check` for verdicts.
+
+| First blocker | Functions |
+|---|---|
+| Unsupported result | 161 |
+| No plain `ensures` | 62 |
+| Unsupported parameter | 33 |
+| Generic over a type | 29 |
+| `&self` or `&mut self` | 13 |
+| `async`, `unsafe` or `asm` function | 13 |
+| A `spec`, memory or IO clause beside `ensures` | 2 |
+
+- zlib's `tables::distance_symbol` is DRAFT: its contract uses a table lookup that no strategy or attempt
+  has unfolded yet.
+- A crate with more than about 50 checkable functions may come out DRAFT, because AnTT prints at most 100
+  errors per build.
+- One answer isn't the right answer. Couplet checks how many results a contract allows, not whether they're
+  the right ones. A ONE-LINER can pin the wrong result, and a COUPLET can allow wrong ones: in run 6,
+  `some_byte` promises only `result < 256`.
+- `divide` is DRAFT when its contract says `x ≡ quot * d + rem` and `rem < d`. That pins one answer, but
+  `omega` can't reason about `quot * d`, a product of two unknowns, so Couplet finds no proof.
+- If a crate, or a non-library dependency, has the word `file` or `include_str` anywhere but a plain comment
+  on its own line, every function is DRAFT, even when it's only a variable name. A comment with `"`, `}` or `*/`
+  in it counts too, since code could follow. Outside `library/`, that and the next limit cover about one in six
+  crates of the Rattle checkout.
+- Couplet can't follow `#[path]`. In your crate it says so and exits 2, also with `--no-fail`. In a
+  non-library dependency it means DRAFT. The same goes for a `src/` folder with another kind of file in it, even a
+  license, when the source has the word `path`: a macro could load that file.
+- Every verdict except DRAFT rests on a lemma AnTT checked. You also trust that Couplet states each lemma
+  correctly. The lemma files stay in `work/<crate path>_<8 hex digits>/couplet-*.antt` for review.
+
+## How it decides
+
+It reads each contract from what Rattle generates, not from your source text. Then it tries to prove
+uniqueness by `omega`, by splitting each `⊎` with `omega` in each case, by `grind` for booleans
+and slices, and by reading a "has every property of" contract as an equation. Counterexamples come from
+`omega`'s failed attempts or sample inputs, and each is confirmed by its own lemma before it counts. A final
+build with only the winning proofs must pass, or every verdict in that crate becomes DRAFT. It also checks
+existence, as above.
+
+## Proof attempts for DRAFT
+
+When every strategy fails, Couplet tries the proof attempts in `attempts/<crate>/<contract name>.toml`,
+at most 3 per function. An attempt is either a proof body for Couplet's own uniqueness statement, or a
+counterexample that Couplet's own confirm lemma checks, so an attempt can't change what is proved. Keep the
+body and unfolding to one line each. Imports are plain `from .. use ..` lines. Couplet refuses
+holes and words like `unproved` or `axiom` in any case before building. Every attempt and AnTT's answer goes to `work/attempts.log`. An accepted attempt counts only if
+the final build passes. The attempts so far are in `attempts/`; no model API is called.
+
+```toml
+[[attempt]]
+kind = "counterexample"          # or leave kind out and give: body = "grind (hr, hs)"
+inputs = { a = 0, b = 256 }
+r = 1
+s = 0
+```
+
+## Related work
+
+- [rattle-mutate](https://github.com/MacHatter1/rattle-mutate) changes a function body in a temporary copy,
+  keeps the contract, and records which edits still get past the verifier.
+- [rattle-audit](https://github.com/dhruvildarji/rattle-audit) lists what a reviewer still has to read in a
+  proved Rattle program. Its own `rattle-mutate` changes one thing at a time in a function body and asks
+  Rattle to prove the result; each passing change is "a trial and no verdict".
+- [Guarantee Lab](https://github.com/trapperl/guarantee-lab) also finds calls where a Rattle contract allows
+  two answers. Its scanner searches number and bool inputs and results, and reports a pair the contract
+  accepts. It checks a small fragment exactly; elsewhere a search that finds no pair stays unresolved. In one
+  public case, native Rattle proofs confirmed both answers. It also generates other function bodies that keep
+  the written contract.
+- For Verus, [specdet](https://github.com/q5438722/spec-completeness-checking) does the same kind of check. It
+  proves a contract allows one output per input, or gives an input and two outputs that Verus confirms.
+- [rattle-witness](https://github.com/burhankhatri/rattle-witness) checks contracts against concrete
+  examples, with no proof checking.
+- [rattle-scan](https://github.com/gsing120/rattle-scan) flags weak-looking contracts from their text
+  ("Heuristics only").
+- For Dafny, [DafnyCert](https://arxiv.org/abs/2611.15548) asks the same uniqueness question, with
+  certificates both ways. Also MutDafny (arXiv 2511.15403) for Dafny specs, and SpecAgent (arXiv
+  2610.05132), whose completeness probe checks that a C postcondition fixes the result.
+
+What Couplet adds: for Rattle, AnTT proves uniqueness for every input, including byte slices and structs,
+so a tight contract can get a proof instead of an unresolved search. Like Guarantee Lab and specdet, it shows a
+loose contract's input and two results, and on every check Rattle verifies a body that returns each one. It
+also keeps a ledger of contracts that are loose on purpose.
+
+## Tests
+
+```
+tests/run.sh
+```
+
+It checks the cases and examples listed in [tests/expected.txt](tests/expected.txt), then runs the
+command-line tests, and fails if any verdict changes. `cases/decoy_module` has no functions to list, so
+the command-line tests check it. About eight minutes on a laptop.
+
+## License
+
+Apache-2.0, the same as Rattle. See [LICENSE](LICENSE) and [NOTICE](NOTICE): if you redistribute Couplet,
+keep the NOTICE.
+
+Made by Angel Linares (notrabbits).

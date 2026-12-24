@@ -1,0 +1,109 @@
+# JSON and exit codes
+
+Run `./couplet check --json examples/bigger_weak`. Progress goes to stderr.
+The report goes to stdout, even when a verdict makes the command fail.
+
+| Exit | When |
+| --- | --- |
+| 2 | A command error, a skipped crate, DRAFT, WRITER'S BLOCK, or a public function Couplet didn't read |
+| 1 | COUPLET or REVISED |
+| 0 | Only ONE-LINER or FREE VERSE, or nothing to check |
+
+The highest code wins. REVISED means the old acceptance no longer covers the loose contract.
+`--no-fail` gives every verdict exit 0. A skipped crate or command error still exits 2.
+After argument parsing, a command error produces an `error` string and an empty `crates` array.
+A failure of Couplet's own exits 2 as well, never 1, with `Couplet failed: ..` as the error. If it happens in one
+crate, that crate has the `error` and the others are still checked. The traceback goes to stderr.
+Invalid command syntax and interrupted runs can stop before writing JSON.
+
+## In CI
+
+Run [examples/ci.sh](../examples/ci.sh) from a writable job folder in a built Rattle checkout.
+With Couplet in `rattle/third_party/couplet`, try these from the checkout root in separate jobs.
+
+```bash
+rattle/third_party/couplet/examples/ci.sh examples/bigger_fixed  # exits 0
+rattle/third_party/couplet/examples/ci.sh examples/bigger_weak   # exits 1
+```
+
+Replace the example path with your crate folders. Keep `couplet.json` as an artifact
+even on failure. The script saves the status before reading the report, prints the
+functions that need attention and returns the same status. It uses `--no-witness`
+to leave witness details out of the report.
+
+## As a gate for other people's crates
+
+Couplet judges the contract, not the person who wrote it. If a crate comes from someone you don't know:
+
+- Run Couplet in a sandbox, and write your own `BUILD.bazel`. A build file can run commands. Couplet stops on one
+  that picks its own files, leaves proofs out, or could mean something else in the folder of Couplet's copy.
+- Point `COUPLET_LEDGER` at a file you control. An author can accept their own loose contract.
+- Pass only on ONE-LINER, or on FREE VERSE from your own ledger. Count DRAFT, `unread_public` above 0, a
+  crash, a timeout and an empty `functions` array as not checked, never as a pass. Exit 0 can mean that
+  there was nothing to check, and `--no-fail` always hides the verdict from the exit code.
+- FREE VERSE covers the crate's own files. If a crate or an AnTT library it depends on changes, accept again.
+
+## Schema 1
+
+`schema_version` is the number 1. `version` is Couplet's version string.
+`exit_code` is the integer the command returns, including the effect of `--no-fail`.
+`crates` is an array. Each crate has a path in `crate` and a `functions` array.
+A skipped crate has `skipped` with a reason and an empty array. A crate error uses `error`.
+A checked crate has `unread_public`, the number of public functions in its `src/` that aren't in `functions`:
+those in a `mod` block, a trait, an impl that is generic or of a trait, or a file the crate doesn't declare. A macro call
+outside a function body counts as one, and so does a derive that isn't Rattle's, since either may write a
+function. The count can be too high. It leaves out functions that `pub use` passes on from another crate: check
+those in the crate they come from.
+A checked crate includes its Bazel `target` and elapsed `seconds`. Look for `final_build`
+(`passed` or `FAILED`) when Couplet reached the final build, or `log` for a failed probe.
+
+Each function has a `function` path, a plain `verdict` and a display `name`, even with `--plain`.
+
+| verdict | name | Details |
+| --- | --- | --- |
+| `tight` | ONE-LINER | `strategy` names the uniqueness proof. `allowed_input` is one input AnTT confirmed `requires` allows; it's left out when there is no `requires`. |
+| `loose` | COUPLET | `strategy` and `counterexample` show how two results pass. `keep_error` appears if a ledger `keep` failed. |
+| `accepted` | FREE VERSE | Same as loose, plus the reason in `why`, and `keep` if accepted with `--keep`. |
+| `changed` | REVISED | Same as loose, plus the change in `why`. |
+| `unknown` | DRAFT | `why` explains the `reason` code below. |
+| `impossible` | WRITER'S BLOCK | `strategy` and `why`, with an input in `example` unless no input is allowed. |
+
+DRAFT has one of five reasons. `unsupported` means Couplet can't read or check this signature
+or contract. `build` means a build failed or didn't give a usable answer. `timeout` means a build
+ran out of time. `undecided` means the checks ran without settling the question. `no_input` means at most one result
+passes, but Couplet found no input that `requires` allows, so the promise may cover nothing;
+`allowed_input` is `null` there. It isn't a pass.
+
+A `counterexample` has an `inputs` object and two results, `r` and `s`. Numbers are integers,
+booleans are the strings `"true"` and `"false"`, and structs are objects keyed by field.
+A byte slice is an array of integers from 0 to 255.
+When requested, `witness` maps each printed result to `accepted` or `refused` for the patched body.
+COUPLET requires the confirming lemma and both verified bodies, even with `--no-witness`.
+
+A function can also have `contract`, its `hash`, `hash_error`, notes on `strategies` tried and an
+`existence` note. `contract` is the full unfolded contract when Couplet could read it whole, or what
+the probe printed when it couldn't. `hash` is `full2-` followed by 32 hex digits of SHA-256, or `null` if
+the contract couldn't be read whole (`hash_error` gives one line on why). It covers the full contract, the
+signature's types, and the crate's files that can change what the contract means, not other crates.
+Use `verdict` for the decision. Ignore fields you don't recognize.
+
+`work/last_run.json` holds the array of crates. Each file under `work/reports/` holds one
+checked crate. Both use the same entries as stdout.
+
+## Stronger contracts
+
+`strengthen CRATE FUNCTION --ensures EXPR --json` checks one function. The function
+entry describes the original contract, before any ledger entry. The crate's `proposal`
+contains the added `ensures`, the original pair's fate in `case` (`excluded`, `remains`
+or `unknown`), and `uniqueness` (`proved`, `refuted` or `unknown`). A `survivor` is
+a result AnTT checked at that input against both the old and new conditions.
+The command leaves the ledger and `work/last_run.json` alone.
+
+| Exit | What AnTT checked |
+| --- | --- |
+| 0 | At most one answer for every allowed input, plus a surviving answer at the old input. |
+| 1 | Both original answers still pass. |
+| 2 | Anything else, including just ruling out the old pair, or a command error. |
+
+The extra clause applies to the contract alone. Exit 0 gives no guarantee that the
+implementation meets it, or that an answer exists at every other input.
