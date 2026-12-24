@@ -20,10 +20,18 @@
 //! afterwards, except that `rsp` is already 8 lower after the first. So what follows it has to be an instruction that
 //! ignores `rsp`, the `lea` that measures the frame from `rbp`, or the code is refused.
 //!
+//! The dev generator (`compiler/backend/codegen/quick`) needs no such change: it takes its whole frame before it uses
+//! it. Its code is only read. The optimizing generator does use the red zone, so its code is refused.
+//!
 //! The code is read one instruction after another, so bytes of a constant are never taken for code. The reader knows
-//! what `assembler` writes (`encode.rt`) and the few instructions that this crate and the adapters write as bytes. It
-//! refuses everything else, and also any other load or store at a negative offset from `rsp`. Then the link fails,
-//! with the function's name. It can't see an access below `rsp` through another register.
+//! the instructions of the three encoders (`assembler`, `quick/src/encode` and `x64_encode`), and the few that this
+//! crate and the adapters write as bytes. It refuses everything else, and also:
+//!
+//! - any other load or store at a negative offset from `rsp`;
+//! - a pointer to below `rsp`, unless it becomes `rsp` or is only compared with the stack's limit.
+//!
+//! Then the link fails, with the function's name. It can't see an access below `rsp` through a register that was set in
+//! another way, such as one that was copied from `rsp` before `rsp` rose.
 //!
 //! No theorem covers this module: this crate is not proved (see `lib.rt`).
 
@@ -90,11 +98,28 @@ pub fn raise(code: &[u8]) -> Option<Vec<u8>> {
             if rest.starts_with(&RAISE) {
                 return None;
             }
-            at += instruction(rest)?;
+            let read = instruction(rest)?;
+            at += read.size;
+            if read.points_below && !only_measures(rest, code.get(at..)?) {
+                return None;
+            }
         }
     }
     // An instruction that is cut short would end past the code.
     if at == code.len() { Some(bytes) } else { None }
+}
+
+/// Whether this `lea` of an address below `rsp` moves `rsp`, or makes a number in `rax` that the `next` instruction
+/// uses up: `cmp rax, r15`, or the `sub rax, [rcx - n]` that comes before it if a value's size isn't known.
+fn only_measures(lea: &[u8], next: &[u8]) -> bool {
+    match lea {
+        [0x48, 0x8D, 0x64 | 0xA4, ..] => true,
+        [0x48, 0x8D, 0x44 | 0x84, ..] => match next {
+            [0x4C, 0x39, 0xF8, ..] | [0x49, 0x3B, 0xC7, ..] | [0x48, 0x2B, 0x41, ..] => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Whether this starts with `lea rax, [rbp + n]` or `lea rsp, [rbp + n]`.
@@ -118,15 +143,25 @@ enum Form {
     Plain(usize),
     /// An operand byte and what it asks for, and then this many bytes of a constant.
     Operand(usize),
-    /// The same, but the operand is an address and nothing is read or written there.
+    /// The same with no constant, and the operand has to be a register.
+    Register,
+    /// The same as `Operand(0)`, but the operand is an address and nothing is read or written there.
     AddressOnly,
 }
 
-/// The size of the instruction at the start of `code`, or `None` if it isn't known or reads or writes below `rsp`.
-fn instruction(code: &[u8]) -> Option<usize> {
-    let mut at = 0;
+#[derive(Clone, Copy)]
+struct Instruction {
+    size: usize,
+    /// It makes the address of a place below `rsp`.
+    points_below: bool,
+}
+
+/// The instruction at the start of `code`, or `None` if it isn't known or reads or writes below `rsp`.
+fn instruction(code: &[u8]) -> Option<Instruction> {
+    let (mut at, mut is_half) = (0, false);
     // `lock`, the segment of the thread's block, and those that are part of an opcode.
     while let 0x65 | 0x66 | 0xF0 | 0xF2 | 0xF3 = *code.get(at)? {
+        is_half |= code[at] == 0x66;
         at += 1;
     }
     let first = *code.get(at)?;
@@ -139,93 +174,140 @@ fn instruction(code: &[u8]) -> Option<usize> {
         rex = first;
         at += 1;
     }
+    let is_wide = rex & 8 != 0;
+    let word = if is_half && !is_wide { 2 } else { 4 };
     let opcode = *code.get(at)?;
-    let form = if opcode == 0x0F {
-        at += 1;
-        two_bytes(code, at)?
+    at += 1;
+    let form = if opcode != 0x0F {
+        one_byte(opcode, is_wide, word, code.get(at).copied())?
     } else {
-        one_byte(opcode, rex & 8 != 0, code.get(at + 1).copied())?
-    };
-    if opcode == 0x0F && *code.get(at)? == 0x3A {
+        let second = *code.get(at)?;
         at += 1;
-    }
-    finish(code, at + 1, rex & 1, form)
+        match second {
+            0x38 | 0x3A => {
+                at += 1;
+                three_bytes(second == 0x3A, *code.get(at - 1)?)?
+            }
+            _ => two_bytes(second, code.get(at).copied())?,
+        }
+    };
+    finish(code, at, rex & 1, form)
 }
 
-fn one_byte(opcode: u8, is_wide: bool, next: Option<u8>) -> Option<Form> {
+/// `word` is the size of a constant that has up to four bytes, and `next` is the byte after the opcode.
+fn one_byte(opcode: u8, is_wide: bool, word: usize, next: Option<u8>) -> Option<Form> {
     match opcode {
         // Arithmetic between a register and an operand.
-        0x00..=0x3B if opcode & 7 == 1 || opcode & 7 == 3 => Some(Form::Operand(0)),
-        0x63 | 0x86..=0x8B | 0xD3 => Some(Form::Operand(0)),
+        0x00..=0x3B if opcode & 7 < 4 => Some(Form::Operand(0)),
+        // `push` and `pop`.
+        0x50..=0x5F => Some(Form::Plain(0)),
+        0x63 | 0x84..=0x8B | 0xD2 | 0xD3 => Some(Form::Operand(0)),
         0x8D => Some(Form::AddressOnly),
-        0x69 | 0x81 => Some(Form::Operand(4)),
-        0x6B | 0x83 | 0xC1 => Some(Form::Operand(1)),
+        0x69 | 0x81 => Some(Form::Operand(word)),
+        0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 => Some(Form::Operand(1)),
         0x70..=0x7F | 0xEB => Some(Form::Plain(1)),
-        0xE8 | 0xE9 => Some(Form::Plain(4)),
+        // With the prefix for 16 bits, processors differ on the size of these.
+        0xE8 | 0xE9 if word == 4 => Some(Form::Plain(4)),
         0x90 | 0x99 | 0xC3 | 0xCC => Some(Form::Plain(0)),
-        0xB8..=0xBF => Some(Form::Plain(if is_wide { 8 } else { 4 })),
+        0xB8..=0xBF => Some(Form::Plain(if is_wide { 8 } else { word })),
         // The operand byte's middle says which instruction these are.
-        0xC7 if next? & 0x38 == 0 => Some(Form::Operand(4)),
-        0xF7 if next? & 0x38 >= 0x20 => Some(Form::Operand(0)),
-        0xFF if next? & 0x38 == 0x10 || next? & 0x38 == 0x20 => Some(Form::Operand(0)),
+        0xC6 | 0xC7 | 0xF6 | 0xF7 | 0xFE | 0xFF => match (opcode, next? >> 3 & 7) {
+            (0xC6 | 0xF6, 0) => Some(Form::Operand(1)),
+            (0xC7 | 0xF7, 0) => Some(Form::Operand(word)),
+            (0xF6 | 0xF7, 2..=7) => Some(Form::Operand(0)),
+            // `inc`, `dec`, and a call or a jump to an address.
+            (0xFE | 0xFF, 0 | 1) | (0xFF, 2 | 4) => Some(Form::Operand(0)),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-/// After `0F`, at `at`.
-fn two_bytes(code: &[u8], at: usize) -> Option<Form> {
-    match *code.get(at)? {
+/// After `0F`. `next` is the byte after the opcode.
+fn two_bytes(opcode: u8, next: Option<u8>) -> Option<Form> {
+    match opcode {
         // `syscall`, `ud2` and `cpuid`.
         0x05 | 0x0B | 0xA2 => Some(Form::Plain(0)),
         // `xgetbv`.
-        0x01 if *code.get(at + 1)? == 0xD0 => Some(Form::Plain(1)),
+        0x01 if next? == 0xD0 => Some(Form::Plain(1)),
+        // A prefetch, conversions, conditional moves and sets, and arithmetic.
+        0x18 | 0x2A..=0x2D | 0x40..=0x4F | 0x90..=0x9F | 0xAF | 0xB6..=0xB8 | 0xBC..=0xBF => Some(Form::Operand(0)),
         0x80..=0x8F => Some(Form::Plain(4)),
-        0x3A if *code.get(at + 1)? == 0x0A || *code.get(at + 1)? == 0x0B => Some(Form::Operand(1)),
-        0x10 | 0x11 | 0x2A | 0x2C | 0x2E | 0x40..=0x4F | 0x51 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5E
-        | 0x6E | 0x7E | 0x90..=0x9F | 0xAF | 0xB0 | 0xB1 | 0xB6..=0xB8 | 0xBC..=0xBF | 0xC0 | 0xC1 =>
-            Some(Form::Operand(0)),
+        // One bit of an operand. In memory, it may be far from the operand's address.
+        0xA3 | 0xAB | 0xB3 | 0xBB => Some(Form::Register),
+        0xBA if next? >= 0xC0 => Some(Form::Operand(1)),
+        0xB0 | 0xB1 | 0xC0 | 0xC1 => Some(Form::Operand(0)),
+        // `bswap`.
+        0xC8..=0xCF => Some(Form::Plain(0)),
+        _ => lanes(opcode),
+    }
+}
+
+/// The instructions on vectors with an opcode of two bytes. They have the same forms after `0F` and in the short map
+/// of a VEX prefix.
+fn lanes(opcode: u8) -> Option<Form> {
+    match opcode {
+        0x10..=0x17 | 0x28 | 0x29 | 0x2E | 0x2F | 0x50..=0x6F | 0x74..=0x76 | 0x7C..=0x7F => Some(Form::Operand(0)),
+        // Shuffles, shifts by a constant, comparisons, and moves of one lane.
+        0x70..=0x73 | 0xC2 | 0xC4..=0xC6 => Some(Form::Operand(1)),
+        // `F7` writes through a register that it doesn't name.
+        0xD0..=0xF6 | 0xF8..=0xFE => Some(Form::Operand(0)),
         _ => None,
+    }
+}
+
+/// After `0F 38`, or after `0F 3A`, whose instructions all have a constant of one byte.
+fn three_bytes(has_constant: bool, opcode: u8) -> Option<Form> {
+    match (has_constant, opcode) {
+        (true, _) => Some(Form::Operand(1)),
+        // A gather adds each lane of a vector to its address, and `F9` and the like have forms of their own.
+        (false, 0x90..=0x93 | 0xF8..=0xFF) => None,
+        (false, _) => Some(Form::Operand(0)),
     }
 }
 
 /// An instruction whose first byte, at `at`, is `C4` or `C5`.
-fn vector(code: &[u8], at: usize) -> Option<usize> {
+fn vector(code: &[u8], at: usize) -> Option<Instruction> {
     let (after, base, map) = if *code.get(at)? == 0xC5 {
         (at + 2, 0, 1)
     } else {
         let second = *code.get(at + 1)?;
         (at + 3, if second & 0x20 == 0 { 1 } else { 0 }, second & 0x1F)
     };
-    let form = match (map, *code.get(after)?) {
-        (1, 0x77) => Form::Plain(0),
-        (1, 0x10 | 0x11 | 0x50) => Form::Operand(0),
-        (2, 0x29 | 0x59 | 0xB9) => Form::Operand(0),
-        (3, 0xF0) => Form::Operand(1),
+    let opcode = *code.get(after)?;
+    let form = match map {
+        // `vzeroupper`.
+        1 if opcode == 0x77 => Form::Plain(0),
+        1 => match opcode {
+            0x2A..=0x2D => Form::Operand(0),
+            _ => lanes(opcode)?,
+        },
+        2 => three_bytes(false, opcode)?,
+        3 => Form::Operand(1),
         _ => return None,
     };
     finish(code, after + 1, base, form)
 }
 
 /// `at` is past the opcode, and `high` is 1 if the operand's register is one of the last eight.
-fn finish(code: &[u8], at: usize, high: u8, form: Form) -> Option<usize> {
-    let (constant, is_access) = match form {
-        Form::Plain(size) => return Some(at + size),
-        Form::Operand(constant) => (constant, true),
-        Form::AddressOnly => (0, false),
+fn finish(code: &[u8], at: usize, high: u8, form: Form) -> Option<Instruction> {
+    let constant = match form {
+        Form::Plain(size) => return Some(Instruction { size: at + size, points_below: false }),
+        Form::Operand(constant) => constant,
+        Form::Register | Form::AddressOnly => 0,
     };
     let operand = *code.get(at)?;
     let (mode, mut base) = (operand >> 6, operand & 7);
     let mut at = at + 1;
     if mode == 3 {
-        return Some(at + constant);
+        return Some(Instruction { size: at + constant, points_below: false });
+    }
+    if let Form::Register = form {
+        return None;
     }
     if base == 4 {
-        let scaled = *code.get(at)?;
-        // `assembler` never adds a second register.
-        if scaled & 0x38 != 0x20 {
-            return None;
-        }
-        base = scaled & 7;
+        // The second register that this byte may add is never `rsp`.
+        base = *code.get(at)? & 7;
         at += 1;
     }
 
@@ -236,11 +318,13 @@ fn finish(code: &[u8], at: usize, high: u8, form: Form) -> Option<usize> {
         1 => 1,
         _ => 4,
     };
-    if offset_size > 0 && is_access && mode != 0 && base + 8 * high == RSP {
-        // The last byte has the sign.
-        if *code.get(at + offset_size - 1)? >= 0x80 {
-            return None;
-        }
+    let is_on_stack = mode != 0 && base + 8 * high == RSP;
+    // The last byte has the sign.
+    let is_below = is_on_stack && *code.get(at + offset_size - 1)? >= 0x80;
+    let size = at + offset_size + constant;
+    match form {
+        Form::AddressOnly => Some(Instruction { size, points_below: is_below }),
+        _ if is_below => None,
+        _ => Some(Instruction { size, points_below: false }),
     }
-    Some(at + offset_size + constant)
 }
