@@ -1,7 +1,8 @@
 // Copyright 2026 Open Rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `build --target x86_64-windows` is done only by a `rattle` that runs on Windows, with `--unproved` and `--baseline`.
+//! `build --target x86_64-windows` is done only by a `rattle` that runs on Windows, with `--unproved` and
+//! without `-O3`.
 //! Every other program refuses it, and names `link_windows` (which links) and `object` (which compiles a crate).
 
 use cli::arguments::Arguments;
@@ -47,22 +48,20 @@ fn a_program_that_runs_on_linux_refuses_the_windows_target_and_says_who_does_it(
 }
 
 #[test]
-fn a_rattle_that_runs_on_windows_takes_it_with_baseline() {
+fn a_rattle_that_runs_on_windows_takes_it_with_both_quick_generators() {
+    assert_eq!(is_windows(&build_with(&WINDOWS), true), Ok(true));
     let mut options = WINDOWS.to_vec();
     options.push("--baseline");
     assert_eq!(is_windows(&build_with(&options), true), Ok(true));
 }
 
 #[test]
-fn it_takes_nothing_but_baseline_and_no_incremental_build() {
-    for (level, wanted) in [("", "takes `--baseline`"), ("-O3", "takes `--baseline`")] {
-        let mut options = WINDOWS.to_vec();
-        if !level.is_empty() {
-            options.push(level);
-        }
+fn it_takes_no_o3_and_no_incremental_build() {
+    // Windows is the default there too.
+    for options in [vec!["-O3"], vec!["--target", "x86_64-windows", "-O3"]] {
         match is_windows(&build_with(&options), true) {
-            Err(message) => assert!(message.contains(wanted), "{level}: {message}"),
-            Ok(_) => panic!("took the Windows target with {level:?}"),
+            Err(message) => assert!(message.contains("takes no `-O3`"), "{message}"),
+            Ok(_) => panic!("took the Windows target with -O3"),
         }
     }
     for flag in ["--incremental", "--watch"] {
@@ -106,6 +105,7 @@ fn default_of(step: &str, more: &[&str], links_windows: bool) -> Result<bool, St
 #[test]
 fn a_rattle_that_runs_on_windows_compiles_for_windows_by_default() {
     assert_eq!(is_windows(&build_with(&["--baseline"]), true), Ok(true));
+    assert_eq!(is_windows(&build_with(&[]), true), Ok(true));
     for step in ["interface", "codegen-interface", "shims", "mir", "bodies", "expand", "test-list"] {
         assert_eq!(default_of(step, &[], true), Ok(true), "{step}");
         assert_eq!(default_of(step, &["--target", "x86_64-linux"], true), Ok(false), "{step}");
