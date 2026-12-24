@@ -19,7 +19,11 @@ WRITER = "BATTLESHIP_BAZEL_CACHE_WRITER"
 ENVIRONMENT = "main-cache"
 FULL = "full.yml"
 ON_MAIN = "github.ref == 'refs/heads/main'"
-MAY_WRITE = {"contents": "write", "id-token": "write", "attestations": "write"}
+# `publish` makes the prerelease and attests it. `release` only marks it once everything has passed.
+MAY_WRITE = {
+    "publish": {"contents": "write", "id-token": "write", "attestations": "write"},
+    "release": {"contents": "write"},
+}
 
 
 def load(path):
@@ -106,8 +110,8 @@ def full(name, workflow):
         granted = writes(job.get("permissions"))
         if takes_secret and (job_id != "check" or environment(job) != ENVIRONMENT):
             yield f"job {job_id} must not take a secret. Only job check may, from the environment {ENVIRONMENT}"
-        if granted and (job_id != "publish" or not granted.items() <= MAY_WRITE.items()):
-            yield f"job {job_id} must not have a right to write. Only job publish may, to publish and to attest"
+        if not granted.items() <= MAY_WRITE.get(job_id, {}).items():
+            yield f"job {job_id} must not have a right to write that MAY_WRITE doesn't give it"
         if granted and job.get("runs-on") != "ubuntu-latest":
             yield f"job {job_id} must run on ubuntu-latest, since `find` takes no attestation from another runner"
 

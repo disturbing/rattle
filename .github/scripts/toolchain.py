@@ -10,7 +10,8 @@ toolchain.py find REPOSITORY FOLDER [--may-be-missing]
 toolchain.py fetch REPOSITORY TAG MANIFEST_SHA256 FOLDER
                                       downloads that release's files into FOLDER, and checks each sum
 
-Only full.yml on main publishes, after every test and proof has passed. `find` has GitHub check that: the manifest
+Only full.yml on main publishes, once a compiler has built itself twice to the same bytes. It is a prerelease until
+every test and proof has passed with it, and `find` takes either. `find` has GitHub check who published: the manifest
 needs an attestation that full.yml signed at refs/heads/main. The manifest has the sum of every other file.
 """
 
@@ -273,7 +274,7 @@ def main(words):
             tag = find(repository, Path(folder), wanted)
             if not tag and not options:
                 raise Wrong("no compiler is published yet. Start the workflow `full` on main by hand. "
-                            "It builds the first one from the pinned seed, and publishes it once all tests and proofs pass")
+                            "It builds the first one from the pinned seed, and publishes it before it runs the tests")
             print(f"key={wanted}")
             print(f"tag={tag or ''}")
             print(f"manifest_sha256={sum_of(Path(folder) / 'manifest.json') if tag else ''}")

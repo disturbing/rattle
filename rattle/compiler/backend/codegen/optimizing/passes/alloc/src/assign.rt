@@ -233,7 +233,7 @@ impl Queue {
                     if tag >> 32 != file as u64 {
                         continue;
                     }
-                    let i = tag as u32 as usize;
+                    let i = (tag % ROWS) as usize;
                     let head = owners[owner_index(capacity, file, i)];
                     if head & HAS_GOOD == 0 && !self.conflicts(vs, b, links, head, shape, &walls) {
                         slot = i;
@@ -699,6 +699,9 @@ fn first_span(vs: &VRegs, b: VReg) -> Option<(u32, u32)>
 
 const APERTURE_QUEUE_BITS: u64 = (1u64 << 32) - 1;
 
+/// In a word that holds a slot or a point, the bits from here up are a tag. An `as` doesn't drop them: it must fit.
+const ROWS: u64 = 1 << 32;
+
 #[derive(Clone, Copy)]
 struct SpanExterior {
     left_end: u32,
@@ -794,8 +797,8 @@ fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
         let start = events[2 * i];
         let end = events[2 * i + 1];
         let file = ((start >> 33) & 1) as usize;
-        let a = (start >> 1) as u32;
-        let b = (end >> 1) as u32;
+        let a = ((start >> 1) % ROWS) as u32;
+        let b = ((end >> 1) % ROWS) as u32;
         if start & 1 == 0 || end & 1 != 0 || ((end >> 33) & 1) as usize != file || a >= b {
             return None;
         }
@@ -831,8 +834,8 @@ fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
         let file = ((start >> 33) & 1) as usize;
         let n = kept[file];
         let keys = &heaps[file][..n];
-        let from = (start >> 1) as u32 as u64;
-        let to = (end >> 1) as u32 as u64;
+        let from = (start >> 1) % ROWS;
+        let to = (end >> 1) % ROWS;
         if n > 0 && from <= keys[0] && keys[n - 1] < to {
             common[file] += 1;
         } else {
@@ -873,7 +876,7 @@ fn peak_points(events: &[u64]) -> [Option<u32>; 2] {
             seen[file] = seen[file].saturating_add(1);
             if seen[file] > best[file] {
                 best[file] = seen[file];
-                point[file] = Some((event >> 1) as u32);
+                point[file] = Some(((event >> 1) % ROWS) as u32);
             }
         }
     }
