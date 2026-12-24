@@ -848,6 +848,21 @@ class Statement:
         self.key, self.function, self.attributes, self.node = key, function, attributes, node
 
 
+def _dump(value):
+    """What `ast.dump` is for, in the same words from each version of Python, since they are hashed: that function
+    leaves out other fields in 3.13 and 3.15 than before. A field that is empty is left out here, and so is `ctx`,
+    which follows from where the expression is."""
+    if isinstance(value, ast.Constant):
+        return "Constant(%s)" % ascii(value.value)
+    if isinstance(value, ast.AST):
+        fields = [(name, getattr(value, name, None)) for name in value._fields if name != "ctx"]
+        given = ["%s=%s" % (name, _dump(it)) for name, it in fields if it is not None and it != []]
+        return "%s(%s)" % (type(value).__name__, ", ".join(given))
+    if isinstance(value, list):
+        return "[%s]" % ", ".join(map(_dump, value))
+    return ascii(value)
+
+
 def parse_build(text):
     try:
         module = ast.parse(text)
@@ -868,11 +883,11 @@ def parse_build(text):
             if call.args:
                 attributes["*"] = ast.Tuple(elts=call.args, ctx=ast.Load())
         if function == "load":
-            key = ("load", ast.dump(node))
+            key = ("load", _dump(node))
         elif function and name is not None:
             key = ("rule", function, str(name))
         else:
-            key = ("statement", ast.dump(node))
+            key = ("statement", _dump(node))
         statements.append(Statement(key, function, attributes, node))
     return statements
 
@@ -1514,13 +1529,13 @@ def compare_build(path, old, new):
     after = new.parsed(path, _parse_build_file) if path in new.files else []
 
     def dumps(statement):
-        return {name: ast.dump(value) for name, value in statement.attributes.items()}
+        return {name: _dump(value) for name, value in statement.attributes.items()}
 
     def text(statement):
-        return ast.dump(statement.node)
+        return _dump(statement.node)
 
     def shown(statement):
-        return ast.unparse(statement.node) if hasattr(ast, "unparse") else ast.dump(statement.node)
+        return ast.unparse(statement.node) if hasattr(ast, "unparse") else _dump(statement.node)
 
     def title(statement):
         if statement.key[0] == "rule":

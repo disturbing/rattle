@@ -454,6 +454,16 @@ class TableTest(GuardTest):
     def test_switch_weak_contracts(self):
         self.assertSwitch("weak_contracts", "weak_contracts = []", 'weak_contracts = ["add"]')
 
+    def test_each_version_of_python_gives_the_same_hash(self):
+        # The hash is a constant, so that a version that gives another one fails here.
+        repo = Fixture(self)
+        repo.append(BUILD, """
+load("//bazel:rules.bzl", "glob")
+[rattle_test(name = n + "_é", size = s, proved = not n, **{}) for n, s in [("a", -1), ("b", None)] if n in "ab"]
+rattle_test(name = "other", unproved = {"x": x[1:], "y": lambda a, b = []: a.b or f(*a)}, logic = 1 if a else "\\n")
+""")
+        self.assertEqual(repo.check().hash(), "cd473d6d149d0271")
+
     def test_new_rule_without_a_switch_is_only_listed(self):
         repo = Fixture(self)
         repo.append(BUILD, '\nrattle_test(\n    name = "other",\n    crate = ":demo",\n)\n')
