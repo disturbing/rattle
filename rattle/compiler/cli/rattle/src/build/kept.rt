@@ -25,7 +25,7 @@ use pool::Pool;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Per-crate MIR kept across ARM64 incremental rounds (skipping x86 codegen/specialization).
+/// Per-crate MIR kept across ARM64 and WebAssembly incremental rounds (skipping x86 codegen/specialization).
 #[derive(Drop)]
 pub struct Arm64Kept {
     by_batch: KeptBodies,
@@ -59,7 +59,7 @@ pub struct Kept {
     pub versions: Versions,
     pub object: Option<Arc<Object>>,
     pub specialized: Option<Specialized>,
-    /// Present only for `--target arm64-macos | aarch64-linux` incremental builds.
+    /// Present only for `--target arm64-macos | aarch64-linux | wasm32` incremental builds.
     pub arm64: Option<Arm64Kept>,
 }
 
@@ -113,7 +113,11 @@ impl Kept {
     #[never_panics]
     pub fn new(listed: &Crate<'_>, arguments: &Arguments<'_>, scratches: Scratches) -> Self {
         let (limits, effort) = (arguments.limits, arguments.effort());
-        let is_arm64 = matches!(arguments.target, Target::Arm64Macos | Target::Arm64Linux);
+        // WebAssembly is made from the MIR of whole crates too.
+        let is_arm64 = matches!(
+            arguments.target,
+            Target::Arm64Macos | Target::Arm64Linux | Target::Wasm32
+        );
         let origin = match listed.built() {
             Some(stem) => Origin::Built(BuiltFiles {
                 stem: String::from(stem),

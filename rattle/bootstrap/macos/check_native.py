@@ -2,6 +2,8 @@
 """Run ARM64 engine regressions through the installed Rattle driver, without a network."""
 from pathlib import Path
 import argparse
+import select
+import signal
 import subprocess as sp
 import tempfile
 
@@ -148,6 +150,111 @@ def check_casts(compiler, folder, args):
         print(f'casts {source} {args[0]} OK', flush=True)
 
 
+C_POINTERS = TESTS / 'c_pointers'
+
+
+def library_crates():
+    lib = TESTS.parents[2] / 'library'
+    crates = {'core': '', 'os': ',core', 'global': ',core', 'access': ',core,os',
+              'alloc': ',core,global', 'heap': ',core,os,access,alloc',
+              'std': ',core,os,access,heap,global,alloc'}
+    return ['--library-crates', ','.join(crates),
+            *(f'{name}={lib}/{name}/src/lib.rt{uses}' for name, uses in crates.items())]
+
+
+# Each program in tests/c_pointers/src: whether it calls abi.c, its exit status and what it prints.
+C_POINTER_PROGRAMS = {
+    'dlsym': (False, 0, b'7\n'),
+    'qsort': (False, 0, b'1 2 3 4\n'),
+    'own': (False, 0, b'42\n'),
+    'panic': (False, -signal.SIGILL, b''),
+    'main': (True, 42, b''),
+    'threads': (True, 42, b''),
+    'late': (True, 42, b''),
+}
+
+
+def build_c_half(folder):
+    dylib = folder / 'libabi.dylib'
+    sp.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-o', dylib,
+            C_POINTERS / 'abi.c'], check=True, timeout=90)
+    return dylib
+
+
+def run_c_pointer_program(name, how, binary):
+    _, status, stdout = C_POINTER_PROGRAMS[name]
+    run = sp.run([binary], capture_output=True, timeout=60)
+    if (run.returncode, run.stdout) != (status, stdout):
+        raise SystemExit(f'c_pointers {name} {how}: exit={run.returncode}, {run.stdout!r}, {run.stderr!r}')
+
+
+def check_c_pointers(compiler, folder, args):
+    """Pointers of an `extern "C" fn` type, between our code and a C compiler's, with the real library."""
+    dylib = build_c_half(folder)
+    binary = folder / 'c_pointers'
+
+    def build(name, uses_c):
+        return sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+                       *(['--image', dylib] if uses_c else []),
+                       '--crate-name', 'app', '--output', binary, *library_crates(),
+                       f'app={C_POINTERS}/src/{name}.rt,core,os,std'], cwd=folder, capture_output=True, timeout=180)
+
+    for name, (uses_c, _, _) in C_POINTER_PROGRAMS.items():
+        built = build(name, uses_c)
+        if built.returncode != 0:
+            raise SystemExit(f'c_pointers {name} {args}: {built.stderr.decode()}')
+        run_c_pointer_program(name, args, binary)
+    refused = build('win64', False)
+    if refused.returncode == 0 or b"which ARM64 doesn't have" not in refused.stderr:
+        raise SystemExit(f'c_pointers win64 {args}: {refused.returncode}, {refused.stderr!r}')
+    print(f'c_pointers {args[0]} OK', flush=True)
+
+
+def check_c_pointers_again(compiler, folder):
+    """The same in a session that links again after each edit, some of which change only what a pointer
+    points to."""
+    dylib = build_c_half(folder)
+    source, binary = folder / 'edited.rt', folder / 'edited'
+    texts = {name: (C_POINTERS / f'src/{name}.rt').read_text() for name in C_POINTER_PROGRAMS}
+    down = texts['qsort'].replace('*a - *b', '*b - *a')
+    other = texts['qsort'].replace('fn main', 'extern "C" fn other(a: *const i32, b: *const i32) -> i32 '
+                                   '{ unsafe { *b - *a } }\n\nfn main').replace('4, 4, by)', '4, 4, other)')
+    plain = 'use std::println;\n\nfn main() { println!("plain"); }\n'
+    up_out, down_out = (0, b'1 2 3 4\n'), (0, b'4 3 2 1\n')
+    sessions = [
+        ([], [(plain, (0, b'plain\n')), (texts['qsort'], up_out), (down, down_out), (texts['qsort'], up_out),
+              (other, down_out), (texts['own'], (0, b'42\n')), (plain, (0, b'plain\n')),
+              (texts['dlsym'], (0, b'7\n'))]),
+        (['--image', dylib], [(texts['main'], (42, b'')), (texts['threads'], (42, b'')),
+                              (texts['main'], (42, b''))]),
+    ]
+    for flags, rounds in sessions:
+        source.write_text(rounds[0][0])
+        with sp.Popen([compiler, 'build', '--unproved', '--incremental', '--target', 'arm64-macos', *flags,
+                       '--crate-name', 'app', '--output', binary, *library_crates(),
+                       f'app={source},core,os,std'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as session:
+            try:
+                for index, (text, expected) in enumerate(rounds):
+                    if index > 0:
+                        source.write_text(text)
+                        session.stdin.write(b'\n')
+                        session.stdin.flush()
+                    if not select.select([session.stdout], [], [], 180)[0]:
+                        raise SystemExit(f'c_pointers --incremental: round {index} takes too long')
+                    status = session.stdout.readline()
+                    if status != b'ok\n':
+                        raise SystemExit(f'c_pointers --incremental: round {index} gave {status!r}')
+                    run = sp.run([binary], capture_output=True, timeout=60)
+                    if (run.returncode, run.stdout) != expected:
+                        raise SystemExit(f'c_pointers --incremental: round {index}: exit={run.returncode}, '
+                                         f'{run.stdout!r}, {run.stderr!r}')
+            finally:
+                session.stdin.close()
+                if session.poll() is None:
+                    session.terminate()
+    print('c_pointers --incremental OK', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler', type=Path)
@@ -161,6 +268,8 @@ def main():
             check_sockets(compiler, Path(temp), args)
             check_thread_stack(compiler, Path(temp), args)
             check_casts(compiler, Path(temp), args)
+            check_c_pointers(compiler, Path(temp), args)
+        check_c_pointers_again(compiler, Path(temp))
 
 
 if __name__ == '__main__':

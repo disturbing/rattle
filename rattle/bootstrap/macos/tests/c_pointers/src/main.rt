@@ -1,0 +1,732 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `extern "C" fn` pointers in each direction, against `abi.c`, which a C compiler builds. The exit status
+//! is 42, or else 1 after the name of the check that failed.
+
+use std::println;
+use std::thread;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Three { a: u8, b: u8, c: u8 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Five { a: u32, b: u8 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Twelve { a: u32, b: u32, c: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Sixteen { a: u64, b: u64 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Large { a: u64, b: u64, c: u64, d: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Floats2 { a: f32, b: f32 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Floats3 { a: f32, b: f32, c: f32 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Doubles4 { a: f64, b: f64, c: f64, d: f64 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Mixed { a: f64, b: i32 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Wide { a: i128, b: u64 }
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct OneWide { a: i128 }
+#[repr(i8)]
+#[derive(Clone, Copy, PartialEq)]
+enum Sign { Minus = -1, Plus = 1 }
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq)]
+enum Colour { Red = 7, Blue = 8 }
+
+// ---- Each kind of signature: a function of ours, C's own, and C's calls
+
+extern "C" fn our_words(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) -> u64 {
+    a + 3 * b + 5 * c + 7 * d + 11 * e + 13 * f + 17 * g + 19 * h + 23 * i + 29 * j
+}
+
+extern "C" fn our_narrow(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64, i: i8, j: u8, k: i16, l: bool, m: i32, n: u16, o: i8, p: u64) -> i64 {
+    a as i64 + 3 * b as i64 + 5 * c as i64 + 7 * d as i64 + 11 * e as i64 + 13 * f as i64 + 17 * g as i64
+        + 19 * h + 23 * i as i64 + 29 * j as i64 + 31 * k as i64 + 37 * l as i64 + 41 * m as i64
+        + 43 * n as i64 + 47 * o as i64 + 53 * p as i64
+}
+
+extern "C" fn our_floats(a: f32, b: f64, c: f32, d: f64, e: f32, f: f64, g: f32, h: f64, i: f32, j: f64, k: f32, l: f32) -> f64 {
+    a as f64 + 3.0 * b + 5.0 * c as f64 + 7.0 * d + 11.0 * e as f64 + 13.0 * f + 17.0 * g as f64 + 19.0 * h
+        + 23.0 * i as f64 + 29.0 * j + 31.0 * k as f64 + 37.0 * l as f64
+}
+
+extern "C" fn our_one_float(a: f32) -> f32 {
+    a * 2.0
+}
+
+extern "C" fn our_signed_byte(a: i32) -> i8 {
+    (a * 2) as i8
+}
+
+extern "C" fn our_byte(a: i32) -> u8 {
+    (a * 2) as u8
+}
+
+extern "C" fn our_signed_short(a: i32) -> i16 {
+    (a * 2) as i16
+}
+
+extern "C" fn our_unsigned_short(a: i32) -> u16 {
+    (a * 2) as u16
+}
+
+extern "C" fn our_unsigned_int(a: i32) -> u32 {
+    (a * 2) as u32
+}
+
+extern "C" fn our_is_odd(a: u64) -> bool {
+    a & 1 == 1
+}
+
+extern "C" fn our_three(x: Three, y: u8) -> Three {
+    Three { a: x.c, b: x.a, c: x.b + y }
+}
+
+extern "C" fn our_five(x: Five, y: u64) -> Five {
+    Five { a: x.a + x.b as u32, b: y as u8 }
+}
+
+extern "C" fn our_twelve(x: Twelve, y: Three) -> Twelve {
+    Twelve { a: x.c + y.a as u32, b: x.a + y.b as u32, c: x.b + y.c as u32 }
+}
+
+extern "C" fn our_sixteen(x: Sixteen) -> Sixteen {
+    Sixteen { a: x.b, b: x.a * 7 }
+}
+
+extern "C" fn our_large(x: Large, y: u64) -> Large {
+    Large { a: x.c, b: x.b + y, c: x.a, d: x.d * 2 }
+}
+
+extern "C" fn our_floats2(x: Floats2, y: f32) -> Floats2 {
+    Floats2 { a: x.b * y, b: x.a }
+}
+
+extern "C" fn our_floats3(x: Floats3, y: f32) -> Floats3 {
+    Floats3 { a: x.c * y, b: x.a, c: x.b }
+}
+
+extern "C" fn our_doubles4(x: Doubles4, y: f64) -> Doubles4 {
+    Doubles4 { a: x.d * y, b: x.c, c: x.b, d: x.a }
+}
+
+extern "C" fn our_mixed(x: Mixed, y: f64) -> Mixed {
+    Mixed { a: x.a * y, b: x.b * 3 }
+}
+
+extern "C" fn our_wide_words(a: u64, b: i128, c: u8, d: i128, e: u8, f: i128, g: u8, h: i128) -> i128 {
+    a as i128 + 3 * b + 5 * c as i128 + 7 * d + 11 * e as i128 + 13 * f + 17 * g as i128 + 19 * h
+}
+
+extern "C" fn our_one_wide(a: u8, b: OneWide, c: u64, d: OneWide) -> OneWide {
+    OneWide { a: a as i128 + 3 * b.a + 5 * c as i128 + 7 * d.a }
+}
+
+extern "C" fn our_wide(a: u8, b: Wide) -> Wide {
+    Wide { a: b.a + a as i128, b: b.b * 2 }
+}
+
+extern "C" fn our_full(a: Floats3, b: Doubles4, c: Floats2, d: Floats3, e: f32, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64,
+    m: Sixteen, n: Three, o: Large, p: u8, q: Five, r: i16, s: Twelve, t: Mixed, u: bool, v: Doubles4) -> f64 {
+    a.a as f64 + 2.0 * a.b as f64 + 3.0 * a.c as f64 + 5.0 * b.a + 7.0 * b.d + 11.0 * c.a as f64
+        + 13.0 * c.b as f64 + 17.0 * d.a as f64 + 19.0 * d.c as f64 + 23.0 * e as f64
+        + 29.0 * (f + g + h + i + j + k) as f64 + 31.0 * l as f64 + 37.0 * m.a as f64 + 41.0 * m.b as f64
+        + 43.0 * n.a as f64 + 47.0 * n.c as f64 + 53.0 * o.a as f64 + 59.0 * o.d as f64 + 61.0 * p as f64
+        + 67.0 * q.a as f64 + 71.0 * q.b as f64 + 73.0 * r as f64 + 79.0 * s.a as f64 + 83.0 * s.c as f64
+        + 89.0 * t.a + 97.0 * t.b as f64 + 101.0 * u as u8 as f64 + 103.0 * v.a + 107.0 * v.d
+}
+
+extern "C" fn our_signs(a: Sign, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: Colour, j: Sign, k: Sign) -> Sign {
+    if a == Sign::Minus && i == Colour::Red && j == Sign::Minus && k == Sign::Plus && b + c + d + e + f + g + h == 0 {
+        Sign::Minus
+    } else {
+        Sign::Plus
+    }
+}
+
+extern "C" fn our_sum(a: &[u32]) -> u64 {
+    a.iter().fold(a.len() as u64, |all, it| all + *it as u64)
+}
+
+unsafe extern "C" {
+    safe fn words(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) -> u64;
+    safe fn get_words() -> extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    safe fn call_words(f: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64) -> bool;
+    safe fn narrow(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64, i: i8, j: u8, k: i16, l: bool, m: i32, n: u16, o: i8, p: u64) -> i64;
+    safe fn get_narrow() -> extern "C" fn(i8, u8, i16, u16, i32, u32, bool, i64, i8, u8, i16, bool, i32, u16, i8, u64) -> i64;
+    safe fn call_narrow(f: extern "C" fn(i8, u8, i16, u16, i32, u32, bool, i64, i8, u8, i16, bool, i32, u16, i8, u64) -> i64) -> bool;
+    safe fn floats(a: f32, b: f64, c: f32, d: f64, e: f32, f: f64, g: f32, h: f64, i: f32, j: f64, k: f32, l: f32) -> f64;
+    safe fn get_floats() -> extern "C" fn(f32, f64, f32, f64, f32, f64, f32, f64, f32, f64, f32, f32) -> f64;
+    safe fn call_floats(f: extern "C" fn(f32, f64, f32, f64, f32, f64, f32, f64, f32, f64, f32, f32) -> f64) -> bool;
+    safe fn one_float(a: f32) -> f32;
+    safe fn get_one_float() -> extern "C" fn(f32) -> f32;
+    safe fn call_one_float(f: extern "C" fn(f32) -> f32) -> bool;
+    safe fn signed_byte(a: i32) -> i8;
+    safe fn get_signed_byte() -> extern "C" fn(i32) -> i8;
+    safe fn call_signed_byte(f: extern "C" fn(i32) -> i8) -> bool;
+    safe fn byte(a: i32) -> u8;
+    safe fn get_byte() -> extern "C" fn(i32) -> u8;
+    safe fn call_byte(f: extern "C" fn(i32) -> u8) -> bool;
+    safe fn signed_short(a: i32) -> i16;
+    safe fn get_signed_short() -> extern "C" fn(i32) -> i16;
+    safe fn call_signed_short(f: extern "C" fn(i32) -> i16) -> bool;
+    safe fn unsigned_short(a: i32) -> u16;
+    safe fn get_unsigned_short() -> extern "C" fn(i32) -> u16;
+    safe fn call_unsigned_short(f: extern "C" fn(i32) -> u16) -> bool;
+    safe fn unsigned_int(a: i32) -> u32;
+    safe fn get_unsigned_int() -> extern "C" fn(i32) -> u32;
+    safe fn call_unsigned_int(f: extern "C" fn(i32) -> u32) -> bool;
+    safe fn is_odd(a: u64) -> bool;
+    safe fn get_is_odd() -> extern "C" fn(u64) -> bool;
+    safe fn call_is_odd(f: extern "C" fn(u64) -> bool) -> bool;
+    safe fn three(x: Three, y: u8) -> Three;
+    safe fn get_three() -> extern "C" fn(Three, u8) -> Three;
+    safe fn call_three(f: extern "C" fn(Three, u8) -> Three) -> bool;
+    safe fn five(x: Five, y: u64) -> Five;
+    safe fn get_five() -> extern "C" fn(Five, u64) -> Five;
+    safe fn call_five(f: extern "C" fn(Five, u64) -> Five) -> bool;
+    safe fn twelve(x: Twelve, y: Three) -> Twelve;
+    safe fn get_twelve() -> extern "C" fn(Twelve, Three) -> Twelve;
+    safe fn call_twelve(f: extern "C" fn(Twelve, Three) -> Twelve) -> bool;
+    safe fn sixteen(x: Sixteen) -> Sixteen;
+    safe fn get_sixteen() -> extern "C" fn(Sixteen) -> Sixteen;
+    safe fn call_sixteen(f: extern "C" fn(Sixteen) -> Sixteen) -> bool;
+    safe fn large(x: Large, y: u64) -> Large;
+    safe fn get_large() -> extern "C" fn(Large, u64) -> Large;
+    safe fn call_large(f: extern "C" fn(Large, u64) -> Large) -> bool;
+    safe fn floats2(x: Floats2, y: f32) -> Floats2;
+    safe fn get_floats2() -> extern "C" fn(Floats2, f32) -> Floats2;
+    safe fn call_floats2(f: extern "C" fn(Floats2, f32) -> Floats2) -> bool;
+    safe fn floats3(x: Floats3, y: f32) -> Floats3;
+    safe fn get_floats3() -> extern "C" fn(Floats3, f32) -> Floats3;
+    safe fn call_floats3(f: extern "C" fn(Floats3, f32) -> Floats3) -> bool;
+    safe fn doubles4(x: Doubles4, y: f64) -> Doubles4;
+    safe fn get_doubles4() -> extern "C" fn(Doubles4, f64) -> Doubles4;
+    safe fn call_doubles4(f: extern "C" fn(Doubles4, f64) -> Doubles4) -> bool;
+    safe fn mixed(x: Mixed, y: f64) -> Mixed;
+    safe fn get_mixed() -> extern "C" fn(Mixed, f64) -> Mixed;
+    safe fn call_mixed(f: extern "C" fn(Mixed, f64) -> Mixed) -> bool;
+    safe fn wide_words(a: u64, b: i128, c: u8, d: i128, e: u8, f: i128, g: u8, h: i128) -> i128;
+    safe fn get_wide_words() -> extern "C" fn(u64, i128, u8, i128, u8, i128, u8, i128) -> i128;
+    safe fn call_wide_words(f: extern "C" fn(u64, i128, u8, i128, u8, i128, u8, i128) -> i128) -> bool;
+    safe fn one_wide(a: u8, b: OneWide, c: u64, d: OneWide) -> OneWide;
+    safe fn get_one_wide() -> extern "C" fn(u8, OneWide, u64, OneWide) -> OneWide;
+    safe fn call_one_wide(f: extern "C" fn(u8, OneWide, u64, OneWide) -> OneWide) -> bool;
+    safe fn wide(a: u8, b: Wide) -> Wide;
+    safe fn get_wide() -> extern "C" fn(u8, Wide) -> Wide;
+    safe fn call_wide(f: extern "C" fn(u8, Wide) -> Wide) -> bool;
+    safe fn full(a: Floats3, b: Doubles4, c: Floats2, d: Floats3, e: f32, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64,
+    m: Sixteen, n: Three, o: Large, p: u8, q: Five, r: i16, s: Twelve, t: Mixed, u: bool, v: Doubles4) -> f64;
+    safe fn get_full() -> extern "C" fn(Floats3, Doubles4, Floats2, Floats3, f32, u64, u64, u64, u64, u64, u64, u64,
+    Sixteen, Three, Large, u8, Five, i16, Twelve, Mixed, bool, Doubles4) -> f64;
+    safe fn call_full(f: extern "C" fn(Floats3, Doubles4, Floats2, Floats3, f32, u64, u64, u64, u64, u64, u64, u64,
+    Sixteen, Three, Large, u8, Five, i16, Twelve, Mixed, bool, Doubles4) -> f64) -> bool;
+    safe fn signs(a: Sign, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: Colour, j: Sign, k: Sign) -> Sign;
+    safe fn get_signs() -> extern "C" fn(Sign, u64, u64, u64, u64, u64, u64, u64, Colour, Sign, Sign) -> Sign;
+    safe fn call_signs(f: extern "C" fn(Sign, u64, u64, u64, u64, u64, u64, u64, Colour, Sign, Sign) -> Sign) -> bool;
+    safe fn sum(a: &[u32]) -> u64;
+    safe fn get_sum() -> extern "C" fn(&[u32]) -> u64;
+    safe fn call_sum(f: extern "C" fn(&[u32]) -> u64) -> bool;
+    fn call_sum_null(f: extern "C" fn(&[u32]) -> u64) -> bool;
+
+    fn new_square(side: u64) -> *mut Object;
+    fn use_object(it: *mut Object) -> u64;
+    fn is_null(f: Option<Callback>) -> bool;
+    fn are_same(f: Callback, g: Callback) -> bool;
+    fn call(f: Callback, a: u64) -> u64;
+    fn check_registers(f: Callback, a: u64, expected: u64) -> bool;
+    fn call_on_small_stack(f: Callback, a: u64) -> u64;
+    fn call_on_threads(f: Callback) -> u64;
+    fn add_to_dropped(amount: u64) -> u64;
+}
+
+fn check_words() {
+    let ours: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = our_words;
+    let expected = our_words(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    check("words: ours, called by us", ours(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == expected);
+    check("words: C's, called by name", words(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == expected);
+    check("words: C's, called by a pointer", (get_words())(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == expected);
+    check("words: ours, called by C", call_words(our_words));
+    check("words: C's, given back to C", call_words(words) && call_words(get_words()));
+}
+
+fn check_narrow() {
+    let ours: extern "C" fn(i8, u8, i16, u16, i32, u32, bool, i64, i8, u8, i16, bool, i32, u16, i8, u64) -> i64 = our_narrow;
+    let expected = our_narrow(-1, 255, -2, 65535, -3, 4000000000, true, -4, -5, 254, -6, true, -7, 65534, -8, 9);
+    check("narrow: ours, called by us", ours(-1, 255, -2, 65535, -3, 4000000000, true, -4, -5, 254, -6, true, -7, 65534, -8, 9) == expected);
+    check("narrow: C's, called by name", narrow(-1, 255, -2, 65535, -3, 4000000000, true, -4, -5, 254, -6, true, -7, 65534, -8, 9) == expected);
+    check("narrow: C's, called by a pointer", (get_narrow())(-1, 255, -2, 65535, -3, 4000000000, true, -4, -5, 254, -6, true, -7, 65534, -8, 9) == expected);
+    check("narrow: ours, called by C", call_narrow(our_narrow));
+    check("narrow: C's, given back to C", call_narrow(narrow) && call_narrow(get_narrow()));
+}
+
+fn check_floats() {
+    let ours: extern "C" fn(f32, f64, f32, f64, f32, f64, f32, f64, f32, f64, f32, f32) -> f64 = our_floats;
+    let expected = our_floats(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5);
+    check("floats: ours, called by us", ours(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5) == expected);
+    check("floats: C's, called by name", floats(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5) == expected);
+    check("floats: C's, called by a pointer", (get_floats())(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5) == expected);
+    check("floats: ours, called by C", call_floats(our_floats));
+    check("floats: C's, given back to C", call_floats(floats) && call_floats(get_floats()));
+}
+
+fn check_one_float() {
+    let ours: extern "C" fn(f32) -> f32 = our_one_float;
+    let expected = our_one_float(2.25);
+    check("one_float: ours, called by us", ours(2.25) == expected);
+    check("one_float: C's, called by name", one_float(2.25) == expected);
+    check("one_float: C's, called by a pointer", (get_one_float())(2.25) == expected);
+    check("one_float: ours, called by C", call_one_float(our_one_float));
+    check("one_float: C's, given back to C", call_one_float(one_float) && call_one_float(get_one_float()));
+}
+
+fn check_signed_byte() {
+    let ours: extern "C" fn(i32) -> i8 = our_signed_byte;
+    let expected = our_signed_byte(-5);
+    check("signed_byte: ours, called by us", ours(-5) == expected);
+    check("signed_byte: C's, called by name", signed_byte(-5) == expected);
+    check("signed_byte: C's, called by a pointer", (get_signed_byte())(-5) == expected);
+    check("signed_byte: ours, called by C", call_signed_byte(our_signed_byte));
+    check("signed_byte: C's, given back to C", call_signed_byte(signed_byte) && call_signed_byte(get_signed_byte()));
+}
+
+fn check_byte() {
+    let ours: extern "C" fn(i32) -> u8 = our_byte;
+    let expected = our_byte(-5);
+    check("byte: ours, called by us", ours(-5) == expected);
+    check("byte: C's, called by name", byte(-5) == expected);
+    check("byte: C's, called by a pointer", (get_byte())(-5) == expected);
+    check("byte: ours, called by C", call_byte(our_byte));
+    check("byte: C's, given back to C", call_byte(byte) && call_byte(get_byte()));
+}
+
+fn check_signed_short() {
+    let ours: extern "C" fn(i32) -> i16 = our_signed_short;
+    let expected = our_signed_short(-500);
+    check("signed_short: ours, called by us", ours(-500) == expected);
+    check("signed_short: C's, called by name", signed_short(-500) == expected);
+    check("signed_short: C's, called by a pointer", (get_signed_short())(-500) == expected);
+    check("signed_short: ours, called by C", call_signed_short(our_signed_short));
+    check("signed_short: C's, given back to C", call_signed_short(signed_short) && call_signed_short(get_signed_short()));
+}
+
+fn check_unsigned_short() {
+    let ours: extern "C" fn(i32) -> u16 = our_unsigned_short;
+    let expected = our_unsigned_short(-5);
+    check("unsigned_short: ours, called by us", ours(-5) == expected);
+    check("unsigned_short: C's, called by name", unsigned_short(-5) == expected);
+    check("unsigned_short: C's, called by a pointer", (get_unsigned_short())(-5) == expected);
+    check("unsigned_short: ours, called by C", call_unsigned_short(our_unsigned_short));
+    check("unsigned_short: C's, given back to C", call_unsigned_short(unsigned_short) && call_unsigned_short(get_unsigned_short()));
+}
+
+fn check_unsigned_int() {
+    let ours: extern "C" fn(i32) -> u32 = our_unsigned_int;
+    let expected = our_unsigned_int(-5);
+    check("unsigned_int: ours, called by us", ours(-5) == expected);
+    check("unsigned_int: C's, called by name", unsigned_int(-5) == expected);
+    check("unsigned_int: C's, called by a pointer", (get_unsigned_int())(-5) == expected);
+    check("unsigned_int: ours, called by C", call_unsigned_int(our_unsigned_int));
+    check("unsigned_int: C's, given back to C", call_unsigned_int(unsigned_int) && call_unsigned_int(get_unsigned_int()));
+}
+
+fn check_is_odd() {
+    let ours: extern "C" fn(u64) -> bool = our_is_odd;
+    let expected = our_is_odd(7);
+    check("is_odd: ours, called by us", ours(7) == expected);
+    check("is_odd: C's, called by name", is_odd(7) == expected);
+    check("is_odd: C's, called by a pointer", (get_is_odd())(7) == expected);
+    check("is_odd: ours, called by C", call_is_odd(our_is_odd));
+    check("is_odd: C's, given back to C", call_is_odd(is_odd) && call_is_odd(get_is_odd()));
+}
+
+fn check_three() {
+    let ours: extern "C" fn(Three, u8) -> Three = our_three;
+    let expected = our_three(Three { a: 1, b: 2, c: 3 }, 4);
+    check("three: ours, called by us", ours(Three { a: 1, b: 2, c: 3 }, 4) == expected);
+    check("three: C's, called by name", three(Three { a: 1, b: 2, c: 3 }, 4) == expected);
+    check("three: C's, called by a pointer", (get_three())(Three { a: 1, b: 2, c: 3 }, 4) == expected);
+    check("three: ours, called by C", call_three(our_three));
+    check("three: C's, given back to C", call_three(three) && call_three(get_three()));
+}
+
+fn check_five() {
+    let ours: extern "C" fn(Five, u64) -> Five = our_five;
+    let expected = our_five(Five { a: 1000, b: 2 }, 4);
+    check("five: ours, called by us", ours(Five { a: 1000, b: 2 }, 4) == expected);
+    check("five: C's, called by name", five(Five { a: 1000, b: 2 }, 4) == expected);
+    check("five: C's, called by a pointer", (get_five())(Five { a: 1000, b: 2 }, 4) == expected);
+    check("five: ours, called by C", call_five(our_five));
+    check("five: C's, given back to C", call_five(five) && call_five(get_five()));
+}
+
+fn check_twelve() {
+    let ours: extern "C" fn(Twelve, Three) -> Twelve = our_twelve;
+    let expected = our_twelve(Twelve { a: 1, b: 2, c: 3 }, Three { a: 4, b: 5, c: 6 });
+    check("twelve: ours, called by us", ours(Twelve { a: 1, b: 2, c: 3 }, Three { a: 4, b: 5, c: 6 }) == expected);
+    check("twelve: C's, called by name", twelve(Twelve { a: 1, b: 2, c: 3 }, Three { a: 4, b: 5, c: 6 }) == expected);
+    check("twelve: C's, called by a pointer", (get_twelve())(Twelve { a: 1, b: 2, c: 3 }, Three { a: 4, b: 5, c: 6 }) == expected);
+    check("twelve: ours, called by C", call_twelve(our_twelve));
+    check("twelve: C's, given back to C", call_twelve(twelve) && call_twelve(get_twelve()));
+}
+
+fn check_sixteen() {
+    let ours: extern "C" fn(Sixteen) -> Sixteen = our_sixteen;
+    let expected = our_sixteen(Sixteen { a: 1, b: 2 });
+    check("sixteen: ours, called by us", ours(Sixteen { a: 1, b: 2 }) == expected);
+    check("sixteen: C's, called by name", sixteen(Sixteen { a: 1, b: 2 }) == expected);
+    check("sixteen: C's, called by a pointer", (get_sixteen())(Sixteen { a: 1, b: 2 }) == expected);
+    check("sixteen: ours, called by C", call_sixteen(our_sixteen));
+    check("sixteen: C's, given back to C", call_sixteen(sixteen) && call_sixteen(get_sixteen()));
+}
+
+fn check_large() {
+    let ours: extern "C" fn(Large, u64) -> Large = our_large;
+    let expected = our_large(Large { a: 1, b: 2, c: 3, d: 4 }, 5);
+    check("large: ours, called by us", ours(Large { a: 1, b: 2, c: 3, d: 4 }, 5) == expected);
+    check("large: C's, called by name", large(Large { a: 1, b: 2, c: 3, d: 4 }, 5) == expected);
+    check("large: C's, called by a pointer", (get_large())(Large { a: 1, b: 2, c: 3, d: 4 }, 5) == expected);
+    check("large: ours, called by C", call_large(our_large));
+    check("large: C's, given back to C", call_large(large) && call_large(get_large()));
+}
+
+fn check_floats2() {
+    let ours: extern "C" fn(Floats2, f32) -> Floats2 = our_floats2;
+    let expected = our_floats2(Floats2 { a: 1.5, b: 2.5 }, 3.0);
+    check("floats2: ours, called by us", ours(Floats2 { a: 1.5, b: 2.5 }, 3.0) == expected);
+    check("floats2: C's, called by name", floats2(Floats2 { a: 1.5, b: 2.5 }, 3.0) == expected);
+    check("floats2: C's, called by a pointer", (get_floats2())(Floats2 { a: 1.5, b: 2.5 }, 3.0) == expected);
+    check("floats2: ours, called by C", call_floats2(our_floats2));
+    check("floats2: C's, given back to C", call_floats2(floats2) && call_floats2(get_floats2()));
+}
+
+fn check_floats3() {
+    let ours: extern "C" fn(Floats3, f32) -> Floats3 = our_floats3;
+    let expected = our_floats3(Floats3 { a: 1.5, b: 2.5, c: 4.5 }, 3.0);
+    check("floats3: ours, called by us", ours(Floats3 { a: 1.5, b: 2.5, c: 4.5 }, 3.0) == expected);
+    check("floats3: C's, called by name", floats3(Floats3 { a: 1.5, b: 2.5, c: 4.5 }, 3.0) == expected);
+    check("floats3: C's, called by a pointer", (get_floats3())(Floats3 { a: 1.5, b: 2.5, c: 4.5 }, 3.0) == expected);
+    check("floats3: ours, called by C", call_floats3(our_floats3));
+    check("floats3: C's, given back to C", call_floats3(floats3) && call_floats3(get_floats3()));
+}
+
+fn check_doubles4() {
+    let ours: extern "C" fn(Doubles4, f64) -> Doubles4 = our_doubles4;
+    let expected = our_doubles4(Doubles4 { a: 1.5, b: 2.5, c: 4.5, d: 5.5 }, 3.0);
+    check("doubles4: ours, called by us", ours(Doubles4 { a: 1.5, b: 2.5, c: 4.5, d: 5.5 }, 3.0) == expected);
+    check("doubles4: C's, called by name", doubles4(Doubles4 { a: 1.5, b: 2.5, c: 4.5, d: 5.5 }, 3.0) == expected);
+    check("doubles4: C's, called by a pointer", (get_doubles4())(Doubles4 { a: 1.5, b: 2.5, c: 4.5, d: 5.5 }, 3.0) == expected);
+    check("doubles4: ours, called by C", call_doubles4(our_doubles4));
+    check("doubles4: C's, given back to C", call_doubles4(doubles4) && call_doubles4(get_doubles4()));
+}
+
+fn check_mixed() {
+    let ours: extern "C" fn(Mixed, f64) -> Mixed = our_mixed;
+    let expected = our_mixed(Mixed { a: 1.5, b: -2 }, 3.0);
+    check("mixed: ours, called by us", ours(Mixed { a: 1.5, b: -2 }, 3.0) == expected);
+    check("mixed: C's, called by name", mixed(Mixed { a: 1.5, b: -2 }, 3.0) == expected);
+    check("mixed: C's, called by a pointer", (get_mixed())(Mixed { a: 1.5, b: -2 }, 3.0) == expected);
+    check("mixed: ours, called by C", call_mixed(our_mixed));
+    check("mixed: C's, given back to C", call_mixed(mixed) && call_mixed(get_mixed()));
+}
+
+fn check_wide_words() {
+    let ours: extern "C" fn(u64, i128, u8, i128, u8, i128, u8, i128) -> i128 = our_wide_words;
+    let expected = our_wide_words(1, 1 << 100, 3, -4, 5, 6 << 70, 7, 8);
+    check("wide_words: ours, called by us", ours(1, 1 << 100, 3, -4, 5, 6 << 70, 7, 8) == expected);
+    check("wide_words: C's, called by name", wide_words(1, 1 << 100, 3, -4, 5, 6 << 70, 7, 8) == expected);
+    check("wide_words: C's, called by a pointer", (get_wide_words())(1, 1 << 100, 3, -4, 5, 6 << 70, 7, 8) == expected);
+    check("wide_words: ours, called by C", call_wide_words(our_wide_words));
+    check("wide_words: C's, given back to C", call_wide_words(wide_words) && call_wide_words(get_wide_words()));
+}
+
+fn check_one_wide() {
+    let ours: extern "C" fn(u8, OneWide, u64, OneWide) -> OneWide = our_one_wide;
+    let expected = our_one_wide(1, OneWide { a: 5 << 80 }, 2, OneWide { a: -9 });
+    check("one_wide: ours, called by us", ours(1, OneWide { a: 5 << 80 }, 2, OneWide { a: -9 }) == expected);
+    check("one_wide: C's, called by name", one_wide(1, OneWide { a: 5 << 80 }, 2, OneWide { a: -9 }) == expected);
+    check("one_wide: C's, called by a pointer", (get_one_wide())(1, OneWide { a: 5 << 80 }, 2, OneWide { a: -9 }) == expected);
+    check("one_wide: ours, called by C", call_one_wide(our_one_wide));
+    check("one_wide: C's, given back to C", call_one_wide(one_wide) && call_one_wide(get_one_wide()));
+}
+
+fn check_wide() {
+    let ours: extern "C" fn(u8, Wide) -> Wide = our_wide;
+    let expected = our_wide(3, Wide { a: 5 << 90, b: 7 });
+    check("wide: ours, called by us", ours(3, Wide { a: 5 << 90, b: 7 }) == expected);
+    check("wide: C's, called by name", wide(3, Wide { a: 5 << 90, b: 7 }) == expected);
+    check("wide: C's, called by a pointer", (get_wide())(3, Wide { a: 5 << 90, b: 7 }) == expected);
+    check("wide: ours, called by C", call_wide(our_wide));
+    check("wide: C's, given back to C", call_wide(wide) && call_wide(get_wide()));
+}
+
+fn check_full() {
+    let ours: extern "C" fn(Floats3, Doubles4, Floats2, Floats3, f32, u64, u64, u64, u64, u64, u64, u64,
+    Sixteen, Three, Large, u8, Five, i16, Twelve, Mixed, bool, Doubles4) -> f64 = our_full;
+    let expected = our_full(Floats3 { a: 1.0, b: 2.0, c: 3.0 }, Doubles4 { a: 4.0, b: 5.0, c: 6.0, d: 7.0 }, Floats2 { a: 8.0, b: 9.0 },
+    Floats3 { a: 10.0, b: 11.0, c: 12.0 }, 13.0, 14, 15, 16, 17, 18, 19, 20, Sixteen { a: 21, b: 22 },
+    Three { a: 23, b: 24, c: 25 }, Large { a: 26, b: 27, c: 28, d: 29 }, 30, Five { a: 31, b: 32 }, -33,
+    Twelve { a: 34, b: 35, c: 36 }, Mixed { a: 37.0, b: 38 }, true, Doubles4 { a: 39.0, b: 40.0, c: 41.0, d: 42.0 });
+    check("full: ours, called by us", ours(Floats3 { a: 1.0, b: 2.0, c: 3.0 }, Doubles4 { a: 4.0, b: 5.0, c: 6.0, d: 7.0 }, Floats2 { a: 8.0, b: 9.0 },
+    Floats3 { a: 10.0, b: 11.0, c: 12.0 }, 13.0, 14, 15, 16, 17, 18, 19, 20, Sixteen { a: 21, b: 22 },
+    Three { a: 23, b: 24, c: 25 }, Large { a: 26, b: 27, c: 28, d: 29 }, 30, Five { a: 31, b: 32 }, -33,
+    Twelve { a: 34, b: 35, c: 36 }, Mixed { a: 37.0, b: 38 }, true, Doubles4 { a: 39.0, b: 40.0, c: 41.0, d: 42.0 }) == expected);
+    check("full: C's, called by name", full(Floats3 { a: 1.0, b: 2.0, c: 3.0 }, Doubles4 { a: 4.0, b: 5.0, c: 6.0, d: 7.0 }, Floats2 { a: 8.0, b: 9.0 },
+    Floats3 { a: 10.0, b: 11.0, c: 12.0 }, 13.0, 14, 15, 16, 17, 18, 19, 20, Sixteen { a: 21, b: 22 },
+    Three { a: 23, b: 24, c: 25 }, Large { a: 26, b: 27, c: 28, d: 29 }, 30, Five { a: 31, b: 32 }, -33,
+    Twelve { a: 34, b: 35, c: 36 }, Mixed { a: 37.0, b: 38 }, true, Doubles4 { a: 39.0, b: 40.0, c: 41.0, d: 42.0 }) == expected);
+    check("full: C's, called by a pointer", (get_full())(Floats3 { a: 1.0, b: 2.0, c: 3.0 }, Doubles4 { a: 4.0, b: 5.0, c: 6.0, d: 7.0 }, Floats2 { a: 8.0, b: 9.0 },
+    Floats3 { a: 10.0, b: 11.0, c: 12.0 }, 13.0, 14, 15, 16, 17, 18, 19, 20, Sixteen { a: 21, b: 22 },
+    Three { a: 23, b: 24, c: 25 }, Large { a: 26, b: 27, c: 28, d: 29 }, 30, Five { a: 31, b: 32 }, -33,
+    Twelve { a: 34, b: 35, c: 36 }, Mixed { a: 37.0, b: 38 }, true, Doubles4 { a: 39.0, b: 40.0, c: 41.0, d: 42.0 }) == expected);
+    check("full: ours, called by C", call_full(our_full));
+    check("full: C's, given back to C", call_full(full) && call_full(get_full()));
+}
+
+fn check_signs() {
+    let ours: extern "C" fn(Sign, u64, u64, u64, u64, u64, u64, u64, Colour, Sign, Sign) -> Sign = our_signs;
+    let expected = our_signs(Sign::Minus, 0, 0, 0, 0, 0, 0, 0, Colour::Red, Sign::Minus, Sign::Plus);
+    check("signs: ours, called by us", ours(Sign::Minus, 0, 0, 0, 0, 0, 0, 0, Colour::Red, Sign::Minus, Sign::Plus) == expected);
+    check("signs: C's, called by name", signs(Sign::Minus, 0, 0, 0, 0, 0, 0, 0, Colour::Red, Sign::Minus, Sign::Plus) == expected);
+    check("signs: C's, called by a pointer", (get_signs())(Sign::Minus, 0, 0, 0, 0, 0, 0, 0, Colour::Red, Sign::Minus, Sign::Plus) == expected);
+    check("signs: ours, called by C", call_signs(our_signs));
+    check("signs: C's, given back to C", call_signs(signs) && call_signs(get_signs()));
+}
+
+/// The pointer's type depends on a generic argument, behind a reference.
+fn sum_items<I: Iterator>(by: extern "C" fn(&[I::Item]) -> u64, items: &[I::Item]) -> u64 {
+    by(items)
+}
+
+fn check_sum() {
+    let ours: extern "C" fn(&[u32]) -> u64 = our_sum;
+    let expected = our_sum(&[1, 2, 3]);
+    check("sum: ours, called by us", ours(&[1, 2, 3]) == expected);
+    check("sum: C's, called by name", sum(&[1, 2, 3]) == expected);
+    check("sum: C's, called by a pointer", (get_sum())(&[1, 2, 3]) == expected);
+    check("sum: in a generic function", sum_items::<std::ops::Range<u32>>(sum, &[1, 2, 3]) == expected);
+    check("sum: ours, called by C", call_sum(our_sum));
+    check("sum: C's, given back to C", call_sum(sum) && call_sum(get_sum()));
+}
+
+type Callback = extern "C" fn(u64) -> u64;
+
+fn check(name: &str, holds: bool) {
+    if !holds {
+        println!("failed: {}", name);
+        std::process::exit(1);
+    }
+}
+
+// ---- Pointers in data
+
+/// As C++, COM and Objective-C lay out an object's functions.
+#[repr(C)]
+struct Table {
+    area: extern "C" fn(*const Object, u64) -> u64,
+    grow: extern "C" fn(*mut Object, u64),
+    missing: Option<extern "C" fn(*const Object) -> u64>,
+}
+
+#[repr(C)]
+#[derive(Drop)]
+struct Object {
+    table: *const Table,
+    side: u64,
+}
+
+extern "C" fn edge(it: *const Object, times: u64) -> u64 {
+    unsafe { (*it).side * 4 * times }
+}
+
+extern "C" fn grow_twice(it: *mut Object, by: u64) {
+    unsafe { (*it).side += 2 * by };
+}
+
+static EDGES: Table = Table { area: edge, grow: grow_twice, missing: None };
+
+extern "C" fn next(a: u64) -> u64 {
+    a + 1
+}
+
+extern "C" fn twice(a: u64) -> u64 {
+    a * 2
+}
+
+const NEXT: Callback = next;
+static BOTH: [Callback; 2] = [next, twice];
+static MAYBE: (Option<Callback>, Option<Callback>) = (None, Some(twice));
+
+struct Steps {
+    first: Callback,
+    then: Option<Callback>,
+}
+
+fn run(steps: &Steps, a: u64) -> u64 {
+    let a = (steps.first)(a);
+    match steps.then {
+        Some(then) => then(a),
+        None => a,
+    }
+}
+
+fn apply<T: Copy>(f: Callback, a: u64, extra: T) -> (u64, T) {
+    (f(a), extra)
+}
+
+unsafe fn check_data() {
+    let square = new_square(3);
+    check("a table of C's", ((*(*square).table).area)(square, 2) == 18);
+    ((*(*square).table).grow)(square, 1);
+    check("a table of C's, without a result", (*square).side == 4);
+    check("a table of C's, with null", (*(*square).table).missing.is_none());
+    let mut ours = Object { table: &EDGES, side: 1 };
+    check("a table of ours, for C", use_object(&mut ours) == 200);
+
+    check("a const", NEXT(4) == 5 && call(NEXT, 4) == 5);
+    check("a static", BOTH[0](4) == 5 && BOTH[1](4) == 8 && call(BOTH[1], 4) == 8);
+    check("none", MAYBE.0.is_none() && is_null(MAYBE.0) && is_null(None));
+    check("some", MAYBE.1.unwrap()(4) == 8 && !is_null(MAYBE.1) && !is_null(Some(next)));
+    check("a struct", run(&Steps { first: next, then: Some(twice) }, 4) == 10);
+    check("a struct with none", run(&Steps { first: twice, then: None }, 4) == 8);
+    check("a generic caller", apply(next, 4, 'x') == (5, 'x') && apply(call_c, 4, 1u8) == (5, 1));
+
+    check("equal", are_same(next, next) && are_same(next, BOTH[0]) && are_same(NEXT, BOTH[0]));
+    check("not equal", !are_same(next, twice));
+    let (a, b): (usize, usize) = (core::mem::transmute(NEXT), core::mem::transmute(BOTH[0]));
+    check("equal as numbers", a == b && a % 4 == 0);
+    let again: Callback = core::mem::transmute(a);
+    check("from a number", again(4) == 5);
+}
+
+// ---- Registers, threads and stacks
+
+extern "C" fn call_c(a: u64) -> u64 {
+    unsafe { call(next, a) }
+}
+
+/// It uses many registers, and calls C.
+extern "C" fn busy(a: u64) -> u64 {
+    let mut all = [0u64; 24];
+    let mut sum = 0.0;
+    for i in 0..24 {
+        all[i] = a + i as u64;
+    }
+    for i in 0..24 {
+        sum += all[i] as f64 * 0.5;
+        all[i] = call_c(all[i]);
+    }
+    all.iter().fold(0, |sum, it| sum + *it) + sum as u64
+}
+
+extern "C" fn descend(depth: u64) -> u64 {
+    if depth == 0 { 0 } else { unsafe { call(descend, depth - 1) + 1 } }
+}
+
+/// At a depth of 100 its frames take more than 3 MiB, which only a stack of ours has.
+extern "C" fn use_stack(depth: u64) -> u64 {
+    let room = [depth; 4096];
+    if depth == 0 { room[4095] } else { use_stack(depth - 1) + room[depth as usize] - depth + 1 }
+}
+
+struct Total(u64);
+
+impl Drop for Total {
+    fn drop(&mut self) {
+        unsafe { add_to_dropped(self.0) };
+    }
+}
+
+std::thread_local! {
+    static TOTAL: std::cell::RefCell<Total> = std::cell::RefCell::new(Total(0));
+}
+
+/// Adds to the thread's own total, and allocates.
+extern "C" fn add(amount: u64) -> u64 {
+    let copies = vec![amount; 10];
+    TOTAL.with_borrow_mut(|it| it.0 += copies[9]);
+    use_stack(20) + call_c(amount) - 21
+}
+
+extern "C" fn own_total(_: u64) -> u64 {
+    TOTAL.with_borrow(|it| it.0)
+}
+
+unsafe fn check_calls() {
+    check("registers", check_registers(next, 1, 2) && check_registers(busy, 5, busy(5)));
+    check("nested calls", call(descend, 1000) == 1000);
+    check("a small stack", call_on_small_stack(use_stack, 100) == 100);
+    check("a small stack, nested", call_on_small_stack(descend, 100) == 100);
+    // Linux gives the main thread less.
+    check("the first stack again", call(use_stack, 30) == 30);
+
+    // The sum of 2 rounds of 16 threads of 100 numbers from 1000 * i.
+    let sum = 2 * (1000 * 120 * 100 + 16 * 4950);
+    call(add, 5);
+    check("C's threads", call_on_threads(add) == sum);
+    check("the locals of C's threads are dropped", add_to_dropped(0) == sum);
+    check("the main thread's local", call(own_total, 0) == 5);
+
+    let mut threads = Vec::new();
+    for i in 0..8u64 {
+        threads.push(thread::spawn(move || unsafe {
+            let mut sum = 0;
+            for k in 0..100 {
+                sum += call(add, i + k) + call_on_small_stack(use_stack, 20) - 20;
+            }
+            sum == call(own_total, 0) && call(use_stack, 100) == 100
+        }));
+    }
+    for it in threads {
+        check("our threads", it.join());
+    }
+    check("the locals of our threads are dropped", add_to_dropped(0) == sum + 8 * 4950 + 2800);
+}
+
+fn main() -> u8 {
+    unsafe {
+        check_words();
+        check_narrow();
+        check_floats();
+        check_one_float();
+        check_signed_byte();
+        check_byte();
+        check_signed_short();
+        check_unsigned_short();
+        check_unsigned_int();
+        check_is_odd();
+        check_three();
+        check_five();
+        check_twelve();
+        check_sixteen();
+        check_large();
+        check_floats2();
+        check_floats3();
+        check_doubles4();
+        check_mixed();
+        check_wide_words();
+        check_one_wide();
+        check_wide();
+        check_full();
+        check_signs();
+        check_sum();
+        check("a null slice", call_sum_null(our_sum));
+        check_data();
+        check_calls();
+    }
+    42
+}

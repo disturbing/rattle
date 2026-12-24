@@ -5,7 +5,7 @@
 //!
 //! Exploits two invariants of Rattle's MIR and ARM64 emitter:
 //! 1. `emit::compile_function` is a pure function of `(type_impl_map, PackedFunction,
-//!    canonical generic arguments, foreign_adapter_ids, armv80_atomics, short_branches)`.
+//!    canonical generic arguments, crossings, armv80_atomics, short_branches)`.
 //! 2. `layout::Types` reads only `Declaration::Type` and `Declaration::Impl` from `ItemMap`.
 //!
 //! Across `--incremental` rounds, unchanged crates (`Arc::ptr_eq`) require zero re-indexing,
@@ -16,6 +16,7 @@
 
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
+use crate::c_entry::{self, ThreadSlots};
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{self, EncodedData, Interner};
 use crate::emit;
@@ -23,10 +24,13 @@ use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
 use crate::runtime::{self, rt_key};
-use crate::{Arm64Cpu, Arm64Os, align_up, extract_crossing, is_all_zero, push_u64_le};
+use crate::{
+    Arm64Cpu, Arm64Os, Crossings, align_up, extract_crossing, is_all_zero, push_u64_le,
+    slot_of_import,
+};
 use base::ItemId;
 use codegen::Unit;
-use foreign::{Crossing, Role};
+use foreign::Role;
 use layout::{Concrete, ItemMap, Types, View};
 use limits::CompilationConfig;
 use mir::{Declaration, Generics, List, PackedDeclaration, PackedFunction, Term, TermBuf, Ty};
@@ -297,6 +301,8 @@ enum CanonTarget {
     Runtime(u64),
     Syscall(u32),
     ForeignAdapter(u64),
+    /// The code that C calls for a function.
+    CCode(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +391,8 @@ struct CrateSnapshot {
     static_ids: Vec<u64>,
     local_ids: Vec<u64>,
     crossing_pds: Vec<(u64, PackedDeclaration)>,
+    /// The function that each constant has a pointer to, if it could be an `extern "C" fn` pointer's.
+    behind: Vec<(u64, u64)>,
     type_impl_pds: HashMap<u64, PackedDeclaration>,
 }
 
@@ -392,7 +400,7 @@ struct CrateSnapshot {
 enum CodeSource {
     CachedFunc(u32),
     CachedSyscall(u32),
-    CachedAdapter(u64, u32),
+    CachedAdapter(u64, Option<u32>),
     Ephemeral(usize),
 }
 
@@ -536,8 +544,9 @@ pub struct Arm64Incremental {
     funcs: HashMap<u64, FuncEntry>,
     statics: HashMap<u64, DeclEntry>,
     locals: HashMap<u64, DeclEntry>,
-    foreign_adapters: HashMap<u64, Crossing>,
-    foreign_adapter_ids: HashSet<u64>,
+    crossings: Crossings,
+    /// See `Interner`.
+    c_pointers: Arc<HashMap<u64, u64>>,
     canon_types: CanonTypes,
     canon_callees: CanonCallees,
     canon_syscalls: CanonSyscalls,
@@ -548,7 +557,7 @@ pub struct Arm64Incremental {
     static_cache: HashMap<u64, CachedStatic>,
     local_cache: HashMap<u64, CachedLocal>,
     syscall_cache: Vec<Option<CachedCode>>,
-    adapter_cache: HashMap<(u64, u32), CachedCode>,
+    adapter_cache: HashMap<(u64, Option<u32>), CachedCode>,
 }
 
 const ZERO_PAGE: [u8; 4096] = [0u8; 4096];
@@ -606,8 +615,8 @@ fn ensure_opt_slot<T: Drop>(v: &mut Vec<Option<T>>, idx: usize) {
     }
 }
 
-/// Convert a hand-written runtime `CodeBuf` (which references only `KIND_RUNTIME` and
-/// optionally `main_placeholder` -> `main_ccid`) into a `CachedCode`.
+/// Convert a hand-written runtime `CodeBuf` (which references only `KIND_RUNTIME`, `KIND_C_CODE` and
+/// optionally one function -> `main_ccid`) into a `CachedCode`.
 #[partial]
 fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
     let bytes = words_to_le_bytes(&buf.words);
@@ -617,6 +626,8 @@ fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
         if let Some(fix) = buf.fixups.get(i).copied() {
             let target = if fix.target.kind == KIND_FUNCTION {
                 CanonTarget::Function(main_ccid)
+            } else if fix.target.kind == KIND_C_CODE {
+                CanonTarget::CCode(fix.target.id)
             } else {
                 CanonTarget::Runtime(fix.target.id)
             };
@@ -711,6 +722,8 @@ fn translate_item_key(
             return Err(String::from("arm64: internal missing foreign adapter in tmp interner"));
         };
         Ok(CanonTarget::ForeignAdapter(adapter_id.to_bits()))
+    } else if key.kind == KIND_C_CODE {
+        Ok(CanonTarget::CCode(key.id))
     } else {
         Err(format!("arm64: unknown item kind {}", key.kind))
     }
@@ -904,8 +917,8 @@ impl Arm64Incremental {
             funcs: HashMap::new(),
             statics: HashMap::new(),
             locals: HashMap::new(),
-            foreign_adapters: HashMap::new(),
-            foreign_adapter_ids: HashSet::new(),
+            crossings: Crossings::new(),
+            c_pointers: Arc::new(HashMap::new()),
             canon_types: CanonTypes::new(),
             canon_callees: CanonCallees::new(),
             canon_syscalls: CanonSyscalls::new(),
@@ -970,6 +983,7 @@ impl Arm64Incremental {
             };
             let mut new_ti: HashMap<u64, PackedDeclaration> = HashMap::new();
             let mut new_crossings: Vec<(u64, PackedDeclaration)> = Vec::new();
+            let mut new_behind: Vec<(u64, u64)> = Vec::new();
             let mut new_func_ids = Vec::with_capacity(new_unit.functions().len());
             let mut new_static_ids = Vec::new();
             let mut new_local_ids = Vec::new();
@@ -983,12 +997,10 @@ impl Arm64Incremental {
                     }
                     Declaration::Static(st) => {
                         new_static_ids.push(id_bits);
-                        if let Some(crossing) = extract_crossing(d.id(), st) {
-                            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                                let adapter = foreign::adapter_name(crossing.name().as_str());
-                                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                                new_crossings.push((adapter_bits, d.item().clone()));
-                            }
+                        if extract_crossing(d.id(), st).is_some() {
+                            new_crossings.push((id_bits, d.item().clone()));
+                        } else if let Some(function) = c_entry::function_behind(st) {
+                            new_behind.push((id_bits, function));
                         }
                     }
                     Declaration::ThreadLocal(_) => {
@@ -1089,6 +1101,7 @@ impl Arm64Incremental {
                     static_ids: new_static_ids,
                     local_ids: new_local_ids,
                     crossing_pds: new_crossings,
+                    behind: new_behind,
                     type_impl_pds: new_ti,
                 };
             }
@@ -1110,6 +1123,31 @@ impl Arm64Incremental {
             self.func_cache.clear();
             self.adapter_cache.clear();
         }
+        self.find_c_pointers();
+    }
+
+    /// Code and data that name one of these constants have the address of its C code instead.
+    #[partial]
+    fn find_c_pointers(&mut self) {
+        let mut found: HashMap<u64, u64> = HashMap::new();
+        for snap in &self.crates {
+            for &(constant, function) in &snap.behind {
+                if self.crossings.has_pointer(function) {
+                    found.insert(constant, function);
+                }
+            }
+        }
+        let mut is_same = found.len() == self.c_pointers.len();
+        for (constant, function) in &found {
+            if self.c_pointers.get(constant) != Some(function) {
+                is_same = false;
+            }
+        }
+        if !is_same {
+            self.c_pointers = Arc::new(found);
+            self.func_cache.clear();
+            self.static_cache.clear();
+        }
     }
 
     #[partial]
@@ -1121,8 +1159,7 @@ impl Arm64Incremental {
         self.funcs.clear();
         self.statics.clear();
         self.locals.clear();
-        self.foreign_adapters.clear();
-        self.foreign_adapter_ids.clear();
+        self.crossings = Crossings::new();
         self.clear_structural_caches();
 
         let mut idx: usize = 0;
@@ -1132,6 +1169,7 @@ impl Arm64Incremental {
                 let mut static_ids = Vec::new();
                 let mut local_ids = Vec::new();
                 let mut crossing_pds = Vec::new();
+                let mut behind = Vec::new();
                 let mut type_impl_pds = HashMap::new();
 
                 for f in unit.functions() {
@@ -1166,14 +1204,10 @@ impl Arm64Incremental {
                                 },
                             );
                             if let Some(crossing) = extract_crossing(d.id(), st) {
-                                if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                                    let adapter = foreign::adapter_name(crossing.name().as_str());
-                                    let adapter_bits =
-                                        object::foreign_id(adapter.as_str()).to_bits();
-                                    crossing_pds.push((adapter_bits, d.item().clone()));
-                                    self.foreign_adapter_ids.insert(adapter_bits);
-                                    self.foreign_adapters.insert(adapter_bits, crossing);
-                                }
+                                crossing_pds.push((id_bits, d.item().clone()));
+                                self.crossings.add(crossing);
+                            } else if let Some(function) = c_entry::function_behind(st) {
+                                behind.push((id_bits, function));
                             }
                         }
                         Declaration::ThreadLocal(_) => {
@@ -1197,11 +1231,13 @@ impl Arm64Incremental {
                     static_ids,
                     local_ids,
                     crossing_pds,
+                    behind,
                     type_impl_pds,
                 });
             }
             idx = idx.wrapping_add(1);
         }
+        self.find_c_pointers();
         self.needs_full_sync = false;
     }
 
@@ -1222,20 +1258,14 @@ impl Arm64Incremental {
 
     #[partial]
     fn rebuild_crossings(&mut self) {
-        self.foreign_adapters.clear();
-        self.foreign_adapter_ids.clear();
+        self.crossings = Crossings::new();
         let mut i: usize = 0;
         while i < self.crates.len() {
             if let Some(snap) = self.crates.get(i) {
                 for d in snap.unit.declarations() {
                     if let Declaration::Static(st) = d.item().get() {
                         if let Some(crossing) = extract_crossing(d.id(), &st) {
-                            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
-                                let adapter = foreign::adapter_name(crossing.name().as_str());
-                                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
-                                self.foreign_adapter_ids.insert(adapter_bits);
-                                self.foreign_adapters.insert(adapter_bits, crossing);
-                            }
+                            self.crossings.add(crossing);
                         }
                     }
                 }
@@ -1356,8 +1386,9 @@ impl Arm64Incremental {
         let mut data_items: Vec<(CanonTarget, DataSource)> = Vec::new();
         let mut bss_items: Vec<(CanonTarget, u64, u64)> = Vec::new();
         let mut local_items: Vec<(CanonTarget, u64, u64)> = Vec::new();
-        let mut linux_start_idx: Option<usize> = None;
-        let mut linux_spawn_idx: Option<usize> = None;
+        let mut start_idx: Option<usize> = None;
+        let mut spawn_idx: Option<usize> = None;
+        let mut thread_slots: Option<ThreadSlots> = None;
 
         let dummy_main_key = ItemKey {
             kind: KIND_FUNCTION,
@@ -1463,13 +1494,14 @@ impl Arm64Incremental {
                         }
                         let func = entry.pf.get();
                         let mut tmp = Interner::new();
+                        tmp.c_pointers = Arc::clone(&self.c_pointers);
                         tmp.witnesses = std::mem::take(&mut witnesses);
                         let buf = emit::compile_function(
                             &mut types,
                             &func,
                             &concrete_args,
                             &mut tmp,
-                            &self.foreign_adapter_ids,
+                            &self.crossings.adapter_ids,
                             armv80_atomics,
                             short_branches,
                         )?;
@@ -1609,6 +1641,7 @@ impl Arm64Incremental {
                         let decl = entry.pd.get();
                         if let Declaration::Static(st) = decl {
                             let mut tmp = Interner::new();
+                            tmp.c_pointers = Arc::clone(&self.c_pointers);
                             let enc = data::encode_static(&mut types, &st, &mut tmp)?;
                             let cdata = translate_encoded_data(
                                 enc,
@@ -1706,11 +1739,11 @@ impl Arm64Incremental {
                 }
                 CanonTarget::Runtime(rt_id) => {
                     if rt_id == RT_START {
+                        start_idx = Some(code_items.len());
                         let buf = if is_linux {
-                            linux_start_idx = Some(code_items.len());
                             linux_runtime::emit_start(dummy_main_key)
                         } else {
-                            runtime::emit_start(dummy_main_key)
+                            runtime::emit_start(dummy_main_key, None)
                         };
                         let eidx = ephemeral_code.len();
                         ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
@@ -1769,11 +1802,11 @@ impl Arm64Incremental {
                         ephemeral_code.push(encode_plain_stub(&buf));
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_SPAWN {
+                        spawn_idx = Some(code_items.len());
                         let buf = if is_linux {
-                            linux_spawn_idx = Some(code_items.len());
                             linux_runtime::emit_spawn()
                         } else {
-                            runtime::emit_spawn()
+                            runtime::emit_spawn(None)
                         };
                         let eidx = ephemeral_code.len();
                         ephemeral_code.push(encode_plain_stub(&buf));
@@ -1784,6 +1817,19 @@ impl Arm64Incremental {
                         bss_items.push((target, 32, 8));
                     } else if rt_id == RT_BOUNDS {
                         bss_items.push((target, 48, 8));
+                    } else if rt_id == RT_C_KEY {
+                        bss_items.push((target, c_entry::KEY_ITEM_SIZE, 16));
+                    } else if let Some(slots) = thread_slots {
+                        let buf = if rt_id == RT_C_ENTER {
+                            c_entry::emit_enter(slots, is_linux)
+                        } else if rt_id == RT_C_LEAVE {
+                            c_entry::emit_leave()
+                        } else {
+                            c_entry::emit_thread_end(slots, self.crossings.drop_locals(), is_linux)
+                        };
+                        let eidx = ephemeral_code.len();
+                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
                     }
                 }
                 CanonTarget::Syscall(csid) => {
@@ -1804,62 +1850,22 @@ impl Arm64Incremental {
                     code_items.push((target, CodeSource::CachedSyscall(csid)));
                 }
                 CanonTarget::ForeignAdapter(adapter_bits) => {
-                    let Some(crossing) = self.foreign_adapters.get(&adapter_bits) else {
+                    let Some(crossing) = self.crossings.adapter(adapter_bits) else {
                         return Err(String::from("arm64: internal missing foreign crossing"));
                     };
-                    let Some(sym) = crossing.symbol() else {
-                        return Err(format!(
-                            "arm64: foreign function `{}` has no symbol",
-                            crossing.name().as_str()
-                        ));
-                    };
-                    let got_slot = if is_linux {
-                        linux_dynamic = true;
-                        if matches!(crossing.role(), Role::ShimImport) && foreign_dylib.is_none() {
-                            return Err(format!(
-                                "error: foreign function `{}` requires `--image <shared-library>`",
-                                crossing.name().as_str()
-                            ));
-                        }
-                        if foreign_dylib.is_some() {
-                            uses_foreign_dylib = true;
-                        }
-                        let linux_sym = String::from(sym.as_str());
-                        if let Some(&slot) = foreign_got_by_sym.get(&linux_sym) {
-                            slot
-                        } else {
-                            let slot = linux_imports.len() as u32;
-                            linux_imports.push(linux_sym.clone());
-                            foreign_got_by_sym.insert(linux_sym, slot);
-                            slot
-                        }
+                    let got_slot = if matches!(crossing.role(), Role::CallOfPointer) {
+                        None
                     } else {
-                        let darwin_sym = format!("_{}", sym.as_str());
-                        if let Some(&slot) = foreign_got_by_sym.get(&darwin_sym) {
-                            slot
-                        } else {
-                            let needs_dylib = matches!(crossing.role(), Role::ShimImport)
-                                || foreign_dylib.is_some();
-                            let ordinal: u8 = if needs_dylib {
-                                if foreign_dylib.is_none() {
-                                    return Err(format!(
-                                        "error: foreign function `{}` requires `--image <dylib>`",
-                                        crossing.name().as_str()
-                                    ));
-                                }
-                                uses_foreign_dylib = true;
-                                2
-                            } else {
-                                1
-                            };
-                            let slot = imports.len() as u32;
-                            imports.push(DylibImport {
-                                symbol: darwin_sym.clone(),
-                                ordinal,
-                            });
-                            foreign_got_by_sym.insert(darwin_sym, slot);
-                            slot
-                        }
+                        linux_dynamic = is_linux;
+                        Some(slot_of_import(
+                            crossing,
+                            is_linux,
+                            foreign_dylib,
+                            &mut imports,
+                            &mut linux_imports,
+                            &mut foreign_got_by_sym,
+                            &mut uses_foreign_dylib,
+                        )?)
                     };
                     let cache_key = (adapter_bits, got_slot);
                     if !self.adapter_cache.contains_key(&cache_key) {
@@ -1869,26 +1875,74 @@ impl Arm64Incremental {
                     }
                     code_items.push((target, CodeSource::CachedAdapter(adapter_bits, got_slot)));
                 }
+                CanonTarget::CCode(function_bits) => {
+                    linux_dynamic = is_linux;
+                    let Some(crossing) = self.crossings.function(function_bits) else {
+                        return Err(String::from("arm64: internal missing crossing of a pointer"));
+                    };
+                    let own = data::c_code_key(function_bits);
+                    let code = if matches!(crossing.role(), Role::Import) {
+                        let slot = slot_of_import(
+                            crossing,
+                            is_linux,
+                            foreign_dylib,
+                            &mut imports,
+                            &mut linux_imports,
+                            &mut foreign_got_by_sym,
+                            &mut uses_foreign_dylib,
+                        )?;
+                        encode_runtime_buf(&c_entry::emit_import_code(own, slot), main_ccid)
+                    } else {
+                        if thread_slots.is_none() {
+                            thread_slots = Some(ThreadSlots::add(
+                                is_linux,
+                                &mut imports,
+                                &mut linux_imports,
+                                &mut foreign_got_by_sym,
+                            ));
+                            work.enqueue(CanonTarget::Runtime(RT_C_ENTER));
+                            work.enqueue(CanonTarget::Runtime(RT_C_LEAVE));
+                            work.enqueue(CanonTarget::Runtime(RT_C_KEY));
+                            work.enqueue(CanonTarget::Runtime(RT_C_THREAD_END));
+                            if let Some(code) = self.crossings.drop_locals() {
+                                work.enqueue(CanonTarget::CCode(code.id));
+                            }
+                        }
+                        let ccid =
+                            self.canon_callees.intern(ItemId::from_bits(function_bits), Vec::new());
+                        work.enqueue(CanonTarget::Function(ccid));
+                        let buf = c_entry::emit_entry_code(
+                            own, crossing, &mut types, dummy_main_key, is_linux,
+                        )?;
+                        encode_runtime_buf(&buf, ccid)
+                    };
+                    let eidx = ephemeral_code.len();
+                    ephemeral_code.push(code);
+                    code_items.push((target, CodeSource::Ephemeral(eidx)));
+                }
             }
         }
 
         // Upgrade Linux `_start` and `spawn` for dynamic-PIE when foreign imports or `--image` are present.
-        if is_linux && linux_dynamic {
-            if let Some(idx) = linux_start_idx {
-                let eidx = ephemeral_code.len();
-                let buf = linux_runtime::emit_start_dynamic(dummy_main_key, is_bionic);
+        // Where C can call the program, they register their threads too.
+        if (is_linux && linux_dynamic) || thread_slots.is_some() {
+            if let Some(slot) = start_idx.and_then(|at| code_items.get_mut(at)) {
+                let buf = if is_linux {
+                    linux_runtime::emit_start_dynamic(dummy_main_key, is_bionic, thread_slots)
+                } else {
+                    runtime::emit_start(dummy_main_key, thread_slots)
+                };
+                slot.1 = CodeSource::Ephemeral(ephemeral_code.len());
                 ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
-                if let Some(slot) = code_items.get_mut(idx) {
-                    slot.1 = CodeSource::Ephemeral(eidx);
-                }
             }
-            if let Some(idx) = linux_spawn_idx {
-                let eidx = ephemeral_code.len();
-                let buf = linux_runtime::emit_spawn_dynamic();
+            if let Some(slot) = spawn_idx.and_then(|at| code_items.get_mut(at)) {
+                let buf = if is_linux {
+                    linux_runtime::emit_spawn_dynamic(thread_slots)
+                } else {
+                    runtime::emit_spawn(thread_slots)
+                };
+                slot.1 = CodeSource::Ephemeral(ephemeral_code.len());
                 ephemeral_code.push(encode_plain_stub(&buf));
-                if let Some(slot) = code_items.get_mut(idx) {
-                    slot.1 = CodeSource::Ephemeral(eidx);
-                }
             }
         }
 
@@ -2131,7 +2185,7 @@ impl Arm64Incremental {
                             match fix.kind {
                                 FixupKind::Branch { link } => {
                                     let pc = layout.text_start.wrapping_add(patch_off as u64);
-                                    let delta = target_off.wrapping_sub(pc) as i64;
+                                    let delta = target_off.wrapping_sub(pc).cast_signed();
                                     if delta < -0x0800_0000
                                         || delta >= 0x0800_0000
                                         || (delta & 3) != 0
