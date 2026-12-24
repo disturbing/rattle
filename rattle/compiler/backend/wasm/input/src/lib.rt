@@ -1,0 +1,43 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR that `--target wasm32` compiles, from a whole program's. The build and the comparison with the AnTT
+//! backend both take it from here.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use backend::{Config, Program, Scope};
+use codegen::{BuildError, Unit};
+use pool::Pool;
+
+/// `is_o3`: also what the optimizer makes of it, with atomic operations kept as they are.
+#[never_panics]
+pub fn units(program: Program<'_>, is_o3: bool, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    if is_o3 {
+        let settings = Config::o3(Scope::WholeProgram).keeping_atomics();
+        if let Some(changed) = backend::optimized_mir(program, settings, pool)? {
+            return Ok(changed);
+        }
+    }
+    pruned(program, pool)
+}
+
+/// Only what `main` reaches, with no code in methods that nothing calls and no bytes in statics that nothing names.
+#[never_panics]
+fn pruned(program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    let (main, limits) = (program.main, program.limits);
+    let mut units = kept(program.crates, program, pool)?;
+    if let Some(hollowed) = pruning::hollow(&units, main, &[], pool) {
+        units = kept(&hollowed, program, pool)?;
+    }
+    if let Some(vacated) = pruning::vacate(&units, main, &[], limits, pool) {
+        units = kept(&vacated, program, pool)?;
+    }
+    Ok(units)
+}
+
+#[never_panics]
+fn kept(units: &[Unit], program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
+    pruning::prune(units, program.main, pool).map_err(|same| BuildError::SameId(same.0))
+}

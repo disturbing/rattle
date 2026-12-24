@@ -1,0 +1,180 @@
+<!-- Copyright 2026 d-rattle contributors -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# What is left to prove about `--target wasm32`
+
+`codegen` is a backend in Rattle. `backend` is by77er's backend in AnTT, which has a proof: `module_meets_claim`, and
+`module_meets_claim_checked` for optimized programs, say that a module that `module_of` gives keeps what is proved of
+the program's MIR. `codegen` is meant to give the same bytes. Nothing proves that yet, so `rattle build --target
+wasm32` needs `--unproved`, and no step that makes or checks a proof takes the target.
+
+## What is trusted until then
+
+- **All of `codegen`**, since only tests compare it with `backend`. `tests/compare.py` computes `backend` with
+  `antt nf` on a program and compares the bytes. A match says nothing about another program.
+- **`compiler/cli/rattle/src/build/wasm.rt`**, which picks the passes that run before, and refuses programs.
+- **The compiler itself,** as in any `--unproved` build: the front end, and the passes as they were run.
+- **What by77er's proof trusts too:** the model of WebAssembly, the runtime that runs the module, and the host
+  (`README.md`, "What is trusted"). `portable/channel.mjs` isn't the host that `HostContract` was written beside: a
+  read there may wait, and the program's stack is suspended meanwhile.
+
+## The theorem that lets `--unproved` go
+
+For a source `it` and layout `layout` that stand for the arguments, and `module_bytes` what `wasm32::compile` gives:
+
+```
+pub fn compile(source: &Source<'_>, rewrites: Rewrites) -> Result<Compiled, Error>
+    ensures { IfOk result λ it. ∃ layout. bytes_of (source_of limits indices main) layout ≡ it.module
+        × (¬ it.module ≡ []) × AreIndices limits crates own main layout.statics }
+```
+
+where `indices` is `with_inputs own`, or `checked_indices (sunk_indices (with_inputs own))` for `-O3`. The layout is
+only a hint: by77er's theorem holds for every one that `module_of` takes, so nothing has to be proved about `survey.rt`.
+From this, `module_meets_claim` (or `module_meets_claim_checked`, with what `optimize_mir` ensures as `ArePassed`)
+gives the claim for the module, and a verdict can write one.
+
+## In this order
+
+Each step needs only those before it. "Same" in step 1 to 9 means: for all arguments, the Rattle function gives what the
+AnTT function gives, or `None` where that gives `none`.
+
+- [ ] 0. **`codegen` never panics, and ends.** `#![never_panics]` on the crate, and no `#[partial]` left where the proof
+      needs a value. Until then a mistake in it can stop the compiler with a panic.
+- [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else.
+- [ ] 2. `helpers.rt`: the same three functions. Closed terms, so by computing.
+- [ ] 3. `mini/words.rt`, `mini/terms.rt`, `mini/arithmetic.rt`: the same words, on numbers below their bounds.
+- [ ] 4. `mini/program.rt`, `mini/operands.rt`, `mini/objects.rt`, `mini/scalars.rt`, `mini/simple.rt`: the same
+      commands. This rests on what `compiler/backend/abi/layout` already ensures about types and layouts.
+- [ ] 5. `mini/frames.rt`, `mini/calls.rt`, `calls.rt`: the same frames and call numbers.
+- [ ] 6. `selecting.rt`, `words.rt`: the same instructions for a word and for a command.
+- [ ] 7. `bodies.rt`, `bodies/uses.rt`, `bodies/choices.rt`, `bodies/functions.rt`: the same function.
+- [ ] 8. `mini/data.rt`, `loading.rt`, `program.rt`: the same data and the same module.
+- [ ] 9. `sinking.rt`, `checks.rt`: the same MIR.
+- [ ] 10. `lib.rt`: the theorem above.
+- [ ] 11. `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
+- [ ] 12. `verdict --target wasm32`, which writes a module only with the theorem. Then `--unproved` isn't needed.
+
+What `mini` is the same as has a proof only about x86-64's use of it. That is no matter: only equality is asked here.
+
+## Where the algorithm differs, though the result should not
+
+These need a lemma of their own, not just an induction along both functions.
+
+| Rattle | AnTT | Why the same |
+|---|---|---|
+| `bodies/uses.rt` `kept_parts` merges sorted ranges and looks parts up by halving | `kept_parts` looks through all uses | Whether a range touches a part doesn't depend on the order |
+| `bodies/choices.rt` `number_apart` compares with the last two parts | compares with all | Homes don't overlap, and go ever deeper |
+| `bodies/choices.rt` `hottest` sorts | takes the largest again and again | The order is total, with ties by position |
+| `checks.rt` keeps facts as a set, and what a body changes as a set | lists, looked through for each fact | Only membership is ever asked |
+| `sinking.rt` goes on after a window | starts over without it | If the rest fails, both fail |
+| `mini/data.rt` `scalar_bytes`, `is_within` | `by_semantics` encodes a value by the semantics | One case for each scalar type |
+| `encoder.rt`, `words.rt`, `bodies.rt` append to one buffer | append lists | `◌++◌` is associative |
+
+## Each function, and what it has to equal
+
+`tests/proof_list.py` checks that each function of `codegen` is here. A name with nothing after it is that of the
+AnTT function too. Tick a file when all in it are proved. **None is.**
+
+- [ ] **`bodies.rt`**
+  - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_change`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`, `run_arms`
+  - as in `WasmBackend.Words`: `word_code`, `command_code`
+  - otherwise: `takes` (the types in `host_types`); `none` (the empty `Code`); `float_arithmetic` (cases of `float_code`); `float_comparison` (cases of `float_code`); `passed_to` (a store of `passed_code`); `flush_for_around` (the flush around a host call); `frame` (a record of `WasmBackend.Words`); `has_room_for` (the room that a call checks); `special_intrinsic` (cases of `special`); `assign_code` (an assignment in `run_statement`); `is_late` (`late_method`)
+- [ ] **`bodies/choices.rt`**
+  - as in `WasmBackend.Bodies`: `is_f64`, `code_locals`, `home_slots`, `number_apart`, `is_cold`, `depth_body`, `is_direct`, `kept_among`, `chosen_among`, `promoted_for`, `has_code_with`, `chosen_homes`, `all_direct`, `best_homes`, `keeps_address`, `with_address`, `keep_used`, `hottest`
+  - as in `WasmBackend.Checks`: `inside`
+  - otherwise: `new` (a constructor); `of` (`inside`); `add` (`with_address`); `has` (`kept_among`); `is_system_call` (a case of `is_cold`); `is_costly` (a case of `chosen_among`); `part_locals` (`code_locals`)
+- [ ] **`bodies/functions.rt`**
+  - as in `WasmBackend.Bodies`: `entry_words`, `numbered_from`, `stub`, `compiled_with`, `compiled_in`, `function_code`
+  - as in `RattleMini.Control`: `compiled`, `or_stub`
+- [ ] **`bodies/uses.rt`**
+  - as in `WasmBackend.Bodies`: `local_uses`, `operand_uses`, `rvalue_uses`, `statement_uses`, `body_uses`, `parameter_uses`, `float_depths`, `kept_parts`
+  - as in `RattleMini.Code`: `merged`
+  - otherwise: `word` (`word_uses`); `range` (`range_uses`); `side` (`side_uses`); `command` (`command_uses`); `half` (`half_uses`); `home` (`home_uses`); `is_apart` (`apart` in `number_apart`)
+- [ ] **`calls.rt`**
+  - as in `WasmBackend.Bodies`: `call_number`
+- [ ] **`checks.rt`**
+  - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_statement`, `check_function`
+  - otherwise: `mentions` (`ignores`, negated); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
+- [ ] **`encoder.rt`**
+  - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `is_signed`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `code_names`, `block_type`, `code`, `instr`, `function_body`, `vector`, `section`
+  - otherwise: `add` (`type_index`); `with_number` (cases of `instr`); `name` (`code_names`); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
+- [ ] **`helpers.rt`**
+  - as in `WasmBackend.Helpers`: `get`, `put`, `k`, `op`, `division_round`, `division_choice`, `compare_round`, `compare_next`, `compare_answer`, `multiply_high_helper`, `long_division_helper`, `compare_bytes_helper`, `helpers`
+  - as in `Wasm.Syntax`: `compare`
+  - otherwise: `helper` (the record of a function); `multiply_high_body` (`multiply_high_helper`)
+- [ ] **`leb.rt`**
+  - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
+- [ ] **`lib.rt`**
+  - otherwise: `rewritten` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`)
+- [ ] **`listing.rt`**
+  - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `type_text`, `arguments_text`, `callee_text`, `item_text`
+  - otherwise: `layout_text` (none: only the comparison uses it)
+- [ ] **`loading.rt`**
+  - otherwise: `read_only_array` (`input_statics` in `RattleLinuxInputs.Inputs`); `input_statics` (`input_statics no_inputs`, in the order of `with_inputs`)
+- [ ] **`mini/arithmetic.rt`**
+  - as in `RattleMini.Arithmetic`: `is_long`, `is_word`, `with_sign`, `zero_extended`, `sign_extended`, `extended`, `reversed`, `is_negative`, `equal`, `less`, `negated_if`, `magnitude`, `signs_differ`, `quotient`, `rest`, `is_outside`, `add_overflows`, `sub_overflows`, `largest`, `mul_overflows`, `saturate`, `amount_of`, `moved_left`, `moved_right`, `rotated`, `opposite_amount`, `complement`, `subtracted`, `div_overflows`, `compared`, `binary`, `own_bits`, `zeros_above`, `zeros_below`, `ones`, `reverse`, `unary`, `high_half`, `halves`, `wide`, `funnel`, `saturating_cast`, `bool_not`, `bool_binary`
+  - as in `WasmBackend.Words`: `width`
+  - as in `Wasm.Floats`: `least`
+  - as in `RattleMini.Arithmetic.Terms`: `each`
+  - otherwise: `unsigned_of` (`unsigned` of `RattleLanguage.Value`); `power` (`2 ^ n`); `greatest` (`greatest`, by cases of the width); `extended_bits` (`literal ∘ from_bits`)
+- [ ] **`mini/calls.rt`**
+  - as in `RattleMini.Statements.Calls`: `word_in`, `incoming`, `is_word`, `as_word`, `lay`
+  - as in `RattleMini.Control`: `has_key`, `is_one_of`, `bits_of`
+- [ ] **`mini/data.rt`**
+  - as in `RattleMini.Chunks`: `size_of`, `total`, `is_zero`, `repeated`, `lay`, `needs_in`
+  - as in `RattleMini.Data`: `digits`, `word`, `points`, `scalar_chunks`, `chunks_of`, `elements_of`, `fields_of`, `static_datum`, `rows`, `table_datum`
+  - otherwise: `push_gap` (`lay`); `is_closed` (`closed` gives a value); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
+- [ ] **`mini/frames.rt`**
+  - as in `RattleMini.Frames`: `spare_depth`, `home`
+  - as in `WasmBackend.Bodies`: `padded`
+  - as in `RattleMini.Control`: `round_up`, `storage_at`, `most`, `homes_from`, `needs`, `body_needs`, `plan_for`
+  - otherwise: `size_or_zero` (`extent`, or 0); `alignment_or_zero` (`extent`, or 0)
+- [ ] **`mini/objects.rt`**
+  - as in `RattleMini.Objects`: `plus`, `times`, `width_for`, `load_integer`, `store_integer`, `minus`, `look_up`, `as_integer`, `get`, `set`, `field`, `advance`, `element`, `runs`, `get_variant`, `set_tag`
+  - as in `Wasm.Valid`: `all`
+  - otherwise: `bits_type` (`bits_type` of `RattleLanguage`); `move_object` (`move`)
+- [ ] **`mini/operands.rt`**
+  - as in `WasmBackend.Sinking`: `is_among`
+  - as in `RattleMini.Operands`: `word_at`, `code_behind`, `constant_number`, `item_address`, `local`, `source`, `type_of`, `read`, `read_word`, `write`, `place`, `table`, `known_callee`, `callee_pointer`, `callee_code`
+  - otherwise: `constant_of` (`constant_number`); `nan_bits` (`nan_bits` of `RattleLanguage.Floats`); `method_of` (`method_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`); `read_known` (`read_known` of `RattleDenotation.Expressions`)
+- [ ] **`mini/program.rt`**
+  - as in `RattleMini.Index`: `find`
+  - as in `RattleMini.Data`: `as_elements`
+  - as in `RattleMini.Objects`: `size`, `alignment`
+  - as in `RattleMini.Layouts`: `find_field`
+  - otherwise: `new` (a constructor); `survey` (none: places while surveying); `insert` (`numbered`, `laid`: how places are added); `note` (none: only the survey uses it); `take_noted` (none: only the survey uses it); `scalar` (the pattern `scalar ty`); `impl_of` (`impl_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`)
+- [ ] **`mini/scalars.rt`**
+  - as in `RattleMini.Statements.Scalars`: `by_sign`, `without_sign`, `negated`, `absolute`, `apply_unary`, `apply_binary`, `as_int`, `resized`, `on_words`, `funneled`, `computed_intrinsic`, `computed`
+  - as in `RattleMini.Statements.Vectors`: `as_bits`, `lane_of`, `top_bit`, `lane_number`, `convert`, `vector`
+  - otherwise: `sign_bit` (`2 ^ (width - 1)`); `reader_type` (`Reader.type`); `reader_number` (`Reader.number`)
+- [ ] **`mini/simple.rt`**
+  - as in `RattleMini.Simple`: `run_bulk`, `set_word`, `sized_place`, `run_intrinsic`, `evaluate`, `simple`
+  - as in `RattleMini.Objects`: `build`, `fill_array`
+  - otherwise: `as_const` (the pattern `a_const n`); `constant_of` (`const_value` in `evaluate`); `set_number` (`set`)
+- [ ] **`mini/terms.rt`**
+  - as in `RattleMini.Arithmetic.Terms`: `is_zero`, `unless_zero`, `zero_with`, `plus`, `minus`, `times`, `both`, `either`, `differ`, `pick`, `opposite`, `pair`, `sum`, `difference`, `product`, `picked`, `are_equal`, `is_before`, `shifted_left`, `shifted_right`, `by_halves`, `product_is_long`
+  - otherwise: `half_of` (a half of `Pair`); `is_nonzero` (`is_zero`, negated)
+- [ ] **`mini/words.rt`**
+  - as in `RattleMini.Words`: `load`, `unary`, `binary`, `choose`
+  - as in `RattleMini.Arithmetic.Terms`: `both`
+  - as in `RattleMini.Numbers`: `literal`, `of_word`
+  - otherwise: `byte_count` (`bytes`)
+- [ ] **`program.rt`**
+  - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `module_of`, `entry`
+  - otherwise: `fmt` (a message); `describe` (a message)
+- [ ] **`selecting.rt`**
+  - as in `WasmBackend.Selecting`: `local_type`, `value_in`, `is_divisor`, `never_traps`, `effect`, `effects`, `all_set`, `cost`, `select_code`, `branch_code`
+  - otherwise: `on_one` (cases of `effect`); `on_two` (cases of `effect`)
+- [ ] **`sinking.rt`**
+  - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `prefixed`, `window`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
+  - otherwise: `has` (the predicate `dead`)
+- [ ] **`survey.rt`**
+  - as in `RattleMini.Linker.Directory`: `mix`, `scalar_number`, `mix_type`, `mix_arguments`, `mix_types`, `hash`
+  - as in `RattleMini.Survey`: `survey`
+  - otherwise: `needs_of` (`needs`, in the text that `survey` gives); `reached_from` (none: it only decides what is refused)
+- [ ] **`syntax.rt`**
+  - as in `Wasm.Syntax`: `plain`
+  - as in `RattleMini.Words`: `then`
+- [ ] **`words.rt`**
+  - as in `WasmBackend.Words`: `to_word`, `of_word`, `number_code`, `gives`, `mask`, `unary_code`, `test_code`, `binary_code`, `most_by`, `at_most_code`, `half_kind`, `pieces`, `unless_none`, `misses`, `home_access`, `misses_all`, `apart_all`, `valid`, `inside_homes`, `indexed_below`, `access`, `is_framed`, `framed`, `framed_command`, `low_part`, `low_store`, `float_move`, `fill_code`, `flush_code`, `put_code`, `address_for`, `word_code`, `address_code`, `under_code`, `store_in`, `part_load`, `part_address`, `part_store`, `keeps_side`, `split_copy`, `whole_side`, `command_code`, `fits_side`
+  - otherwise: `load_word` (cases of `load_code`); `store_word` (cases of `store_code`); `below_code` (`word_code` under a store); `with` (`◌++◌`); `load_below` (cases of `part_load`); `copy_code` (the copy in `command_code`); `bulk_copy` (the copy in `command_code`); `keep_word` (`store_in`); `needs_temporaries` (`split_copy`); `spread_code` (`split_copy`)
