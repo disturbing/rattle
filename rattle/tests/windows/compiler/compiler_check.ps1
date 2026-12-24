@@ -52,6 +52,7 @@ Step 1 'rattle.exe --help' {
     ''
 }
 
+# rattle.exe compiles for Windows by default, so this names Linux.
 # 2: the seven library crates, three kinds each, with the interfaces of the crates below. The Linux compiler's files are in library.sha256.
 Step 2 'library files equal to the Linux compiler''s (21)' {
     $below = @{ core = @(); global = @('core'); os = @('core'); access = @('core', 'os'); heap = @('core', 'access', 'os'); alloc = @('core', 'global'); std = @('core', 'access', 'alloc', 'global', 'heap', 'os') }
@@ -61,7 +62,7 @@ Step 2 'library files equal to the Linux compiler''s (21)' {
         $options = @()
         foreach ($d in $below[$c]) { $options += '--interface', "$out\$d.interface", '--codegen-interface', "$out\$d.codegen-interface" }
         foreach ($kind in 'interface', 'codegen-interface', 'object') {
-            $extra = @(); if ($kind -eq 'object') { $extra = @('--baseline') }
+            $extra = @('--target', 'x86_64-linux'); if ($kind -eq 'object') { $extra += '--baseline' }
             $r = Run (@($kind, '--library-crates', $libraries, '--crate-name', $c, '--output', "$out\$c.$kind") + $extra + $options + @("$ref\lib\$c\src\lib.rt"))
             if ($r.Code -ne 0) { return "$c $kind exit $($r.Code): $($r.Text.Trim())" }
         }
@@ -98,7 +99,7 @@ Step 3 'the eight first programs run and print what expected.txt says' {
         $n = $p.Name
         $r = Run (@('object', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$out\$n.object", '--baseline') + $options + @("$($p.FullName)\main.rt"))
         if ($r.Code -ne 0) { $bad += "$n object exit $($r.Code)"; continue }
-        $r = Run (@('link', '--unproved', '--target', 'x86_64-windows', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$out\$n.exe", "$out\$n.object") + $objects)
+        $r = Run (@('link', '--unproved', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$out\$n.exe", "$out\$n.object") + $objects)
         if ($r.Code -ne 0) { $bad += "$n link exit $($r.Code)"; continue }
         $got = & "$out\$n.exe" 2>&1 | Out-String
         $code = $LASTEXITCODE
@@ -111,6 +112,7 @@ Step 3 'the eight first programs run and print what expected.txt says' {
     ''
 }
 
+# A proof is about Linux, so the interfaces that it reads are too, and those need a `--target` here.
 # 4 to 6: the proving chain of three crates (low: the prelude only; dep: `fn seven() -> u8 ensures { result == 7 }`; app calls it).
 $chain = Join-Path $work 'chain'
 Copy-Item -Recurse "$ref\chain" $chain
@@ -130,10 +132,10 @@ Step 4 'proving chain: logic, then interface, contracts and theorem of low, dep 
     $r = Run (@('logic', '--crate-name', 'low') + $libs + @('--output', 'low.logic') + $logic + @('low.rt'))
     if ($r.Code -ne 0) { return "logic exit $($r.Code): $($r.Text.Trim())" }
     $steps = @(
-        { Prove 'interface' 'low' @('low.rt') $false },
+        { Prove 'interface' 'low' @('--target', 'x86_64-linux', 'low.rt') $false },
         { Prove 'contracts' 'low' @('low.rt') $true },
         { Prove 'theorem' 'low' @('low.rt', '--antt', 'Lib.antt=Lib.antt', '--contracts', 'out/low.contracts') $true },
-        { Prove 'interface' 'dep' @('--interface', 'out/low.interface', 'dep/lib.rt') $false },
+        { Prove 'interface' 'dep' @('--target', 'x86_64-linux', '--interface', 'out/low.interface', 'dep/lib.rt') $false },
         { Prove 'contracts' 'dep' @('--interface', 'out/low.interface', '--contracts', 'out/low.contracts', 'dep/lib.rt') $true },
         { Prove 'theorem' 'dep' @('dep/lib.rt', '--antt', 'Lib.antt=Lib.antt', '--interface', 'out/low.interface', '--contracts', 'out/low.contracts', '--contracts', 'out/dep.contracts') $true },
         { Prove 'theorem' 'app' @('app.rt', '--antt', 'Lib.antt=Lib.antt', '--interface', 'out/low.interface', '--contracts', 'out/low.contracts', '--interface', 'out/dep.interface', '--contracts', 'out/dep.contracts') $true }
