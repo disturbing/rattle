@@ -18,6 +18,7 @@ from pathlib import Path
 WRITER = "BATTLESHIP_BAZEL_CACHE_WRITER"
 ENVIRONMENT = "main-cache"
 FULL = "full.yml"
+TRAIN, LANDS = "train.yml", "vars.TRAIN_LANDS == 'on'"
 ON_MAIN = "github.ref == 'refs/heads/main'"
 # `publish` makes the prerelease and attests it. `record` only writes into its notes what passed with it.
 MAY_WRITE = {
@@ -118,11 +119,31 @@ def full(name, workflow):
             yield f"job {job_id} must run on ubuntu-latest, since `find` takes no attestation from another runner"
 
 
+def train(name, workflow):
+    """The train runs pull requests' code in one job, and may write to main in another."""
+    yield from others(name, workflow)
+    if events(workflow) != {"schedule", "workflow_dispatch"}:
+        yield "must start only by its schedule or by hand"
+    for job_id, job in workflow["jobs"].items():
+        yield from steps_of_full(job_id, job)
+        if ON_MAIN not in str(job.get("if")) or "||" in str(job.get("if")):
+            yield f"job {job_id} must need {ON_MAIN}"
+        if "secrets." in json.dumps(job) or environment(job) is not None:
+            yield f"job {job_id} must not take a secret"
+        granted = writes(job.get("permissions"))
+        if granted and (job_id != "land" or not granted.items() <= {"contents": "write", "pull-requests": "write"}.items()):
+            yield f"job {job_id} must not have a right to write"
+        if granted and (LANDS not in str(job.get("if")) or job.get("runs-on") != "ubuntu-latest"):
+            yield f"job {job_id} must need {LANDS}, and run on ubuntu-latest"
+        if granted and re.search(r"run-bazel|build-from|build-rattle|train\.py ride", json.dumps(job.get("steps"))):
+            yield f"job {job_id} must run nothing of the pull requests"
+
+
 def check(folder):
     found = []
     paths = sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")])
     for path in paths:
-        rules = full if path.name == FULL else others
+        rules = {FULL: full, TRAIN: train}.get(path.name, others)
         found += [f"{path.name}: {it}" for it in rules(path.name, load(path))]
     if FULL not in [it.name for it in paths]:
         found.append(f"{FULL} is missing, so nothing would run all tests and proofs")

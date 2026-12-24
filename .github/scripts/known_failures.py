@@ -169,7 +169,8 @@ def judge(lines, known, has_all=False):
         })
 
     out_of_date = []
-    is_complete = code in ENDED and bool(passed)
+    # A few targets run again may all fail. A whole run in which nothing passed is broken.
+    is_complete = code in ENDED and bool(passed or (failed and not has_all))
     if is_complete:
         for name, allowed in sorted(known.items()):
             if name not in failed:
