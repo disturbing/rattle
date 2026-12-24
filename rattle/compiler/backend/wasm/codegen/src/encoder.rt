@@ -1,0 +1,409 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The binary format. The counterpart of `Wasm.Encoder`, whose functions give lists. These append to a buffer.
+
+use crate::leb::{s32, s33, s64, u32 as number};
+use crate::syntax::{
+    BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, Function, FunctionType,
+    Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
+};
+
+fn ty_code(ty: ValueTy) -> u8 {
+    match ty {
+        ValueTy::Int(Ty::I32) => 0x7f,
+        ValueTy::Int(Ty::I64) => 0x7e,
+        ValueTy::Float(FloatTy::F32) => 0x7d,
+        ValueTy::Float(FloatTy::F64) => 0x7c,
+    }
+}
+
+fn tys(out: &mut Vec<u8>, all: &[ValueTy]) {
+    number(out, all.len() as u64);
+    for ty in all {
+        out.push(ty_code(*ty));
+    }
+}
+
+fn function_type(out: &mut Vec<u8>, it: &FunctionType) {
+    out.push(0x60);
+    tys(out, &it.parameters);
+    tys(out, &it.results);
+}
+
+fn is_signed(sign: Sign) -> u8 {
+    match sign {
+        Sign::Signed => 0,
+        Sign::Unsigned => 1,
+    }
+}
+
+fn unary_code(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Clz => 0,
+        UnaryOp::Ctz => 1,
+        UnaryOp::Popcnt => 2,
+    }
+}
+
+fn binary_code(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 3,
+        BinaryOp::Sub => 4,
+        BinaryOp::Mul => 5,
+        BinaryOp::Div(s) => 6 + is_signed(s),
+        BinaryOp::Rem(s) => 8 + is_signed(s),
+        BinaryOp::And => 10,
+        BinaryOp::Or => 11,
+        BinaryOp::Xor => 12,
+        BinaryOp::Shl => 13,
+        BinaryOp::Shr(s) => 14 + is_signed(s),
+    }
+}
+
+fn compare_code(op: Comparison) -> u8 {
+    match op {
+        Comparison::Eq => 1,
+        Comparison::Ne => 2,
+        Comparison::Lt(s) => 3 + is_signed(s),
+        Comparison::Gt(s) => 5 + is_signed(s),
+        Comparison::Le(s) => 7 + is_signed(s),
+        Comparison::Ge(s) => 9 + is_signed(s),
+    }
+}
+
+fn base(ty: Ty, of_i32: u8, of_i64: u8) -> u8 {
+    match ty {
+        Ty::I32 => of_i32,
+        Ty::I64 => of_i64,
+    }
+}
+
+fn load_code(ty: Ty, width: Width, s: Sign) -> u8 {
+    match (ty, width) {
+        (Ty::I32, Width::Bits32) => 0x28,
+        (Ty::I32, Width::Bits8) => 0x2c + is_signed(s),
+        (Ty::I32, _) => 0x2e + is_signed(s),
+        (Ty::I64, Width::Bits64) => 0x29,
+        (Ty::I64, Width::Bits8) => 0x30 + is_signed(s),
+        (Ty::I64, Width::Bits16) => 0x32 + is_signed(s),
+        (Ty::I64, Width::Bits32) => 0x34 + is_signed(s),
+    }
+}
+
+fn store_code(ty: Ty, width: Width) -> u8 {
+    match (ty, width) {
+        (Ty::I32, Width::Bits8) => 0x3a,
+        (Ty::I32, Width::Bits16) => 0x3b,
+        (Ty::I32, _) => 0x36,
+        (Ty::I64, Width::Bits8) => 0x3c,
+        (Ty::I64, Width::Bits16) => 0x3d,
+        (Ty::I64, Width::Bits32) => 0x3e,
+        (Ty::I64, Width::Bits64) => 0x37,
+    }
+}
+
+fn float_binary_code(op: FloatBinaryOp) -> u8 {
+    match op {
+        FloatBinaryOp::Plus => 7,
+        FloatBinaryOp::Minus => 8,
+        FloatBinaryOp::Times => 9,
+        FloatBinaryOp::Over => 10,
+    }
+}
+
+fn float_compare_code(op: FloatComparison) -> u8 {
+    match op {
+        FloatComparison::Equal => 0,
+        FloatComparison::Unequal => 1,
+        FloatComparison::Less => 2,
+        FloatComparison::Greater => 3,
+        FloatComparison::AtMost => 4,
+        FloatComparison::AtLeast => 5,
+    }
+}
+
+fn float_base(ty: FloatTy, of_f32: u8, of_f64: u8) -> u8 {
+    match ty {
+        FloatTy::F32 => of_f32,
+        FloatTy::F64 => of_f64,
+    }
+}
+
+fn conversion(it: Conversion) -> u8 {
+    match it {
+        Conversion::WrapI64 => 0xa7,
+        Conversion::ExtendI32(s) => 0xac + is_signed(s),
+        Conversion::ExtendLow(Ty::I32, Width::Bits8) => 0xc0,
+        Conversion::ExtendLow(Ty::I32, _) => 0xc1,
+        Conversion::ExtendLow(Ty::I64, Width::Bits8) => 0xc2,
+        Conversion::ExtendLow(Ty::I64, Width::Bits16) => 0xc3,
+        Conversion::ExtendLow(Ty::I64, _) => 0xc4,
+        Conversion::Demote => 0xb6,
+        Conversion::Promote => 0xbb,
+        Conversion::ToInt(ty) => float_base(ty, 0xbc, 0xbd),
+        Conversion::ToFloat(ty) => float_base(ty, 0xbe, 0xbf),
+    }
+}
+
+fn constant(out: &mut Vec<u8>, value: Value) {
+    match value {
+        Value::I32Of(bits) => {
+            out.push(0x41);
+            s32(out, bits);
+        }
+        Value::I64Of(bits) => {
+            out.push(0x42);
+            s64(out, bits);
+        }
+    }
+}
+
+/// The types that a module names, each with the number of its first use. `type_index` there looks through the
+/// whole list, in which most are repeated.
+#[derive(Drop)]
+struct Types {
+    count: u64,
+    first: Vec<(FunctionType, u64)>,
+    bytes: Vec<u8>,
+}
+
+impl Types {
+    fn add(&mut self, ty: &FunctionType) {
+        function_type(&mut self.bytes, ty);
+        if self.first.iter().all(|it| it.0 != *ty) {
+            self.first.push((ty.clone(), self.count));
+        }
+        self.count += 1;
+    }
+
+    /// Every type is there, since `encoded_as` adds them all.
+    fn type_index(&self, ty: &FunctionType) -> u64 {
+        match self.first.iter().find(|it| it.0 == *ty) {
+            Some(it) => it.1,
+            None => self.count,
+        }
+    }
+
+    #[partial]
+    fn code_names(&mut self, code: &[Instr]) {
+        for it in code {
+            match it {
+                Instr::Block(ty, body) | Instr::Loop(ty, body) => {
+                    self.add(ty);
+                    self.code_names(body);
+                }
+                Instr::If(ty, on_true, on_false) => {
+                    self.add(ty);
+                    self.code_names(on_true);
+                    self.code_names(on_false);
+                }
+                Instr::CallIndirect(ty) => self.add(ty),
+                _ => {}
+            }
+        }
+    }
+
+    fn block_type(&self, out: &mut Vec<u8>, ty: &FunctionType) {
+        if ty.parameters.is_empty() {
+            if ty.results.is_empty() {
+                out.push(0x40);
+                return;
+            }
+            if let [only] = ty.results.as_slice() {
+                out.push(ty_code(*only));
+                return;
+            }
+        }
+        s33(out, self.type_index(ty));
+    }
+
+    #[partial]
+    fn code(&self, out: &mut Vec<u8>, code: &[Instr]) {
+        for it in code {
+            self.instr(out, it);
+        }
+    }
+
+    #[partial]
+    fn instr(&self, out: &mut Vec<u8>, it: &Instr) {
+        match it {
+            Instr::Unreachable => out.push(0x00),
+            Instr::Block(ty, body) => {
+                out.push(0x02);
+                self.block_type(out, ty);
+                self.code(out, body);
+                out.push(0x0b);
+            }
+            Instr::Loop(ty, body) => {
+                out.push(0x03);
+                self.block_type(out, ty);
+                self.code(out, body);
+                out.push(0x0b);
+            }
+            Instr::If(ty, on_true, on_false) => {
+                out.push(0x04);
+                self.block_type(out, ty);
+                self.code(out, on_true);
+                out.push(0x05);
+                self.code(out, on_false);
+                out.push(0x0b);
+            }
+            Instr::Br(depth) => with_number(out, 0x0c, *depth),
+            Instr::BrIf(depth) => with_number(out, 0x0d, *depth),
+            Instr::Return => out.push(0x0f),
+            Instr::Call(x) => with_number(out, 0x10, *x),
+            Instr::CallIndirect(ty) => {
+                with_number(out, 0x11, self.type_index(ty));
+                out.push(0x00);
+            }
+            Instr::Drop => out.push(0x1a),
+            Instr::Select => out.push(0x1b),
+            Instr::LocalGet(x) => with_number(out, 0x20, *x),
+            Instr::LocalSet(x) => with_number(out, 0x21, *x),
+            Instr::LocalTee(x) => with_number(out, 0x22, *x),
+            Instr::Load(ty, w, sign, offset) => {
+                out.push(load_code(*ty, *w, *sign));
+                with_number(out, 0x00, *offset);
+            }
+            Instr::Store(ty, w, offset) => {
+                out.push(store_code(*ty, *w));
+                with_number(out, 0x00, *offset);
+            }
+            Instr::Const(value) => constant(out, *value),
+            Instr::Eqz(ty) => out.push(base(*ty, 0x45, 0x50)),
+            Instr::Compare(ty, op) => out.push(base(*ty, 0x45, 0x50) + compare_code(*op)),
+            Instr::Unary(ty, op) => out.push(base(*ty, 0x67, 0x79) + unary_code(*op)),
+            Instr::Binary(ty, op) => out.push(base(*ty, 0x67, 0x79) + binary_code(*op)),
+            Instr::FloatBinary(ty, op) => {
+                out.push(float_base(*ty, 0x8b, 0x99) + float_binary_code(*op))
+            }
+            Instr::FloatCompare(ty, op) => {
+                out.push(float_base(*ty, 0x5b, 0x61) + float_compare_code(*op))
+            }
+            Instr::Change(it) => out.push(conversion(*it)),
+            Instr::MemoryCopy => out.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]),
+            Instr::MemoryFill => out.extend_from_slice(&[0xfc, 0x0b, 0x00]),
+        }
+    }
+
+    fn function_body(&self, out: &mut Vec<u8>, f: &Function) {
+        let mut body = Vec::new();
+        number(&mut body, f.locals.len() as u64);
+        for ty in &f.locals {
+            body.push(0x01);
+            body.push(ty_code(*ty));
+        }
+        self.code(&mut body, &f.body);
+        body.push(0x0b);
+        vector(out, body.len() as u64, &body);
+    }
+}
+
+fn with_number(out: &mut Vec<u8>, byte: u8, n: u64) {
+    out.push(byte);
+    number(out, n);
+}
+
+fn vector(out: &mut Vec<u8>, count: u64, items: &[u8]) {
+    number(out, count);
+    out.extend_from_slice(items);
+}
+
+/// With the number of entries before them, where the section is a vector.
+fn section(out: &mut Vec<u8>, id: u8, count: u64, entries: &[u8]) {
+    let mut body = Vec::new();
+    vector(&mut body, count, entries);
+    out.push(id);
+    vector(out, body.len() as u64, &body);
+}
+
+fn name(out: &mut Vec<u8>, text: &str) {
+    vector(out, text.len() as u64, text.as_bytes());
+}
+
+fn data_entry(out: &mut Vec<u8>, it: &Segment) {
+    out.push(0x00);
+    constant(out, Value::I32Of(it.start));
+    out.push(0x0b);
+    vector(out, it.contents.len() as u64, &it.contents);
+}
+
+/// The module, with its memory from the host: `encoded_as true`.
+pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
+    let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
+    let mut types = Types {
+        count: 0,
+        first: Vec::new(),
+        bytes: Vec::new(),
+    };
+    for ty in &m.imports {
+        types.add(ty);
+    }
+    for f in &m.functions {
+        types.add(&f.ty);
+    }
+    for f in &m.functions {
+        types.code_names(&f.body);
+    }
+
+    let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    section(&mut out, 1, types.count, &types.bytes);
+
+    let mut imports = Vec::new();
+    for index in 0..first {
+        name(&mut imports, "host");
+        name(&mut imports, &format!("{index}"));
+        with_number(&mut imports, 0x00, index);
+    }
+    name(&mut imports, "host");
+    name(&mut imports, "m");
+    imports.extend_from_slice(&[0x02, 0x01]);
+    number(&mut imports, m.pages);
+    number(&mut imports, m.max_pages);
+    section(&mut out, 2, first + 1, &imports);
+
+    let mut indices = Vec::new();
+    for index in 0..count {
+        number(&mut indices, first + index);
+    }
+    section(&mut out, 3, count, &indices);
+
+    let mut table = vec![0x70, 0x00];
+    number(&mut table, m.table.len() as u64);
+    section(&mut out, 4, 1, &table);
+    section(&mut out, 6, 0, &[]);
+
+    let mut exports = Vec::new();
+    for index in 0..count {
+        name(&mut exports, &format!("f{index}"));
+        with_number(&mut exports, 0x00, first + index);
+    }
+    name(&mut exports, "m");
+    exports.extend_from_slice(&[0x02, 0x00]);
+    section(&mut out, 7, count + 1, &exports);
+
+    let mut elements = Vec::new();
+    let mut start = 0;
+    for x in &m.table {
+        elements.push(0x00);
+        constant(&mut elements, Value::I32Of(start));
+        elements.push(0x0b);
+        with_number(&mut elements, 0x01, *x);
+        start += 1;
+    }
+    section(&mut out, 9, m.table.len() as u64, &elements);
+
+    let mut bodies = Vec::new();
+    for f in &m.functions {
+        types.function_body(&mut bodies, f);
+    }
+    section(&mut out, 10, count, &bodies);
+
+    let mut data = Vec::new();
+    for it in &m.data_segments {
+        data_entry(&mut data, it);
+    }
+    section(&mut out, 11, m.data_segments.len() as u64, &data);
+    out
+}
