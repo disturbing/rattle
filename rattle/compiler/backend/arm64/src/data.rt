@@ -8,6 +8,7 @@ use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{Constant, Declaration, Generics, Static, Ty};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A pointer inside a data/rodata/descriptor/table item that `Start` must relocate by `BaseReg`.
 #[derive(Clone, Copy)]
@@ -54,6 +55,8 @@ pub struct Interner {
     pub witnesses: HashMap<u64, Vec<Concrete>>,
     /// The traits whose tables the last compiled function opens.
     pub opened: Vec<u64>,
+    /// The function that each `extern "C" fn` pointer's constant is for. See `c_entry`.
+    pub c_pointers: Arc<HashMap<u64, u64>>,
 }
 
 /// The most functions and data that a program can have, one for each list of types that something is used
@@ -81,6 +84,7 @@ impl Interner {
             queued: HashMap::new(),
             witnesses: HashMap::new(),
             opened: Vec::new(),
+            c_pointers: Arc::new(HashMap::new()),
         }
     }
 
@@ -192,6 +196,7 @@ impl Interner {
         fid
     }
 
+    /// What a pointer to a static points to.
     pub fn note_static(&mut self, id: ItemId) -> ItemKey {
         if id == ItemId::input_bounds() {
             return ItemKey {
@@ -199,6 +204,11 @@ impl Interner {
                 id: RT_BOUNDS,
                 extra: 0,
             };
+        }
+        if let Some(&function) = self.c_pointers.get(&id.to_bits()) {
+            let key = c_code_key(function);
+            self.enqueue(key);
+            return key;
         }
         let key = ItemKey {
             kind: KIND_STATIC,
@@ -217,6 +227,15 @@ impl Interner {
         };
         self.enqueue(key);
         key
+    }
+}
+
+/// The code that C calls for a function.
+pub(crate) fn c_code_key(function: u64) -> ItemKey {
+    ItemKey {
+        kind: KIND_C_CODE,
+        id: function,
+        extra: 0,
     }
 }
 
