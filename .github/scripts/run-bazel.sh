@@ -2,7 +2,7 @@
 # run-bazel.sh [--all] TITLE EVENTS ARGUMENT..: runs `bazel test` in rattle/, and puts its counts into the run's summary.
 #
 # It passes if nothing failed but what .github/known-failures.json lists (known_failures.py), and writes that report beside
-# EVENTS, as report.json. With --all, the arguments name every test and proof.
+# EVENTS, as report.json. Beside it, profile.gz has the time of each step, for chrome://tracing. With --all, the arguments name every test and proof.
 
 set -euo pipefail
 cd "$(dirname "$0")/../../rattle"
@@ -19,7 +19,7 @@ log=$RUNNER_TEMP/bazel.log
 status=0
 # With TEST_TMPDIR set, Bazel takes itself for a test of Bazel.
 env -u TEST_TMPDIR bazel --output_user_root="$BAZEL_OUTPUT_USER_ROOT" \
-  test --build_event_json_file="$events" "$@" 2>&1 | tee "$log" || status=$?
+  test --build_event_json_file="$events" --profile="$(dirname "$events")/profile.gz" "$@" 2>&1 | tee "$log" || status=$?
 
 # "N processes: C remote cache hit, ..." says how much came from the cache.
 {

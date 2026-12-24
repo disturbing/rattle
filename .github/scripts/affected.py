@@ -35,7 +35,8 @@ SMOKE = [
 # What checks each crate's proofs. The other crates of AnTT are its command line and its language server.
 PROVING = ["antt/crates", "antt/kernels", "antt/lib", "rattle/logic"]
 NOT_PROVING = ["antt/crates/antt-cli", "antt/crates/antt-lsp"]
-# Each needs the theorem of every crate below it, so it proves the whole compiler. Only its own package asks for that.
+# Each needs the theorem of every crate below it, so it proves the whole compiler. That is for full.yml: the crates
+# themselves have a test each.
 WHOLE = ["//compiler/cli/bootstrap:bootstrap_verdict_test", "//compiler/cli/rattle:rattle_verdict_test"]
 # Its targets take files only from other packages. A deeper file that has no package of its own is in no target.
 WITHOUT_FILES = "compiler"
@@ -86,7 +87,7 @@ def query(names, proving=False):
     runs = f"({without_manual('//...')} union tests(//compiler:proved))"
     parts = [without_manual(it) for it in SMOKE]
     if names:
-        parts.append(f"({runs} intersect ({' union '.join(f'//{it}:*' for it in names)}))")
+        parts.append(f"(({runs} intersect ({' union '.join(f'//{it}:*' for it in names)})) except set({' '.join(WHOLE)}))")
     for top in ["compiler", "library"]:
         touched = [it for it in names if it.split("/")[0] == top]
         if touched:
