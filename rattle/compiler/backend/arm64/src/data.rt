@@ -6,7 +6,7 @@
 use crate::buf::*;
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
-use mir::{Constant, Declaration, Generics, Static, Ty};
+use mir::{Constant, Constants, Declaration, Generics, Repeated, Static, Ty};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -252,17 +252,116 @@ fn write_le(buf: &mut [u8], at: usize, size: usize, mut val: u128) {
     }
 }
 
+/// What `encode_constant` still has to encode, each at its offset in the buffer.
+#[derive(Drop)]
+enum Encoding<'a> {
+    One {
+        ty: Concrete,
+        constant: Constant<'a>,
+        base: usize,
+    },
+    /// The fields from the one at `at`. Each has its offset and type in `specs`.
+    Fields {
+        fields: Constants<'a>,
+        specs: Vec<(u64, Concrete)>,
+        at: usize,
+        base: usize,
+    },
+    /// The elements after the first `done`. There were `relocs_before` relocations before the first.
+    Elements {
+        ty: Concrete,
+        element: Repeated<'a>,
+        done: u64,
+        count: u64,
+        step: usize,
+        base: usize,
+        relocs_before: usize,
+    },
+}
+
 /// Encode a `mir::Constant` into `buf[base..]` using `layout::Types`.
+///
+/// Constants nest as deep as the source writes them, so this keeps its own stack.
 #[partial]
-pub fn encode_constant(
+pub fn encode_constant<'a>(
     types: &mut Types<'_>,
     env: &Environment,
     ty: Concrete,
-    constant: &Constant<'_>,
+    constant: &Constant<'a>,
     buf: &mut [u8],
     base: usize,
     relocs: &mut Vec<PtrReloc>,
     interner: &mut Interner,
+) -> Result<(), String> {
+    let mut waiting = Vec::new();
+    encode_outside(types, env, ty, constant, buf, base, relocs, interner, &mut waiting)?;
+    while let Some(next) = waiting.pop() {
+        match next {
+            Encoding::One { ty, constant, base } => {
+                encode_outside(types, env, ty, &constant, buf, base, relocs, interner, &mut waiting)?;
+            }
+            Encoding::Fields { mut fields, specs, at, base } => {
+                let Some(constant) = fields.next() else {
+                    continue;
+                };
+                let spec = specs.get(at).copied();
+                waiting.push(Encoding::Fields { fields, specs, at: at.wrapping_add(1), base });
+                if let Some((offset, ty)) = spec {
+                    waiting.push(Encoding::One { ty, constant, base: base.wrapping_add(offset as usize) });
+                }
+            }
+            Encoding::Elements { ty, element, done, count, step, base, relocs_before } => {
+                if relocs.len() == relocs_before {
+                    repeat_bytes(buf, base, step, count);
+                } else if done < count {
+                    let constant = element.get();
+                    let at = base.wrapping_add((done as usize).wrapping_mul(step));
+                    waiting.push(Encoding::Elements {
+                        ty,
+                        element,
+                        done: done.wrapping_add(1),
+                        count,
+                        step,
+                        base,
+                        relocs_before,
+                    });
+                    waiting.push(Encoding::One { ty, constant, base: at });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies the element of `step` bytes at `base` to the rest of the `count` that begin there.
+fn repeat_bytes(buf: &mut [u8], base: usize, step: usize, count: u64) {
+    let mut idx: u64 = 1;
+    while idx < count {
+        let dst = base.wrapping_add((idx as usize).wrapping_mul(step));
+        let mut b: usize = 0;
+        while b < step {
+            let byte = *buf.get(base.wrapping_add(b)).unwrap_or(&0);
+            if let Some(slot) = buf.get_mut(dst.wrapping_add(b)) {
+                *slot = byte;
+            }
+            b = b.wrapping_add(1);
+        }
+        idx = idx.wrapping_add(1);
+    }
+}
+
+/// Encodes a constant but for the constants inside it, which it leaves in `waiting`.
+#[partial]
+fn encode_outside<'a>(
+    types: &mut Types<'_>,
+    env: &Environment,
+    ty: Concrete,
+    constant: &Constant<'a>,
+    buf: &mut [u8],
+    base: usize,
+    relocs: &mut Vec<PtrReloc>,
+    interner: &mut Interner,
+    waiting: &mut Vec<Encoding<'a>>,
 ) -> Result<(), String> {
     match constant {
         Constant::Scalar(_, bits) => {
@@ -329,32 +428,17 @@ pub fn encode_constant(
                 .layout(elem_ty)
                 .map_err(|_| String::from("arm64: repeat elem layout failed"))?;
             let step = elem_layout.size() as usize;
-            let elem_c = elem.get();
-            let reloc_before = relocs.len();
             if *count > 0 {
-                encode_constant(types, env, elem_ty, &elem_c, buf, base, relocs, interner)?;
-                if relocs.len() == reloc_before {
-                    let mut idx: u64 = 1;
-                    while idx < *count {
-                        let dst = base.wrapping_add((idx as usize).wrapping_mul(step));
-                        let mut b: usize = 0;
-                        while b < step {
-                            let byte = *buf.get(base.wrapping_add(b)).unwrap_or(&0);
-                            if let Some(slot) = buf.get_mut(dst.wrapping_add(b)) {
-                                *slot = byte;
-                            }
-                            b = b.wrapping_add(1);
-                        }
-                        idx = idx.wrapping_add(1);
-                    }
-                } else {
-                    let mut idx: u64 = 1;
-                    while idx < *count {
-                        let dst = base.wrapping_add((idx as usize).wrapping_mul(step));
-                        encode_constant(types, env, elem_ty, &elem_c, buf, dst, relocs, interner)?;
-                        idx = idx.wrapping_add(1);
-                    }
-                }
+                waiting.push(Encoding::Elements {
+                    ty: elem_ty,
+                    element: elem.copy(),
+                    done: 1,
+                    count: *count,
+                    step,
+                    base,
+                    relocs_before: relocs.len(),
+                });
+                waiting.push(Encoding::One { ty: elem_ty, constant: elem.get(), base });
             }
             Ok(())
         }
@@ -377,9 +461,8 @@ pub fn encode_constant(
                 .layout(ty)
                 .map_err(|_| String::from("arm64: aggregate layout failed"))?;
             if let View::MaybeUninit(inner) = types.view(ty) {
-                for field_const in fields.clone() {
-                    encode_constant(types, env, inner, &field_const, buf, base, relocs, interner)?;
-                    break;
+                if let Some(constant) = fields.clone().next() {
+                    waiting.push(Encoding::One { ty: inner, constant, base });
                 }
                 return Ok(());
             }
@@ -417,22 +500,7 @@ pub fn encode_constant(
                 }
             }
 
-            let mut fi: usize = 0;
-            for field_const in fields.clone() {
-                if let Some(&(foff, fty)) = field_specs.get(fi) {
-                    encode_constant(
-                        types,
-                        env,
-                        fty,
-                        &field_const,
-                        buf,
-                        base.wrapping_add(foff as usize),
-                        relocs,
-                        interner,
-                    )?;
-                }
-                fi = fi.wrapping_add(1);
-            }
+            waiting.push(Encoding::Fields { fields: fields.clone(), specs: field_specs, at: 0, base });
             Ok(())
         }
     }

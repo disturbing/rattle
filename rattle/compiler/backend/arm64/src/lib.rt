@@ -445,6 +445,50 @@ fn emit_program(
     limits: CompilationConfig,
     short_branches: bool,
 ) -> Result<Vec<u8>, String> {
+    let image = emit_image(
+        os,
+        cpu,
+        crates,
+        original_crates,
+        extra_crossings,
+        main_crate,
+        foreign_dylib,
+        dynamic_linker,
+        limits,
+        short_branches,
+    )?;
+    if let Some(image) = image {
+        return Ok(image);
+    }
+    let image = emit_image(
+        os,
+        cpu,
+        crates,
+        original_crates,
+        extra_crossings,
+        main_crate,
+        foreign_dylib,
+        dynamic_linker,
+        limits,
+        false,
+    )?;
+    image.ok_or_else(|| String::from("arm64: the program is too large"))
+}
+
+/// Gives nothing if the code is too large for `short_branches`.
+#[partial]
+fn emit_image(
+    os: Arm64Os,
+    cpu: Arm64Cpu,
+    crates: &[Unit],
+    original_crates: &[Unit],
+    extra_crossings: &[&Crossing],
+    main_crate: &str,
+    foreign_dylib: Option<&str>,
+    dynamic_linker: Option<&str>,
+    limits: CompilationConfig,
+    short_branches: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
     let linux_libc = linux_elf::detect_libc(dynamic_linker);
@@ -943,18 +987,7 @@ fn emit_program(
 
     // B and BL span +/-128 MiB. For larger images select full-width calls instead.
     if short_branches && text_size > 0x0800_0000 {
-        return emit_program(
-            os,
-            cpu,
-            crates,
-            original_crates,
-            extra_crossings,
-            main_crate,
-            foreign_dylib,
-            dynamic_linker,
-            limits,
-            false,
-        );
+        return Ok(None);
     }
 
     let mut data_rel: Vec<u64> = Vec::with_capacity(data_items.len());
@@ -1206,7 +1239,7 @@ fn emit_program(
                 &data_bytes,
             )
         };
-        return Ok(image);
+        return Ok(Some(image));
     }
 
     let active_dylib = if uses_foreign_dylib {
@@ -1224,5 +1257,5 @@ fn emit_program(
         &imports,
         active_dylib,
     );
-    Ok(image)
+    Ok(Some(image))
 }
