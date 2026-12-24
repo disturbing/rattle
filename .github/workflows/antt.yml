@@ -1,0 +1,66 @@
+# The tests of AnTT's elaborator and of its texts, on a GitHub-hosted Linux machine. The Bazel tests of ci.yml build
+# these crates, but run none of their tests.
+#
+# It follows the rules at the top of ci.yml: contents: read, actions pinned to full SHAs, no persisted credentials, no
+# cache kept or shared, no self-hosted runner. So a pull request from a fork runs it too.
+
+name: antt
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - antt/**
+      - .github/workflows/antt.yml
+  pull_request:
+    paths:
+      - antt/**
+      - .github/workflows/antt.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antt-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  elaborator:
+    name: elaborator
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "${JOB_CACHE_ROOT}/antt" "${JOB_CACHE_ROOT}/xdg" "${JOB_CACHE_ROOT}/target"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "CARGO_TARGET_DIR=${JOB_CACHE_ROOT}/target"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # rustup reads antt/rust-toolchain.toml. The dev profile is optimized (antt/Cargo.toml).
+      - name: Build the tests
+        working-directory: antt
+        run: cargo test --locked --package antt-text --package antt-elab --no-run
+
+      - name: Test antt-text
+        working-directory: antt
+        run: cargo test --locked --package antt-text
+
+      - name: Test antt-elab
+        working-directory: antt
+        run: cargo test --locked --package antt-elab
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
