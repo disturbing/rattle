@@ -1,85 +1,64 @@
-# Builds, packs and tests the release for x86-64 Linux on GitHub's own runners. It publishes nothing: a person takes
-# the artifact `release`, or `release-with-proofs`, and makes the release.
+# Packs and tests the release for x86-64 Linux on GitHub's own runners. It publishes nothing: a person takes the
+# artifact `release`, or `release-with-proofs`, and makes the release.
 #
-#   compiler   the seed of build-rattle.sh builds this tree's compiler, whose last two stages have to be equal,
-#              and packs it twice
+#   pack       takes the compiler that another run of this workflow built from the same sources, and packs it twice
 #   test       a machine that never had the build installs the archive and uses it
 #   arm64      a machine with an ARM64 processor runs the programs that the installed compiler made for it
 #   proofs     adds the recorded proofs of the library. The others don't wait for it
 #
-# As in ci.yml, no cache outlives a job, and jobs hand on only artifacts of their own run.
+# At e94fb5a05 this workflow also built the compiler, from the seed of build-rattle.sh, and required that its last two
+# stages are equal. Only scripts have changed since then, and `pack` checks the stamp of the compiler's sources.
+#
+# As in ci.yml, no cache outlives a job. The compiler of the other run is the only thing from outside this one.
 
 name: release-linux
 
 on:
   push:
-    branches: [work/linux-release]
-  workflow_dispatch:
+    branches: [work/linux-release-2]
 
 permissions:
   contents: read
+  actions: read # to take the artifact of the run below
+
+env:
+  BUILT_BY: '51633709048' # https://github.com/disturbing/rattle/actions/runs/51633709048
 
 concurrency:
   group: release-linux-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  compiler:
+  pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Make room for steps that need more memory than the machine has
-        run: |
-          set -euo pipefail
-          nproc; lscpu | grep 'Model name'; free -g; df -h
-          sudo fallocate -l 24G /swap-for-rattle
-          sudo chmod 600 /swap-for-rattle
-          sudo mkswap /swap-for-rattle
-          sudo swapon /swap-for-rattle
-
-      # First, since it can fail and the build takes long. The build leaves this folder alone.
-      - name: Collect the notices
-        run: |
-          set -euo pipefail
-          (cd antt && rustup target add x86_64-unknown-linux-musl)
-          rattle/bootstrap/notices.sh
-          python3 -B rattle/bootstrap/release/package.py --help > /dev/null
-
-      - name: Build the compiler from the pinned seed
-        run: |
-          set -euo pipefail
-          export XDG_CACHE_HOME="$RUNNER_TEMP/xdg"
-          .github/scripts/build-rattle.sh 2>&1 | while IFS= read -r line; do printf '%(%T)T %s\n' -1 "$line"; done
-          cmp rattle/build/stage4/rattle rattle/build/stage5/rattle
-          file rattle/build/rattle
-          { echo "Stages 4 and 5:"; echo '```'; sha256sum rattle/build/stage{4,5}/rattle; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          free -g; df -h .
-
-      # The table of system calls is made by the build, and the proofs need it.
-      - name: Hand the compiler on
-        run: tar -cf compiler.tar -C rattle/build rattle call-table
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compiler
-          path: compiler.tar
-          if-no-files-found: error
-          retention-days: 14
+          run-id: ${{ env.BUILT_BY }}
+          github-token: ${{ github.token }}
 
       - name: Pack it twice
         run: |
           set -euo pipefail
+          (cd antt && rustup target add x86_64-unknown-linux-musl)
+          mkdir -p rattle/build
+          tar -xf compiler.tar -C rattle/build
+          file rattle/build/rattle
+          rattle/bootstrap/notices.sh
           for folder in dist again; do
             python3 rattle/bootstrap/release/package.py pack --system x86_64-linux --compiler rattle/build/rattle \
               --notices rattle/build/notices "$folder"
           done
           cmp dist/*.tar.xz again/*.tar.xz
           python3 rattle/bootstrap/release/package.py finish dist
-          { echo "Packed:"; echo '```'; cat dist/SHA256SUMS; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "Packed:"; echo '```'; sha256sum rattle/build/rattle; cat dist/SHA256SUMS; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -88,7 +67,7 @@ jobs:
           retention-days: 14
 
   test:
-    needs: compiler
+    needs: pack
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -175,7 +154,7 @@ jobs:
           done
 
   proofs:
-    needs: compiler
+    needs: pack
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -186,6 +165,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compiler
+          run-id: ${{ env.BUILT_BY }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
