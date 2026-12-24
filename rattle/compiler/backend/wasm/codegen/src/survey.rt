@@ -1,0 +1,209 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs, and in which order the module has it.
+//!
+//! The AnTT backend takes this as a hint, that a build finds by rounds of `RattleMini.Survey`: its theorem holds
+//! for every layout that `module_of` takes. So nothing here has to be proved, but both sides order items by the
+//! same hash, so that their modules can be compared.
+
+use crate::mini::data::needs_in;
+use crate::mini::program::{Places, Program};
+use crate::mini::words::{Callee, Item};
+use crate::program::{Error, Layout};
+use base::ItemId;
+use layout::{Concrete, View};
+use mir::{Format, Ty};
+use std::collections::{HashMap, HashSet};
+
+const MODULUS: u128 = 1_000_000_000_000_000_003;
+
+fn times_plus(a: u64, b: u64, c: u128) -> u64 {
+    ((a as u128 * b as u128).saturating_add(c) % MODULUS) as u64
+}
+
+/// Some steps of a hash, which make `so_far` into `so_far * times + plus`. A type can have exponentially many parts,
+/// so the steps of each are worked out once. `RattleMini.Linker.Directory` goes through them all.
+#[derive(Clone, Copy)]
+struct Mix {
+    times: u64,
+    plus: u64,
+}
+
+impl Mix {
+    const NONE: Mix = Mix { times: 1, plus: 0 };
+
+    /// `mix` there.
+    fn and(self, next: u128) -> Mix {
+        const FACTOR: u64 = (0x1e37_79b9_7f4a_7c15 % MODULUS) as u64;
+        self.then(Mix { times: FACTOR, plus: (next.saturating_add(1) % MODULUS) as u64 })
+    }
+
+    fn then(self, next: Mix) -> Mix {
+        Mix {
+            times: times_plus(self.times, next.times, 0),
+            plus: times_plus(self.plus, next.times, next.plus as u128),
+        }
+    }
+
+    fn from(self, so_far: u64) -> u64 {
+        times_plus(so_far, self.times, self.plus as u128)
+    }
+}
+
+/// The steps of the types so far.
+type Mixes = HashMap<Concrete, Mix>;
+
+fn scalar_number(ty: Ty) -> u128 {
+    match ty {
+        Ty::Int(own) => own.width() as u128 + if own.is_signed() { 1 } else { 0 },
+        Ty::Float(Format::Binary32) => 34,
+        Ty::Float(Format::Binary64) => 66,
+        Ty::MaybeNan(Format::Binary32) => 35,
+        Ty::MaybeNan(Format::Binary64) => 67,
+        Ty::Bool => 1,
+        Ty::RawPointer => 2,
+        Ty::NonNull => 3,
+        _ => 0,
+    }
+}
+
+/// An item, and what it names.
+type Need = (Item, Vec<Item>);
+
+impl<'a> Program<'a> {
+    #[partial]
+    fn mix_type(&self, known: &mut Mixes, ty: Concrete) -> Mix {
+        if let Some(found) = known.get(&ty) {
+            return *found;
+        }
+        let Some(view) = self.types.try_view(ty) else {
+            return Mix::NONE;
+        };
+        let found = match view {
+            View::Scalar(own) => Mix::NONE.and(scalar_number(own).saturating_mul(8)),
+            View::Array(element, count) => {
+                Mix::NONE.and(8 * count as u128 + 1).then(self.mix_type(known, element))
+            }
+            View::Simd(lane, count) => {
+                Mix::NONE.and(8 * count as u128 + 2).then(self.mix_type(known, lane))
+            }
+            View::MaybeUninit(inner) => Mix::NONE.and(3).then(self.mix_type(known, inner)),
+            View::Const(n) => {
+                Mix::NONE.and(8 * (n >> 32) as u128 + 4).and((n & 0xffff_ffff) as u128)
+            }
+            View::Instance(id) => {
+                let own = Mix::NONE.and(8 * id.to_bits() as u128 + 5);
+                self.mix_types(known, own, &self.arguments_of(ty)).and(7)
+            }
+            View::Witness(id) => {
+                let own = Mix::NONE.and(8 * id.to_bits() as u128 + 6);
+                self.mix_types(known, own, &self.arguments_of(ty)).and(7)
+            }
+        };
+        known.insert(ty, found);
+        found
+    }
+
+    #[partial]
+    fn mix_types(&self, known: &mut Mixes, first: Mix, all: &[Concrete]) -> Mix {
+        let mut found = first;
+        for ty in all {
+            found = found.then(self.mix_type(known, *ty));
+        }
+        found
+    }
+
+    fn hash(&self, known: &mut Mixes, item: &Item) -> u64 {
+        let start = Mix::NONE;
+        match item {
+            Item::Function(it) => {
+                self.mix_types(known, start.and(it.id.to_bits() as u128), &it.generic_args).from(1)
+            }
+            Item::Descriptor(it) => {
+                self.mix_types(known, start.and(it.id.to_bits() as u128), &it.generic_args).from(2)
+            }
+            Item::Table(of) => self.mix_type(known, *of).from(3),
+            Item::Static(id) if id.to_bits() == 2001 => 1,
+            Item::Static(id) => start.and(id.to_bits() as u128).from(4),
+            Item::Local(id) => start.and(id.to_bits() as u128).from(5),
+        }
+    }
+
+    fn needs_of(&mut self, listed: &HashSet<ItemId>, item: &Item) -> Result<Vec<Item>, Error> {
+        match item {
+            Item::Function(callee) => {
+                self.function_code(callee);
+                Ok(self.places.take_noted())
+            }
+            Item::Descriptor(callee) => Ok(vec![Item::Function(callee.clone())]),
+            _ => Ok(needs_in(&self.datum_of(listed, item)?.chunks)),
+        }
+    }
+
+    /// Everything that `main` and the statics need, and what each item names.
+    pub fn survey(&mut self, statics: &[ItemId]) -> Result<(Layout, Needs), Error> {
+        self.places = Places::survey();
+        let mut listed = HashSet::new();
+        let main = Callee { id: self.main, generic_args: Vec::new() };
+        let mut waiting = vec![Item::Function(main.clone())];
+        for id in statics {
+            listed.insert(*id);
+            waiting.push(Item::Static(*id));
+        }
+        let mut seen = HashSet::new();
+        let mut needs: Vec<Need> = Vec::new();
+        while let Some(item) = waiting.pop() {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            let mut named = self.needs_of(&listed, &item)?;
+            let mut own = HashSet::new();
+            named.retain(|it| own.insert(it.clone()));
+            waiting.extend_from_slice(&named);
+            needs.push((item, named));
+        }
+
+        let mut order: Vec<(u64, Item)> = Vec::new();
+        let mut known = HashMap::new();
+        for it in &needs {
+            order.push((self.hash(&mut known, &it.0), it.0.clone()));
+        }
+        order.sort_by(|a, b| a.0.cmp(&b.0));
+        let (mut callees, mut datums) = (vec![main.clone()], Vec::new());
+        for (_, item) in order {
+            match item {
+                Item::Function(callee) => {
+                    if callee != main {
+                        callees.push(callee);
+                    }
+                }
+                other => datums.push(other),
+            }
+        }
+        let layout = Layout { callees, datums, statics: statics.to_vec() };
+        Ok((layout, Needs { needs: needs.into_iter().collect() }))
+    }
+}
+
+#[derive(Drop)]
+pub struct Needs {
+    needs: HashMap<Item, Vec<Item>>,
+}
+
+impl Needs {
+    /// What `first` can reach by calls, pointers to functions, tables and statics.
+    pub fn reached_from(&self, first: Item) -> HashSet<Item> {
+        let mut seen = HashSet::new();
+        let mut waiting = vec![first];
+        while let Some(item) = waiting.pop() {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            if let Some(named) = self.needs.get(&item) {
+                waiting.extend_from_slice(named);
+            }
+        }
+        seen
+    }
+}

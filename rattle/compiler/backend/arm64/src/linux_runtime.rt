@@ -11,6 +11,7 @@
 
 use crate::arm64::*;
 use crate::buf::*;
+use crate::c_entry::{self, ThreadSlots};
 use crate::runtime::{emit_stack_size, rt_key};
 
 /// Return the 7 fixed base libc GOT imports for dynamic-PIE ARM64 Linux executables.
@@ -145,11 +146,11 @@ const SYS_GETSOCKOPT: u32 = 209;
 const SYS_SHUTDOWN: u32 = 210;
 const SYS_SENDMSG: u32 = 211;
 const SYS_RECVMSG: u32 = 212;
-const SYS_MUNMAP: u32 = 215;
+pub(crate) const SYS_MUNMAP: u32 = 215;
 const SYS_MREMAP: u32 = 216;
 const SYS_CLONE: u32 = 220;
 const SYS_EXECVE: u32 = 221;
-const SYS_MMAP: u32 = 222;
+pub(crate) const SYS_MMAP: u32 = 222;
 const SYS_MPROTECT: u32 = 226;
 const SYS_ACCEPT4: u32 = 242;
 const SYS_WAIT4: u32 = 260;
@@ -188,13 +189,13 @@ const CLONE_THREAD_FLAGS: u64 = 0x0005_0F00;
 // 64 KiB guard page / stack granularity (portable across 4K/16K/64K kernels)
 const GUARD_BYTES: u64 = 0x10000;
 
-fn emit_svc(b: &mut CodeBuf, nr: u32) {
+pub(crate) fn emit_svc(b: &mut CodeBuf, nr: u32) {
     b.emit(movz(X8, nr, 0));
     b.emit(svc(0));
 }
 
 /// Branch to `label` if Linux syscall return in `X0` is in `[-4095 .. -1]` (`X0 + 4095 >= 2^64`).
-fn branch_if_linux_err(b: &mut CodeBuf, label: usize) {
+pub(crate) fn branch_if_linux_err(b: &mut CodeBuf, label: usize) {
     b.emit(cmn_imm(X0, 4095));
     b.b_cond(Cond::Hs, label);
 }
@@ -1277,7 +1278,13 @@ pub fn emit_start(main_key: ItemKey) -> CodeBuf {
 /// relocations before jumping here, with `X0 = rtld_fini` (glibc/musl) and `[SP] = argc`.
 /// Booting through libc initializes `__environ`, `malloc`, stdio, `atexit`, and main-thread
 /// `TPIDR_EL0` before entering `rattle_c_main(argc, argv, envp)`.
-pub fn emit_start_dynamic(main_key: ItemKey, is_bionic: bool) -> CodeBuf {
+///
+/// With `threads`, C can call the program.
+pub fn emit_start_dynamic(
+    main_key: ItemKey,
+    is_bionic: bool,
+    threads: Option<ThreadSlots>,
+) -> CodeBuf {
     let mut b = CodeBuf::new();
     let start_label = b.new_label();
     let c_main = b.new_label();
@@ -1335,6 +1342,9 @@ pub fn emit_start_dynamic(main_key: ItemKey, is_bionic: bool) -> CodeBuf {
     emit_init_bounds_and_limit(&mut b);
 
     b.emit(movz(TLS_REG, 0, 0));
+    if let Some(slots) = threads {
+        c_entry::emit_main_thread(&mut b, slots);
+    }
     b.call_item(main_key);
     b.emit(uxt(Width::B8, X0, X0));
 
@@ -1355,7 +1365,9 @@ pub fn emit_start_dynamic(main_key: ItemKey, is_bionic: bool) -> CodeBuf {
 /// Gives every Rattle worker thread a genuine glibc/musl `TPIDR_EL0` TCB so concurrent calls
 /// into foreign shared libraries (`malloc`, `errno`, `pthread_self`, Rust `std` TLS in
 /// `libantt_facade.so`) execute safely without sharing the main thread's TCB.
-pub fn emit_spawn_dynamic() -> CodeBuf {
+///
+/// With `threads`, C can call the program.
+pub fn emit_spawn_dynamic(threads: Option<ThreadSlots>) -> CodeBuf {
     let mut b = CodeBuf::new();
     let fail_early = b.new_label();
     let skip_tls = b.new_label();
@@ -1366,6 +1378,7 @@ pub fn emit_spawn_dynamic() -> CodeBuf {
     let trampoline = b.new_label();
     let limit_ok = b.new_label();
     let no_tls_free = b.new_label();
+    let kept = b.new_label();
 
     // Parent frame: 208 bytes (-26 * 8):
     //   [SP+0..64]   saved FP, LR, X19..X24
@@ -1502,9 +1515,14 @@ pub fn emit_spawn_dynamic() -> CodeBuf {
     b.emit(ldr_uoff(Width::B64, X22, X0, 5));      // tls_size
     b.emit(ldr_uoff(Width::B64, X23, X0, 6));      // stack_size
 
-    // Free launch block now that all fields are in registers
-    b.emit(movz(X1, 4096, 0));
-    emit_svc(&mut b, SYS_MUNMAP);
+    if threads.is_some() {
+        // It gets the thread's record.
+        b.emit(mov_reg(X25, X0));
+    } else {
+        // Free launch block now that all fields are in registers
+        b.emit(movz(X1, 4096, 0));
+        emit_svc(&mut b, SYS_MUNMAP);
+    }
 
     // Compute LIMIT_REG = SP - (stack_size - 256 KiB), clamped at 0
     b.load_imm(X10, 0x4_0000);
@@ -1515,11 +1533,20 @@ pub fn emit_spawn_dynamic() -> CodeBuf {
     b.b_cond(Cond::Ls, limit_ok);
     b.emit(sub_reg(LIMIT_REG, X10, X9));
     b.bind(limit_ok);
+    if let Some(slots) = threads {
+        c_entry::emit_own_thread(&mut b, slots, X25);
+    }
 
     // Invoke *(entry_desc - 8)(arg)
     b.emit(mov_reg(X0, X20));
     b.emit(ldur(Width::B64, X16, X19, -8));
     b.emit(blr(X16));
+    if let Some(slots) = threads {
+        c_entry::emit_own_thread_end(&mut b, slots, X25, X21, X22, X24, kept, true);
+        b.emit(mov_reg(X0, X25));
+        b.emit(movz(X1, 4096, 0));
+        emit_svc(&mut b, SYS_MUNMAP);
+    }
 
     // Free per-thread Rattle TLS if allocated
     b.cbz(X21, no_tls_free);
@@ -1529,6 +1556,7 @@ pub fn emit_spawn_dynamic() -> CodeBuf {
     b.bind(no_tls_free);
 
     // Return NULL cleanly to glibc/musl pthread teardown
+    b.bind(kept);
     b.emit(movz(X0, 0, 0));
     b.emit(ldp_off(BASE_REG, LIMIT_REG, SP, 10));
     b.emit(ldp_off(X25, TLS_REG, SP, 8));

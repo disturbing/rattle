@@ -142,13 +142,15 @@ impl Cond {
     }
 }
 
+/// The low `bits` bits of `v`. An `as` has to fit, and -3 doesn't fit a `u32`: in a compiler that is
+/// at O3 itself, `v as u32` gave the bits of -1.
 fn mask_signed(bits: u32, v: i64) -> u32 {
     let mask = if bits >= 32 {
         u32::MAX
     } else {
         1u32.wrapping_shl(bits).wrapping_sub(1)
     };
-    (v as u32) & mask
+    (v.cast_unsigned() & 0xFFFF_FFFF) as u32 & mask
 }
 
 fn rd_rn(rd: u32, rn: u32) -> u32 {
@@ -463,6 +465,15 @@ pub fn stp_off(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
 
 pub fn ldp_off(rt: u32, rt2: u32, rn: u32, offset_words: i64) -> u32 {
     0xA940_0000 | (mask_signed(7, offset_words) << 15) | ((rt2 & 31) << 10) | rd_rn(rt, rn)
+}
+
+/// Store and load a D register at `[rn + 8 * scaled]`.
+pub fn str_d(vt: u32, rn: u32, scaled: u32) -> u32 {
+    0xFD00_0000 | rd_rn_imm12(vt, rn, scaled)
+}
+
+pub fn ldr_d(vt: u32, rn: u32, scaled: u32) -> u32 {
+    0xFD40_0000 | rd_rn_imm12(vt, rn, scaled)
 }
 
 // ---- Branches & Traps

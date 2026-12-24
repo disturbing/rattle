@@ -1,0 +1,60 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A call that is suspended as its thread ends keeps its thread locals until it returns.
+
+use std::cell::Cell;
+use std::thread;
+
+unsafe extern "C" {
+    safe fn start_suspended(f: extern "C" fn(u64) -> u64);
+    safe fn start_suspended_on_new_thread(f: extern "C" fn(u64) -> u64);
+    safe fn suspend();
+    safe fn wait_for_result() -> u64;
+    safe fn add_to_dropped(amount: u64) -> u64;
+}
+
+struct Reported(Cell<u64>);
+
+impl Drop for Reported {
+    fn drop(&mut self) {
+        add_to_dropped(self.0.get());
+    }
+}
+
+std::thread_local! {
+    static PLAIN: Cell<u64> = Cell::new(0);
+    static REPORTED: Reported = Reported(Cell::new(0));
+}
+
+extern "C" fn keep_plain(it: u64) -> u64 {
+    PLAIN.with(|kept| kept.set(it + 6));
+    suspend();
+    PLAIN.with(|kept| kept.get())
+}
+
+/// Returns what was dropped while it was suspended.
+extern "C" fn keep_reported(it: u64) -> u64 {
+    REPORTED.with(|kept| kept.0.set(it + 4));
+    suspend();
+    add_to_dropped(0)
+}
+
+fn main() -> u8 {
+    for _ in 0..20 {
+        thread::spawn(|| start_suspended(keep_plain)).join();
+        if wait_for_result() != 7 {
+            return 1;
+        }
+        start_suspended_on_new_thread(keep_plain);
+        if wait_for_result() != 7 {
+            return 2;
+        }
+    }
+    // On a thread that C started, the drops wait for the call.
+    start_suspended_on_new_thread(keep_reported);
+    if wait_for_result() != 0 || add_to_dropped(0) != 5 {
+        return 3;
+    }
+    42
+}

@@ -1,0 +1,136 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How a call passes each argument: in one word, itself or its address. The counterpart of the parts of
+//! `RattleMini.Statements.Calls` that no processor's code is in, and of the tests in `Control`.
+
+use crate::mini::arithmetic::{extended, is_long, unsigned_of};
+use crate::mini::frames::{Home, padded, spare_depth};
+use crate::mini::objects::{Object, all};
+use crate::mini::operands::constant_of;
+use crate::mini::program::{Inside, Program};
+use crate::mini::words::{Binary, Command, Number, Word, binary, choose, high_word, low_word};
+use layout::Concrete;
+use mir::{IntTy, Operand, Ty};
+
+#[derive(Clone, Copy)]
+pub enum Passed {
+    WordAt(u64),
+    AddressAt(u64),
+    ANumber(u64),
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct Laid {
+    pub command: Command,
+    pub passed: Vec<Passed>,
+}
+
+/// A home is padded, so it has a whole word unless it is empty.
+fn word_in(home: Home) -> Passed {
+    if home.size == 0 { Passed::ANumber(0) } else { Passed::WordAt(home.depth) }
+}
+
+pub fn incoming(index: u64) -> Word {
+    if index < 6 {
+        Word::Below(spare_depth(index))
+    } else {
+        Word::Above((index - 6).saturating_mul(8).saturating_add(16))
+    }
+}
+
+impl<'a> Program<'a> {
+    pub fn is_word(&self, ty: Concrete) -> bool {
+        match self.scalar(ty) {
+            None | Some(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
+            Some(_) => true,
+        }
+    }
+}
+
+fn has_key(is_long: bool, bits: &Number, key: u128) -> Word {
+    let (low, high) = (low_word(key), high_word(key));
+    if is_long {
+        choose(
+            &binary(Binary::IsEqual, &bits.low, &Word::Number(low)),
+            &binary(Binary::IsEqual, &bits.high, &Word::Number(high)),
+            &Word::Number(0),
+        )
+    } else if high == 0 {
+        binary(Binary::IsEqual, &bits.low, &Word::Number(low))
+    } else {
+        Word::Number(0)
+    }
+}
+
+pub fn is_one_of(is_long: bool, bits: &Number, keys: &[u128]) -> Word {
+    let Some((last, others)) = keys.split_last() else {
+        return Word::Number(0);
+    };
+    let mut found = has_key(is_long, bits, *last);
+    for key in others.iter().rev() {
+        found = choose(&has_key(is_long, bits, *key), &Word::Number(1), &found);
+    }
+    found
+}
+
+impl<'c, 'a> Inside<'c, 'a> {
+    /// An operand that goes in a word.
+    pub fn as_word(&self, it: &Operand) -> Option<Passed> {
+        let Some((ty, bits)) = constant_of(it) else {
+            let Operand::Copy(local) = it else {
+                return None;
+            };
+            let home = self.plan.home(*local)?;
+            return if self.program.is_word(home.ty) { Some(word_in(home)) } else { None };
+        };
+        if self.program.is_word(self.concrete(ty)?) {
+            Some(Passed::ANumber(low_word(bits)))
+        } else {
+            None
+        }
+    }
+
+    /// A constant that goes by address is written below `top`.
+    pub fn lay(&mut self, arguments: &[Operand], top: u64) -> Option<Laid> {
+        let mut commands = Vec::new();
+        let mut passed = Vec::new();
+        let mut top = top;
+        for it in arguments {
+            if let Some(word) = self.as_word(it) {
+                passed.push(word);
+                continue;
+            }
+            match constant_of(it) {
+                None => {
+                    let Operand::Copy(local) = it else {
+                        return None;
+                    };
+                    passed.push(Passed::AddressAt(self.plan.home(*local)?.depth));
+                }
+                Some((ty, _)) => {
+                    let own = self.concrete(ty)?;
+                    let bytes = self.program.size(own)?;
+                    let depth = top.saturating_add(padded(bytes));
+                    if depth > self.plan.limit {
+                        return None;
+                    }
+                    let to = Object { address: Word::Below(depth), ty: own };
+                    commands.push(self.write(it, &to)?);
+                    passed.push(Passed::AddressAt(depth));
+                    top = depth;
+                }
+            }
+        }
+        Some(Laid { command: all(commands), passed })
+    }
+
+    /// An integer's bits, and whether they may need two words.
+    pub fn bits_of(&self, a: &Operand) -> Option<(bool, Number)> {
+        let ty = self.program.as_int(self.type_of(a)?)?;
+        let it = self.read(a)?;
+        let bits = if ty.is_signed() { extended(unsigned_of(ty), &it) } else { it };
+        Some((is_long(ty), bits))
+    }
+}

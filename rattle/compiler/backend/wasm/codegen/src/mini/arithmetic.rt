@@ -1,0 +1,484 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integer operators. The counterpart of `RattleMini.Arithmetic`. An operand is extended to 128 bits as its
+//! type's sign says, and a result has only its own bits right.
+
+use crate::mini::terms::{
+    ALL_ONES, ZERO, are_equal, both, by_halves, differ, difference, either, is_before, minus, opposite, pair,
+    pick, picked, plus, product, product_is_long, shifted_left, shifted_right, sum,
+};
+use crate::mini::words::{Binary, Number, Unary, Width, Word, binary as word_binary, literal, low_word, of_word, unary as word_unary};
+use mir::{BinaryOp, IntTy, Mode, UnaryOp, WideOp};
+
+/// It takes both words.
+pub fn is_long(ty: IntTy) -> bool {
+    matches!(ty, IntTy::U128 | IntTy::I128)
+}
+
+pub fn is_word(ty: IntTy) -> bool {
+    matches!(ty, IntTy::U64 | IntTy::I64)
+}
+
+pub fn unsigned_of(ty: IntTy) -> IntTy {
+    match ty {
+        IntTy::I8 => IntTy::U8,
+        IntTy::I16 => IntTy::U16,
+        IntTy::I32 => IntTy::U32,
+        IntTy::I64 => IntTy::U64,
+        IntTy::I128 => IntTy::U128,
+        _ => ty,
+    }
+}
+
+pub fn width(ty: IntTy) -> u64 {
+    ty.width() as u64
+}
+
+/// 2^n, or 0 for 2^128.
+fn power(n: u64) -> u128 {
+    if n >= 128 { 0 } else { 1u128 << n }
+}
+
+/// `to_bits ty (min_value ty)`.
+fn least(ty: IntTy) -> u128 {
+    if ty.is_signed() { power(width(ty).saturating_sub(1)) } else { 0 }
+}
+
+/// `to_bits ty (max_value ty)`.
+fn greatest(ty: IntTy) -> u128 {
+    let above = if ty.is_signed() { power(width(ty).saturating_sub(1)) } else { power(width(ty)) };
+    above.wrapping_sub(1)
+}
+
+/// `modulo (from_bits ty bits) (2 ^ 128)`.
+pub fn extended_bits(ty: IntTy, bits: u128) -> u128 {
+    if bits <= greatest(ty) { bits } else { bits.wrapping_sub(power(width(ty))) }
+}
+
+pub fn with_sign(word: Word) -> Number {
+    let high = word_binary(Binary::ShiftRightSigned, &word, &Word::Number(63));
+    pair(word, high)
+}
+
+fn zero_extended(w: Width, a: &Number) -> Number {
+    of_word(word_unary(Unary::ZeroExtend(w), &a.low))
+}
+
+fn sign_extended(w: Width, a: &Number) -> Number {
+    with_sign(word_unary(Unary::SignExtendFrom(w), &a.low))
+}
+
+/// Makes an operand of a result.
+pub fn extended(ty: IntTy, a: &Number) -> Number {
+    match ty {
+        IntTy::U8 => zero_extended(Width::Bits8, a),
+        IntTy::U16 => zero_extended(Width::Bits16, a),
+        IntTy::U32 => zero_extended(Width::Bits32, a),
+        IntTy::I8 => sign_extended(Width::Bits8, a),
+        IntTy::I16 => sign_extended(Width::Bits16, a),
+        IntTy::I32 => sign_extended(Width::Bits32, a),
+        IntTy::I64 => with_sign(a.low.clone()),
+        IntTy::U128 | IntTy::I128 => a.clone(),
+        IntTy::U64 => of_word(a.low.clone()),
+    }
+}
+
+/// The sum of `count` groups of this many bits, in the opposite order.
+#[partial]
+fn reversed(bits: u64, total: u64, a: &Word, count: u64) -> Word {
+    if count == 0 {
+        return ZERO;
+    }
+    let i = count - 1;
+    let shifted = word_binary(Binary::ShiftRight, a, &Word::Number(i.saturating_mul(bits)));
+    let group = both(&shifted, &Word::Number(low_word(power(bits).saturating_sub(1))));
+    let moved = word_binary(Binary::ShiftLeft, &group, &Word::Number(total.saturating_sub(count).saturating_mul(bits)));
+    plus(&moved, &reversed(bits, total, a, i))
+}
+
+fn is_negative(ty: IntTy, a: &Number) -> Word {
+    if ty.is_signed() {
+        let word = if is_long(ty) { &a.high } else { &a.low };
+        word_binary(Binary::IsLess, word, &ZERO)
+    } else {
+        ZERO
+    }
+}
+
+fn equal(ty: IntTy, a: &Number, b: &Number) -> Word {
+    if is_long(ty) { are_equal(a, b) } else { word_binary(Binary::IsEqual, &a.low, &b.low) }
+}
+
+fn less(ty: IntTy, a: &Number, b: &Number) -> Word {
+    if is_long(ty) {
+        is_before(ty.is_signed(), a, b)
+    } else {
+        let op = if ty.is_signed() { Binary::IsLess } else { Binary::IsBelow };
+        word_binary(op, &a.low, &b.low)
+    }
+}
+
+fn negated_if(test: &Word, a: &Number) -> Number {
+    picked(test, &difference(&literal(0), a), a)
+}
+
+fn magnitude(ty: IntTy, a: &Number) -> Number {
+    negated_if(&is_negative(ty, a), a)
+}
+
+fn signs_differ(ty: IntTy, a: &Number, b: &Number) -> Word {
+    differ(&is_negative(ty, a), &is_negative(ty, b))
+}
+
+fn quotient(ty: IntTy, a: &Number, b: &Number) -> Number {
+    let (x, y) = (magnitude(ty, a), magnitude(ty, b));
+    let found = if is_long(ty) {
+        by_halves(true, &x, &y)
+    } else {
+        of_word(word_binary(Binary::Divide, &x.low, &y.low))
+    };
+    negated_if(&signs_differ(ty, a, b), &found)
+}
+
+fn rest(ty: IntTy, a: &Number, b: &Number) -> Number {
+    let (x, y) = (magnitude(ty, a), magnitude(ty, b));
+    let found = if is_long(ty) {
+        by_halves(false, &x, &y)
+    } else {
+        of_word(word_binary(Binary::Remainder, &x.low, &y.low))
+    };
+    negated_if(&is_negative(ty, a), &found)
+}
+
+/// Whether a sum, difference or product of numbers of a short type is outside it.
+fn is_outside(ty: IntTy, exact: &Number) -> Word {
+    let own = extended(ty, exact);
+    opposite(&if is_word(ty) {
+        word_binary(Binary::IsEqual, &exact.high, &own.high)
+    } else {
+        word_binary(Binary::IsEqual, &exact.low, &own.low)
+    })
+}
+
+fn add_overflows(ty: IntTy, a: &Number, b: &Number) -> Word {
+    let exact = sum(a, b);
+    if is_long(ty) {
+        differ(&less(ty, &exact, a), &is_negative(ty, b))
+    } else {
+        is_outside(ty, &exact)
+    }
+}
+
+fn sub_overflows(ty: IntTy, a: &Number, b: &Number) -> Word {
+    let exact = difference(a, b);
+    if is_long(ty) {
+        differ(&less(ty, a, &exact), &is_negative(ty, b))
+    } else {
+        is_outside(ty, &exact)
+    }
+}
+
+/// The largest magnitude of a number with this sign.
+fn largest(ty: IntTy, is_below_zero: &Word) -> Number {
+    picked(is_below_zero, &literal(least(ty)), &literal(greatest(ty)))
+}
+
+fn mul_overflows(ty: IntTy, a: &Number, b: &Number) -> Word {
+    if is_long(ty) {
+        let (x, y) = (magnitude(ty, a), magnitude(ty, b));
+        let most = largest(ty, &signs_differ(ty, a, b));
+        either(&product_is_long(&x, &y), &is_before(false, &most, &product(&x, &y)))
+    } else {
+        is_outside(ty, &product(a, b))
+    }
+}
+
+fn saturate(ty: IntTy, overflows: &Word, downward: &Word, result: &Number) -> Number {
+    picked(overflows, &largest(ty, downward), result)
+}
+
+fn amount_of(ty: IntTy, b: &Number) -> Word {
+    both(&b.low, &Word::Number(width(ty).saturating_sub(1)))
+}
+
+fn moved_left(ty: IntTy, a: &Number, amount: &Word) -> Number {
+    if is_long(ty) {
+        shifted_left(a, amount)
+    } else {
+        of_word(word_binary(Binary::ShiftLeft, &a.low, amount))
+    }
+}
+
+fn moved_right(ty: IntTy, keeps_sign: bool, a: &Number, amount: &Word) -> Number {
+    if is_long(ty) {
+        shifted_right(keeps_sign, a, amount)
+    } else {
+        let op = if keeps_sign { Binary::ShiftRightSigned } else { Binary::ShiftRight };
+        of_word(word_binary(op, &a.low, amount))
+    }
+}
+
+/// `each both`, `each either` or `each differ`.
+fn each(op: Binary, a: &Number, b: &Number) -> Number {
+    match op {
+        Binary::And => pair(both(&a.low, &b.low), both(&a.high, &b.high)),
+        Binary::Or => pair(either(&a.low, &b.low), either(&a.high, &b.high)),
+        _ => pair(differ(&a.low, &b.low), differ(&a.high, &b.high)),
+    }
+}
+
+fn rotated(ty: IntTy, a: &Number, to_the_left: &Word, to_the_right: &Word) -> Number {
+    let own = extended(unsigned_of(ty), a);
+    each(
+        Binary::Or,
+        &moved_left(ty, a, to_the_left),
+        &moved_right(ty, false, &own, to_the_right),
+    )
+}
+
+fn opposite_amount(ty: IntTy, b: &Number) -> Word {
+    amount_of(ty, &of_word(minus(&ZERO, &b.low)))
+}
+
+fn complement(a: &Number) -> Number {
+    each(Binary::Xor, a, &pair(ALL_ONES, ALL_ONES))
+}
+
+fn subtracted(ty: IntTy, mode: Mode, a: &Number, b: &Number) -> Number {
+    let exact = difference(a, b);
+    if let Mode::Saturating = mode {
+        let downward = opposite(&is_negative(ty, b));
+        saturate(ty, &sub_overflows(ty, a, b), &downward, &exact)
+    } else {
+        exact
+    }
+}
+
+/// Only the least number divided by -1 overflows.
+fn div_overflows(ty: IntTy, a: &Number, b: &Number) -> Word {
+    if ty.is_signed() {
+        both(
+            &equal(ty, a, &extended(ty, &literal(least(ty)))),
+            &equal(ty, b, &pair(ALL_ONES, ALL_ONES)),
+        )
+    } else {
+        ZERO
+    }
+}
+
+pub fn compared(ty: IntTy, op: BinaryOp, a: &Number, b: &Number) -> Option<Word> {
+    match op {
+        BinaryOp::Eq => Some(equal(ty, a, b)),
+        BinaryOp::Ne => Some(opposite(&equal(ty, a, b))),
+        BinaryOp::Lt => Some(less(ty, a, b)),
+        BinaryOp::Le => Some(opposite(&less(ty, b, a))),
+        BinaryOp::Gt => Some(less(ty, b, a)),
+        BinaryOp::Ge => Some(opposite(&less(ty, a, b))),
+        BinaryOp::ThreeWay => Some(minus(&less(ty, b, a), &less(ty, a, b))),
+        _ => None,
+    }
+}
+
+pub fn binary(ty: IntTy, op: BinaryOp, a: &Number, b: &Number) -> Option<Number> {
+    Some(match op {
+        BinaryOp::Add(Mode::Saturating) => {
+            saturate(ty, &add_overflows(ty, a, b), &is_negative(ty, b), &sum(a, b))
+        }
+        BinaryOp::Add(_) => sum(a, b),
+        BinaryOp::Sub(mode) => subtracted(ty, mode, a, b),
+        BinaryOp::Mul(Mode::Saturating) => {
+            saturate(ty, &mul_overflows(ty, a, b), &signs_differ(ty, a, b), &product(a, b))
+        }
+        BinaryOp::Mul(_) => product(a, b),
+        BinaryOp::Div(Mode::Saturating) => {
+            saturate(ty, &div_overflows(ty, a, b), &ZERO, &quotient(ty, a, b))
+        }
+        BinaryOp::Div(_) => quotient(ty, a, b),
+        BinaryOp::Rem(_) => rest(ty, a, b),
+        BinaryOp::Min(_) => picked(&less(ty, b, a), b, a),
+        BinaryOp::Max(_) => picked(&less(ty, a, b), b, a),
+        BinaryOp::BitAnd => each(Binary::And, a, b),
+        BinaryOp::BitOr => each(Binary::Or, a, b),
+        BinaryOp::BitXor => each(Binary::Xor, a, b),
+        BinaryOp::BitNand => complement(&each(Binary::And, a, b)),
+        BinaryOp::Shl(_) => moved_left(ty, a, &amount_of(ty, b)),
+        BinaryOp::Shr(_) => moved_right(ty, ty.is_signed(), a, &amount_of(ty, b)),
+        BinaryOp::RotateLeft => rotated(ty, a, &amount_of(ty, b), &opposite_amount(ty, b)),
+        BinaryOp::RotateRight => rotated(ty, a, &opposite_amount(ty, b), &amount_of(ty, b)),
+        _ => of_word(compared(ty, op, a, b)?),
+    })
+}
+
+pub fn own_bits(ty: IntTy, a: &Number) -> Word {
+    extended(unsigned_of(ty), a).low
+}
+
+fn zeros_above(ty: IntTy, a: &Number) -> Word {
+    if is_long(ty) {
+        pick(
+            &a.high,
+            &word_unary(Unary::LeadingZeros, &a.high),
+            &plus(&word_unary(Unary::LeadingZeros, &a.low), &Word::Number(64)),
+        )
+    } else {
+        let zeros = word_unary(Unary::LeadingZeros, &own_bits(ty, a));
+        minus(&zeros, &Word::Number(64u64.saturating_sub(width(ty))))
+    }
+}
+
+/// A bit just past the number stops the count. In a whole word that bit wraps to zero.
+fn zeros_below(ty: IntTy, a: &Number) -> Word {
+    if is_long(ty) {
+        pick(
+            &a.low,
+            &word_unary(Unary::TrailingZeros, &a.low),
+            &plus(&word_unary(Unary::TrailingZeros, &a.high), &Word::Number(64)),
+        )
+    } else {
+        let stop = Word::Number(low_word(power(width(ty))));
+        word_unary(Unary::TrailingZeros, &either(&a.low, &stop))
+    }
+}
+
+fn ones(ty: IntTy, a: &Number) -> Word {
+    if is_long(ty) {
+        plus(
+            &word_unary(Unary::CountOnes, &a.low),
+            &word_unary(Unary::CountOnes, &a.high),
+        )
+    } else {
+        word_unary(Unary::CountOnes, &own_bits(ty, a))
+    }
+}
+
+/// The type has `count` groups of bits, and a word has `in_word`.
+fn reverse(ty: IntTy, bits: u64, count: u64, in_word: u64, a: &Number) -> Number {
+    if is_long(ty) {
+        pair(reversed(bits, in_word, &a.high, in_word), reversed(bits, in_word, &a.low, in_word))
+    } else {
+        of_word(reversed(bits, count, &a.low, count))
+    }
+}
+
+pub fn unary(ty: IntTy, op: UnaryOp, a: &Number) -> Option<Number> {
+    match op {
+        UnaryOp::Neg => Some(difference(&literal(0), a)),
+        UnaryOp::Not => Some(complement(a)),
+        UnaryOp::Abs(mode) => {
+            Some(picked(&is_negative(ty, a), &subtracted(ty, mode, &literal(0), a), a))
+        }
+        UnaryOp::LeadingZeros => Some(of_word(zeros_above(ty, a))),
+        UnaryOp::TrailingZeros => Some(of_word(zeros_below(ty, a))),
+        UnaryOp::CountOnes => Some(of_word(ones(ty, a))),
+        UnaryOp::SwapBytes => Some(reverse(ty, 8, width(ty) / 8, 8, a)),
+        UnaryOp::ReverseBits => Some(reverse(ty, 1, width(ty), 64, a)),
+        _ => None,
+    }
+}
+
+fn high_half(ty: IntTy, exact: &Number) -> Word {
+    if is_word(ty) {
+        exact.high.clone()
+    } else {
+        word_binary(Binary::ShiftRight, &exact.low, &Word::Number(width(ty)))
+    }
+}
+
+fn halves(ty: IntTy, exact: Number) -> Option<(Number, Number)> {
+    if is_long(ty) {
+        return None;
+    }
+    let high = of_word(high_half(ty, &exact));
+    Some((exact, high))
+}
+
+pub fn wide(ty: IntTy, op: WideOp, operands: &[Number]) -> Option<(Number, Number)> {
+    match (op, operands) {
+        (WideOp::OverflowingAdd, [a, b]) => Some((sum(a, b), of_word(add_overflows(ty, a, b)))),
+        (WideOp::OverflowingSub, [a, b]) => {
+            Some((difference(a, b), of_word(sub_overflows(ty, a, b))))
+        }
+        (WideOp::OverflowingMul, [a, b]) => Some((product(a, b), of_word(mul_overflows(ty, a, b)))),
+        // With a carry, at most one of the two steps overflows, or they undo each other.
+        (WideOp::OverflowingAdd, [a, b, c]) => {
+            let first = sum(a, b);
+            let exact = sum(&first, c);
+            let flag = if is_long(ty) {
+                differ(&add_overflows(ty, a, b), &add_overflows(ty, &first, c))
+            } else {
+                is_outside(ty, &exact)
+            };
+            Some((exact, of_word(flag)))
+        }
+        (WideOp::OverflowingSub, [a, b, c]) => {
+            let first = difference(a, b);
+            let exact = difference(&first, c);
+            let flag = if is_long(ty) {
+                differ(&sub_overflows(ty, a, b), &sub_overflows(ty, &first, c))
+            } else {
+                is_outside(ty, &exact)
+            };
+            Some((exact, of_word(flag)))
+        }
+        (WideOp::WideningMul, [a, b]) => halves(ty, product(a, b)),
+        (WideOp::WideningMul, [a, b, c, d]) => halves(ty, sum(&sum(&product(a, b), c), d)),
+        _ => None,
+    }
+}
+
+/// The other half moves in two steps, since it may move by a whole word.
+pub fn funnel(
+    ty: IntTy,
+    to_the_left: bool,
+    high: &Number,
+    low: &Number,
+    amount: &Number,
+) -> Option<Number> {
+    if is_long(ty) {
+        return None;
+    }
+    let (one, own) = (Word::Number(1), own_bits(ty, low));
+    let other = minus(&Word::Number(width(ty).saturating_sub(1)), &amount.low);
+    let word = if to_the_left {
+        let first = word_binary(Binary::ShiftRight, &own, &one);
+        either(
+            &word_binary(Binary::ShiftLeft, &high.low, &amount.low),
+            &word_binary(Binary::ShiftRight, &first, &other),
+        )
+    } else {
+        let first = word_binary(Binary::ShiftLeft, &high.low, &one);
+        either(
+            &word_binary(Binary::ShiftRight, &own, &amount.low),
+            &word_binary(Binary::ShiftLeft, &first, &other),
+        )
+    };
+    Some(of_word(word))
+}
+
+pub fn saturating_cast(from: IntTy, to: IntTy, a: &Number) -> Number {
+    let kept = extended(to, a);
+    let below = is_negative(from, a);
+    let overflows = either(
+        &opposite(&are_equal(a, &kept)),
+        &differ(&below, &is_negative(to, &kept)),
+    );
+    saturate(to, &overflows, &below, a)
+}
+
+// ---- Booleans, which are 0 or 1
+
+pub fn bool_not(a: &Number) -> Number {
+    of_word(opposite(&a.low))
+}
+
+pub fn bool_binary(op: BinaryOp, a: &Number, b: &Number) -> Option<Number> {
+    Some(of_word(match op {
+        BinaryOp::BitAnd => both(&a.low, &b.low),
+        BinaryOp::BitOr => either(&a.low, &b.low),
+        BinaryOp::BitXor => differ(&a.low, &b.low),
+        BinaryOp::BitNand => opposite(&both(&a.low, &b.low)),
+        BinaryOp::ThreeWay => return None,
+        _ => compared(IntTy::U8, op, a, b)?,
+    }))
+}

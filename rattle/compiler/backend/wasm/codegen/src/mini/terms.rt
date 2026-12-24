@@ -1,0 +1,194 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Words and 128-bit numbers, without what a zero operand makes needless. The counterpart of
+//! `RattleMini.Arithmetic.Terms`.
+
+use crate::mini::words::{Binary, Half, Number, Word, binary, choose};
+use std::rc::Rc;
+
+pub const ZERO: Word = Word::Number(0);
+
+pub const ALL_ONES: Word = Word::Number(0xffff_ffff_ffff_ffff);
+
+pub fn is_zero(word: &Word) -> bool {
+    matches!(word, Word::Number(0))
+}
+
+/// For an operator that gives the other operand if one is zero.
+fn unless_zero(op: Binary, a: &Word, b: &Word) -> Word {
+    if is_zero(b) {
+        a.clone()
+    } else if is_zero(a) {
+        b.clone()
+    } else {
+        binary(op, a, b)
+    }
+}
+
+/// For an operator that gives zero if either operand is.
+fn zero_with(op: Binary, a: &Word, b: &Word) -> Word {
+    if is_zero(b) || is_zero(a) {
+        ZERO
+    } else {
+        binary(op, a, b)
+    }
+}
+
+pub fn plus(a: &Word, b: &Word) -> Word {
+    unless_zero(Binary::Add, a, b)
+}
+
+pub fn minus(a: &Word, b: &Word) -> Word {
+    if is_zero(b) {
+        a.clone()
+    } else {
+        binary(Binary::Subtract, a, b)
+    }
+}
+
+pub fn times(a: &Word, b: &Word) -> Word {
+    zero_with(Binary::Multiply, a, b)
+}
+
+pub fn both(a: &Word, b: &Word) -> Word {
+    zero_with(Binary::And, a, b)
+}
+
+pub fn either(a: &Word, b: &Word) -> Word {
+    unless_zero(Binary::Or, a, b)
+}
+
+pub fn differ(a: &Word, b: &Word) -> Word {
+    unless_zero(Binary::Xor, a, b)
+}
+
+pub fn pick(test: &Word, a: &Word, b: &Word) -> Word {
+    if is_zero(test) {
+        b.clone()
+    } else {
+        choose(test, a, b)
+    }
+}
+
+/// Of a test.
+pub fn opposite(test: &Word) -> Word {
+    differ(test, &Word::Number(1))
+}
+
+// ---- Numbers of 128 bits
+
+pub fn pair(low: Word, high: Word) -> Number {
+    Number { low, high }
+}
+
+pub fn sum(a: &Number, b: &Number) -> Number {
+    let first = plus(&a.low, &b.low);
+    let carry = binary(Binary::IsBelow, &first, &a.low);
+    let high = plus(&plus(&a.high, &b.high), &carry);
+    pair(first, high)
+}
+
+pub fn difference(a: &Number, b: &Number) -> Number {
+    let borrow = binary(Binary::IsBelow, &a.low, &b.low);
+    pair(minus(&a.low, &b.low), minus(&minus(&a.high, &b.high), &borrow))
+}
+
+pub fn product(a: &Number, b: &Number) -> Number {
+    let carried = binary(Binary::MultiplyHigh, &a.low, &b.low);
+    let high = plus(
+        &plus(&carried, &times(&a.low, &b.high)),
+        &times(&a.high, &b.low),
+    );
+    pair(times(&a.low, &b.low), high)
+}
+
+pub fn picked(test: &Word, a: &Number, b: &Number) -> Number {
+    pair(pick(test, &a.low, &b.low), pick(test, &a.high, &b.high))
+}
+
+pub fn are_equal(a: &Number, b: &Number) -> Word {
+    both(
+        &binary(Binary::IsEqual, &a.low, &b.low),
+        &binary(Binary::IsEqual, &a.high, &b.high),
+    )
+}
+
+pub fn is_before(is_signed: bool, a: &Number, b: &Number) -> Word {
+    let op = if is_signed { Binary::IsLess } else { Binary::IsBelow };
+    pick(
+        &binary(Binary::IsEqual, &a.high, &b.high),
+        &binary(Binary::IsBelow, &a.low, &b.low),
+        &binary(op, &a.high, &b.high),
+    )
+}
+
+/// The amount of these two is below 128.
+pub fn shifted_left(a: &Number, amount: &Word) -> Number {
+    let moved = binary(Binary::ShiftLeft, &a.low, amount);
+    let carried = binary(
+        Binary::ShiftRight,
+        &binary(Binary::ShiftRight, &a.low, &Word::Number(1)),
+        &minus(&Word::Number(63), amount),
+    );
+    let high = either(&binary(Binary::ShiftLeft, &a.high, amount), &carried);
+    picked(
+        &both(amount, &Word::Number(64)),
+        &pair(ZERO, moved.clone()),
+        &pair(moved, high),
+    )
+}
+
+pub fn shifted_right(is_signed: bool, a: &Number, amount: &Word) -> Number {
+    let op = if is_signed { Binary::ShiftRightSigned } else { Binary::ShiftRight };
+    let moved = binary(op, &a.high, amount);
+    let sign = if is_signed {
+        binary(Binary::ShiftRightSigned, &a.high, &Word::Number(63))
+    } else {
+        ZERO
+    };
+    let carried = binary(
+        Binary::ShiftLeft,
+        &binary(Binary::ShiftLeft, &a.high, &Word::Number(1)),
+        &minus(&Word::Number(63), amount),
+    );
+    let low = either(&binary(Binary::ShiftRight, &a.low, amount), &carried);
+    picked(
+        &both(amount, &Word::Number(64)),
+        &pair(moved.clone(), sign),
+        &pair(low, moved),
+    )
+}
+
+/// `by_halves long_quotient` or `by_halves long_remainder`.
+pub fn by_halves(is_quotient: bool, a: &Number, b: &Number) -> Number {
+    pair(half_of(is_quotient, Half::Low, a, b), half_of(is_quotient, Half::High, a, b))
+}
+
+fn half_of(is_quotient: bool, half: Half, a: &Number, b: &Number) -> Word {
+    let (first, second) = (Rc::new(a.low.clone()), Rc::new(a.high.clone()));
+    let (third, fourth) = (Rc::new(b.low.clone()), Rc::new(b.high.clone()));
+    if is_quotient {
+        Word::LongQuotient(half, first, second, third, fourth)
+    } else {
+        Word::LongRemainder(half, first, second, third, fourth)
+    }
+}
+
+fn is_nonzero(word: &Word) -> Word {
+    binary(Binary::IsBelow, &ZERO, word)
+}
+
+/// Whether the product of two unsigned numbers takes more than 128 bits.
+pub fn product_is_long(a: &Number, b: &Number) -> Word {
+    let middle = plus(&times(&a.low, &b.high), &times(&a.high, &b.low));
+    let highs = either(
+        &both(&is_nonzero(&a.high), &is_nonzero(&b.high)),
+        &either(
+            &is_nonzero(&binary(Binary::MultiplyHigh, &a.low, &b.high)),
+            &is_nonzero(&binary(Binary::MultiplyHigh, &a.high, &b.low)),
+        ),
+    );
+    let carried = binary(Binary::MultiplyHigh, &a.low, &b.low);
+    either(&highs, &binary(Binary::IsBelow, &plus(&middle, &carried), &middle))
+}

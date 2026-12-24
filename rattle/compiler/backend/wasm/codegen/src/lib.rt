@@ -1,0 +1,204 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! WebAssembly from whole-program MIR: a counterpart in Rattle, function by function, of the AnTT backend in
+//! `../backend`, which is by77er's and has a proof. This one has none yet. `../PROOF.md` says which function
+//! here is to equal which there, and what is trusted until then.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod bodies;
+mod calls;
+mod checks;
+mod encoder;
+mod helpers;
+mod leb;
+mod listing;
+mod loading;
+mod mini;
+mod program;
+mod resume;
+mod selecting;
+mod sinking;
+mod survey;
+mod syntax;
+mod words;
+
+pub use program::Error;
+
+use base::ItemId;
+use layout::{ItemMap, Types};
+use limits::CompilationConfig;
+use mini::program::{Places, Program};
+use mini::words::Item;
+use mir::{Declaration, Intrinsic, PackedDeclaration, PackedFunction, Preorder, Rvalue, Statement};
+use std::collections::{HashMap, HashSet};
+
+/// A whole program: every crate's items, in the order of the crates.
+#[derive(Drop)]
+pub struct Source<'a> {
+    pub limits: CompilationConfig,
+    pub main: ItemId,
+    pub functions: Vec<(ItemId, &'a PackedFunction)>,
+    pub declarations: Vec<(ItemId, &'a PackedDeclaration)>,
+}
+
+#[derive(Drop)]
+pub struct Compiled {
+    pub module: Vec<u8>,
+    /// The functions that this backend can't compile. Each is here only as a trap, or, if it uses a table that a
+    /// program builds as it runs (`builds_tables`), traps where it does. The first are those that `main` can reach.
+    pub reachable_stubs: Vec<ItemId>,
+    pub other_stubs: Vec<ItemId>,
+    /// The functions that `main` can reach and that may start a thread. There are none here, so starting one fails.
+    pub starting_threads: Vec<ItemId>,
+    pub functions: usize,
+}
+
+/// Which of the backend's own rewrites run before it. The AnTT backend has a theorem for the first and the last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rewrites {
+    None,
+    Sinking,
+    SinkingAndChecks,
+}
+
+/// `None` if the function stays as it is.
+fn rewritten(function: &PackedFunction, rewrites: Rewrites) -> Option<PackedFunction> {
+    match resume::resumed(function) {
+        Some(it) => match swept(&it, rewrites) {
+            Some(more) => Some(more),
+            None => Some(it),
+        },
+        None => swept(function, rewrites),
+    }
+}
+
+fn swept(function: &PackedFunction, rewrites: Rewrites) -> Option<PackedFunction> {
+    let sunk = if rewrites == Rewrites::None { None } else { sinking::sink_function(function) };
+    if rewrites != Rewrites::SinkingAndChecks {
+        return sunk;
+    }
+    let checked = match &sunk {
+        Some(it) => checks::check_function(it),
+        None => checks::check_function(function),
+    };
+    match checked {
+        Some(it) => Some(it),
+        None => sunk,
+    }
+}
+
+fn starts_thread(function: &PackedFunction) -> bool {
+    let f = function.get();
+    let mut walk = Preorder::new(f.body, ());
+    while let Some(statement) = &walk.next_untagged() {
+        if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _)) = statement {
+            return true;
+        }
+        walk.enter(statement, ());
+    }
+    false
+}
+
+/// Whether it opens a table for a witness, or names a `dyn`'s generic method. The AnTT backend compiles only that
+/// statement to a trap, and the rest of the function as usual, so such a function isn't among its stubs.
+fn builds_tables(function: &PackedFunction) -> bool {
+    let f = function.get();
+    let mut walk = Preorder::new(f.body, ());
+    while let Some(statement) = &walk.next_untagged() {
+        if matches!(statement, Statement::WithWitness(..)) || bodies::is_late(statement) {
+            return true;
+        }
+        walk.enter(statement, ());
+    }
+    false
+}
+
+pub fn compile(source: &Source<'_>, rewrites: Rewrites) -> Result<Compiled, Error> {
+    Ok(with_layout(source, rewrites, false)?.0)
+}
+
+/// Also gives the layout as an AnTT term, for a comparison with the AnTT backend.
+pub fn compile_with_layout(source: &Source<'_>, rewrites: Rewrites) -> Result<(Compiled, String), Error> {
+    with_layout(source, rewrites, true)
+}
+
+fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Result<(Compiled, String), Error> {
+    let inputs = loading::input_statics();
+    let mut items = ItemMap::new(source.limits);
+    let mut statics: HashMap<ItemId, &PackedDeclaration> = HashMap::new();
+    let mut listed = Vec::new();
+    // The first item with an id is the one that counts.
+    for (id, it) in source.declarations.iter().rev() {
+        match it.get() {
+            Declaration::Static(_) => {
+                statics.insert(*id, *it);
+            }
+            own => items.insert(*id, &own),
+        }
+    }
+    for (id, it) in &source.declarations {
+        if let Declaration::Static(_) = it.get() {
+            listed.push(*id);
+        }
+    }
+    for (id, it) in &inputs {
+        statics.insert(*id, it);
+        listed.push(*id);
+    }
+    let mut own = Vec::new();
+    for (_, it) in &source.functions {
+        own.push(rewritten(*it, rewrites));
+    }
+    let mut functions = HashMap::new();
+    for ((id, it), own) in source.functions.iter().zip(&own).rev() {
+        functions.insert(*id, own.as_ref().unwrap_or(*it));
+    }
+
+    let types = Types::new(&items);
+    let places = Places::survey();
+    let mut program = Program { types, functions, statics, main: source.main, places };
+    let (layout, needs) = program.survey(&listed)?;
+    let (module, stubs) = program.module_of(&layout)?;
+
+    let mut compiled = Compiled {
+        module: encoder::encoded_as_importing(&module),
+        reachable_stubs: Vec::new(),
+        other_stubs: Vec::new(),
+        starting_threads: Vec::new(),
+        functions: layout.callees.len(),
+    };
+    let Some(first) = layout.callees.first() else {
+        return Err(Error::Main);
+    };
+    let reached = needs.reached_from(Item::Function(first.clone()));
+    for index in stubs {
+        let Some(callee) = layout.callees.get(index as usize).cloned() else {
+            return Err(Error::Main);
+        };
+        let id = callee.id;
+        if reached.contains(&Item::Function(callee)) {
+            compiled.reachable_stubs.push(id);
+        } else {
+            compiled.other_stubs.push(id);
+        }
+    }
+    let (mut starting, mut building) = (HashSet::new(), HashSet::new());
+    for item in &reached {
+        if let Item::Function(callee) = item {
+            let id = callee.id;
+            if program.functions.get(&id).is_some_and(|it| starts_thread(*it)) && starting.insert(id) {
+                compiled.starting_threads.push(id);
+            }
+            if program.functions.get(&id).is_some_and(|it| builds_tables(*it)) && building.insert(id) {
+                compiled.reachable_stubs.push(id);
+            }
+        }
+    }
+    compiled.starting_threads.sort_by(|a, b| a.to_bits().cmp(&b.to_bits()));
+    let text = if is_wanted { program.layout_text(&layout) } else { String::new() };
+    Ok((compiled, text))
+}

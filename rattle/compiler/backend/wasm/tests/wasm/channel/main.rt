@@ -1,0 +1,45 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Calls over descriptor 3, whose replies come later: each read waits for the host. A reply is longer than the
+// buffer, and memory grows between calls, so the host has to look at the memory anew each time.
+#![targets("x86_64-linux")]
+
+use std::os::linux::{read, write};
+
+fn exactly(buffer: &mut [u8]) -> bool {
+    let mut at = 0;
+    while at < buffer.len() {
+        let n = read(3, &mut buffer[at..]);
+        if n <= 0 {
+            return false;
+        }
+        at += n as usize;
+    }
+    true
+}
+
+fn call(words: &[u8]) -> Vec<u8> {
+    write(3, &(words.len() as u32).to_le_bytes());
+    write(3, words);
+    let mut size = [0u8; 4];
+    if !exactly(&mut size) {
+        return Vec::new();
+    }
+    let mut reply = vec![0u8; u32::from_le_bytes(size) as usize];
+    if !exactly(&mut reply) {
+        return Vec::new();
+    }
+    reply
+}
+
+#[unconfined]
+fn main() {
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    for round in 0..3u8 {
+        let reply = call(&[b'a' + round, b'-', b'x']);
+        println!("{}", std::str::from_utf8(&reply).unwrap_or("not text"));
+        kept.push(vec![round; 3_000_000]);
+    }
+    println!("{} {} {}", kept.len(), write(9, b"no"), read(9, &mut [0u8; 1]));
+}

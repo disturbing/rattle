@@ -1,0 +1,290 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The standard library's units, which a build for `--target wasm32` keeps for later ones.
+//!
+//! Nearly all of such a build's time goes to compiling the library, which is the same each time. So the first build
+//! writes what the steps `interface` and `bodies` do of each of its crates, and the later ones take those files as
+//! crates that are already built. The program's own crates are always compiled.
+//!
+//! An entry is a folder named by the hash of all that its files are made from: this compiler, the command's words for
+//! those crates, and every file beside their roots. So a change of any of them leads to another entry. It is made in
+//! a folder of its own and then renamed, and holds the hash of each of its files, so one that is damaged or not whole
+//! is made again. If anything fails here, the build goes on as if this module weren't there.
+//!
+//! The entries are in `$RATTLE_CACHE`, or else in `$XDG_CACHE_HOME/rattle`, or in `$HOME/.cache/rattle`. An empty
+//! `RATTLE_CACHE` turns this off. Nothing deletes old entries, and it is safe to delete any of them between builds.
+
+use crate::bodies;
+use crate::build::crates::{self, Crate};
+use cli::arguments::{Arguments, Step, Target, has_name};
+use cli::header;
+use pool::Pool;
+use std::hash::{DefaultHasher, Hasher};
+use std::{env, fs, process};
+
+/// It has the hash of each file, and is written last.
+const SUMS: &str = "sums";
+
+/// How deep the folders of a crate may nest.
+const DEEPEST: usize = 64;
+
+/// The command's words, with the library's crates already built. `None` if the command stays as it is.
+#[never_panics]
+#[unconfined]
+pub fn words(words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>> {
+    if !matches!(arguments.step, Step::Build)
+        || !matches!(arguments.target, Target::Wasm32)
+        || !are_usual(words, arguments)
+    {
+        return None;
+    }
+    let listed = crates::parse(&arguments.inputs, arguments).ok()?;
+    let library = library_among(&listed)?;
+    let folder = folder()?;
+    let key = key_of(&library, arguments)?;
+    let entry = format!("{folder}/{key}");
+    if !is_whole(&entry, &library) {
+        make(&folder, &key, &library, arguments)?;
+        if !is_whole(&entry, &library) {
+            return None;
+        }
+    }
+    Some(replaced(words, &library, &entry))
+}
+
+/// Whether no option changes what the library's crates compile to. One that this doesn't know may.
+#[never_panics]
+fn are_usual(words: &[String], arguments: &Arguments<'_>) -> bool {
+    let mut words = words.iter().skip(1);
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            // A build that runs again takes the library as it was when it started.
+            "--unproved" | "-O3" | "--incremental" | "--watch" => {}
+            "--target" | "--threads" | "--library-crates" | "--crate-name" | "--output"
+            | "--diagnostic-format" => {
+                words.next();
+            }
+            // The value starts with the crate's name.
+            "--feature" | "--edition" | "--env" | "--no-debug-assertions" => {
+                let value = words.next().map_or("", |it| it.as_str());
+                let name = value.split_once('/').map_or(value, |it| it.0);
+                if has_name(&arguments.library_crates, name) {
+                    return false;
+                }
+            }
+            word if word.starts_with("-") => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The library's crates, if they come first and are all sources.
+#[never_panics]
+fn library_among<'l, 'a>(listed: &'l [Crate<'a>]) -> Option<Vec<&'l Crate<'a>>> {
+    let (mut library, mut is_over) = (Vec::new(), false);
+    for it in listed {
+        if !it.is_library {
+            is_over = true;
+        } else if is_over || it.built().is_some() {
+            return None;
+        } else {
+            library.push(it);
+        }
+    }
+    if library.is_empty() { None } else { Some(library) }
+}
+
+#[never_panics]
+fn folder() -> Option<String> {
+    if let Ok(own) = env::var("RATTLE_CACHE") {
+        return if own.is_empty() { None } else { Some(own) };
+    }
+    match env::var("XDG_CACHE_HOME") {
+        Ok(base) if base.starts_with("/") => Some(format!("{base}/rattle")),
+        _ => match env::var("HOME") {
+            Ok(home) if home.starts_with("/") => Some(format!("{home}/.cache/rattle")),
+            _ => None,
+        },
+    }
+}
+
+/// With its length, so that no two lists of texts are fed alike.
+#[never_panics]
+fn feed(hasher: &mut DefaultHasher, bytes: &[u8]) {
+    hasher.write_u64(bytes.len() as u64);
+    hasher.write(bytes);
+}
+
+#[never_panics]
+#[unconfined]
+fn key_of(library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<String> {
+    let mut hasher = DefaultHasher::new();
+    feed(&mut hasher, header::compiler());
+    for name in &arguments.library_crates {
+        feed(&mut hasher, name.as_bytes());
+    }
+    for it in library {
+        // The code has the root's path in its messages.
+        feed(&mut hasher, it.name.as_bytes());
+        feed(&mut hasher, it.path.as_bytes());
+        for name in &it.dependencies {
+            feed(&mut hasher, name.as_bytes());
+        }
+        let (beside, _) = it.path.rsplit_once('/')?;
+        feed_folder(&mut hasher, beside, DEEPEST)?;
+    }
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Feeds the names and the contents of all the files in a folder. `None` if it can't read one.
+#[never_panics]
+#[unconfined]
+fn feed_folder(hasher: &mut DefaultHasher, path: &str, depth: usize) -> Option<()> {
+    let left = depth.checked_sub(1)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path).ok()? {
+        names.push(entry.ok()?.file_name().into_string().ok()?);
+    }
+    names.sort();
+    hasher.write_u64(names.len() as u64);
+    for name in &names {
+        let inner = format!("{path}/{name}");
+        let is_folder = fs::metadata(&inner).ok()?.is_dir();
+        feed(hasher, name.as_bytes());
+        hasher.write_u8(u8::from(is_folder));
+        if is_folder {
+            feed_folder(hasher, &inner, left)?;
+        } else {
+            feed(hasher, &fs::read(&inner).ok()?);
+        }
+    }
+    Some(())
+}
+
+/// The hash of each file of an entry, as `SUMS` has them.
+#[never_panics]
+#[unconfined]
+fn sums_of(entry: &str, library: &[&Crate<'_>]) -> Option<String> {
+    let mut sums = String::new();
+    for it in library {
+        for ending in ["rti", "rtc", "rtb"] {
+            let mut hasher = DefaultHasher::new();
+            feed(&mut hasher, &fs::read(&format!("{entry}/{}.{ending}", it.name)).ok()?);
+            sums.push_str(&format!("{:016x} {}.{ending}\n", hasher.finish(), it.name));
+        }
+    }
+    Some(sums)
+}
+
+#[never_panics]
+#[unconfined]
+fn is_whole(entry: &str, library: &[&Crate<'_>]) -> bool {
+    let Ok(stored) = fs::read(&format!("{entry}/{SUMS}")) else {
+        return false;
+    };
+    match sums_of(entry, library) {
+        Some(sums) => sums.as_bytes() == stored.as_slice(),
+        None => false,
+    }
+}
+
+/// Makes an entry. Another build may be making the same one, and then the first to end leaves its own.
+#[never_panics]
+#[unconfined]
+fn make(folder: &str, key: &str, library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<()> {
+    create_folders(folder);
+    let (entry, own) = (format!("{folder}/{key}"), format!("{folder}/{key}.{}", process::id()));
+    // One that a build with this number left when it was stopped.
+    remove(&own, library);
+    fs::create_dir(&own).ok()?;
+    let made = fill(&own, library, arguments);
+    // A source may have changed since the key was made.
+    if made.is_some() && key_of(library, arguments).is_some_and(|now| now.as_str() == key) {
+        if fs::rename(&own, &entry).is_err() && !is_whole(&entry, library) {
+            remove(&entry, library);
+            let _ = fs::rename(&own, &entry);
+        }
+    }
+    remove(&own, library);
+    made
+}
+
+#[never_panics]
+#[unconfined]
+fn fill(own: &str, library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<()> {
+    let processors = std::thread::available_parallelism().map_or(1, |it| it.get());
+    let pool = Pool::new(arguments.threads.unwrap_or(processors));
+    let names = arguments.library_crates.join(",");
+    for it in library {
+        let stem = format!("{own}/{}", it.name);
+        let mut words = vec![
+            String::from("bodies"),
+            String::from("--library-crates"),
+            names.clone(),
+            String::from("--crate-name"),
+            String::from(it.name),
+            String::from("--output"),
+            format!("{stem}.rtb"),
+        ];
+        for below in &it.dependencies {
+            words.push(String::from("--interface"));
+            words.push(format!("{own}/{below}.rti"));
+            words.push(String::from("--codegen-interface"));
+            words.push(format!("{own}/{below}.rtc"));
+        }
+        words.push(String::from(it.path));
+        let step = Arguments::parse(&words).ok()?;
+        let beside = (format!("{stem}.rti"), format!("{stem}.rtc"));
+        bodies::bodies_beside(&step, Some((beside.0.as_str(), beside.1.as_str())), &pool).ok()?;
+    }
+    let sums = sums_of(own, library)?;
+    fs::write(&format!("{own}/{SUMS}"), sums.as_bytes()).ok()
+}
+
+/// Those that are there already are no failure, and neither is any other: what follows then fails.
+#[never_panics]
+#[unconfined]
+fn create_folders(path: &str) {
+    for (at, byte) in path.bytes().enumerate() {
+        if byte == b'/' {
+            if let Some(above) = path.get(..at) {
+                let _ = fs::create_dir(above);
+            }
+        }
+    }
+    let _ = fs::create_dir(path);
+}
+
+/// Removes an entry's files and its folder, which stays if it has any other file.
+#[never_panics]
+#[unconfined]
+fn remove(entry: &str, library: &[&Crate<'_>]) {
+    for it in library {
+        for ending in ["rti", "rtc", "rtb"] {
+            let _ = fs::remove_file(&format!("{entry}/{}.{ending}", it.name));
+        }
+    }
+    let _ = fs::remove_file(&format!("{entry}/{SUMS}"));
+    let _ = fs::remove_dir(entry);
+}
+
+#[never_panics]
+fn replaced(words: &[String], library: &[&Crate<'_>], entry: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for word in words {
+        let mut own = word.clone();
+        for it in library {
+            // An option's value can't be one, since it would have to have the crate's root in it.
+            let start = format!("{}={}", it.name, it.path);
+            if let Some(rest) = word.strip_prefix(start.as_str()) {
+                if rest.is_empty() || rest.starts_with(",") {
+                    own = format!("{}={entry}/{}.rti{rest}", it.name, it.name);
+                }
+            }
+        }
+        all.push(own);
+    }
+    all
+}

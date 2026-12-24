@@ -1,0 +1,678 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The code that C calls: what an `extern "C" fn` pointer points to.
+//!
+//! In MIR such a pointer is the address of a constant that has an ordinary pointer to the function.
+//! Source can make no other ordinary pointer to such a function, so that is how those constants are
+//! found, as in `abi/ffi/adapters`. Every pointer to one becomes the address of the function's C code.
+//!
+//! For an import that code jumps to C. For our own function it is an adapter, which saves C's
+//! registers, finds what our code keeps in registers for the thread, and moves the arguments.
+//!
+//! Each thread has a record, under a key of `pthread_setspecific`. Our own threads make theirs as they
+//! start. A thread that C started gets one, and thread locals, at its first call. When it ends, its
+//! locals are dropped and all of it is freed, but not before the last call has returned: a coroutine's may
+//! still be suspended. A call on a stack that the record doesn't know, such as a
+//! coroutine's or that of a thread that C started, runs on a stack from the record's pool, since ours
+//! has to know how far a stack goes.
+//!
+//! A program that gives C no pointer has none of this.
+
+use crate::arm64::*;
+use crate::buf::*;
+use crate::darwin::{DylibImport, IMP_MMAP, IMP_MUNMAP};
+use crate::linux_runtime::{SYS_MMAP, SYS_MUNMAP, branch_if_linux_err, emit_svc};
+use crate::runtime::{
+    CArgAction, WordSrc, align_up_u64, emit_load_nbytes, emit_memcpy_const, emit_store_nbytes,
+    plan_call, rt_key,
+};
+use foreign::Crossing;
+use layout::Types;
+use mir::{Constant, Static};
+use std::collections::HashMap;
+
+/// The GOT slots of `pthread_key_create`, `pthread_getspecific` and `pthread_setspecific`.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadSlots {
+    create: u32,
+    get: u32,
+    set: u32,
+}
+
+impl ThreadSlots {
+    /// On macOS these are libSystem's, whatever library the program's own imports come from.
+    pub(crate) fn add(
+        is_linux: bool,
+        imports: &mut Vec<DylibImport>,
+        linux_imports: &mut Vec<String>,
+        slots: &mut HashMap<String, u32>,
+    ) -> ThreadSlots {
+        let mut add = |name: &str| -> u32 {
+            if !is_linux {
+                let slot = imports.len() as u32;
+                imports.push(DylibImport { symbol: format!("_{name}"), ordinal: 1 });
+                return slot;
+            }
+            let symbol = String::from(name);
+            if let Some(&slot) = slots.get(&symbol) {
+                return slot;
+            }
+            let slot = linux_imports.len() as u32;
+            linux_imports.push(symbol.clone());
+            slots.insert(symbol, slot);
+            slot
+        };
+        ThreadSlots {
+            create: add("pthread_key_create"),
+            get: add("pthread_getspecific"),
+            set: add("pthread_setspecific"),
+        }
+    }
+}
+
+/// The function that a constant points to, if it has no other pointer.
+#[partial]
+pub(crate) fn function_behind(item: &Static<'_>) -> Option<u64> {
+    if let Constant::Aggregate(_, _, fields) = &item.initial {
+        // Bytes have no pointers.
+        fields.as_bytes().is_none().then_some(())?;
+    }
+    let mut found = None;
+    for part in item.initial.parts() {
+        match part {
+            Constant::Function(id, _) if found.is_none() => found = Some(id.to_bits()),
+            Constant::Function(..) | Constant::Static(..) | Constant::Table(_) => return None,
+            Constant::Scalar(..) | Constant::Aggregate(..) | Constant::Repeat(..) => {}
+        }
+    }
+    found
+}
+
+// ---- A thread's record, in words
+
+/// What to add to a thread local's address in the image.
+const DELTA: u32 = 0;
+/// The mapping that has the locals, to free as the thread ends. It is 0 while a thread of ours runs.
+const MAPPING: u32 = 1;
+const MAPPING_SIZE: u32 = 2;
+/// The stack that the thread was last known to be on.
+const LIMIT: u32 = 3;
+const TOP: u32 = 4;
+/// Stacks that no call uses, each with the next one's address at its top.
+const POOL: u32 = 5;
+/// The calls from C that haven't returned.
+const OPEN: u32 = 6;
+/// The launch block of a thread of ours that has ended, which has the record. It is 0 otherwise.
+const BLOCK: u32 = 7;
+const RECORD_SIZE: u32 = 64;
+
+/// `RT_C_KEY` has the key plus 1, and then the main thread's record.
+pub(crate) const KEY_ITEM_SIZE: u64 = 128;
+const MAIN_RECORD: u64 = 64;
+
+/// A stack in the pool is as large as a thread's default one, over a guard.
+const STACK_GUARD: u64 = 0x1_0000;
+const STACK_BUDGET: u64 = 0x100_0000;
+/// What a stack has below its limit, for C's code.
+const STACK_RESERVE: u64 = 0x4_0000;
+const STACK_MAPPING: u64 = 0x105_0000;
+const STACK_TOP: u64 = 0x104_FFF0;
+
+// ---- The adapter's frame, in words from FP
+
+const SAVED_X: u32 = 2;
+const SAVED_D: u32 = 12;
+const ARGUMENTS_X: u32 = 20;
+const RESULT_ADDRESS: u32 = 28;
+const ARGUMENTS_D: u32 = 29;
+const CALL_RECORD: u32 = 37;
+const OLD_LIMIT: u32 = 38;
+const OLD_TOP: u32 = 39;
+const BORROWED: u32 = 40;
+const FRAME_WORDS: u32 = 42;
+const FRAME_SIZE: u64 = 336;
+
+const PROT_RW: u32 = 3;
+const MAP_FIXED: u32 = 0x10;
+
+/// An address in no page, for the start of an empty slice or a value of no size.
+const DANGLING: u32 = 16;
+
+fn load(rt: u32, base: u32, word: u32) -> u32 {
+    ldr_uoff(Width::B64, rt, base, word)
+}
+
+fn store(rt: u32, base: u32, word: u32) -> u32 {
+    str_uoff(Width::B64, rt, base, word)
+}
+
+/// Sets BASE_REG in code that C calls. Uses X9.
+fn emit_base(b: &mut CodeBuf, own: ItemKey) {
+    let here = b.byte_len();
+    b.emit(adr(BASE_REG, 0));
+    b.load_item_offset(X9, own, here);
+    b.emit(sub_reg(BASE_REG, BASE_REG, X9));
+}
+
+/// Maps X1 bytes at X0, or anywhere, or goes to `fail`.
+fn emit_map(b: &mut CodeBuf, is_linux: bool, protection: u32, flags: u32, fail: usize) {
+    b.emit(movz(X2, protection, 0));
+    b.emit(movz(X3, (if is_linux { 0x22 } else { 0x1002 }) | flags, 0));
+    b.emit(movn(X4, 0, 0));
+    b.emit(movz(X5, 0, 0));
+    if is_linux {
+        emit_svc(b, SYS_MMAP);
+    } else {
+        b.call_import(IMP_MMAP);
+    }
+    // Darwin's -1 is among Linux's errors.
+    branch_if_linux_err(b, fail);
+}
+
+fn emit_unmap(b: &mut CodeBuf, is_linux: bool) {
+    if is_linux {
+        emit_svc(b, SYS_MUNMAP);
+    } else {
+        b.call_import(IMP_MUNMAP);
+    }
+}
+
+/// Loads the key into X0. The program must have started.
+fn emit_key(b: &mut CodeBuf) {
+    b.load_item_addr(X9, rt_key(RT_C_KEY), 0);
+    b.emit(load(X0, X9, 0));
+    b.emit(sub_imm(X0, X0, 1));
+}
+
+/// The code that C calls for an import, which jumps to it.
+pub(crate) fn emit_import_code(own: ItemKey, slot: u32) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.emit(adr(X16, 0));
+    b.load_item_offset(X17, own, 0);
+    b.emit(sub_reg(X16, X16, X17));
+    b.load_item_offset(X17, rt_key(MARKER_IMPORTS_START), (slot as u64).wrapping_mul(8));
+    b.emit(add_reg(X16, X16, X17));
+    b.emit(load(X16, X16, 0));
+    b.emit(br(X16));
+    b
+}
+
+/// The parameter that a part of C's arguments belongs to, and where in it.
+fn place_of(src: WordSrc) -> (usize, u64, u64) {
+    match src {
+        WordSrc::RattleWord { r_idx, width } | WordSrc::RattleSignedWord { r_idx, width } => {
+            (r_idx, 0, width.bytes())
+        }
+        WordSrc::RattleWordHi32 { r_idx } => (r_idx, 4, 4),
+        WordSrc::RattleDeref { r_idx, offset, size } => (r_idx, offset, size),
+    }
+}
+
+/// The code that C calls for our own function.
+#[partial]
+pub(crate) fn emit_entry_code(
+    own: ItemKey,
+    crossing: &Crossing,
+    types: &mut Types<'_>,
+    function: ItemKey,
+    is_linux: bool,
+) -> Result<CodeBuf, String> {
+    let plan = plan_call(crossing, types, is_linux)?;
+    let count = plan.parameters.len();
+
+    // The parameters whose value C passes the address of.
+    let mut by_address = vec![false; count];
+    for action in &plan.actions {
+        if let CArgAction::CopyPtrToReg { r_idx, .. } | CArgAction::CopyPtrToStack { r_idx, .. } =
+            *action
+        {
+            if let Some(slot) = by_address.get_mut(r_idx) {
+                *slot = true;
+            }
+        }
+    }
+
+    // From SP: our stack arguments, the result, and each parameter.
+    let result_at = align_up_u64((count.saturating_sub(6) as u64).wrapping_mul(8), 16);
+    let mut size = result_at.wrapping_add(32);
+    let mut homes: Vec<u64> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count {
+        let bytes = match (plan.parameters.get(i), by_address.get(i)) {
+            (Some(it), Some(false)) => it.size,
+            _ => 8,
+        };
+        homes.push(size);
+        size = size.wrapping_add(align_up_u64(bytes.max(8), 16));
+        i = i.wrapping_add(1);
+    }
+
+    let mut b = CodeBuf::new();
+    b.emit(stp_pre(FP, LR, SP, 0i64.wrapping_sub(FRAME_WORDS as i64)));
+    b.emit(mov_sp(FP, SP));
+    let mut r: u32 = 0;
+    while r < 10 {
+        b.emit(store(X19.wrapping_add(r), FP, SAVED_X.wrapping_add(r)));
+        r = r.wrapping_add(1);
+    }
+    r = 0;
+    while r < 8 {
+        b.emit(str_d(r.wrapping_add(8), FP, SAVED_D.wrapping_add(r)));
+        b.emit(store(r, FP, ARGUMENTS_X.wrapping_add(r)));
+        b.emit(str_d(r, FP, ARGUMENTS_D.wrapping_add(r)));
+        r = r.wrapping_add(1);
+    }
+    b.emit(store(RES_REG, FP, RESULT_ADDRESS));
+
+    emit_base(&mut b, own);
+    b.call_item(rt_key(RT_C_ENTER));
+    b.sub_const(SP, X0, size);
+
+    // 1. Write each part of C's arguments to its parameter's home.
+    for action in &plan.actions {
+        let (from, src) = match *action {
+            CArgAction::GprReg { dst_x, src } => (ARGUMENTS_X.wrapping_add(dst_x) as u64, src),
+            CArgAction::FpReg { dst_v, src, .. } => (ARGUMENTS_D.wrapping_add(dst_v) as u64, src),
+            CArgAction::StackWord { off, src, .. } => {
+                let (index, offset, bytes) = place_of(src);
+                let home = *homes.get(index).unwrap_or(&0);
+                emit_load_nbytes(&mut b, X10, FP, FRAME_SIZE.wrapping_add(off), bytes);
+                emit_store_nbytes(&mut b, X10, SP, home.wrapping_add(offset), bytes);
+                continue;
+            }
+            CArgAction::StackCopy { off, r_idx, size } => {
+                let home = *homes.get(r_idx).unwrap_or(&0);
+                b.add_const(X9, FP, FRAME_SIZE.wrapping_add(off));
+                emit_memcpy_const(&mut b, SP, home, X9, size);
+                continue;
+            }
+            CArgAction::CopyPtrToReg { dst_x, r_idx, .. } => (
+                ARGUMENTS_X.wrapping_add(dst_x) as u64,
+                WordSrc::RattleWord { r_idx, width: Width::B64 },
+            ),
+            CArgAction::CopyPtrToStack { off, r_idx, .. } => {
+                let home = *homes.get(r_idx).unwrap_or(&0);
+                b.load_at(Width::B64, X10, FP, FRAME_SIZE.wrapping_add(off) as i64);
+                b.store_at(Width::B64, X10, SP, home as i64);
+                continue;
+            }
+        };
+        let (index, offset, bytes) = place_of(src);
+        let home = *homes.get(index).unwrap_or(&0);
+        b.load_at(Width::B64, X10, FP, from.wrapping_mul(8) as i64);
+        emit_store_nbytes(&mut b, X10, SP, home.wrapping_add(offset), bytes);
+    }
+
+    // 2. Pass a word's value, and the address of anything else.
+    i = 0;
+    while i < count {
+        let home = *homes.get(i).unwrap_or(&0);
+        let to = if i < 6 { arg_reg(i) } else { X10 };
+        if let Some(it) = plan.parameters.get(i) {
+            if it.size == 0 {
+                b.emit(movz(to, DANGLING, 0));
+            } else if matches!(by_address.get(i), Some(true)) {
+                b.load_at(Width::B64, to, SP, home as i64);
+            } else if it.is_word {
+                b.load_at(Width::from_bytes(it.size), to, SP, home as i64);
+                if it.is_bool {
+                    b.emit(movz(X9, 1, 0));
+                    b.emit(and_reg(to, to, X9));
+                }
+            } else {
+                if crossing.is_slice(i) {
+                    // C may leave an empty slice's address null.
+                    b.load_at(Width::B64, X9, SP, home as i64);
+                    b.emit(movz(X11, DANGLING, 0));
+                    b.emit(cmp_imm(X9, 0));
+                    b.emit(csel(X9, X11, X9, Cond::Eq));
+                    b.store_at(Width::B64, X9, SP, home as i64);
+                }
+                b.add_const(to, SP, home);
+            }
+        }
+        if i >= 6 {
+            let slot = (i.wrapping_sub(6) as i64).wrapping_mul(8);
+            b.store_at(Width::B64, X10, SP, slot);
+        }
+        i = i.wrapping_add(1);
+    }
+    if plan.ret_indirect_x8 {
+        b.emit(load(RES_REG, FP, RESULT_ADDRESS));
+    } else {
+        b.add_const(RES_REG, SP, result_at);
+    }
+    b.call_item(function);
+
+    // 3. Move the result to where C has it.
+    if plan.ret_sz == 0 || plan.ret_indirect_x8 {
+        // C has it already.
+    } else if let Some(is_double) = plan.ret_float {
+        b.emit(fmov_from_gpr(is_double, 0, X0));
+    } else if let Some((is_double, parts)) = plan.ret_hfa {
+        if plan.ret_is_word {
+            b.store_at(Width::B64, X0, SP, result_at as i64);
+        }
+        let width = if is_double { Width::B64 } else { Width::B32 };
+        let mut k: usize = 0;
+        while k < parts {
+            let at = result_at.wrapping_add((k as u64).wrapping_mul(width.bytes()));
+            b.load_at(width, X9, SP, at as i64);
+            b.emit(fmov_from_gpr(is_double, k as u32, X9));
+            k = k.wrapping_add(1);
+        }
+    } else if plan.ret_is_word {
+        // Darwin's caller expects 32 bits of a narrow result.
+        if plan.ret_is_bool {
+            b.emit(movz(X9, 1, 0));
+            b.emit(and_reg(X0, X0, X9));
+        } else if plan.ret_is_short_signed {
+            b.emit(sxt(Width::from_bytes(plan.ret_sz), X0, X0));
+        } else if plan.ret_sz < 8 {
+            b.emit(uxt(Width::from_bytes(plan.ret_sz), X0, X0));
+        }
+    } else if plan.ret_sz <= 8 {
+        emit_load_nbytes(&mut b, X0, SP, result_at, plan.ret_sz);
+    } else {
+        b.load_at(Width::B64, X0, SP, result_at as i64);
+        emit_load_nbytes(&mut b, X1, SP, result_at.wrapping_add(8), plan.ret_sz.wrapping_sub(8));
+    }
+
+    b.emit(mov_sp(SP, FP));
+    b.call_item(rt_key(RT_C_LEAVE));
+    r = 0;
+    while r < 8 {
+        b.emit(ldr_d(r.wrapping_add(8), FP, SAVED_D.wrapping_add(r)));
+        r = r.wrapping_add(1);
+    }
+    r = 0;
+    while r < 10 {
+        b.emit(load(X19.wrapping_add(r), FP, SAVED_X.wrapping_add(r)));
+        r = r.wrapping_add(1);
+    }
+    b.emit(ldp_post(FP, LR, SP, FRAME_WORDS as i64));
+    b.emit(RET);
+    b.resolve_labels();
+    Ok(b)
+}
+
+/// Finds or makes the thread's record for an adapter, whose frame is at FP. It sets TLS_REG and LIMIT_REG,
+/// and X0 to the top of the stack to use.
+pub(crate) fn emit_enter(slots: ThreadSlots, is_linux: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let known = b.new_label();
+    let borrow = b.new_label();
+    let map = b.new_label();
+    let borrowed = b.new_label();
+    let done = b.new_label();
+    let started = b.new_label();
+    let fail = b.new_label();
+
+    b.emit(mov_reg(X19, FP));
+    b.emit(mov_sp(X20, SP));
+    b.emit(stp_pre(FP, LR, SP, -2));
+    b.emit(mov_sp(FP, SP));
+
+    b.load_item_addr(X9, rt_key(RT_C_KEY), 0);
+    b.emit(load(X9, X9, 0));
+    b.cbnz(X9, started);
+    b.jump_item(rt_key(RT_PANIC));
+    b.bind(started);
+    emit_key(&mut b);
+    b.call_import(slots.get);
+    b.emit(mov_reg(X21, X0));
+    b.cbnz(X21, known);
+
+    // C started this thread. Its record goes after its locals.
+    b.load_item_offset(X22, rt_key(MARKER_LOCALS_SIZE), 0);
+    b.emit(add_imm(X22, X22, 15));
+    b.emit(lsr_imm(X22, X22, 4));
+    b.emit(lsl_imm(X22, X22, 4));
+    b.emit(movz(X0, 0, 0));
+    b.emit(add_imm(X1, X22, RECORD_SIZE));
+    emit_map(&mut b, is_linux, PROT_RW, 0, fail);
+    b.emit(add_reg(X21, X0, X22));
+    b.emit(store(X0, X21, MAPPING));
+    b.emit(add_imm(X9, X22, RECORD_SIZE));
+    b.emit(store(X9, X21, MAPPING_SIZE));
+    b.load_item_addr(X9, rt_key(MARKER_LOCALS_START), 0);
+    b.emit(sub_reg(X9, X0, X9));
+    b.emit(store(X9, X21, DELTA));
+    emit_key(&mut b);
+    b.emit(mov_reg(X1, X21));
+    b.call_import(slots.set);
+    b.cbnz(X0, fail);
+
+    b.bind(known);
+    b.emit(load(TLS_REG, X21, DELTA));
+    b.emit(store(X21, X19, CALL_RECORD));
+    b.emit(load(LIMIT_REG, X21, LIMIT));
+    b.emit(load(X10, X21, TOP));
+    b.emit(store(LIMIT_REG, X19, OLD_LIMIT));
+    b.emit(store(X10, X19, OLD_TOP));
+    b.emit(store(XZR, X19, BORROWED));
+    b.emit(load(X11, X21, OPEN));
+    b.emit(add_imm(X11, X11, 1));
+    b.emit(store(X11, X21, OPEN));
+    b.emit(cmp_reg(X20, X10));
+    b.b_cond(Cond::Hi, borrow);
+    b.add_const(X11, X20, STACK_RESERVE);
+    b.emit(cmp_reg(X11, LIMIT_REG));
+    b.b_cond(Cond::Lo, borrow);
+    b.emit(mov_reg(X0, X20));
+    b.b(done);
+
+    b.bind(borrow);
+    b.emit(load(X23, X21, POOL));
+    b.cbz(X23, map);
+    b.add_const(X9, X23, STACK_TOP);
+    b.emit(load(X9, X9, 0));
+    b.emit(store(X9, X21, POOL));
+    b.b(borrowed);
+
+    b.bind(map);
+    b.emit(movz(X0, 0, 0));
+    b.load_imm(X1, STACK_MAPPING);
+    emit_map(&mut b, is_linux, 0, 0, fail);
+    b.emit(mov_reg(X23, X0));
+    b.add_const(X0, X23, STACK_GUARD);
+    b.load_imm(X1, STACK_MAPPING.wrapping_sub(STACK_GUARD));
+    emit_map(&mut b, is_linux, PROT_RW, MAP_FIXED, fail);
+
+    b.bind(borrowed);
+    b.emit(store(X23, X19, BORROWED));
+    b.add_const(X0, X23, STACK_TOP);
+    b.sub_const(LIMIT_REG, X0, STACK_BUDGET);
+    b.emit(store(LIMIT_REG, X21, LIMIT));
+    b.emit(store(X0, X21, TOP));
+
+    b.bind(done);
+    b.emit(ldp_post(FP, LR, SP, 2));
+    b.emit(RET);
+
+    // There is no memory for the thread's locals or its stack.
+    b.bind(fail);
+    b.jump_item(rt_key(RT_OVERFLOW));
+    b.resolve_labels();
+    b
+}
+
+/// Undoes `emit_enter` for the adapter whose frame is at FP. It keeps the registers of C's results.
+pub(crate) fn emit_leave() -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    b.emit(load(X9, FP, CALL_RECORD));
+    b.emit(load(X10, FP, OLD_LIMIT));
+    b.emit(load(X11, FP, OLD_TOP));
+    b.emit(store(X10, X9, LIMIT));
+    b.emit(store(X11, X9, TOP));
+    b.emit(load(X10, X9, OPEN));
+    b.emit(sub_imm(X10, X10, 1));
+    b.emit(store(X10, X9, OPEN));
+    b.emit(load(X10, FP, BORROWED));
+    b.cbz(X10, done);
+    b.emit(load(X11, X9, POOL));
+    b.add_const(X12, X10, STACK_TOP);
+    b.emit(store(X11, X12, 0));
+    b.emit(store(X10, X9, POOL));
+    b.bind(done);
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Unmaps the pool of the record at `record + at`. `spare` is a register that calls keep.
+fn emit_free_pool(b: &mut CodeBuf, record: u32, at: u32, spare: u32, is_linux: bool) {
+    let again = b.new_label();
+    let done = b.new_label();
+    let pool = at.wrapping_add(POOL);
+    b.bind(again);
+    b.emit(load(spare, record, pool));
+    b.cbz(spare, done);
+    b.add_const(X9, spare, STACK_TOP);
+    b.emit(load(X9, X9, 0));
+    b.emit(store(X9, record, pool));
+    b.emit(mov_reg(X0, spare));
+    b.load_imm(X1, STACK_MAPPING);
+    emit_unmap(b, is_linux);
+    b.b(again);
+    b.bind(done);
+}
+
+/// What the key calls with the record of a thread that ends. `drop_locals` is the C code of the library's
+/// function for that.
+pub(crate) fn emit_thread_end(
+    slots: ThreadSlots,
+    drop_locals: Option<ItemKey>,
+    is_linux: bool,
+) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    let done = b.new_label();
+    let closed = b.new_label();
+    let no_locals = b.new_label();
+    b.emit(stp_pre(FP, LR, SP, -6));
+    b.emit(stp_off(X19, X20, SP, 2));
+    b.emit(stp_off(X21, BASE_REG, SP, 4));
+    b.emit(mov_sp(FP, SP));
+    emit_base(&mut b, rt_key(RT_C_THREAD_END));
+    b.emit(mov_reg(X19, X0));
+
+    // The main thread's stay.
+    b.emit(load(X9, X19, MAPPING));
+    b.emit(load(X10, X19, BLOCK));
+    b.emit(orr_reg(X9, X9, X10));
+    b.cbz(X9, done);
+
+    // Another key's destructor may resume a call that is still open. With its value set, this one is called
+    // again after those, a few times. If the call still hasn't returned by then, its memory stays.
+    b.emit(load(X9, X19, OPEN));
+    b.cbz(X9, closed);
+    emit_key(&mut b);
+    b.emit(mov_reg(X1, X19));
+    b.call_import(slots.set);
+    b.b(done);
+    b.bind(closed);
+
+    if let Some(code) = drop_locals {
+        emit_key(&mut b);
+        b.emit(mov_reg(X1, X19));
+        b.call_import(slots.set);
+        b.call_item(code);
+        emit_key(&mut b);
+        b.emit(movz(X1, 0, 0));
+        b.call_import(slots.set);
+    }
+    emit_free_pool(&mut b, X19, 0, X20, is_linux);
+    b.emit(load(X20, X19, BLOCK));
+    b.emit(load(X0, X19, MAPPING));
+    b.emit(load(X1, X19, MAPPING_SIZE));
+    b.cbz(X0, no_locals);
+    emit_unmap(&mut b, is_linux);
+    b.bind(no_locals);
+    b.cbz(X20, done);
+    b.emit(mov_reg(X0, X20));
+    b.emit(movz(X1, 4096, 0));
+    emit_unmap(&mut b, is_linux);
+
+    b.bind(done);
+    b.emit(ldp_off(X21, BASE_REG, SP, 4));
+    b.emit(ldp_off(X19, X20, SP, 2));
+    b.emit(ldp_post(FP, LR, SP, 6));
+    b.emit(RET);
+    b.resolve_labels();
+    b
+}
+
+/// Where a launch block has its thread's record, in words.
+const RECORD_IN_BLOCK: u32 = 8;
+
+/// Registers a thread of ours, whose registers are set and whose stack is at its top. The record is at
+/// `record + 8 * at`.
+fn emit_record(b: &mut CodeBuf, slots: ThreadSlots, record: u32, at: u32) {
+    let ok = b.new_label();
+    b.emit(store(TLS_REG, record, at.wrapping_add(DELTA)));
+    b.emit(store(XZR, record, at.wrapping_add(MAPPING)));
+    b.emit(store(XZR, record, at.wrapping_add(MAPPING_SIZE)));
+    b.emit(store(LIMIT_REG, record, at.wrapping_add(LIMIT)));
+    b.emit(mov_sp(X9, SP));
+    b.emit(store(X9, record, at.wrapping_add(TOP)));
+    b.emit(store(XZR, record, at.wrapping_add(POOL)));
+    b.emit(store(XZR, record, at.wrapping_add(OPEN)));
+    b.emit(store(XZR, record, at.wrapping_add(BLOCK)));
+    emit_key(b);
+    b.add_const(X1, record, (at as u64).wrapping_mul(8));
+    b.call_import(slots.set);
+    b.cbz(X0, ok);
+    b.jump_item(rt_key(RT_OVERFLOW));
+    b.bind(ok);
+}
+
+/// Registers a thread of ours whose launch block is at `block`.
+pub(crate) fn emit_own_thread(b: &mut CodeBuf, slots: ThreadSlots, block: u32) {
+    emit_record(b, slots, block, RECORD_IN_BLOCK);
+}
+
+/// Forgets a thread of ours, whose locals have been dropped. What C still calls on it gets a record of
+/// its own. If a call is still open, it goes to `kept` instead, and the key frees `block` and the
+/// `size` bytes of locals at `locals`.
+pub(crate) fn emit_own_thread_end(
+    b: &mut CodeBuf,
+    slots: ThreadSlots,
+    block: u32,
+    locals: u32,
+    size: u32,
+    spare: u32,
+    kept: usize,
+    is_linux: bool,
+) {
+    let closed = b.new_label();
+    b.emit(load(X9, block, RECORD_IN_BLOCK.wrapping_add(OPEN)));
+    b.cbz(X9, closed);
+    b.emit(store(locals, block, RECORD_IN_BLOCK.wrapping_add(MAPPING)));
+    b.emit(store(size, block, RECORD_IN_BLOCK.wrapping_add(MAPPING_SIZE)));
+    b.emit(store(block, block, RECORD_IN_BLOCK.wrapping_add(BLOCK)));
+    b.b(kept);
+    b.bind(closed);
+    emit_key(b);
+    b.emit(movz(X1, 0, 0));
+    b.call_import(slots.set);
+    emit_free_pool(b, block, RECORD_IN_BLOCK, spare, is_linux);
+}
+
+/// Makes the key, and registers the main thread. Uses X19.
+pub(crate) fn emit_main_thread(b: &mut CodeBuf, slots: ThreadSlots) {
+    let ok = b.new_label();
+    b.load_item_addr(X0, rt_key(RT_C_KEY), 0);
+    b.load_item_addr(X1, rt_key(RT_C_THREAD_END), 0);
+    b.call_import(slots.create);
+    b.cbz(X0, ok);
+    b.jump_item(rt_key(RT_OVERFLOW));
+    b.bind(ok);
+    b.load_item_addr(X19, rt_key(RT_C_KEY), 0);
+    b.emit(load(X9, X19, 0));
+    b.emit(add_imm(X9, X9, 1));
+    b.emit(store(X9, X19, 0));
+    b.add_const(X19, X19, MAIN_RECORD);
+    emit_record(b, slots, X19, 0);
+}

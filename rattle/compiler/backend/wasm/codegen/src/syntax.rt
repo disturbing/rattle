@@ -1,0 +1,194 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The WebAssembly that this backend writes. The counterpart of `Wasm.Syntax`, in `model/src/Syntax.antt`,
+//! without the instructions that `WasmBackend` never makes.
+//!
+//! `Code` there is a list. Here it is a vector, and `then` appends.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ty {
+    I32,
+    I64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatTy {
+    F32,
+    F64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ValueTy {
+    Int(Ty),
+    Float(FloatTy),
+}
+
+pub const WORD: ValueTy = ValueTy::Int(Ty::I64);
+
+/// A number's bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Value {
+    I32Of(u64),
+    I64Of(u64),
+    FloatOf(FloatTy, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sign {
+    Signed,
+    Unsigned,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Clz,
+    Ctz,
+    Popcnt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Div(Sign),
+    Rem(Sign),
+    Shr(Sign),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt(Sign),
+    Gt(Sign),
+    Le(Sign),
+    Ge(Sign),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatBinaryOp {
+    Plus,
+    Minus,
+    Times,
+    Over,
+    Minimum,
+    Maximum,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatComparison {
+    Equal,
+    Unequal,
+    Less,
+    Greater,
+    AtMost,
+    AtLeast,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Conversion {
+    WrapI64,
+    ExtendI32(Sign),
+    ExtendLow(Ty, Width),
+    Demote,
+    Promote,
+    ToFloat(FloatTy),
+    ToInt(FloatTy),
+    /// To that integer. It gives the nearest end for a number that doesn't fit, and 0 for a NaN.
+    TruncateSaturating(Ty, FloatTy, Sign),
+    /// From that integer, rounded to the nearest float.
+    Convert(FloatTy, Ty, Sign),
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct FunctionType {
+    pub parameters: Vec<ValueTy>,
+    pub results: Vec<ValueTy>,
+}
+
+/// Takes nothing and leaves nothing.
+pub fn plain() -> FunctionType {
+    FunctionType {
+        parameters: Vec::new(),
+        results: Vec::new(),
+    }
+}
+
+#[partial]
+#[derive(Clone, Drop)]
+pub enum Instr {
+    Unreachable,
+    Drop,
+    Select,
+    Return,
+    Const(Value),
+    Unary(Ty, UnaryOp),
+    Binary(Ty, BinaryOp),
+    Compare(Ty, Comparison),
+    Eqz(Ty),
+    FloatBinary(FloatTy, FloatBinaryOp),
+    FloatCompare(FloatTy, FloatComparison),
+    Change(Conversion),
+    LocalGet(u64),
+    LocalSet(u64),
+    LocalTee(u64),
+    Load(Ty, Width, Sign, u64),
+    Store(Ty, Width, u64),
+    MemoryCopy,
+    MemoryFill,
+    Block(FunctionType, Vec<Instr>),
+    Loop(FunctionType, Vec<Instr>),
+    If(FunctionType, Vec<Instr>, Vec<Instr>),
+    Br(u64),
+    BrIf(u64),
+    Call(u64),
+    CallIndirect(FunctionType),
+}
+
+pub type Code = Vec<Instr>;
+
+pub fn then(mut first: Code, mut rest: Code) -> Code {
+    first.append(&mut rest);
+    first
+}
+
+#[partial]
+#[derive(Drop)]
+pub struct Function {
+    pub ty: FunctionType,
+    /// Beyond its parameters.
+    pub locals: Vec<ValueTy>,
+    pub body: Code,
+}
+
+#[derive(Drop)]
+pub struct Segment {
+    pub start: u64,
+    pub contents: Vec<u8>,
+}
+
+/// It has no globals.
+#[partial]
+#[derive(Drop)]
+pub struct Module {
+    pub imports: Vec<FunctionType>,
+    pub functions: Vec<Function>,
+    pub table: Vec<u64>,
+    pub pages: u64,
+    pub max_pages: u64,
+    pub data_segments: Vec<Segment>,
+}

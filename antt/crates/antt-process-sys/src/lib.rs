@@ -3,7 +3,7 @@
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
 //! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
-//! questions about processes, and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
+//! questions about processes, on Windows how many names an open file has ([`link_count`]), and on macOS the resident and physical memory sizes ([`resident_bytes`], [`physical_memory`])
 //! and the header of the running executable ([`loaded_mach_header`]). Each unsafe block carries its safety argument; nothing here touches antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -17,6 +17,7 @@ pub fn exit_now(code: u8) -> ! {
 
 /// Install `handler` for `sig` (SIG_IGN, SIG_DFL or a function), asserting in debug builds that the
 /// kernel accepted it.
+#[cfg(unix)]
 fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
     // SAFETY: signal(2) with a valid disposition; installing one has no memory preconditions
     // (what a HANDLER may do is argued where the handler is defined).
@@ -44,7 +45,18 @@ fn set_signal(sig: libc::c_int, handler: libc::sighandler_t) {
 /// two apart.
 ///
 /// Forked children inherit the handler, and the forking thread's `errno`. Call it once; a second call changes nothing.
+///
+/// On Windows it does nothing: Rust aborts there with `__fastfail`, which raises no signal a handler could catch, so
+/// the process ends with the fast-fail status as before.
 pub fn exit_where_memory_ran_out(code: u8, says: &'static str) {
+    #[cfg(unix)]
+    on_unix(code, says);
+    #[cfg(not(unix))]
+    let _ = (code, says);
+}
+
+#[cfg(unix)]
+fn on_unix(code: u8, says: &'static str) {
     static ENDS: std::sync::OnceLock<(u8, &'static str)> = std::sync::OnceLock::new();
     if ENDS.set((code, says)).is_err() {
         return;
@@ -83,15 +95,24 @@ pub fn no_huge_pages() {
     }
 }
 
-/// Whether another process group is in the foreground of standard error's terminal.
+/// Whether another process group is in the foreground of standard error's terminal. Windows has
+/// no process groups in a terminal's foreground: there it is always `false`.
+#[cfg(unix)]
 pub fn is_a_background_job() -> bool {
     // SAFETY: both calls take and return plain numbers and touch no memory of ours.
     let (in_front, own) = unsafe { (libc::tcgetpgrp(libc::STDERR_FILENO), libc::getpgrp()) };
     in_front != -1 && in_front != own
 }
 
+/// See the unix one: Windows has no foreground process group.
+#[cfg(not(unix))]
+pub fn is_a_background_job() -> bool {
+    false
+}
+
 /// Whether a process with this id exists right now (`kill(pid, 0)`: no signal is sent). A process
 /// of another user's counts as existing (EPERM).
+#[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -103,6 +124,39 @@ pub fn pid_alive(pid: u32) -> bool {
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+/// Whether a process with this id exists and has not exited. A process the caller may not open
+/// counts as existing (ERROR_ACCESS_DENIED), as EPERM does on unix.
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess takes plain numbers and returns a handle we own, or null.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+    }
+    let mut code = 0u32;
+    // SAFETY: `process` is the open handle above, `code` a valid place for the exit code; the
+    // handle is closed once, here.
+    unsafe {
+        let ok = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        ok && code == STILL_ACTIVE
+    }
+}
+
 
 /// This process's resident bytes, excluding address space it only reserved.
 #[cfg(target_os = "macos")]
@@ -170,4 +224,74 @@ pub fn loaded_mach_header() -> Option<&'static [u8]> {
     // SAFETY: as above. The load commands follow the header in the same segment, and the header gives their size, by
     // which the system has read them to start this process.
     Some(unsafe { std::slice::from_raw_parts(image, HEADER + commands) })
+}
+
+/// How many names (hard links) the open file has: `nNumberOfLinks` of `BY_HANDLE_FILE_INFORMATION`, which `GetFileInformationByHandle` fills in.
+/// Microsoft documents it as "the number of links to this file. For the FAT file system this member is always 1. For the NTFS file system, it can be
+/// more than 1", and says that the call "may fail, return partial information, or full information" depending on the file system and the server.
+/// `None` if the call fails. The same number as `MetadataExt::nlink` gives on Unix, which `std` offers on Windows only under an unstable feature.
+///
+/// The file need not be opened for more than `FILE_READ_ATTRIBUTES`.
+#[cfg(windows)]
+pub fn link_count(file: &std::fs::File) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    /// `BY_HANDLE_FILE_INFORMATION` of fileapi.h: a `DWORD` of attributes, three `FILETIME`s (two `DWORD`s each), the volume's serial number,
+    /// the size (two `DWORD`s), the number of links, and the file index (two `DWORD`s)
+    #[repr(C)]
+    struct Info {
+        attributes: u32,
+        times: [u32; 6],
+        volume_serial_number: u32,
+        size: [u32; 2],
+        number_of_links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut Info) -> i32;
+    }
+    let mut info = Info {
+        attributes: 0,
+        times: [0; 6],
+        volume_serial_number: 0,
+        size: [0; 2],
+        number_of_links: 0,
+        index: [0; 2],
+    };
+    // SAFETY: the handle is open for as long as `file` is borrowed; `info` is a valid place of the size that the structure has, and the call writes into it alone.
+    let done = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (done != 0).then_some(info.number_of_links)
+}
+
+#[cfg(all(test, windows))]
+mod link_count_tests {
+    /// A file has one name, and two once a hard link is made to it. (Both are on the volume of the temporary folder: NTFS or ReFS, which have links.)
+    #[test]
+    fn a_hard_link_is_a_second_name() {
+        let dir = std::env::temp_dir().join(format!("antt-link-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "x").expect("write");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(1)
+        );
+        std::fs::hard_link(&a, &b).expect("hard link");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(2)
+        );
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&b).expect("open")),
+            Some(2)
+        );
+        std::fs::remove_file(&b).expect("remove");
+        assert_eq!(
+            super::link_count(&std::fs::File::open(&a).expect("open")),
+            Some(1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

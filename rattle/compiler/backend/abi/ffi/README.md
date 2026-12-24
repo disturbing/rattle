@@ -45,6 +45,12 @@ An `extern "C" fn` has the same kinds of signature, and can't be generic except 
 
 An import can't return twice, as `setjmp` and `vfork` do. After a `fork`, only the calling thread goes on in the child. It mustn't return to Rattle code if another thread may have held a lock or been in the allocator. A child process inherits the runtime's ignored `SIGPIPE` and any signals that `Signals::new` blocked, even across an `exec`, so reset those in the child.
 
+## On ARM64
+
+The ARM64 backend, whose code no theorem covers, has its own adapters, in [`arm64/src/c_entry.rt`](../../arm64/src/c_entry.rt) and `runtime.rt`. They follow the platform's convention, macOS's or Linux's, and do the same as the ones here for threads that C starts and for small stacks. `"win64"` is refused. `no_mangle` and `export_name` have no effect there yet, so C has to be given a pointer.
+
+On macOS, C passes the variable arguments of a variadic function on the stack, so an import declared once for each list of arguments, as above, gives the function wrong ones. Until imports can be variadic, fill the registers first: after the named arguments, declare a `u64` for each that is left of the eight integer registers and pass 0, and then declare each variable argument with 8 bytes.
+
 ## Microsoft's x64 convention
 
 ```rattle
