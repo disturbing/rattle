@@ -12,7 +12,7 @@ wasm32` needs `--unproved`, and no step that makes or checks a proof takes the t
 
 - **All of `codegen`**, since only tests compare it with `backend`. `tests/compare.py` computes `backend` with
   `antt nf` on a program and compares the bytes. A match says nothing about another program.
-- **`compiler/cli/rattle/src/build/wasm.rt`**, which picks the passes that run before, and refuses programs.
+- **`input` and `compiler/cli/rattle/src/build/wasm.rt`**, which pick the passes that run before, and refuse programs.
 - **The compiler itself,** as in any `--unproved` build: the front end, and the passes as they were run.
 - **What by77er's proof trusts too:** the model of WebAssembly, the runtime that runs the module, and the host
   (`README.md`, "What is trusted"). `portable/channel.mjs` isn't the host that `HostContract` was written beside: a
@@ -40,6 +40,9 @@ AnTT function gives, or `None` where that gives `none`.
 
 - [ ] 0. **`codegen` never panics, and ends.** `#![never_panics]` on the crate, and no `#[partial]` left where the proof
       needs a value. Until then a mistake in it can stop the compiler with a panic.
+      **The verdict of the compiler itself waits for this too:** `write_executable` in `build/whole.rt` is
+      `#[never_panics]`, and calls this crate through `build/wasm.rt`. If that verdict must pass sooner, the target
+      has to move to a program of its own, as `compiler/cli/link_windows` is.
 - [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else.
 - [ ] 2. `helpers.rt`: the same three functions. Closed terms, so by computing.
 - [ ] 3. `mini/words.rt`, `mini/terms.rt`, `mini/arithmetic.rt`: the same words, on numbers below their bounds.
@@ -51,7 +54,7 @@ AnTT function gives, or `None` where that gives `none`.
 - [ ] 8. `mini/data.rt`, `loading.rt`, `program.rt`: the same data and the same module.
 - [ ] 9. `sinking.rt`, `checks.rt`: the same MIR.
 - [ ] 10. `lib.rt`: the theorem above.
-- [ ] 11. `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
+- [ ] 11. `input` and `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
 - [ ] 12. `verdict --target wasm32`, which writes a module only with the theorem. Then `--unproved` isn't needed.
 
 What `mini` is the same as has a proof only about x86-64's use of it. That is no matter: only equality is asked here.
