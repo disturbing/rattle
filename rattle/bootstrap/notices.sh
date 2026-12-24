@@ -4,6 +4,10 @@
 
 # Copies the licenses and notices of everything in build/rattle and build/checked.tar.gz to build/notices,
 # which has to go wherever those go. It needs a network, but no build.
+#
+#     notices.sh [TARGET]    # x86_64-unknown-linux-musl, or aarch64-unknown-linux-musl for linux-arm64's executable
+#
+# Both executables link the same crates of AnTT's lock file, and this lists those for the target.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -18,7 +22,7 @@ scratch=$work/fetch/Cargo.toml
 
 # antt's folder chooses the toolchain, and has the lock file.
 cd ../antt
-musl=x86_64-unknown-linux-musl
+musl=${1:-x86_64-unknown-linux-musl}
 toolchain=$(rustc --print sysroot)
 
 fail() {
@@ -59,9 +63,13 @@ toolchain_crates() {
 # copy_crate NAME VERSION, and print its row. Cargo only unpacks the crate.
 copy_crate() {
   local manifest license files
-  echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
-  manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
-    grep -o "[^\"]*/$1-$2/Cargo.toml")
+  # Cargo refuses a crate that was withdrawn since, unless a lock file names it. locked_crates has fetched those.
+  manifest=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -mindepth 3 -maxdepth 3 -path "*/$1-$2/Cargo.toml" | head -n 1)
+  if [ -z "$manifest" ]; then
+    echo "$1 = { version = \"=$2\", default-features = false }" | depend_on
+    manifest=$(cargo metadata --quiet --format-version 1 --filter-platform $musl --manifest-path "$scratch" |
+      grep -o "[^\"]*/$1-$2/Cargo.toml")
+  fi
 
   license=$(sed -En 's/^license = "(.*)"/\1/p' "$manifest")
   [[ $license =~ ^(MIT|Apache-2\.0|LLVM-exception|Unlicense|0BSD|Zlib|OR|AND|WITH|[ ()/])+$ ]] ||
