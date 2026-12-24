@@ -1,4 +1,4 @@
--- Modified by d-rattle: `spread` copies whole parts, doubling.
+-- Modified by d-rattle: `spread` copies whole parts, doubling; a store leaves out a mask that changes nothing.
 
 -- WebAssembly for the bootstrap backend's language of words (`RattleMini.Words`), whose meaning is
 -- `RattleMiniProof.Machine.Meaning`.
@@ -9,7 +9,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from Rattle.assembler.specs.Machine use byte_count
+from Rattle.assembler.specs.Machine use bit_count, byte_count
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from RattleLanguage.Options use ◌>>=◌
@@ -375,6 +375,26 @@ under_code _ _ = some done
 abbrev pub store_code : Width → (address value : Option Code) → Access → Option Code
 store_code w address value to = under_code address to >> value >> put_code w to
 
+-- Whether a word is sure to be below 2 to the power of a width's bits, by its form.
+unfoldable pub fits_in : Width → Word → Bool
+fits_in w (number n) = ltb (n % 2 ^ 64) (2 ^ bit_count w)
+fits_in w (load v _) = leb (byte_count v) (byte_count w)
+fits_in w (unary (zero_extend v) _) = leb (byte_count v) (byte_count w)
+fits_in _ (binary is_equal _ _) = true
+fits_in _ (binary is_below _ _) = true
+fits_in _ (binary is_less _ _) = true
+fits_in w (binary and a b) = fits_in w a || fits_in w b
+fits_in w (binary or a b) = fits_in w a && fits_in w b
+fits_in w (binary xor a b) = fits_in w a && fits_in w b
+fits_in w (choose _ a b) = fits_in w a && fits_in w b
+fits_in _ _ = false
+
+-- A store that leaves out the mask before a home's local, for a word that fits.
+abbrev pub store_fitting : (fits : Bool) → Width → (address value : Option Code) → Access → Option Code
+store_fitting fits w address value (in_local index float) =
+    cond fits (value >> some (of_word float then one (W.local_set index))) (store_code w address value (in_local index float))
+store_fitting _ w address value to = store_code w address value to
+
 mod _ (frame : Frame) where
   abbrev pub address_for : Item → ℕ
   address_for item = elim (frame.places item) [ some offset ↦ frame.image + offset | none ↦ 0 ]
@@ -413,11 +433,12 @@ mod _ (frame : Frame) where
   abbrev pub address_code : Word → Option Code
   address_code a = word_code a >> some as_address
 
-  -- A store: of a float from one f64 local to another directly, else as `store_code` has it.
+  -- A store: of a float from one f64 local to another directly, else as `store_code` has it, but for a mask
+  -- that would change nothing.
   abbrev pub store_in : Width → (to a : Word) → Option Code
   store_in w to a = elim (float_move (access frame.promoted to w) frame.promoted w a) [
     | some code ↦ some code
-    | none ↦ store_code w (address_code to) (word_code a) (access frame.promoted to w)
+    | none ↦ store_fitting (fits_in w a) w (address_code to) (word_code a) (access frame.promoted to w)
   ]
 
   -- ---- A copy in pieces. Each piece of a side in the frame is where the home there is: in its local, in
