@@ -4,11 +4,13 @@
     check_programs.py [--compiler FILE] [--jobs N] [--report FILE] [PACKAGE | PACKAGE:TEST | PACKAGE/...]...
 
 It reads the BUILD.bazel files, so a new test is run here with no other change. Each program_test is built for
-arm64-macos at the levels that Bazel builds it at, run, and compared with its expected status and output. Its MIR is
+arm64-macos at the levels that Bazel builds it at, or for `--target x86_64-macos` with a compiler for that, run, and
+compared with its expected status and output. Its MIR is
 also interpreted, each errors_test is compiled, and each rattle_test runs every #[test] function in a process of its own.
 
 What a program's verdict checks is not run here: every program is built with --unproved. A test that can't run on macOS
-is in exceptions.json with the reason. One that is there and passes is an error, so the list can't go stale.
+is in exceptions.json with the reason. One that is there and passes is an error, so the list can't go stale. The list is
+that of arm64-macos, so with another target such a test may pass.
 """
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -253,10 +255,11 @@ class Built:
 
 
 class Builder:
-    def __init__(self, compiler, cache, threads, seconds=BUILD_SECONDS):
+    def __init__(self, compiler, cache, threads, seconds=BUILD_SECONDS, target="arm64-macos"):
+        self.target = target
         self.compiler, self.cache, self.threads, self.seconds = compiler, cache, threads, seconds
         self.graph = Graph()
-        self.identity = hashlib.sha256(compiler.read_bytes()).hexdigest()
+        self.identity = hashlib.sha256(compiler.read_bytes() + target.encode()).hexdigest()
         self.lock, self.done = threading.Lock(), {}
 
     def once(self, key, make):
@@ -341,8 +344,24 @@ class Builder:
         self.source_step(built, "interface", ".rti")
         # `build` can't list the tests of a crate's dependencies, so it is given the harness as these steps leave it.
         if not crate.is_binary or is_tested or lists_tests:
-            self.source_step(built, "bodies", ".rtb")
+            if self.target == "x86_64-macos":
+                self.objects(built)
+            else:
+                self.source_step(built, "bodies", ".rtb")
         return built
+
+    def objects(self, built):
+        """`build` for x86-64 links the .rts beside a crate's interface, or with `--baseline` the .rto."""
+        bodies = self.source_step(built, "bodies", ".rtb", ["--export-output", f"{built.stem}.rtg"])
+        self.source_step(built, "object", ".rto", ["--baseline"])
+        output = Path(f"{built.stem}.rts")
+
+        def make():
+            if not output.exists():
+                self.step(["object", "--crate-name", built.crate.name, "--threads", self.threads, bodies,
+                           *(f"{it.stem}.rtg" for it in built.all if it is not built)], output)
+
+        self.once((str(built.stem), "rts"), make)
 
     def source_step(self, built, step, extension, options=()):
         output = Path(f"{built.stem}{extension}")
@@ -351,10 +370,10 @@ class Builder:
             if output.exists():
                 return
             library = [built.crate.name] if is_library(built.crate) else []
-            words = [step, "--target", "arm64-macos", "--crate-name", built.crate.name, "--threads", self.threads, *crate_words(built.crate, library, built.is_tested), *options]
+            words = [step, "--target", self.target, "--crate-name", built.crate.name, "--threads", self.threads, *crate_words(built.crate, library, built.is_tested), *options]
             for dep in built.direct:
                 words += ["--interface", f"{dep.stem}.rti"]
-                if step in ("interface", "bodies", "test-list") or built.crate.attributes.get("const_eval"):
+                if step in ("interface", "bodies", "object", "test-list") or built.crate.attributes.get("const_eval"):
                     words += ["--codegen-interface", f"{dep.stem}.rtc"]
             if step == "interface":
                 words += ["--codegen-output", f"{built.stem}.rtc"]
@@ -365,6 +384,8 @@ class Builder:
 
     def program(self, built, level):
         """An executable for macOS. The crates below are already built, and each has its files beside its .rti."""
+        if self.target == "x86_64-macos" and "-O3" in level:
+            raise Unsupported("needs `build -O3`, which doesn't make programs for x86_64-macos yet")
         name = "-".join(it.strip("-") for it in level) or "dev"
         output = Path(f"{built.stem}.{name}")
 
@@ -373,7 +394,7 @@ class Builder:
                 return
             given = built.crate.attributes
             library = [it.crate.name for it in built.all if is_library(it.crate)]
-            words = ["build", "--unproved", "--target", "arm64-macos", *level, "--crate-name", built.crate.name,
+            words = ["build", "--unproved", "--target", self.target, *level, "--crate-name", built.crate.name,
                      "--threads", self.threads, *crate_words(built.crate, library, built.is_tested)]
             for option in ("foreign_stack", "stack_size", "table_space"):
                 if given.get(option):
@@ -571,6 +592,7 @@ def reason_against(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--compiler", type=Path, default=REPO / "build/rattle")
+    parser.add_argument("--target", choices=("arm64-macos", "x86_64-macos"), default="arm64-macos")
     parser.add_argument("--cache", type=Path, default=REPO / "build/programs")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--threads", type=int, default=1, help="for each step of the compiler")
@@ -582,7 +604,7 @@ def main():
     parser.add_argument("tests", nargs="*", default=DEFAULT_PACKAGES)
     args = parser.parse_args()
 
-    builder = Builder(args.compiler.resolve(), args.cache.resolve(), args.threads, args.seconds)
+    builder = Builder(args.compiler.resolve(), args.cache.resolve(), args.threads, args.seconds, args.target)
     tests = []
     for pattern in args.tests:
         package, _, name = pattern.removeprefix("//").partition(":")
@@ -607,7 +629,7 @@ def main():
                 if set(test.attributes.get("tags", [])) & {"manual"} or test.attributes.get("loopback"):
                     raise Unsupported("Bazel runs it only when it is named")
                 note = check(Path(scratch).resolve()) or ""
-                result = "stale" if reason else "ok"
+                result = "stale" if reason and args.target == "arm64-macos" else "ok"
             except Unsupported as error:
                 result, note = "skipped", str(error)
             except (Failure, subprocess.TimeoutExpired) as error:

@@ -23,7 +23,8 @@ REPO_DIR = RATTLE_DIR.parent
 DEFAULT_ANTT = REPO_DIR / "antt" / "target" / "release" / "antt"
 
 
-def deps_of(crate: str) -> list[str]:
+def deps_of(crate: str, target: str | None = None) -> list[str]:
+    """What BUILD.bazel lists. `TARGET.deps` beside it, a crate a line, adds what only the TARGET files of the crate use."""
     bazel = RATTLE_DIR / crate.split(":")[0] / "BUILD.bazel"
     out = []
     if crate != "library/core":
@@ -32,16 +33,19 @@ def deps_of(crate: str) -> list[str]:
         m = re.match(r'^ *(?:deps = \[)?"//([^"]*)', line)
         if m:
             out.append(m.group(1))
+    more = bazel.parent / f"{target}.deps"
+    if target and more.exists():
+        out += more.read_text(encoding="utf-8").split()
     return out
 
 
-def all_crates(root: str) -> list[str]:
+def all_crates(root: str, target: str | None = None) -> list[str]:
     seen: set[str] = set()
     order: list[str] = []
 
     def visit(c: str) -> None:
         seen.add(c)
-        for d in deps_of(c):
+        for d in deps_of(c, target):
             if d not in seen:
                 visit(d)
         order.append(c)

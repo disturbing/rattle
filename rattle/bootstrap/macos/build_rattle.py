@@ -106,11 +106,15 @@ def compile_graph(
     jobs: int = 8,
     skip_existing: bool = False,
     target: str = "arm64-macos",
+    code: tuple[str, ...] = ("mir",),
 ) -> list[str]:
-    """Compile interface, codegen-interface, and mir for `target_crate` and all its deps."""
+    """Compile interface, codegen-interface, and mir for `target_crate` and all its deps.
+
+    `code` is the step in place of mir, with its options.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    crates = gs.all_crates(target_crate)
-    dep_map = {c: gs.deps_of(c) for c in crates}
+    crates = gs.all_crates(target_crate, target)
+    dep_map = {c: gs.deps_of(c, target) for c in crates}
     root_map = {c: str(gs.crate_root(c)) for c in crates}
 
     # Build interfaces in topological waves (so every crate's deps finish before it starts)
@@ -140,10 +144,10 @@ def compile_graph(
 
         def do_mir(c: str) -> str:
             cname = crate_name(c)
-            mir_file = out_dir / f"{cname}.mir"
+            mir_file = out_dir / f"{cname}.{code[0]}"
             if skip_existing and mir_file.exists():
                 return c
-            run_step(compiler, out_dir, c, "mir", [root_map[c]], dep_map[c], target)
+            run_step(compiler, out_dir, c, code[0], [*code[1:], root_map[c]], dep_map[c], target)
             return c
 
         wave = 0
@@ -171,7 +175,7 @@ def compile_graph(
             mir_done += 1
             if mir_done % 25 == 0 or mir_done == len(crates):
                 dt = time.monotonic() - t0
-                print(f"[build] mir: {mir_done}/{len(crates)} ({dt:.1f}s)", flush=True)
+                print(f"[build] {code[0]}: {mir_done}/{len(crates)} ({dt:.1f}s)", flush=True)
 
     return crates
 
