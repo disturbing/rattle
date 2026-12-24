@@ -114,15 +114,15 @@ impl<'a> Carried<'a> {
     /// Replace an already matched route prefix without copying any of its readings.
     fn move_owned(&mut self, holder: Holder<'a>, prefix: usize, start: &[Hop<'a>]) {
         let old = self.route.len();
-        let len = (old - prefix) + start.len();
-        if len > old {
-            self.route.resize(len, Hop::BehindMut);
-        }
+        let prefix = prefix.min(old);
+        // This makes room for the longest result, so that no length has to be added up before it is known to fit.
+        self.route.extend_from_slice(start);
         if prefix != start.len() {
             self.route.copy_within(prefix..old, start.len());
         }
-        self.route.truncate(len);
         self.route[..start.len()].copy_from_slice(start);
+        let len = self.route.len() - prefix;
+        self.route.truncate(len);
         if self.route.capacity() > 64 && len.saturating_mul(4) < self.route.capacity() {
             self.route.shrink_to_fit();
         }
@@ -207,6 +207,22 @@ fn same_carried(left: &Carried<'_>, right: &Carried<'_>) -> bool {
         && left.route.as_slice() == right.route.as_slice()
 }
 
+/// The indices of all of them, sorted by holder and route and then by index. Empty if an index doesn't fit.
+fn ordered_carried(rows: &[Carried<'_>]) -> Vec<u16> {
+    let Ok(last) = u16::try_from(rows.len().saturating_sub(1)) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<u16> = (0..=last).collect();
+    ordered.sort_unstable_by(|left, right| {
+        let rows = (rows.get(*left as usize), rows.get(*right as usize));
+        let (Some(first), Some(second)) = rows else {
+            return left.cmp(right);
+        };
+        compare_carried(first, second).then(left.cmp(right))
+    });
+    ordered
+}
+
 /// The first reading of each exact holder and route, regardless of its proof payload.
 #[derive(Drop)]
 struct CarriedFirst<'s, 'a> {
@@ -225,10 +241,12 @@ impl<'s, 'a> CarriedFirst<'s, 'a> {
         if !Self::worth_indexing(from.len(), wanted.len()) {
             return false;
         }
-        let width = wanted.len();
-        let first = &from[..8];
-        for at in [0, width / 3, width - 1 - width / 3, width - 1] {
-            if !first.iter().any(|it| same_carried(it, &wanted[at])) {
+        let third = wanted.len() / 3;
+        let last = wanted.len().saturating_sub(1);
+        for at in [0, third, last.saturating_sub(third), last] {
+            if let Some(sought) = wanted.get(at)
+                && !from.iter().take(8).any(|it| same_carried(it, sought))
+            {
                 return true;
             }
         }
@@ -252,15 +270,13 @@ impl<'s, 'a> CarriedFirst<'s, 'a> {
             }
         }
         if self.ordered.is_empty() && self.can_index && self.paid >= self.from.len().saturating_mul(12) {
-            let rows = self.from;
-            self.ordered = (0..rows.len() as u32).map(|it| it as u16).collect();
-            self.ordered.sort_unstable_by(|left, right| {
-                compare_carried(&rows[*left as usize], &rows[*right as usize]).then(left.cmp(right))
-            });
+            self.ordered = ordered_carried(self.from);
         }
         if !self.ordered.is_empty() {
             let start = self.ordered.partition_point(|number| {
-                compare_carried(&self.from[*number as usize], wanted) == Ordering::Less
+                self.from
+                    .get(*number as usize)
+                    .is_some_and(|it| compare_carried(it, wanted) == Ordering::Less)
             });
             let found = self.from.get(*self.ordered.get(start)? as usize)?;
             return same_carried(found, wanted).then_some(found);
@@ -268,7 +284,11 @@ impl<'s, 'a> CarriedFirst<'s, 'a> {
         for (index, found) in later.iter().enumerate() {
             if same_carried(found, wanted) {
                 if self.can_index {
-                    self.paid = self.paid.saturating_add(front.len() + index + 1);
+                    self.paid = self
+                        .paid
+                        .saturating_add(front.len())
+                        .saturating_add(index)
+                        .saturating_add(1);
                 }
                 return Some(found);
             }
@@ -703,10 +723,13 @@ impl<'a> Builder<'a> {
             return;
         };
         for index in 0..self.state.carried.len() {
-            if self.state.carried[index].route_inside(root, &prefix).is_some() {
+            let found = self.state.carried.get(index);
+            if found.is_some_and(|it| it.route_inside(root, &prefix).is_some()) {
                 // Keep the original per-match model read, including its refusal and terms.
                 let model = self.value_at(place).model;
-                self.state.carried[index].move_owned(Holder::Passed(model), prefix.len(), start);
+                if let Some(it) = self.state.carried.get_mut(index) {
+                    it.move_owned(Holder::Passed(model), prefix.len(), start);
+                }
             }
         }
     }
