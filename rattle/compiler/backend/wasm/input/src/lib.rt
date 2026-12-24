@@ -6,6 +6,7 @@
 
 #![targets("x86_64-linux")]
 #![total(derives)]
+#![never_panics]
 
 use backend::{Config, Program, Scope};
 use codegen::{BuildError, Unit};
@@ -13,7 +14,6 @@ use mir_library::{Bodies, Hint, Source};
 use pool::Pool;
 
 /// `is_o3`: also what the optimizer makes of it, with atomic operations kept as they are.
-#[never_panics]
 pub fn units(program: Program<'_>, is_o3: bool, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
     if is_o3 {
         let settings = Config::o3(Scope::WholeProgram).keeping_atomics();
@@ -31,7 +31,6 @@ pub fn units(program: Program<'_>, is_o3: bool, pool: &Pool) -> Result<Vec<Unit>
 /// running. So a hot loop inlined into `main`, which runs once, would stay slow. by77er's backend picks the same
 /// (`../tools/listing/optimize.rt`, `out_of_line`). Hints needn't be trusted: any choice of what to inline is a run
 /// of the optimizer.
-#[never_panics]
 fn loops_apart(hints: &[Bodies]) -> Vec<Bodies> {
     let mut all = Vec::new();
     for bodies in hints {
@@ -54,7 +53,6 @@ fn loops_apart(hints: &[Bodies]) -> Vec<Bodies> {
 }
 
 /// Only what `main` reaches, with no code in methods that nothing calls and no bytes in statics that nothing names.
-#[never_panics]
 fn pruned(program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
     let (main, limits) = (program.main, program.limits);
     let mut units = kept(program.crates, program, pool)?;
@@ -67,7 +65,6 @@ fn pruned(program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
     Ok(units)
 }
 
-#[never_panics]
 fn kept(units: &[Unit], program: Program<'_>, pool: &Pool) -> Result<Vec<Unit>, BuildError> {
     pruning::prune(units, program.main, pool).map_err(|same| BuildError::SameId(same.0))
 }
