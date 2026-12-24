@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by d-rattle: the plants whose text had left the code are brought up to date.
 # Plants errors in the statement code (backend/src/Bodies.antt), checks that the statement
 # theorem (backend/src/Proof/Structure.antt) refuses each, and puts the file back.
 # Run it through `heavy low 4`. abort_wrong_host is expected to pass here: the statement theorem does
@@ -18,8 +19,8 @@ run() {
   echo "$name: exit $code :: $first"
 }
 run exit_off_by_one "some (one (W.br (depth - 1 - target)))" "some (one (W.br (depth - target)))"
-run cond_arms_swapped "some (test' then W.eqz W.i64 ⨾ W.if W.plain when_false when_true ⨾ done)" "some (test' then W.eqz W.i64 ⨾ W.if W.plain when_true when_false ⨾ done)"
-run cond_no_eqz "some (test' then W.eqz W.i64 ⨾ W.if W.plain when_false when_true ⨾ done)" "some (test' then W.if W.plain when_false when_true ⨾ done)"
+run cond_arms_swapped "some (test then W.eqz W.i64 ⨾ W.if W.plain when_false when_true ⨾ done)" "some (test then W.eqz W.i64 ⨾ W.if W.plain when_true when_false ⨾ done)"
+run cond_no_eqz "some (test then W.eqz W.i64 ⨾ W.if W.plain when_false when_true ⨾ done)" "some (test then W.if W.plain when_false when_true ⨾ done)"
 run loop_wrong_branch "some (one (W.loop W.plain (inner then one (W.br 0))))" "some (one (W.loop W.plain (inner then one (W.br 1))))"
 run block_wrong_exit "        inner ← run_body result body top (suc depth) (depth ∷ exits)
         some (one (W.block W.plain inner))" "        inner ← run_body result body top (suc depth) (suc depth ∷ exits)

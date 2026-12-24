@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by d-rattle: the plants whose text had left the code are brought up to date.
 # tools/plant-words.sh: plants one error at a time in a copy of the backend's word code and checks
 # the word theorem (backend/src/Proof/WordCode.antt) against it. The unchanged copy must pass first.
 # It needs about 4 GiB.
@@ -26,7 +27,7 @@ plant shift_signed_unsigned "binary_code shift_right_signed = some (one (W.binar
 plant below_adds "some (W.local_get frame_pointer ⨾ number_code offset then one (W.binary W.i64 W.sub))" "some (W.local_get frame_pointer ⨾ number_code offset then one (W.binary W.i64 W.add))"
 plant mask_short "mask Bits16 = 2 ^ 16 - 1" "mask Bits16 = 2 ^ 15 - 1"
 plant choose_swapped "some (test' then W.eqz W.i64 ⨾ W.if gives b' a' ⨾ done)" "some (test' then W.eqz W.i64 ⨾ W.if gives a' b' ⨾ done)"
-plant load_signed "word_code address >> some (as_address then one (W.load W.i64 (width_of w) W.unsigned 0))" "word_code address >> some (as_address then one (W.load W.i64 (width_of w) W.signed 0))"
+plant load_signed "load_code w address in_memory = address >> some (as_address then one (W.load W.i64 (width_of w) W.unsigned 0))" "load_code w address in_memory = address >> some (as_address then one (W.load W.i64 (width_of w) W.signed 0))"
 plant sign_extend_wrong "unary_code (sign_extend_from w) = one (W.change (W.extend_low W.i64 (width_of w)))" "unary_code (sign_extend_from w) = one (W.change (W.extend_low W.i32 (width_of w)))"
 plant clz_as_ctz "unary_code leading_zeros = one (W.unary W.i64 W.clz)" "unary_code leading_zeros = one (W.unary W.i64 W.ctz)"
 plant thread_from_image "word_code thread_pointer = some (number_code frame.thread)" "word_code thread_pointer = some (number_code frame.image)"
