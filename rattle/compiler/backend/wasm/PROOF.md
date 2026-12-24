@@ -54,6 +54,7 @@ AnTT function gives, or `None` where that gives `none`.
 - [ ] 9. `resume.rt`, `sinking.rt`, `checks.rt`: the same MIR.
 - [ ] 10. `lib.rt`: the theorem above.
 - [ ] 11. `input` and `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
+      `input/src/again.rt` has to give what `pruning` gives.
 - [ ] 12. `verdict --target wasm32`, which writes a module only with the theorem. Then `--unproved` isn't needed.
 
 What `mini` is the same as has a proof only about x86-64's use of it. That is no matter: only equality is asked here.
@@ -71,6 +72,7 @@ These need a lemma of their own, not just an induction along both functions.
 | `sinking.rt` goes on after a window | starts over without it | If the rest fails, both fail |
 | `mini/data.rt` `scalar_bytes`, `is_within` | `by_semantics` encodes a value by the semantics | One case for each scalar type |
 | `survey.rt` compiles a function once, with the numbers of functions, addresses and types left open, and `encoder.rt` `close` fills them in | `function_code` takes the places | The places are used only as numbers in the code (`number_code`, `call`), and every item that code names has one |
+| `lib.rt` `compile_again` takes what an earlier build made of an item | makes all of them | An item's contents depend only on the sources that `sources.rt` lists, and those are compared byte by byte |
 | `encoder.rt` `code` has a stack | recurs | The same steps in the same order |
 | `table.rt` makes a type's steps of `mix` into one | goes through them all | Each step is `so_far * a + b` modulo a number. It only picks a layout |
 | All of `codegen` adds and multiplies with `saturating_…` | natural numbers | A module's sizes are far below 2^64, and `module_of` refuses 2^31 |
@@ -113,7 +115,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
   - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**
-  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses)
+  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `compile_again` (`bytes_of`, whatever `kept` holds); `new` (a constructor); `laid_out` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses)
 - [ ] **`listing.rt`**
   - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `arguments_text`, `callee_text`
   - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `layout_text` (none: only the comparison uses it)
@@ -180,9 +182,11 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`sinking.rt`**
   - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `prefixed`, `window`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
   - otherwise: `has` (the predicate `dead`)
+- [ ] **`sources.rt`**
+  - otherwise: `new` (a constructor); `now` (a field); `add` (none: this file only says what a later build can keep); `declaration` (none: the same); `function` (none: the same); `numbers_of` (none: the same); `function_at` (a lookup in the program); `take` (none: the same); `set_names` (none: the same); `take_declaration` (none: the same); `deepen` (none: the same); `note_shapes` (none: the same); `deep` (none: the same); `shape_stamp` (none: the same); `shapes_stamp` (none: the same); `stamp` (none: the same); `add_terms` (none: the same); `ids_of_function` (none: the same); `ids_of_declaration` (none: the same)
 - [ ] **`survey.rt`**
   - as in `RattleMini.Survey`: `survey`
-  - otherwise: `function_of` (`function_code`, with its items by number); `datum_made` (`datum_of`, likewise); `batch_of` (some of both); `renumber` (none: from one table's numbers to another's); `new` (a constructor); `made` (a lookup); `put` (an insertion); `make` (`function_code` and `datum_of`, on several threads); `reached_from` (none: it only decides what is refused); `mark` (an insertion in a set); `has` (a lookup)
+  - otherwise: `function_of` (`function_code`, with its items by number); `datum_made` (`datum_of`, likewise); `batch_of` (some of both); `renumber` (none: from one table's numbers to another's); `items_of` (the program's `types` and `impls`); `is_good` (none: whether an earlier build's item will do); `new` (a constructor); `made` (a lookup); `put` (an insertion); `make` (`function_code` and `datum_of`, on several threads); `reached_from` (none: it only decides what is refused); `mark` (an insertion in a set); `has` (a lookup)
 - [ ] **`syntax.rt`**
   - as in `Wasm.Syntax`: `plain`
   - as in `RattleMini.Words`: `then`

@@ -71,12 +71,12 @@ impl fmt::Display for Error {
 }
 
 /// No generic arguments, no parameters, and a `u8` for the exit status.
-fn main_is_first(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &Layout) -> bool {
+fn main_is_first(things: &Things, main: ItemId, layout: &Layout) -> bool {
     let first = layout.callees.first().and_then(|it| things.table.thing(*it));
-    let (Some(Thing::Function(id, generic_args)), Some(found)) = (first, shared.functions.get(&main)) else {
+    let (Some(Thing::Function(id, generic_args)), Some(found)) = (first, things.sources.function_at(main)) else {
         return false;
     };
-    let f = (*found).get();
+    let f = found.get();
     *id == main
         && generic_args.is_empty()
         && f.generics.parameter_count == 0
@@ -171,7 +171,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
     if IMAGE.saturating_add(end).saturating_add(index).saturating_add(8) >= 1 << 31 {
         return Err(Error::TooLarge);
     }
-    if !main_is_first(shared, things, main, layout) {
+    if !main_is_first(things, main, layout) {
         return Err(Error::Main);
     }
     let bytes = data_bytes(things, layout, &places)?;
@@ -186,7 +186,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
         functions.push(Piece { code, names: &[] });
     }
     for callee in &layout.callees {
-        let Some(Made { contents: Contents::Function { code, .. }, names }) = things.made(*callee) else {
+        let Some(Made { contents: Contents::Function { code, .. }, names, .. }) = things.made(*callee) else {
             return Err(Error::Main);
         };
         functions.push(Piece { code, names });

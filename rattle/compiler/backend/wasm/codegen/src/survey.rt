@@ -7,7 +7,8 @@
 //! for every layout that `module_of` takes. So nothing about the order has to be proved, but both sides order items
 //! by the same hash, so that their modules can be compared.
 //!
-//! Each function is compiled once, by itself, and leaves open where the items that it names are.
+//! Each function is compiled once, by itself, and leaves open where the items that it names are. So a later build
+//! can take it as it is (`sources.rt`).
 
 use crate::bodies::functions::or_stub;
 use crate::encoder::Encoded;
@@ -15,24 +16,21 @@ use crate::mini::data::{Chunk, Datum};
 use crate::mini::program::{Places, Program};
 use crate::mini::words::Item;
 use crate::program::{Error, Layout};
+use crate::sources::Sources;
 use crate::table::{Handles, Numbered, Table, Thing, renumbered};
-use crate::{Rewrites, builds_tables, rewritten, starts_thread};
+use crate::{Rewrites, Source, builds_tables, rewritten, starts_thread};
 use base::ItemId;
 use layout::{ItemMap, Types};
-use limits::CompilationConfig;
-use mir::{PackedDeclaration, PackedFunction};
+use mir::{Declaration, PackedDeclaration};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
 
 /// The program, as every thread reads it.
 #[derive(Drop)]
 pub struct Shared<'a> {
-    pub limits: CompilationConfig,
+    pub source: &'a Source<'a>,
     pub rewrites: Rewrites,
-    pub functions: HashMap<ItemId, &'a PackedFunction>,
     pub statics: HashMap<ItemId, &'a PackedDeclaration>,
-    /// The types and impls.
-    pub items: ItemMap,
     /// The ids of the statics.
     pub listed: HashSet<ItemId>,
 }
@@ -66,6 +64,8 @@ pub struct Made {
     pub contents: Contents,
     /// The things that it names, each once, in the order that its code numbers them.
     pub names: Vec<u32>,
+    /// The build that made it.
+    at: u64,
 }
 
 /// What one thread made. The names count in its own table.
@@ -81,17 +81,18 @@ const LEAST_AT_ONCE: usize = 4;
 const MOST_AT_ONCE: usize = 64;
 
 fn function_of(
-    shared: &Shared<'_>,
+    rewrites: Rewrites,
+    sources: &Sources,
     program: &mut Program<'_>,
     numbered: &mut Numbered,
     id: ItemId,
     generic_args: Option<Vec<layout::Concrete>>,
 ) -> Made {
-    let own = shared.functions.get(&id);
-    let changed = own.and_then(|it| rewritten(*it, shared.rewrites));
+    let own = sources.function_at(id);
+    let changed = own.and_then(|it| rewritten(it, rewrites));
     let function = match &changed {
         Some(it) => Some(it),
-        None => own.map(|it| *it),
+        None => own,
     };
     let found = match (function, &generic_args) {
         (Some(it), Some(all)) => program.function_code(it, all),
@@ -110,12 +111,13 @@ fn function_of(
             builds_tables: function.is_some_and(|it| builds_tables(it)),
         },
         names,
+        at: sources.now(),
     }
 }
 
-fn datum_made(program: &Program<'_>, numbered: &mut Numbered, found: Option<Datum>) -> Made {
+fn datum_made(at: u64, program: &Program<'_>, numbered: &mut Numbered, found: Option<Datum>) -> Made {
     let Some(it) = found else {
-        return Made { contents: Contents::Nothing, names: Vec::new() };
+        return Made { contents: Contents::Nothing, names: Vec::new(), at };
     };
     let (mut parts, mut names) = (Vec::new(), Vec::new());
     for chunk in it.chunks {
@@ -129,12 +131,13 @@ fn datum_made(program: &Program<'_>, numbered: &mut Numbered, found: Option<Datu
             }
         });
     }
-    Made { contents: Contents::Datum { parts, align: it.align }, names }
+    Made { contents: Contents::Datum { parts, align: it.align }, names, at }
 }
 
-fn batch_of(shared: &Shared<'_>, table: &Table, things: &[u32]) -> Batch {
+fn batch_of(shared: &Shared<'_>, sources: &Sources, items: &ItemMap, table: &Table, things: &[u32]) -> Batch {
+    let at = sources.now();
     let mut program = Program {
-        types: Types::new(&shared.items),
+        types: Types::new(items),
         statics: &shared.statics,
         places: Places::new(),
     };
@@ -143,22 +146,22 @@ fn batch_of(shared: &Shared<'_>, table: &Table, things: &[u32]) -> Batch {
         let it = match table.thing(*number) {
             Some(Thing::Function(id, all)) => {
                 let all = handles.handles(table, &mut program.types, all);
-                function_of(shared, &mut program, &mut numbered, *id, all)
+                function_of(shared.rewrites, sources, &mut program, &mut numbered, *id, all)
             }
             Some(Thing::Table(of)) => {
                 let found = match handles.handle(table, &mut program.types, *of) {
                     Some(of) => program.table_datum(of),
                     None => None,
                 };
-                datum_made(&program, &mut numbered, found)
+                datum_made(at, &program, &mut numbered, found)
             }
             Some(Thing::Static(id)) => {
                 let found = program.static_datum(&shared.listed, *id);
-                datum_made(&program, &mut numbered, found)
+                datum_made(at, &program, &mut numbered, found)
             }
             Some(Thing::Local(id)) => {
                 let found = program.local_datum(*id);
-                datum_made(&program, &mut numbered, found)
+                datum_made(at, &program, &mut numbered, found)
             }
             // `make` has made it.
             Some(Thing::Descriptor(..)) | None => continue,
@@ -184,16 +187,29 @@ fn renumber(made: &mut Made, numbers: &[u32]) {
     }
 }
 
-/// The things so far, and what was made of each.
+/// The types and impls. The first item with an id is the one that counts.
+fn items_of(source: &Source<'_>) -> ItemMap {
+    let mut items = ItemMap::new(source.limits);
+    for (id, it) in source.declarations.iter().rev() {
+        let own = it.get();
+        if !matches!(own, Declaration::Static(_)) {
+            items.insert(*id, &own);
+        }
+    }
+    items
+}
+
+/// The things so far, and what was made of each, in this build or an earlier one.
 #[derive(Drop)]
 pub struct Things {
     pub table: Table,
+    pub sources: Sources,
     made: Vec<Option<Made>>,
 }
 
 impl Things {
     pub fn new() -> Self {
-        Things { table: Table::new(), made: Vec::new() }
+        Things { table: Table::new(), sources: Sources::new(), made: Vec::new() }
     }
 
     pub fn made(&self, thing: u32) -> Option<&Made> {
@@ -209,10 +225,21 @@ impl Things {
         }
     }
 
-    /// Makes each of these.
-    fn make(&mut self, shared: &Shared<'_>, wanted: &[u32], pool: &Pool) {
+    /// Whether nothing has changed that it was made from.
+    fn is_good(&self, thing: u32) -> bool {
+        match (self.made(thing), self.table.thing(thing)) {
+            (Some(made), Some(it)) => self.sources.stamp(it) <= made.at,
+            _ => false,
+        }
+    }
+
+    /// Makes each of these that an earlier build hasn't left as it has to be.
+    fn make(&mut self, shared: &Shared<'_>, items: &mut Option<ItemMap>, wanted: &[u32], pool: &Pool) {
         let mut others = Vec::new();
         for number in wanted {
+            if self.is_good(*number) {
+                continue;
+            }
             let function = match self.table.thing(*number) {
                 // It holds its function's number, which is the function's entry in the table.
                 Some(Thing::Descriptor(id, all)) => Thing::Function(*id, all.clone()),
@@ -223,7 +250,10 @@ impl Things {
             };
             let function = self.table.add_thing(function);
             let contents = Contents::Datum { parts: vec![Part::Index(function)], align: 8 };
-            self.put(*number, Made { contents, names: vec![function] });
+            self.put(*number, Made { contents, names: vec![function], at: self.sources.now() });
+        }
+        if others.is_empty() {
+            return;
         }
 
         let at_once = others.len().checked_div(pool.threads().saturating_mul(4)).unwrap_or(1);
@@ -238,8 +268,9 @@ impl Things {
         if !group.is_empty() {
             groups.push(group);
         }
-        let table = &self.table;
-        let batches = pool.map(&groups, |group: &Vec<u32>| batch_of(shared, table, group));
+        let items = &*items.get_or_insert_with(|| items_of(shared.source));
+        let (table, sources) = (&self.table, &self.sources);
+        let batches = pool.map(&groups, |group: &Vec<u32>| batch_of(shared, sources, items, table, group));
         for batch in batches {
             let numbers = self.table.take_in(&batch.table);
             for (number, mut made) in batch.made {
@@ -247,6 +278,7 @@ impl Things {
                 self.put(number, made);
             }
         }
+        self.sources.note_shapes(&self.table);
     }
 
     /// Everything that `main` and the statics need, in the order that the module has it.
@@ -262,10 +294,10 @@ impl Things {
         for id in statics {
             wave.push(self.table.add_thing(Thing::Static(*id)));
         }
-        let (mut seen, mut found) = (Marks::new(), Vec::new());
+        let (mut seen, mut found, mut items) = (Marks::new(), Vec::new(), None);
         while !wave.is_empty() {
             wave.retain(|it| seen.mark(*it));
-            self.make(shared, &wave, pool);
+            self.make(shared, &mut items, &wave, pool);
             let mut next = Vec::new();
             for it in &wave {
                 if let Some(made) = self.made(*it) {

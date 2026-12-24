@@ -1,0 +1,619 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `pruned` gives, when most of the program is as it was in the last build.
+//!
+//! `pruning` reads every function several times. What it looks for in one, such as the ids that it names, depends on
+//! that item alone. So it is kept here, and only the walks over the whole program are done again. They are those of
+//! `pruning`, step by step: `prune`, `hollow`, `prune`, `vacate`, `prune`. `tests/incremental.py` compares the modules
+//! with those of fresh builds.
+
+use base::ItemId;
+use codegen::{Named, Unit};
+use layout::ItemMap;
+use limits::{CompilationConfig, MAX_OFFSET};
+use mir::{AllStatements, Declaration, FunctionRef, PackedDeclaration, PackedFunction, Rvalue, Statement, VectorOp};
+use pool::Pool;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// What the walks ask of an item, with other items by `T`.
+#[derive(Drop)]
+enum Facts<T> {
+    /// Nothing has this id now.
+    Missing,
+    Function { names: Vec<T>, keys: Vec<u64>, pointers: Vec<T>, parameter_count: u32 },
+    /// `None` for the fields if `pruning` gives up on them.
+    Type { names: Vec<T>, in_fields: Option<Vec<T>> },
+    Impl { names: Vec<T>, terms: Vec<T>, pointed: Vec<T>, methods: Vec<(u64, T)> },
+    Static { names: Vec<T>, pointed: Vec<T>, is_odd: bool },
+    ThreadLocal { names: Vec<T> },
+}
+
+/// Where an item is: its crate, whether it is a declaration, and its position there.
+#[derive(Clone, Copy)]
+struct Place {
+    krate: usize,
+    is_declaration: bool,
+    position: usize,
+}
+
+#[derive(Drop)]
+struct Slot {
+    id: ItemId,
+    facts: Facts<u32>,
+    place: Option<Place>,
+    /// In the units of the last build.
+    earlier: Option<Place>,
+}
+
+#[derive(Drop)]
+pub struct Kept {
+    crates: Vec<Arc<Unit>>,
+    slots: Vec<Slot>,
+    numbers: HashMap<ItemId, u32>,
+    /// For each crate, its functions and its declarations, in order.
+    order: Vec<(Vec<u32>, Vec<u32>)>,
+    /// The empty functions, by how many parameters they have.
+    empty: HashMap<u32, PackedFunction>,
+    /// The statics that nothing reaches: how many bytes each has now, and it.
+    hidden: HashMap<u32, (u64, PackedDeclaration)>,
+    /// How much room each static takes that was hidden when it was last asked. All are forgotten when a type changes.
+    rooms: HashMap<u32, Option<u64>>,
+    /// The items to compile, and whether each is replaced by an empty one.
+    functions: Vec<(u32, bool)>,
+    declarations: Vec<(u32, bool)>,
+}
+
+/// The items of the pruned program, in order.
+#[derive(Drop)]
+pub struct Items<'a> {
+    pub functions: Vec<(ItemId, &'a PackedFunction)>,
+    pub declarations: Vec<(ItemId, &'a PackedDeclaration)>,
+}
+
+fn facts_of_function(function: &PackedFunction) -> Facts<ItemId> {
+    let (mut names, mut keys, mut pointers) = (Vec::new(), Vec::new(), Vec::new());
+    pruning::add_function(function.get(), &mut names);
+    pruning::add_pointers(function.get().body, &mut pointers);
+    for statement in AllStatements::new(function.get().body) {
+        match statement {
+            Statement::Call(_, callee, _)
+            | Statement::Assign(_, Rvalue::FunctionPointer(callee))
+            | Statement::Vector(_, VectorOp::EachLane(Rvalue::FunctionPointer(callee)))
+            | Statement::Vector(_, VectorOp::AllOnesIf(Rvalue::FunctionPointer(callee))) => {
+                if let FunctionRef::Method(_, trait_id, index, _) = callee {
+                    keys.push(pruning::key(trait_id, index));
+                }
+            }
+            _ => {}
+        }
+    }
+    let parameter_count = function.get().generics.parameter_count;
+    Facts::Function { names, keys, pointers, parameter_count }
+}
+
+fn facts_of_declaration(id: ItemId, declaration: &PackedDeclaration) -> Facts<ItemId> {
+    let (mut names, mut pointed) = (Vec::new(), Vec::new());
+    pruning::add_declaration(declaration.get(), &mut names);
+    pruning::add_pointed_statics(declaration.get(), &mut pointed);
+    match declaration.get() {
+        Declaration::Type(it) => Facts::Type { names, in_fields: pruning::names_in_fields(it) },
+        Declaration::Impl(it) => {
+            // The terms' names come first, and then the methods' functions.
+            let terms = names.iter().copied().take(names.len().saturating_sub(it.methods.len())).collect();
+            let (mut methods, mut index) = (Vec::new(), 0u32);
+            for method in it.methods {
+                methods.push((pruning::key(it.trait_id, index), method.function));
+                index = index.wrapping_add(1);
+            }
+            Facts::Impl { names, terms, pointed, methods }
+        }
+        Declaration::Static(it) => Facts::Static { names, pointed, is_odd: it.id != id },
+        Declaration::ThreadLocal(_) => Facts::ThreadLocal { names },
+    }
+}
+
+/// A set of slots.
+#[derive(Drop)]
+struct Marks {
+    all: Vec<bool>,
+}
+
+impl Marks {
+    fn new(count: usize) -> Self {
+        Marks { all: vec![false; count] }
+    }
+
+    fn has(&self, slot: u32) -> bool {
+        self.all.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether it is new.
+    fn mark(&mut self, slot: u32) -> bool {
+        match self.all.get_mut(slot as usize) {
+            Some(it) => !std::mem::replace(it, true),
+            None => false,
+        }
+    }
+}
+
+impl Kept {
+    pub fn new() -> Self {
+        Kept {
+            crates: Vec::new(),
+            slots: Vec::new(),
+            numbers: HashMap::new(),
+            order: Vec::new(),
+            empty: HashMap::new(),
+            hidden: HashMap::new(),
+            rooms: HashMap::new(),
+            functions: Vec::new(),
+            declarations: Vec::new(),
+        }
+    }
+
+    /// Prunes the program with these crates. It is `false` if two items have one id, or something else is there that
+    /// this can't do. `units` then gives the answer, or the error.
+    pub fn take(&mut self, crates: &[Arc<Unit>], main: ItemId, limits: CompilationConfig, pool: &Pool) -> bool {
+        if self.crates.len() != crates.len() {
+            *self = Kept::new();
+        }
+        if self.renew(crates, pool) && self.prune(main, limits) {
+            return true;
+        }
+        *self = Kept::new();
+        false
+    }
+
+    /// The pruned program, once `take` has succeeded.
+    pub fn items(&self) -> Items<'_> {
+        let mut found = Items { functions: Vec::new(), declarations: Vec::new() };
+        for (number, is_empty) in &self.functions {
+            let Some(slot) = self.slots.get(*number as usize) else { continue };
+            let own = match &slot.facts {
+                Facts::Function { parameter_count, .. } if *is_empty => self.empty.get(parameter_count),
+                _ => slot.place.and_then(|it| function_at(&self.crates, it)),
+            };
+            if let Some(own) = own {
+                found.functions.push((slot.id, own));
+            }
+        }
+        for (number, is_hidden) in &self.declarations {
+            let Some(slot) = self.slots.get(*number as usize) else { continue };
+            let own = if *is_hidden {
+                self.hidden.get(number).map(|it| &it.1)
+            } else {
+                slot.place.and_then(|it| declaration_at(&self.crates, it))
+            };
+            if let Some(own) = own {
+                found.declarations.push((slot.id, own));
+            }
+        }
+        found
+    }
+
+    /// Whether some item has this id.
+    pub fn has(&self, id: ItemId) -> bool {
+        self.numbers.get(&id).is_some_and(|it| self.slots.get(*it as usize).is_some_and(|it| it.place.is_some()))
+    }
+
+    pub fn name_of(&self, id: ItemId) -> Option<&str> {
+        let place = self.slots.get(*self.numbers.get(&id)? as usize)?.place?;
+        let unit = self.crates.get(place.krate)?;
+        if place.is_declaration {
+            Some(unit.declarations().get(place.position)?.name().as_str())
+        } else {
+            Some(unit.functions().get(place.position)?.name().as_str())
+        }
+    }
+
+    fn number(&mut self, id: ItemId) -> u32 {
+        if let Some(number) = self.numbers.get(&id) {
+            return *number;
+        }
+        let number = self.slots.len() as u32;
+        self.slots.push(Slot { id, facts: Facts::Missing, place: None, earlier: None });
+        self.numbers.insert(id, number);
+        number
+    }
+
+    fn numbers_of(&mut self, ids: &[ItemId]) -> Vec<u32> {
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            found.push(self.number(*id));
+        }
+        found
+    }
+
+    fn numbered(&mut self, facts: Facts<ItemId>) -> Facts<u32> {
+        match facts {
+            Facts::Missing => Facts::Missing,
+            Facts::Function { names, keys, pointers, parameter_count } => Facts::Function {
+                names: self.numbers_of(&names),
+                keys,
+                pointers: self.numbers_of(&pointers),
+                parameter_count,
+            },
+            Facts::Type { names, in_fields } => {
+                let names = self.numbers_of(&names);
+                let in_fields = match in_fields {
+                    Some(it) => Some(self.numbers_of(&it)),
+                    None => None,
+                };
+                Facts::Type { names, in_fields }
+            }
+            Facts::Impl { names, terms, pointed, methods } => {
+                let mut own = Vec::with_capacity(methods.len());
+                for (key, id) in methods {
+                    own.push((key, self.number(id)));
+                }
+                Facts::Impl {
+                    names: self.numbers_of(&names),
+                    terms: self.numbers_of(&terms),
+                    pointed: self.numbers_of(&pointed),
+                    methods: own,
+                }
+            }
+            Facts::Static { names, pointed, is_odd } => {
+                Facts::Static { names: self.numbers_of(&names), pointed: self.numbers_of(&pointed), is_odd }
+            }
+            Facts::ThreadLocal { names } => Facts::ThreadLocal { names: self.numbers_of(&names) },
+        }
+    }
+
+    /// Finds the items' places, and the facts of those that have changed.
+    fn renew(&mut self, crates: &[Arc<Unit>], pool: &Pool) -> bool {
+        let earlier = std::mem::replace(&mut self.crates, crates.to_vec());
+        let mut order = std::mem::take(&mut self.order);
+        order.resize_with(crates.len(), || (Vec::new(), Vec::new()));
+        let mut changed = Vec::new();
+        for (krate, unit) in crates.iter().enumerate() {
+            if !matches!(earlier.get(krate), Some(old) if Arc::ptr_eq(old, unit)) {
+                changed.push((krate, unit));
+            }
+        }
+
+        let mut left = Vec::new();
+        for (krate, _) in &changed {
+            if let Some(own) = order.get_mut(*krate) {
+                let (functions, declarations) = std::mem::take(own);
+                for number in functions.into_iter().chain(declarations) {
+                    if let Some(slot) = self.slots.get_mut(number as usize) {
+                        slot.earlier = slot.place.take();
+                        left.push(number);
+                    }
+                }
+            }
+        }
+
+        let (mut is_fine, mut has_other_types) = (true, false);
+        for (krate, unit) in &changed {
+            let (mut functions, mut declarations, mut news) = (Vec::new(), Vec::new(), Vec::new());
+            for (position, it) in unit.functions().iter().enumerate() {
+                let place = Place { krate: *krate, is_declaration: false, position };
+                let (number, earlier_place) = self.settle(it.id(), place, &mut is_fine);
+                functions.push(number);
+                let old = earlier_place.and_then(|it| function_at(&earlier, it));
+                if !matches!(old, Some(old) if old.is_same(it.item())) {
+                    news.push((number, place));
+                }
+            }
+            for (position, it) in unit.declarations().iter().enumerate() {
+                let place = Place { krate: *krate, is_declaration: true, position };
+                let (number, earlier_place) = self.settle(it.id(), place, &mut is_fine);
+                declarations.push(number);
+                let old = earlier_place.and_then(|it| declaration_at(&earlier, it));
+                if !matches!(old, Some(old) if old.is_same(it.item())) {
+                    news.push((number, place));
+                    has_other_types |= !matches!(it.item().get(), Declaration::Static(_));
+                    self.rooms.remove(&number);
+                }
+            }
+            if let Some(own) = order.get_mut(*krate) {
+                *own = (functions, declarations);
+            }
+
+            let unit: &Unit = *unit;
+            let found = pool.map(&news, |it: &(u32, Place)| facts_at(unit, it.1));
+            for ((number, _), facts) in news.iter().zip(found) {
+                let facts = self.numbered(facts);
+                is_fine &= !matches!(&facts, Facts::Missing | Facts::Static { is_odd: true, .. });
+                if let Some(slot) = self.slots.get_mut(*number as usize) {
+                    slot.facts = facts;
+                }
+            }
+        }
+        for number in left {
+            if let Some(slot) = self.slots.get_mut(number as usize) {
+                slot.earlier = None;
+                if slot.place.is_none() {
+                    has_other_types |= !matches!(&slot.facts, Facts::Static { .. } | Facts::Function { .. });
+                    slot.facts = Facts::Missing;
+                    self.rooms.remove(&number);
+                    self.hidden.remove(&number);
+                }
+            }
+        }
+        if has_other_types {
+            self.rooms.clear();
+        }
+        self.order = order;
+        is_fine
+    }
+
+    /// Gives an item its place, and says where it was.
+    fn settle(&mut self, id: ItemId, place: Place, is_fine: &mut bool) -> (u32, Option<Place>) {
+        let number = self.number(id);
+        let Some(slot) = self.slots.get_mut(number as usize) else {
+            return (number, None);
+        };
+        // Two items have this id.
+        if slot.place.is_some() {
+            *is_fine = false;
+        }
+        slot.place = Some(place);
+        (number, slot.earlier)
+    }
+
+    fn facts(&self, number: u32) -> &Facts<u32> {
+        self.slots.get(number as usize).map_or(&Facts::Missing, |it| &it.facts)
+    }
+
+    fn is_static(&self, number: u32) -> bool {
+        matches!(self.facts(number), Facts::Static { .. })
+    }
+
+    /// `prune_from`, where some functions and statics have been replaced by empty ones: what `main` and the statics
+    /// reach. The statics stay even if they aren't here.
+    fn reached(&self, main: u32, statics: &[u32], is_gone: &impl Fn(u32) -> bool) -> Marks {
+        let mut marks = Marks::new(self.slots.len());
+        let mut waiting = vec![main];
+        for it in statics {
+            if !is_gone(*it) {
+                waiting.extend_from_slice(self.names_of(*it));
+            }
+        }
+        while let Some(it) = waiting.pop() {
+            if marks.mark(it) && !is_gone(it) {
+                waiting.extend_from_slice(self.names_of(it));
+            }
+        }
+        marks
+    }
+
+    fn names_of(&self, number: u32) -> &[u32] {
+        match self.facts(number) {
+            Facts::Missing => &[],
+            Facts::Function { names, .. }
+            | Facts::Type { names, .. }
+            | Facts::Impl { names, .. }
+            | Facts::Static { names, .. }
+            | Facts::ThreadLocal { names } => names.as_slice(),
+        }
+    }
+
+    /// `find_used` of `hollow`. `None` where `hollow` gives that because of a type.
+    fn used(&self, main: u32, statics: &[u32]) -> Option<Marks> {
+        let mut marks = Marks::new(self.slots.len());
+        let mut selected: HashMap<u64, bool> = HashMap::new();
+        let mut offered: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut waiting = vec![main];
+        for it in statics {
+            waiting.extend_from_slice(self.names_of(*it));
+        }
+        while let Some(it) = waiting.pop() {
+            if !marks.mark(it) {
+                continue;
+            }
+            match self.facts(it) {
+                Facts::Function { names, keys, .. } => {
+                    waiting.extend_from_slice(names);
+                    for key in keys {
+                        if selected.insert(*key, true).is_none() {
+                            if let Some(mut methods) = offered.remove(key) {
+                                waiting.append(&mut methods);
+                            }
+                        }
+                    }
+                }
+                Facts::Type { in_fields, .. } => waiting.extend_from_slice(in_fields.as_ref()?),
+                Facts::Impl { terms, methods, .. } => {
+                    waiting.extend_from_slice(terms);
+                    for (key, function) in methods {
+                        if selected.contains_key(key) {
+                            waiting.push(*function);
+                        } else {
+                            let mut all = offered.remove(key).unwrap_or(Vec::new());
+                            all.push(*function);
+                            offered.insert(*key, all);
+                        }
+                    }
+                }
+                Facts::Static { names, .. } | Facts::ThreadLocal { names } => waiting.extend_from_slice(names),
+                Facts::Missing => {}
+            }
+        }
+        Some(marks)
+    }
+
+    /// `find_shown` of `vacate`.
+    fn shown(&self, main: u32, is_gone: &impl Fn(u32) -> bool) -> Marks {
+        let mut marks = Marks::new(self.slots.len());
+        let mut waiting = vec![main];
+        while let Some(it) = waiting.pop() {
+            if !marks.mark(it) || is_gone(it) {
+                continue;
+            }
+            waiting.extend_from_slice(self.names_of(it));
+            match self.facts(it) {
+                Facts::Function { pointers, .. } => waiting.extend_from_slice(pointers),
+                Facts::Impl { pointed, .. } | Facts::Static { pointed, .. } => waiting.extend_from_slice(pointed),
+                _ => {}
+            }
+        }
+        marks
+    }
+
+    fn prune(&mut self, main: ItemId, limits: CompilationConfig) -> bool {
+        let main = self.number(main);
+        let inputs = self.numbers_of(&[ItemId::input_bytes(), ItemId::input_pointers(), ItemId::input_bounds()]);
+        let mut statics = Vec::new();
+        for (_, declarations) in &self.order {
+            for it in declarations {
+                if self.is_static(*it) {
+                    statics.push(*it);
+                }
+            }
+        }
+
+        let first = self.reached(main, &statics, &|_| false);
+        // `hollow` empties each function that isn't used. A static that nothing names isn't used either, so if every
+        // item is, nothing changes.
+        let mut emptied = Marks::new(self.slots.len());
+        if let Some(used) = self.used(main, &statics) {
+            for (functions, _) in &self.order {
+                for it in functions {
+                    if first.has(*it) && !used.has(*it) {
+                        emptied.mark(*it);
+                    }
+                }
+            }
+        }
+        let is_empty = |it: u32| emptied.has(it);
+        let second = self.reached(main, &statics, &is_empty);
+        let shown = self.shown(main, &is_empty);
+
+        let has_inputs = inputs.iter().all(|it| {
+            shown.has(*it)
+                || !(second.has(*it) || self.is_static(*it))
+                || matches!(self.facts(*it), Facts::Missing)
+        });
+        let mut hidden = Vec::new();
+        if has_inputs && limits.max_type_depth() != 0 {
+            for it in &statics {
+                if !shown.has(*it) {
+                    hidden.push(*it);
+                }
+            }
+        }
+        let mut lists = Lists { functions: Vec::new(), declarations: Vec::new(), empty: Vec::new() };
+        let room = self.room_of_all(&hidden, &second, limits);
+        let mut is_hidden = Marks::new(self.slots.len());
+        if room.is_some() {
+            for it in &hidden {
+                is_hidden.mark(*it);
+            }
+        }
+        let is_gone = |it: u32| is_empty(it) || is_hidden.has(it);
+        let last = self.reached(main, &statics, &is_gone);
+        for (functions, declarations) in &self.order {
+            for it in functions {
+                if last.has(*it) {
+                    lists.functions.push((*it, is_empty(*it)));
+                    if let (true, Facts::Function { parameter_count, .. }) = (is_empty(*it), self.facts(*it)) {
+                        lists.empty.push(*parameter_count);
+                    }
+                }
+            }
+            for it in declarations {
+                if last.has(*it) || self.is_static(*it) {
+                    lists.declarations.push((*it, is_hidden.has(*it)));
+                }
+            }
+        }
+
+        let Lists { functions, declarations, empty } = lists;
+        (self.functions, self.declarations) = (functions, declarations);
+        for count in empty {
+            if !self.empty.contains_key(&count) {
+                self.empty.insert(count, pruning::empty_function(count));
+            }
+        }
+        match room {
+            Some(room) => self.hide(&hidden, room),
+            None => true,
+        }
+    }
+
+    /// The first of them becomes a hole that keeps their room.
+    fn hide(&mut self, hidden: &[u32], room: u64) -> bool {
+        let mut count = room;
+        for it in hidden {
+            if !matches!(self.hidden.get(it), Some(old) if old.0 == count) {
+                let Some(empty) = self.slots.get(*it as usize).and_then(|slot| pruning::zeros(slot.id, count)) else {
+                    return false;
+                };
+                self.hidden.insert(*it, (count, empty));
+            }
+            count = 0;
+        }
+        true
+    }
+
+    /// `None` where `vacate` changes nothing.
+    fn room_of_all(&mut self, hidden: &[u32], kept: &Marks, limits: CompilationConfig) -> Option<u64> {
+        if hidden.len() < 2 {
+            return None;
+        }
+        if hidden.iter().any(|it| !self.rooms.contains_key(it)) {
+            let mut items = ItemMap::new(limits);
+            for (number, slot) in self.slots.iter().enumerate() {
+                if !kept.has(number as u32) {
+                    continue;
+                }
+                if let Some(it) = slot.place.and_then(|it| declaration_at(&self.crates, it)) {
+                    let own = it.get();
+                    if !matches!(own, Declaration::Static(_)) {
+                        items.insert(slot.id, &own);
+                    }
+                }
+            }
+            for it in hidden {
+                if !self.rooms.contains_key(it) {
+                    let place = self.slots.get(*it as usize).and_then(|slot| slot.place);
+                    let found = place.and_then(|it| declaration_at(&self.crates, it));
+                    let room = match found.map(|it| it.get()) {
+                        Some(Declaration::Static(own)) => pruning::room_of(&own, &items),
+                        _ => None,
+                    };
+                    self.rooms.insert(*it, room);
+                }
+            }
+        }
+        let mut room: u64 = 0;
+        for it in hidden {
+            room = room.checked_add((*self.rooms.get(it)?)?)?;
+        }
+        if room > MAX_OFFSET as u64 { None } else { Some(room) }
+    }
+}
+
+#[derive(Drop)]
+struct Lists {
+    functions: Vec<(u32, bool)>,
+    declarations: Vec<(u32, bool)>,
+    empty: Vec<u32>,
+}
+
+fn function_at(crates: &[Arc<Unit>], place: Place) -> Option<&PackedFunction> {
+    if place.is_declaration {
+        return None;
+    }
+    Some(crates.get(place.krate)?.functions().get(place.position)?.item())
+}
+
+fn declaration_at(crates: &[Arc<Unit>], place: Place) -> Option<&PackedDeclaration> {
+    if !place.is_declaration {
+        return None;
+    }
+    Some(crates.get(place.krate)?.declarations().get(place.position)?.item())
+}
+
+fn facts_at(unit: &Unit, place: Place) -> Facts<ItemId> {
+    if place.is_declaration {
+        unit.declarations().get(place.position).map_or(Facts::Missing, |it| facts_of_declaration(it.id(), it.item()))
+    } else {
+        unit.functions().get(place.position).map_or(Facts::Missing, |it| facts_of_function(it.item()))
+    }
+}

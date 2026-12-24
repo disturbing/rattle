@@ -38,8 +38,9 @@ The compiled library is kept between builds in `$RATTLE_CACHE`, or else in `$XDG
 `$HOME/.cache/rattle`. An entry is found by the compiler, the library's sources and the options that made it, and is
 checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever removed, so delete the folder when it is large.
 
-With `--incremental` or `--watch` it keeps running, and an edit remakes only the MIR of the crates that it reaches. The
-backend still makes the whole module again, which is nearly all of the time. It gives the same bytes as a fresh build. A session takes the library as it was at its start.
+With `--incremental` or `--watch` it keeps running. An edit remakes only the MIR of the crates that it reaches, and compiles
+only the functions that have changed, or whose types have. The module has the bytes of a fresh build, which
+`tests/incremental.py COMPILER` checks after each of many random edits. A session takes the library as it was at its start. `-O3` takes neither option.
 
 `--wasm-names` adds a `name` section after the module, with the functions' names for profilers and stack traces. The rest
 of the module stays the same, byte for byte. A generic function's instances all have its one name.

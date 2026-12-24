@@ -23,6 +23,7 @@ mod program;
 mod resume;
 mod selecting;
 mod sinking;
+mod sources;
 mod survey;
 mod syntax;
 mod table;
@@ -32,7 +33,6 @@ pub use names::name_section;
 pub use program::Error;
 
 use base::ItemId;
-use layout::ItemMap;
 use limits::CompilationConfig;
 use mir::{Declaration, Intrinsic, PackedDeclaration, PackedFunction, Preorder, Rvalue, Statement};
 use pool::Pool;
@@ -123,8 +123,45 @@ fn builds_tables(function: &PackedFunction) -> bool {
     false
 }
 
+/// What earlier builds of a program have made, for the next one.
+#[derive(Drop)]
+pub struct Kept {
+    setting: Option<(u32, Rewrites)>,
+    things: Things,
+}
+
+/// With more things than this for each that the module has, all is made again, since some may never be wanted again.
+const MOST_KEPT: usize = 4;
+
+const FEW_THINGS: usize = 50_000;
+
+impl Kept {
+    pub fn new() -> Self {
+        Kept { setting: None, things: Things::new() }
+    }
+}
+
 pub fn compile(source: &Source<'_>, rewrites: Rewrites, pool: &Pool) -> Result<Compiled, Error> {
-    Ok(with_layout(source, rewrites, pool, false)?.0)
+    compile_again(source, rewrites, &mut Kept::new(), pool)
+}
+
+/// The same bytes as `compile`, sooner if much of the program is as it was when `kept` was last used.
+pub fn compile_again(
+    source: &Source<'_>,
+    rewrites: Rewrites,
+    kept: &mut Kept,
+    pool: &Pool,
+) -> Result<Compiled, Error> {
+    let setting = Some((source.limits.max_type_depth(), rewrites));
+    if kept.setting != setting {
+        *kept = Kept { setting, things: Things::new() };
+    }
+    let (layout, compiled) = laid_out(source, rewrites, &mut kept.things, pool)?;
+    let wanted = layout.callees.len().saturating_add(layout.datums.len());
+    if kept.things.table.things().len() > wanted.saturating_mul(MOST_KEPT).max(FEW_THINGS) {
+        *kept = Kept::new();
+    }
+    Ok(compiled)
 }
 
 /// Also gives the layout as an AnTT term, for a comparison with the AnTT backend.
@@ -133,30 +170,25 @@ pub fn compile_with_layout(
     rewrites: Rewrites,
     pool: &Pool,
 ) -> Result<(Compiled, String), Error> {
-    with_layout(source, rewrites, pool, true)
+    let mut things = Things::new();
+    let (layout, compiled) = laid_out(source, rewrites, &mut things, pool)?;
+    Ok((compiled, listing::layout_text(&things.table, &layout)))
 }
 
-fn with_layout(
+fn laid_out(
     source: &Source<'_>,
     rewrites: Rewrites,
+    things: &mut Things,
     pool: &Pool,
-    is_wanted: bool,
-) -> Result<(Compiled, String), Error> {
+) -> Result<(program::Layout, Compiled), Error> {
     let inputs = loading::input_statics();
-    let mut items = ItemMap::new(source.limits);
     let mut statics: HashMap<ItemId, &PackedDeclaration> = HashMap::new();
     let mut listed = Vec::new();
-    // The first item with an id is the one that counts.
-    for (id, it) in source.declarations.iter().rev() {
-        match it.get() {
-            Declaration::Static(_) => {
-                statics.insert(*id, *it);
-            }
-            own => items.insert(*id, &own),
-        }
-    }
     for (id, it) in &source.declarations {
         if let Declaration::Static(_) = it.get() {
+            if !statics.contains_key(id) {
+                statics.insert(*id, *it);
+            }
             listed.push(*id);
         }
     }
@@ -164,25 +196,12 @@ fn with_layout(
         statics.insert(*id, it);
         listed.push(*id);
     }
-    let mut functions = HashMap::new();
-    for (id, it) in source.functions.iter().rev() {
-        functions.insert(*id, *it);
-    }
-    let shared = Shared {
-        limits: source.limits,
-        rewrites,
-        functions,
-        statics,
-        items,
-        listed: listed.iter().copied().collect(),
-    };
-
-    let mut things = Things::new();
+    things.sources.take(source, &inputs, &things.table);
+    let shared = Shared { source, rewrites, statics, listed: listed.iter().copied().collect() };
     let layout = things.survey(&shared, source.main, &listed, pool)?;
-    let module = program::module_of(&shared, &things, source.main, &layout)?;
-    let compiled = answer(&things, &layout, module)?;
-    let text = if is_wanted { listing::layout_text(&things.table, &layout) } else { String::new() };
-    Ok((compiled, text))
+    let module = program::module_of(&shared, things, source.main, &layout)?;
+    let compiled = answer(things, &layout, module)?;
+    Ok((layout, compiled))
 }
 
 fn answer(things: &Things, layout: &program::Layout, module: Vec<u8>) -> Result<Compiled, Error> {
