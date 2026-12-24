@@ -1,0 +1,78 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The system calls that start a process, wait for one, signal it and map a file, with Linux's numbers for signals,
+//! options and states. `run.sh` builds and runs it for Intel Macs. On Linux it prints the same.
+
+use std::os::linux;
+
+const SH: &[u8] = b"/bin/sh\0";
+
+/// Starts the shell with a script, and returns its number.
+#[unconfined]
+fn start(script: &[u8]) -> i32 {
+    let words = [SH.as_ptr(), b"-c\0".as_ptr(), script.as_ptr(), core::ptr::null()];
+    let variables = [b"MADE=here\0".as_ptr(), core::ptr::null()];
+    let made = unsafe { linux::fork() };
+    if made == 0 {
+        unsafe { linux::execve(SH.as_ptr(), words.as_ptr(), variables.as_ptr()) };
+        linux::exit_group(99);
+    }
+    assert!(made > 0, "{made}");
+    made as i32
+}
+
+/// The state that `wait4` gives, and whether it was of this process.
+#[unconfined]
+fn wait(process: i32, options: i32) -> (i32, bool) {
+    let mut state = -1;
+    let found = unsafe { linux::wait4(process, &mut state, options, core::ptr::null_mut()) };
+    (state, found == process as isize)
+}
+
+/// Has a shell send the signal, and returns the shell's state.
+#[unconfined]
+fn signal(process: i32, name: &str) -> i32 {
+    wait(start(format!("kill -{name} {process}\0").as_bytes()), 0).0
+}
+
+fn word(bytes: &[u8], at: usize) -> u64 {
+    let mut value = 0;
+    for i in 0..8 { value |= (bytes[at + i] as u64) << (8 * i); }
+    value
+}
+
+#[unconfined]
+fn main() {
+    println!("ended {:x?}", wait(start(b"test \"$MADE\" = here && exit 7\0"), 0));
+    // SIGUSR1 has another number on macOS.
+    println!("by itself {:x?}", wait(start(b"kill -USR1 $$; exit 1\0"), 0));
+
+    // It stops itself, and SIGUSR1 ends it. It calls no `exec` then, since macOS forgets that a process went on when it does.
+    let sleeper = start(b"kill -STOP $$; kill -CHLD $$; while :; do sleep 1; done\0");
+    const WNOHANG: i32 = 1;
+    const WUNTRACED: i32 = 2;
+    const WCONTINUED: i32 = 8;
+    println!("stopped {:x?}", wait(sleeper, WUNTRACED));
+    println!("goes on {} {:x?}", signal(sleeper, "CONT"), wait(sleeper, WCONTINUED));
+    let mut state = -1;
+    println!("runs {}", unsafe { linux::wait4(sleeper, &mut state, WNOHANG, core::ptr::null_mut()) });
+    println!("ended {}", signal(sleeper, "USR1"));
+    let mut usage = [0xffu8; 144];
+    let found = unsafe { linux::wait4(sleeper, &mut state, 0, usage.as_mut_ptr()) };
+    // The microseconds, and the memory in units of 1,024 bytes.
+    let (micros, memory) = (word(&usage, 8), word(&usage, 32));
+    println!("by {state:x} {} {} {}", found == sleeper as isize, micros < 1000000, memory > 100 && memory < 100000);
+    println!("none {}", unsafe { linux::wait4(-1, &mut state, 0, core::ptr::null_mut()) });
+
+    std::fs::write("mapped", "0123456789").unwrap();
+    let file = linux::open(b"mapped\0", 2, 0) as u32;
+    // To read and write, shared.
+    let place = unsafe { linux::mmap_fd(0, 10, 3, 1, file, 0) };
+    assert!(place > 0, "{place}");
+    unsafe { *((place + 3) as *mut u8) = b'x' };
+    println!("unmapped {}", unsafe { linux::munmap_raw(place as usize, 10) });
+    println!("mapped {:?}", std::fs::read_to_string("mapped"));
+    println!("refused {}", unsafe { linux::mmap_fd(0, 10, 3, 1, 999, 0) });
+    std::fs::remove_file("mapped").unwrap();
+}

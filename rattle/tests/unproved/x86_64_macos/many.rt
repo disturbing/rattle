@@ -1,0 +1,90 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program for Intel Macs needs of its start code and its runtime: arguments and variables, deep stacks, threads
+//! that wait for each other, time, large memory, a panic, a full stack and an exit code. `run.sh` builds and runs it.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::os::linux;
+use std::sync::{Arc, Mutex, Condvar};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn deep(n: u64) -> u64 {
+    let room = [n; 16];
+    if n == 0 { 0 } else { 1 + deep(n - 1) + (room[(n % 16) as usize] - n) }
+}
+
+fn floats(n: u64) -> f64 {
+    let mut sum = 0.0;
+    for i in 1..=n { sum = (i as f64).mul_add(0.5, sum).sqrt(); }
+    sum
+}
+
+/// System calls that change folders, and their errors, whose numbers differ from Linux's. `std::fs::create_dir` can
+/// also examine a folder, for which macOS on Intel has no routine yet.
+#[unconfined]
+fn folders() {
+    println!("made {} {}", linux::mkdir(b"a\0", 0o777), linux::mkdir(b"a\0", 0o777));
+    println!("inside {}", linux::mkdir(b"a/c\0", 0o777));
+    println!("full {:?}", fs::remove_dir("a").map_err(|error| error.raw_os_error()));
+    println!("moved {:?} {:?}", fs::rename("a", "b"), fs::remove_dir("a").map_err(|error| error.kind()));
+    println!("gone {:?} {:?}", fs::remove_dir("b/c"), fs::remove_dir("b"));
+}
+
+#[unconfined]
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    println!("args {words:?}");
+    println!("var {:?}", std::env::var("RATTLE_X").ok());
+    println!("arch {} {}", std::env::consts::ARCH, std::env::consts::OS);
+    println!("deep {}", deep(50000));
+    println!("floats {}", floats(1000));
+
+    let count = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(Mutex::new(0u64));
+    let mut threads = Vec::new();
+    for t in 0..16u64 {
+        let (count, total) = (count.clone(), total.clone());
+        threads.push(thread::spawn(move || {
+            for i in 0..20000 {
+                count.fetch_add(1, Ordering::Relaxed);
+                if i % 10 == 0 { *total.lock() += t; }
+            }
+            deep(20000)
+        }));
+    }
+    let mut depth = 0;
+    for it in threads { depth += it.join(); }
+    println!("threads {} {} {}", count.load(Ordering::Relaxed), *total.lock(), depth);
+
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let other = pair.clone();
+    let begun = Instant::now();
+    let waker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        *other.0.lock() = true;
+        other.1.notify_one();
+    });
+    let mut ready = pair.0.lock();
+    while !*ready { ready = pair.1.wait(ready); }
+    drop(ready);
+    waker.join();
+    let ms = begun.elapsed().as_millis();
+    println!("waited {}", ms >= 95 && ms < 2000);
+    for _ in 0..500 { thread::spawn(|| ()).join(); }
+    let mut big = vec![1u8; 200_000_000];
+    big[199_999_999] = 7;
+    println!("big {}", big[199_999_999]);
+    let mut said = String::new();
+    println!("read {:?} {said:?}", std::io::stdin().read_to_string(&mut said));
+    let squares: HashMap<u64, u64> = (0..1000).map(|n| (n, n * n)).collect();
+    println!("map {}", squares.values().sum::<u64>());
+    if words.len() == 3 { folders(); }
+    if words.len() == 1 && words[0] == "panic" { panic!("on purpose"); }
+    if words.len() == 1 && words[0] == "forever" { println!("{}", deep(1 << 40)); }
+    std::process::exit(7);
+}

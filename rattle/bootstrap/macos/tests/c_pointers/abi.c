@@ -164,6 +164,19 @@ uint64_t call(Callback f, uint64_t a) { return f(a); }
 
 // `keeps_registers(f, a, results)` fills each register that a call has to keep, calls `f(a)`, and stores what
 // is in them then. `on_stack(f, a, top)` calls `f(a)` on another stack.
+#ifdef __x86_64__
+__asm__(
+    ".text\n.p2align 4\n.globl " SYMBOL(keeps_registers) "\n" SYMBOL(keeps_registers) ":\n"
+    "pushq %rbx\n pushq %rbp\n pushq %r12\n pushq %r13\n pushq %r14\n pushq %r15\n pushq %rdx\n"
+    "movq %rdi, %rax\n movq %rsi, %rdi\n"
+    "movq $119, %rbx\n movq $120, %rbp\n movq $121, %r12\n movq $122, %r13\n movq $123, %r14\n movq $124, %r15\n"
+    "callq *%rax\n popq %rdx\n"
+    "movq %rbx, (%rdx)\n movq %rbp, 8(%rdx)\n movq %r12, 16(%rdx)\n movq %r13, 24(%rdx)\n movq %r14, 32(%rdx)\n"
+    "movq %r15, 40(%rdx)\n popq %r15\n popq %r14\n popq %r13\n popq %r12\n popq %rbp\n popq %rbx\n retq\n"
+    ".p2align 4\n.globl " SYMBOL(on_stack) "\n" SYMBOL(on_stack) ":\n"
+    "pushq %rbp\n movq %rsp, %rbp\n movq %rdi, %rax\n movq %rsi, %rdi\n movq %rdx, %rsp\n"
+    "callq *%rax\n movq %rbp, %rsp\n popq %rbp\n retq\n");
+#else
 __asm__(
     ".text\n.p2align 2\n.globl " SYMBOL(keeps_registers) "\n" SYMBOL(keeps_registers) ":\n"
     "stp x29, x30, [sp, #-176]!\n mov x29, sp\n"
@@ -190,11 +203,20 @@ __asm__(
     ".p2align 2\n.globl " SYMBOL(on_stack) "\n" SYMBOL(on_stack) ":\n"
     "stp x29, x30, [sp, #-16]!\n mov x29, sp\n mov x9, x0\n mov x0, x1\n mov sp, x2\n"
     "blr x9\n mov sp, x29\n ldp x29, x30, [sp], #16\n ret\n");
+#endif
 uint64_t keeps_registers(Callback f, uint64_t a, uint64_t *results);
 uint64_t on_stack(Callback f, uint64_t a, void *top);
 
 bool check_registers(Callback f, uint64_t a, uint64_t expected) {
     uint64_t kept[19];
+#ifdef __x86_64__
+    // rbx, rbp and r12 to r15. No vector register is kept.
+    if (keeps_registers(f, a, kept) != expected) return false;
+    for (uint64_t i = 0; i < 6; i++) {
+        if (kept[i] != 119 + i) return false;
+    }
+    return true;
+#endif
     if (keeps_registers(f, a, kept) != expected || kept[18] != 0) return false;
     for (uint64_t i = 0; i < 18; i++) {
         if (kept[i] != 119 + (i < 10 ? i : i - 10)) return false;
@@ -246,6 +268,13 @@ uint64_t add_to_dropped(uint64_t amount) { return dropped += amount; }
 // ---- A call that is suspended on a coroutine, and resumed only as its thread ends
 
 // `switch_stacks(save, to)` stores the registers that a call has to keep, and the stack, and takes others.
+#ifdef __x86_64__
+__asm__(
+    ".text\n.p2align 4\n.globl " SYMBOL(switch_stacks) "\n" SYMBOL(switch_stacks) ":\n"
+    "pushq %rbx\n pushq %rbp\n pushq %r12\n pushq %r13\n pushq %r14\n pushq %r15\n"
+    "movq %rsp, (%rdi)\n movq %rsi, %rsp\n"
+    "popq %r15\n popq %r14\n popq %r13\n popq %r12\n popq %rbp\n popq %rbx\n retq\n");
+#else
 __asm__(
     ".text\n.p2align 2\n.globl " SYMBOL(switch_stacks) "\n" SYMBOL(switch_stacks) ":\n"
     "sub sp, sp, #160\n"
@@ -257,6 +286,7 @@ __asm__(
     "ldp x25, x26, [sp, #48]\n ldp x27, x28, [sp, #64]\n ldp x29, x30, [sp, #80]\n"
     "ldp d8, d9, [sp, #96]\n ldp d10, d11, [sp, #112]\n ldp d12, d13, [sp, #128]\n"
     "ldp d14, d15, [sp, #144]\n add sp, sp, #160\n ret\n");
+#endif
 void switch_stacks(void **save, void *to);
 
 static void *scheduler, *coroutine;
@@ -282,7 +312,11 @@ void start_suspended(Callback f) {
     static _Alignas(16) char stack[65536];
     uint64_t *top = (uint64_t *)(stack + sizeof stack) - 20;
     memset(top, 0, 160);
+#ifdef __x86_64__
+    top[6] = (uint64_t)coroutine_body;
+#else
     top[11] = (uint64_t)coroutine_body;
+#endif
     suspended = f;
     is_finished = false;
     pthread_key_t key;

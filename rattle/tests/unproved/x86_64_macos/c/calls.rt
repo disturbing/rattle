@@ -1,0 +1,91 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! C functions of libSystem and of a library (`calls.c`), and Rattle's functions that C calls: how values are passed,
+//! which registers are kept, on which stack a call runs, and what a thread of C's has. `run.sh` builds and runs it.
+
+use std::cell::RefCell;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mixed { a: f64, b: i64 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Large { a: u64, b: u64, c: u64 }
+
+type Callback = extern "C" fn(u64) -> u64;
+type Many = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u8, f64, f32, Mixed, Large) -> f64;
+
+unsafe extern "C" {
+    fn qsort(all: *mut i32, count: usize, size: usize, by: extern "C" fn(*const i32, *const i32) -> i32);
+    fn strlen(text: *const u8) -> usize;
+    fn many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u8, i: f64, j: f32, k: Mixed, l: Large) -> f64;
+    fn is_many(f: Many) -> i32;
+    fn is_swap(f: extern "C" fn(Mixed) -> Mixed) -> i32;
+    fn is_turn(f: extern "C" fn(Large) -> Large) -> i32;
+    fn swap(it: Mixed) -> Mixed;
+    fn turn(it: Large) -> Large;
+    fn call(f: Callback, a: u64) -> u64;
+    fn keeps_registers(f: Callback, a: u64, expected: u64) -> i32;
+    fn call_on_small_stack(f: Callback, a: u64) -> u64;
+    fn call_on_threads(f: Callback) -> u64;
+    fn add_to_dropped(amount: u64) -> u64;
+}
+
+extern "C" fn by(a: *const i32, b: *const i32) -> i32 { unsafe { *a - *b } }
+
+extern "C" fn my_many(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u8, i: f64, j: f32, k: Mixed, l: Large,
+) -> f64 {
+    unsafe { many(a, b, c, d, e, f, g, h, i, j, k, l) }
+}
+
+extern "C" fn my_swap(it: Mixed) -> Mixed { unsafe { swap(it) } }
+extern "C" fn my_turn(it: Large) -> Large { unsafe { turn(it) } }
+
+/// It needs 128 bytes of stack or more for each step.
+fn deep(n: u64) -> u64 {
+    let room = [n; 16];
+    if n == 0 { 0 } else { 1 + deep(n - 1) + (room[(n % 16) as usize] - n) }
+}
+
+extern "C" fn deeply(n: u64) -> u64 { deep(n) }
+
+/// C calls Rattle, which calls C, and so on.
+extern "C" fn nested(n: u64) -> u64 {
+    if n == 0 { deep(1000) } else { 1 + unsafe { call(nested, n - 1) } }
+}
+
+struct Total(Vec<u64>);
+
+impl Drop for Total {
+    fn drop(&mut self) {
+        let sum = self.0.iter().fold(0, |sum, it| sum + *it);
+        unsafe { add_to_dropped(sum) };
+    }
+}
+
+std::thread_local! {
+    static TOTAL: RefCell<Total> = RefCell::new(Total(Vec::new()));
+}
+
+extern "C" fn add(amount: u64) -> u64 {
+    TOTAL.with_borrow_mut(|it| it.0.push(amount));
+    amount
+}
+
+fn main() -> u8 {
+    let mut four = [3, 1, 4, 2];
+    unsafe {
+        qsort(four.as_mut_ptr(), 4, 4, by);
+        println!("sorted {four:?} {}", strlen(b"seven77\0".as_ptr()));
+        println!("passed {} {} {}", is_many(my_many), is_swap(my_swap), is_turn(my_turn));
+        println!("kept {} {}", keeps_registers(deeply, 100, 100), keeps_registers(nested, 3, 1003));
+        println!("small {} {}", call_on_small_stack(deeply, 20000), call_on_small_stack(nested, 50));
+        println!("thread {}", std::thread::spawn(|| unsafe { call(nested, 200) + call_on_small_stack(deeply, 9) }).join());
+        let sum = 2 * (1000 * 120 * 100 + 16 * 4950);
+        println!("threads {} {}", call_on_threads(add) == sum, add_to_dropped(0) == sum);
+    }
+    42
+}
