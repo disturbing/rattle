@@ -88,8 +88,8 @@ if [ -z "${REUSE:-}" ] || [ ! -f "$out/objects/rattle.object" ]; then
   (
     step() {
       local for_target=(--target "$target")
-      case "$4 ${5:-}" in
-        *" --interface" | *" --baseline" | "interface "* | "codegen-interface "* | "bodies "*) ;;
+      case "$4 $*" in
+        "interface "* | "codegen-interface "* | "bodies "* | "object "*" --baseline"*) ;;
         *) for_target=() ;;
       esac
       "$1" "$4" "${for_target[@]}" --library-crates "$libraries" \
