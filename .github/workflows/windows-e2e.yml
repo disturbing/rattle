@@ -6,6 +6,8 @@
 #   host-dll      windows-latest     rattle_host.dll, the compiler's Rust half, with MSVC
 #   link          ubuntu-latest      rattle.exe from the objects and the DLL (link_windows is a Linux program)
 #   run           windows-latest     the tests
+#   self-build    windows-latest     rattle.exe builds itself, and the result builds itself again: both have to be
+#                                    the same bytes, and those that Linux made
 #
 # Nothing that this builds is proved: no theorem covers a Windows program. It follows the rules at the top of
 # ci.yml: contents: read, actions pinned to full SHAs, no persisted credentials, no cache kept or shared. The
@@ -73,6 +75,12 @@ jobs:
           tar --create --gzip --file out/reference.tar.gz --directory out reference
           ls -l out
 
+      - name: Write what rattle.exe builds itself from
+        run: |
+          set -euo pipefail
+          rattle/tests/windows/self/sources.sh out/self
+          tar --create --gzip --file out/self.tar.gz --directory out self
+
       - name: Hand the DLL's sources to job host-dll
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -96,6 +104,15 @@ jobs:
         with:
           name: windows-reference
           path: out/reference.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Hand the compiler's sources to job self-build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-self
+          path: out/self.tar.gz
           if-no-files-found: error
           retention-days: 5
           overwrite: true
@@ -252,3 +269,42 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or $said.Trim() -ne 'threads ok') { throw "${level}: exit $LASTEXITCODE, printed '$said'" }
             "${level}: threads ok"
           }
+
+  self-build:
+    name: self-build
+    needs: [linux-half, link]
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out line endings as they are
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take rattle.exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-rattle
+          path: windows
+
+      - name: Take the compiler's sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-self
+          path: in
+
+      # Windows has its own tar, which knows drive letters. Git's doesn't.
+      - name: Unpack the sources
+        shell: cmd
+        run: '"%SystemRoot%\System32\tar.exe" -xzf in\self.tar.gz'
+
+      # Only Git's bash and its tools run beside rattle.exe: no compiler of Rust or C, and no WSL.
+      - name: rattle.exe builds itself, twice
+        shell: bash
+        run: |
+          rattle/tests/windows/self/self_build.sh self windows self-work
+          { echo 'rattle.exe built itself, and the result built itself again, with equal bytes:'
+            echo '```'; grep ' rattle.exe$' self-work/2.sha256; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
