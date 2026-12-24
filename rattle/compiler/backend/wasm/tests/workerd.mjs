@@ -79,7 +79,7 @@ const config :Workerd.Config = (
   let log = '', ended = false;
   const server = spawn(workerd, ['serve', join(folder, 'config.capnp')], { stdio: ['ignore', 'pipe', 'pipe'] });
   for (const stream of [server.stdout, server.stderr]) stream.on('data', (chunk) => { log += chunk; });
-  server.on('exit', () => { ended = true; });
+  const exited = new Promise((resolve) => { server.on('exit', () => { ended = true; resolve(); }); });
   try {
     for (let tries = 0; ; tries++) {
       try {
@@ -95,7 +95,9 @@ const config :Workerd.Config = (
       }
     }
   } finally {
-    server.kill();
+    // On SIGTERM it may wait for connections that are kept open.
+    server.kill('SIGKILL');
+    if (!ended) await exited;
     rmSync(folder, { recursive: true });
   }
 }
