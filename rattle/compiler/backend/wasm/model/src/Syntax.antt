@@ -1,0 +1,147 @@
+-- The syntax of the WebAssembly that every browser, Cloudflare Workers and the local runtimes
+-- share, after sections 2.3 to 2.5 of its specification: version 1.0, sign extension, saturating
+-- conversion, bulk memory and several results.
+--
+-- Left out: start functions, which the host can call itself, and passive segments.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, []
+from std.Option use Option, none, some
+
+pub data Ty : Type 0 where
+  i32 i64 : Ty
+
+pub data FloatTy : Type 0 where
+  f32 f64 : FloatTy
+
+pub data ValueTy : Type 0 where
+  int : Ty → ValueTy
+  float : FloatTy → ValueTy
+
+-- A number's bits, where an integer's are read as unsigned.
+pub data Value : Type 0 where
+  i32_of i64_of : (bits : ℕ) → Value
+  float_of : FloatTy → (bits : ℕ) → Value
+
+pub data Width : Type 0 where
+  bits8 bits16 bits32 bits64 : Width
+
+pub data Sign : Type 0 where
+  signed unsigned : Sign
+
+pub data UnaryOp : Type 0 where
+  clz ctz popcnt : UnaryOp
+
+pub data BinaryOp : Type 0 where
+  add sub mul and or xor shl rotl rotr : BinaryOp
+  div rem shr : Sign → BinaryOp
+
+pub data Comparison : Type 0 where
+  eq ne : Comparison
+  lt gt le ge : Sign → Comparison
+
+pub data FloatUnaryOp : Type 0 where
+  abs neg ceil floor trunc nearest sqrt : FloatUnaryOp
+
+pub data FloatBinaryOp : Type 0 where
+  plus minus times over minimum maximum copysign : FloatBinaryOp
+
+pub data FloatComparison : Type 0 where
+  equal unequal less greater at_most at_least : FloatComparison
+
+-- What a number may become.
+pub data Conversion : Type 0 where
+  wrap_i64 : Conversion
+  extend_i32 : Sign → Conversion
+  -- The low bits of an integer, as a signed number.
+  extend_low : Ty → Width → Conversion
+  truncate truncate_saturating : (to : Ty) (from : FloatTy) → Sign → Conversion
+  convert : (to : FloatTy) (from : Ty) → Sign → Conversion
+  demote promote : Conversion
+  -- The same bits.
+  to_float to_int : FloatTy → Conversion
+
+pub record FunctionType : Type 0 where
+  pub parameters : List ValueTy
+  pub results : List ValueTy
+
+-- Takes nothing and leaves nothing.
+abbrev pub plain : FunctionType
+plain = record { parameters = []; results = [] }
+
+mutual
+  pub data Instr : Type 0 where
+    unreachable nop drop select return : Instr
+    const : Value → Instr
+    unary : Ty → UnaryOp → Instr
+    binary : Ty → BinaryOp → Instr
+    compare : Ty → Comparison → Instr
+    eqz : Ty → Instr
+    float_unary : FloatTy → FloatUnaryOp → Instr
+    float_binary : FloatTy → FloatBinaryOp → Instr
+    float_compare : FloatTy → FloatComparison → Instr
+    change : Conversion → Instr
+    local_get local_set local_tee global_get global_set : (index : ℕ) → Instr
+    load : Ty → Width → Sign → (offset : ℕ) → Instr
+    store : Ty → Width → (offset : ℕ) → Instr
+    load_float store_float : FloatTy → (offset : ℕ) → Instr
+    memory_size memory_grow memory_copy memory_fill : Instr
+    block loop : FunctionType → Code → Instr
+    if : FunctionType → (on_true on_false : Code) → Instr
+    br br_if : (depth : ℕ) → Instr
+    br_table : List ℕ → (default : ℕ) → Instr
+    call : (function : ℕ) → Instr
+    call_indirect : (type : FunctionType) → Instr
+    -- Section 4.2's administrative instructions. No module has them: they are what is left of a
+    -- block or a call that has begun, with its own stack and code.
+    label : (arity : ℕ) → (after : Code) → (stack : List Value) → Code → Instr
+    frame : (arity : ℕ) → (locals stack : List Value) → Code → Instr
+
+  pub data Code : Type 0 where
+    done : Code
+    ◌⨾◌ : Instr → Code → Code
+
+infixr 20 ◌⨾◌
+
+infixr 20 ◌then◌
+abbrev pub ◌then◌ : Code → Code → Code
+done then rest = rest
+(first ⨾ more) then rest = first ⨾ (more then rest)
+
+pub record Function : Type 0 where
+  pub type : FunctionType
+  pub locals : List ValueTy  -- beyond its parameters
+  pub body : Code
+
+pub record Segment : Type 0 where
+  pub start : ℕ
+  pub contents : List ℕ
+
+pub record Module : Type 0 where
+  -- What the host has to supply. These have the first numbers, before the module's own functions.
+  pub imports : List FunctionType
+  pub functions : List Function
+  pub table : List (Option ℕ)
+  pub globals : List Value  -- as they start; all can change
+  pub pages : ℕ
+  pub max_pages : ℕ
+  pub data_segments : List Segment
+
+pub data Callee : Type 0 where
+  own : Function → Callee
+  host : FunctionType → Callee
+
+abbrev pub function_in : Module → (index : ℕ) → Option Callee
+function_in m x = elim (get_elem? m.imports x) [
+  | some type ↦ some (host type)
+  | none ↦ elim (get_elem? m.functions (x - length m.imports)) [
+    | some f ↦ some (own f)
+    | none ↦ none
+  ]
+]
+
+abbrev pub type_of : Callee → FunctionType
+type_of (own f) = f.type
+type_of (host type) = type

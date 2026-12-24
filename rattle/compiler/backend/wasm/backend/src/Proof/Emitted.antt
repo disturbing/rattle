@@ -1,0 +1,408 @@
+-- Each listed static, as the module lays it out, gives the block that MIR's first memory has.
+--
+-- After Rattle's bootstrap proof (Apache-2.0, Anthropic PBC): `bootstrap/proof/src/Data/Statics.antt`
+-- (`has_extent`, `IsLaidOut`, `is_laid_out`, `position_is_inside`, the placement, `are_right` and
+-- `is_emitted`) and `bootstrap/proof/src/Theorem/Checks.antt` (`has_with`, `is_tree`,
+-- `first_is_new`, `kept`, `unrolled`, `listed`, `differ`, `distinct`). Here an item's address is
+-- the image's start and its offset in the data segment, and a static needs no reserved id.
+
+from Prim.Native.Nat use Fin, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, block_is, is_real
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Static, StaticId, Term, Ty
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.Statics use Placement, position_of
+from RattleMemory.Memory use Memory
+from RattleMini.Chunks use Chunk, Datum, total
+from RattleMini.Data use chunks_of, closed_context, static_datum
+from RattleMini.Item use Item, Places, descriptor_item, static_item, table_item
+from RattleMini.Layouts use extent
+from RattleMini.Program use
+    Ids, are_distinct, has_id, ids_around, if_distinct, is_among, no_ids, statics_with, tree_of,
+    with_id
+from RattleMini.Source use Source, program_with
+from RattleMiniProof.Data.Constants use AreRight, gives
+from RattleMiniProof.Host use Describes, IsAt
+from RattleMiniProof.Objects.Layouts use extent_agrees
+from WasmBackend.Program use Tree, data_bytes, datum_of, has_static, image, places_in
+from RattleMiniProof.Data.Chunks use byte_at
+from WasmBackend.Proof.Segment use Placed, in_data
+from WasmBackend.Proof.Starting use IsEmitted
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub found_some : {A : Type 0} (it : Option A) → is_some it ≡ true → (a : A) × (it ≡ some a)
+found_some (some a) _ = (a, refl)
+found_some none never = absurd (cc only never)
+
+-- ---- Statics, laid out
+
+mod _ (declarations : Declarations) where
+  pub has_extent : (ty : Concrete) (it : Extent)
+      → extent declarations ty ≡ some it
+      → (layout : Layout) × (layout_of declarations ty ≡ some layout)
+        × (layout.size ≡ it.size)
+        × (layout.align ≡ it.align)
+  has_extent ty _ found =
+      let (layout, has_layout, same) =
+        bind_found (layout_of declarations ty) _ (sym (extent_agrees declarations ty) ∙ found) in
+      (layout, has_layout, ap (λ (one : Extent). one.size) (some-injective _ _ same),
+        ap (λ (one : Extent). one.align) (some-injective _ _ same))
+
+  abbrev pub context_with : Environment → Context
+  context_with environment = record { declarations = declarations; environment = environment }
+
+  pub record IsLaidOut {A : Type 0} (terms : List Term) (ty : Ty)
+      (next : Context → Concrete → Extent → Option A) (a : A) : Type 0 where
+    pub environment : Environment
+    pub own : Concrete
+    pub room : Extent
+    pub has_environment :
+        instantiate declarations (record { parameter_count = 0; terms = terms }) []
+        ≡ some environment
+    pub is_type : concrete (context_with environment) ty ≡ some own
+    pub has_room : extent declarations own ≡ some room
+    pub gives : next (context_with environment) own room ≡ some a
+
+  pub is_laid_out :
+      {A : Type 0} (terms : List Term) (ty : Ty) (next : Context → Concrete → Extent → Option A)
+      (a : A)
+      → bind (closed_context declarations terms) (λ context.
+        bind (concrete context ty) λ own. bind (extent declarations own) (next context own))
+        ≡ some a
+      → IsLaidOut terms ty next a
+  is_laid_out terms ty next _ found =
+      let after =
+        λ (context : Context) (own : Concrete). bind (extent declarations own) (next context own) in
+      let first = λ (context : Context). bind (concrete context ty) (after context) in
+      let (_, has_context, more) = bind_found (closed_context declarations terms) first found in
+      let (environment, has_environment, same) =
+        bind_found (instantiate declarations (record { parameter_count = 0; terms = terms }) [])
+          (λ it. some (context_with it)) has_context in
+      let context = context_with environment in
+      let (own, is_type, rest) =
+        bind_found (concrete context ty) (after context)
+          (ap first (some-injective _ _ same) ∙ more) in
+      let (room, has_room, last) = bind_found (extent declarations own) (next context own) rest in
+      record {
+        environment = environment;
+        own = own;
+        room = room;
+        has_environment = has_environment;
+        is_type = is_type;
+        has_room = has_room;
+        gives = last;
+      }
+
+pub position_is_inside : (id : StaticId) (statics : List Static) (position : BlockId)
+    → position_of id statics ≡ some position
+    → position < length statics
+position_is_inside _ [] _ never = absurd (cc only never)
+position_is_inside id (first ∷ rest) position found =
+    by_test (eqb first.id id) (λ same. omega only (some-injective _ _ (rw same at found)))
+      λ differs.
+        let (later, is_later, is_next) = bind_found (position_of id rest) _ (rw differs at found) in
+        omega only (some-injective _ _ is_next, position_is_inside id rest later is_later)
+
+-- ---- The listed statics
+
+pub has_with :
+    (id new : StaticId) (tree : Ids) → has_id id (with_id new tree) ≡ eqb id new || has_id id tree
+has_with _ _ no_ids = grind_qf
+has_with id new (ids_around smaller own others) =
+    by_test (ltb new own) (λ below. rw below (grind_qf only (below, has_with id new smaller)))
+      λ above. rw above (grind_qf only (above, has_with id new others))
+
+pub is_tree : (ids : List StaticId) (tree : Ids) → if_distinct ids ≡ some tree → tree ≡ tree_of ids
+is_tree [] _ found = cc only found
+is_tree (first ∷ rest) _ found =
+    let (inner, has_inner, more) = bind_found (if_distinct rest) _ found in
+    sym (only_if_found (not (has_id first inner)) _ more).1
+    ∙ ap (with_id first) (is_tree rest inner has_inner)
+
+pub first_is_new : (first : StaticId) (rest : List StaticId)
+    → are_distinct (first ∷ rest) ≡ true
+    → (are_distinct rest ≡ true) × (is_among rest first ≡ false)
+first_is_new first rest passes =
+    let (_, found) = found_some (if_distinct (first ∷ rest)) passes in
+    let (inner, has_inner, more) = bind_found (if_distinct rest) _ found in
+    let is_new = (only_if_found (not (has_id first inner)) _ more).0 in
+    (ap is_some has_inner, grind_qf only (rw (is_tree rest inner has_inner) at is_new))
+
+mod _ (source : Source) (places : Places) where
+  pub record IsKept (id : StaticId) (item : Static) : Type 0 where
+    pub is_found : source.statics id ≡ some item
+    pub has_id : item.id ≡ id
+    pub offset : ℕ
+    pub is_placed : places (static_item id) ≡ some offset
+
+  pub kept : (id : StaticId) → has_static source places id ≡ true → (item : Static) × IsKept id item
+  kept id = by_found (source.statics id) refl
+    where
+      by_found : (found : Option Static)
+          → source.statics id ≡ found
+          → (elim found as (λ _. Bool) [
+            | some it ↦ eqb it.id id && is_some (places (static_item id))
+            | none ↦ false
+          ])
+            ≡ true
+          → (item : Static) × IsKept id item
+      by_found (some it) is_found passes =
+          let (offset, is_placed) = found_some (places (static_item id)) (grind_qf only passes) in
+          (it,
+            record {
+              is_found = is_found;
+              has_id = grind_qf only passes;
+              offset = offset;
+              is_placed = is_placed;
+            })
+      by_found none _ never = absurd (cc only never)
+
+  abbrev pub AllKept : List StaticId → Type 0
+  AllKept ids = all (has_static source places) ids ≡ true
+
+  pub unrolled : (first : StaticId) (rest : List StaticId)
+      → AllKept (first ∷ rest)
+      → (item : Static) × IsKept first item
+        × (statics_with source (first ∷ rest) ≡ item ∷ statics_with source rest)
+        × AllKept rest
+  unrolled first rest passes =
+      let (item, it) = kept first (grind_qf only passes) in
+      (item, it, rw it.is_found, grind_qf only passes)
+
+  pub each_is_kept : (ids : List StaticId)
+      → AllKept ids
+      → Each (λ (item : Static). IsKept item.id item) (statics_with source ids)
+  each_is_kept [] _ = tt
+  each_is_kept (first ∷ rest) passes =
+      let (item, it, same, later) = unrolled first rest passes in
+      rw same (subst (λ id. IsKept id item) (sym it.has_id) it, each_is_kept rest later)
+
+  pub listed : (ids : List StaticId)
+      → AllKept ids
+      → (id : StaticId) → is_among ids id ≡ true
+      → is_some (position_of id (statics_with source ids)) ≡ true
+  listed [] _ _ never = absurd (cc only never)
+  listed (first ∷ rest) passes id among =
+      let (item, it, same, later) = unrolled first rest passes in
+      rw same (either item it (listed rest later id) (eqb item.id id) refl)
+    where
+      either : (item : Static)
+          → IsKept first item
+          → (is_among rest id ≡ true → is_some (position_of id (statics_with source rest)) ≡ true)
+          → (test : Bool) → eqb item.id id ≡ test
+          → is_some (position_of id (item ∷ statics_with source rest)) ≡ true
+      either _ _ _ true is_it = rw is_it
+      either item it further false is_not =
+          let (_, there) = found_some (position_of id (statics_with source rest)) (
+            further (grind_qf only (among, is_not, it.has_id, has_with id first (tree_of rest)))) in
+          rw (is_not, there)
+
+  pub differ : (id : StaticId) (ids : List StaticId)
+      → AllKept ids
+      → is_among ids id ≡ false
+      → Each (λ (other : Static). ¬ (id ≡ other.id)) (statics_with source ids)
+  differ _ [] _ _ = tt
+  differ id (first ∷ rest) passes apart =
+      let (item, it, same, later) = unrolled first rest passes in
+      rw same (λ equal. grind_qf only (equal, it.has_id, apart, has_with id first (tree_of rest)),
+        differ id rest later (grind_qf only (apart, has_with id first (tree_of rest))))
+
+  pub distinct : (ids : List StaticId)
+      → AllKept ids
+      → are_distinct ids ≡ true
+      → AreDistinct (statics_with source ids)
+  distinct [] _ _ = tt
+  distinct (first ∷ rest) passes apart =
+      let (item, it, same, later) = unrolled first rest passes in
+      let (others, is_new) = first_is_new first rest apart in
+      rw same (rw it.has_id (differ first rest later is_new), distinct rest later others)
+
+-- ---- Where MIR puts things
+
+mod _ (source : Source) (statics : List StaticId) (tree : Tree) where
+  abbrev pub places : Places
+  places = places_in tree
+
+  -- An item's address: where the data segment puts it.
+  abbrev pub address : Item → ℕ
+  address item = elim (places item) [ some offset ↦ image + offset | none ↦ 0 ]
+
+  pub is_at : (item : Item) (offset : ℕ) → places item ≡ some offset → address item ≡ image + offset
+  is_at _ _ found = rw found refl
+
+  pub at_address : (item : Item) → is_some (places item) ≡ true → IsAt image places item (address item)
+  at_address item placed =
+      let (offset, found) = found_some (places item) placed in
+      (offset, found, is_at item offset found)
+
+  abbrev pub program : Program
+  program = program_with source (statics_with source statics)
+
+  abbrev pub choice_at : (origin : ℕ) → Fin (suc (address_space source.declarations.target - 2))
+  choice_at origin = (min (origin - 1) (address_space source.declarations.target - 2), omega)
+
+  -- MIR's choices: each static at its place, and each function and table at its descriptor's.
+  abbrev pub placement : Placement source.declarations.target
+  placement = record {
+    of_static = λ id. address (static_item id);
+    of_nans = λ _. 0;
+    of_function = λ _ callee. choice_at (address (descriptor_item callee) + 8);
+    of_table = λ _ witness. choice_at (address (table_item witness));
+  }
+
+  abbrev pub Described : Provenance → Type 0
+  Described = Describes image places
+
+  abbrev pub Stands : Encoding
+  Stands it n =
+      (memory : Memory)
+      → ((id : BlockId) → id < length (statics_with source statics) → block_is is_real memory id ≡ true)
+      → Encodes Described memory it n
+
+  mod _ (is_for_x86 : source.declarations.target ≡ x86_64)
+      (fits : (item : Item) (offset : ℕ) → places item ≡ some offset → offset < 2 ^ 31)
+      (are_kept : AllKept source places statics) where
+    is_chosen : (origin : ℕ) → (0 < origin) × (origin < 2 ^ 48) → (choice_at origin).0 + 1 ≡ origin
+    is_chosen _ is_small =
+        let space : address_space source.declarations.target ≡ 2 ^ 64 = ap address_space is_for_x86 in
+        omega only (is_small, space)
+
+    is_low : (item : Item) → is_some (places item) ≡ true → (0 < address item) × (address item < 2 ^ 32)
+    is_low item placed =
+        let (offset, found) = found_some (places item) placed in
+        let start : image ≡ 1114112 = refl in
+        omega only (is_at item offset found, fits item offset found, start)
+
+    pub are_right : (inside : StaticId)
+        → AreRight program placement inside (is_among statics) places address Stands
+    are_right _ = record {
+      is_for_x86 = is_for_x86;
+      plain = λ _ _ _. (refl, tt);
+      blank = λ _ _ _. tt;
+      is_mapped = λ item placed. omega only (is_low item placed);
+      function = λ callee placed.
+          let item = descriptor_item callee in
+          let same = is_chosen _ (omega only (is_low item placed)) in
+          (same, λ _ _ _. (refl, (_, at_address item placed, same)));
+      table = λ witness placed.
+          let item = table_item witness in
+          let same = is_chosen _ (omega only (is_low item placed)) in
+          (omega only same,
+            λ _ _ _. (refl, subst⁻¹ (IsAt image places item) same (at_address item placed)));
+      static = λ id is_listed _.
+          let (position, is_position) =
+            found_some (position_of id (statics_with source statics))
+              (listed source places statics are_kept id is_listed) in
+          (position, is_position, refl,
+            λ _ _ are_real.
+              (refl,
+                are_real position
+                  (position_is_inside id (statics_with source statics) position is_position)));
+    }
+
+    -- The data segment's bytes, and every placed datum among them.
+    mod _ (datums : List Item) (bytes : List ℕ)
+        (has_bytes : data_bytes source statics places 0 datums ≡ some bytes)
+        (small : image + length bytes + 8 < 2 ^ 31)
+        (from_datums : (id : StaticId) (offset : ℕ) → places (static_item id) ≡ some offset
+          → (j : ℕ) × (get_elem? datums j ≡ some (static_item id))) where
+
+      -- What a static's datum says of it.
+      pub record Laid (item : Static) (it : IsEmitted program placement is_for_x86 item)
+          : Type 0 where
+        pub datum : Datum
+        pub has_datum : datum_of source statics places (static_item item.id) ≡ some datum
+        pub index : ℕ
+        pub is_listed : get_elem? datums index ≡ some (static_item item.id)
+        pub at : ℕ
+        pub has_at : places (static_item item.id) ≡ some at
+        pub is_start : placement.of_static item.id ≡ image + at
+        pub size : total datum.chunks ≡ it.layout.size
+        pub inside : at + it.layout.size ≤ length bytes
+        pub encodes : (i : ℕ) → i < it.layout.size → Stands (it.bytes i) (byte_at address datum.chunks i)
+        pub in_segment : (i : ℕ) → i < it.layout.size
+            → get_or bytes (at - 0 + i) 0 ≡ byte_at address datum.chunks i
+
+      pub is_emitted : (item : Static) → IsKept source places item.id item
+          → (it : IsEmitted program placement is_for_x86 item) × Laid item it
+      unfolding datum_of static_datum
+      is_emitted item kept_it =
+          let declarations = source.declarations in
+          let own_item = static_item item.id in
+          let (j, in_list) = from_datums item.id kept_it.offset kept_it.is_placed in
+          let placed = in_data source statics places address is_at 0 datums bytes has_bytes j own_item in_list in
+          let is_datum : static_datum declarations (is_among statics) places item ≡ some placed.datum =
+            ap (λ found. bind found (static_datum declarations (is_among statics) places))
+                (sym kept_it.is_found)
+              ∙ placed.has_datum in
+          let with_chunks : Extent → List Chunk → Option Datum = λ room chunks.
+            some (record { chunks = chunks; align = room.align; is_writable = item.writable }) in
+          let laid =
+            is_laid_out declarations item.terms item.type
+              (λ context own room.
+                bind (chunks_of (is_among statics) places context own item.initial) (with_chunks room))
+              placed.datum is_datum in
+          let environment = laid.environment in
+          let ty = laid.own in
+          let room = laid.room in
+          let context = context_with declarations environment in
+          let (chunks, are_chunks, same) =
+            bind_found (chunks_of (is_among statics) places context ty item.initial) (with_chunks room)
+              laid.gives in
+          let is_own : record { chunks = chunks; align = room.align; is_writable = item.writable }
+              ≡ placed.datum =
+            some-injective _ _ same in
+          let (layout, has_layout, size, align) = has_extent declarations ty room laid.has_room in
+          let (value, is_value, represents) =
+            gives program placement item.id (is_among statics) places address Stands
+              (are_right item.id) environment item.initial ty chunks layout are_chunks has_layout in
+          let total_is : total placed.datum.chunks ≡ layout.size =
+            ap (λ (d : Datum). total d.chunks) (sym is_own) ∙ represents.size in
+          let align_is : placed.datum.align ≡ layout.align =
+            ap (λ (d : Datum). d.align) (sym is_own) ∙ sym align in
+          let start = is_at own_item placed.at placed.has_at in
+          let it : IsEmitted program placement is_for_x86 item = record {
+            context = context;
+            has_context = (refl, laid.has_environment);
+            layout = layout;
+            has_layout = ap (λ found. bind found (layout_of declarations)) laid.is_type ∙ has_layout;
+            bytes = represents.bytes;
+            has_bytes = ap (λ found. bind found (layout.encode 0)) is_value ∙ represents.encodes;
+            is_above = omega only start;
+            is_below = omega only (start, placed.inside, total_is, small);
+            is_aligned =
+                ap (λ a. a % layout.align) start
+                ∙ ap (λ k. (image + placed.at) % k) (sym align_is)
+                ∙ placed.is_aligned;
+          } in
+          (it,
+            record {
+              datum = placed.datum;
+              has_datum = placed.has_datum;
+              index = j;
+              is_listed = in_list;
+              at = placed.at;
+              has_at = placed.has_at;
+              is_start = start;
+              size = total_is;
+              inside = omega only (placed.inside, total_is);
+              encodes = λ i inside.
+                  subst (λ (cs : List Chunk). Stands (represents.bytes i) (byte_at address cs i))
+                    (ap (λ (d : Datum). d.chunks) is_own) (represents.each i inside);
+              in_segment = λ i inside. (placed.each i (omega only (inside, total_is))).0;
+            })

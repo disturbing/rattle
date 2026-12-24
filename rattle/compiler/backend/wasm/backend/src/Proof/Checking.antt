@@ -1,0 +1,1268 @@
+-- A checked body refines the body it was checked from (`WasmBackend.Checks`).
+--
+-- The two bodies' locals are the same, and the facts that the pass knows at that point hold of
+-- them (`Rel`), as do the facts of the code around that none of it changes (the frame, `K`).
+-- Statements that the pass keeps simulate themselves (Rattle's `Proofs.Locals.Simulation` and
+-- `Proofs.Locals.Alike`, Apache-2.0, Anthropic PBC; the operand relations follow
+-- `WasmBackend.Proof.Sinking`). A comparison on words is run by the old body and then by the new
+-- one (`by_old_assign`, `by_new_assign`), so that what it gives is known: that is where facts are
+-- learned (`learned_holds`) and where a known result is checked (`decided_holds`). An `if` whose
+-- condition the facts decide becomes the branch it takes (`by_old_cond`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Context use gives
+from RattleDenotation.Expressions use Locals, evaluate, read, read_as, update
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, from_bits-to_bits, to_bits-lt
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, FunctionRef, GenericArg, IntTy, Local, Operand, Place, Rvalue, Statement,
+    Ty, abort, address_of, align_from, align_of, arm, assign, binary, bit_cast, block, bulk,
+    c_function_pointer, call, cast, choose_bits, const_value, constant, construct, copy, deref,
+    element_of, exit, extract, field_of, from_table, function, function_pointer, further, indirect,
+    indirect_c, intrinsic, is_same, known, label, load, loop, method, mul_add, operand, otherwise,
+    read_constant, return, rounding_cast, saturating_cast, size_from, size_of, skip, static_pointer,
+    store, switch, table_part, table_pointer, thread_local_pointer, truncating_cast, u32, u64,
+    unaligned, unary, unreachable, usize, variant_at, variant_of, vector, with_storage,
+    with_witness, ◌⨾◌
+from RattleLanguage.Target use PointerSize, bits32, bits64, unsigned_word
+from RattleLanguage.Value use
+    Value, aggregate, any_bytes, bool, eqb_IntTy, fits, float, from_bits, int, is_signed, maybe_nan,
+    ptr, to_bits, unit, width
+from RattleMirOptimizer.Proofs.Locals.Numbers use constant_bits, int_of_type, word_of
+from WasmBackend.Checks use
+    Fact, Facts, any, fired, frees, frees_one, given, holds, ignores, is_bounded, is_holding,
+    is_ordered, Compare, less_than, at_least, more_than, decide_on, by_order, rvalue_of,
+    decided_of, left_small, less_if, learned_on, written, is_word, compare_of, check_arms,
+    check_body, check_statement, inside, join, keep, known as knows, plain, plain_arms, plain_one,
+    decided_on, learned_from, frees_arms, assigned,
+    is_positive, is_small, kill, max_less_one, off, only, ordered, positive, same_bool, small
+from native.List use get_elem?
+from native.Bool use eqb, eqb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Value use has_nan
+from RattleMirOptimizer.Operands use
+    ArgumentBy, CalleeBy, EachBy, PlaceBy, RvalueBy, both_empty, both_next, in_address_of,
+    in_align_from, in_align_of, in_assign, in_binary, in_bit_cast, in_bulk, in_c_function_pointer,
+    in_call, in_cast, in_choose_bits, in_const_value, in_construct, in_deref, in_element,
+    in_extract, in_field, in_function, in_function_pointer, in_further, in_indirect, in_indirect_c,
+    in_intrinsic, in_is_same, in_known, in_load, in_method, in_mul_add, in_operand, in_part,
+    in_read_constant, in_rounding_cast, in_saturating_cast, in_size_from, in_size_of,
+    in_static_pointer, in_table, in_table_pointer, in_thread_local_pointer, in_truncating_cast,
+    in_unaligned, in_unary, in_variant_at, in_variant_of, written_cond, written_switch, arm_for
+from RattleMirOptimizer.Proofs.Locals.Alike use
+    ReadAlike, WriteAlike, by_cond, by_definition, by_return, by_storage, by_store, by_switch
+from RattleMirOptimizer.Proofs.Locals.Operands use place_at_most
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_equal
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    Fits, Gives, GivesAtMost, Reads, Relation, Sides, Simulates, by_abort, by_append, by_block,
+    by_exit, by_fault, by_loop, by_new_assign, by_old_assign, by_old_cond, by_skip, by_statement,
+    by_weakening, push
+from RattleMirOptimizer.Proofs.Locals.Alike use SamePlace
+from RattleLanguage.Value use to_bits
+from RattleMirOptimizer.Proofs.Refinement use refines_pure
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleDenotation.Denotation use normally
+from RattleDenotation.Coroutine use append
+
+-- ---- Booleans
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true _ p = (refl, p)
+both_true false _ p = absurd (false≢true p)
+
+pub either_true : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_true true _ _ = inl refl
+either_true false _ p = inr p
+
+pub not_true : (a : Bool) → not a ≡ true → a ≡ false
+not_true false _ = refl
+not_true true p = absurd (false≢true p)
+
+pub same_of : (v w : Bool) → same_bool v w ≡ true → w ≡ v
+same_of true true _ = refl
+same_of false false _ = refl
+same_of true false p = absurd (false≢true p)
+same_of false true p = absurd (false≢true p)
+
+pub eq_of : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eq_of a b p = (eqb-eq-true_iff a b).0 p
+
+-- ---- Integers
+
+pub lt_not_ge : (i j : ℤ) → ltb_ℤ i j ≡ true → leb_ℤ j i ≡ false
+lt_not_ge (pos a) (pos b) p = grind_qf
+lt_not_ge (pos a) (negsuc b) p = grind_qf
+lt_not_ge (negsuc a) (pos b) p = grind_qf
+lt_not_ge (negsuc a) (negsuc b) p = grind_qf
+
+pub lt_not_gt : (i j : ℤ) → ltb_ℤ i j ≡ true → ltb_ℤ j i ≡ false
+lt_not_gt (pos a) (pos b) p = grind_qf
+lt_not_gt (pos a) (negsuc b) p = grind_qf
+lt_not_gt (negsuc a) (pos b) p = grind_qf
+lt_not_gt (negsuc a) (negsuc b) p = grind_qf
+
+pub not_ge_lt : (i j : ℤ) → leb_ℤ j i ≡ false → ltb_ℤ i j ≡ true
+not_ge_lt (pos a) (pos b) p = grind_qf
+not_ge_lt (pos a) (negsuc b) p = grind_qf
+not_ge_lt (negsuc a) (pos b) p = grind_qf
+not_ge_lt (negsuc a) (negsuc b) p = grind_qf
+
+-- What is above a natural number is positive.
+pub above_natural : (a : ℕ) (j : ℤ) → ltb_ℤ (pos a) j ≡ true → ltb_ℤ (pos 0) j ≡ true
+above_natural a (pos b) p = grind_qf
+above_natural a (negsuc b) p = grind_qf
+
+pub positive_not_below_one : (j : ℤ) → ltb_ℤ (pos 0) j ≡ true → ltb_ℤ j (pos 1) ≡ false
+positive_not_below_one (pos b) p = grind_qf
+positive_not_below_one (negsuc b) p = grind_qf
+
+-- Below a 64-bit word that fits is at most `max_less_one`.
+pub below_max : (i j : ℤ) → ltb_ℤ i j ≡ true → fits u64 j ≡ true
+    → ltb_ℤ (pos max_less_one) i ≡ false
+below_max i (pos b) p fit =
+    let bound = ((fits_iff u64 (pos b)).0 fit).1 in by_cases i p bound
+  where
+    by_cases : (i : ℤ) → ltb_ℤ i (pos b) ≡ true → b ≤ 18446744073709551615
+        → ltb_ℤ (pos max_less_one) i ≡ false
+    by_cases (pos a) p bound = grind_qf
+    by_cases (negsuc a) _ _ = grind_qf
+below_max i (negsuc b) _ fit = let bound = ((fits_iff u64 (negsuc b)).0 fit).0 in grind_qf
+
+pub lt_le : (i j : ℤ) → ltb_ℤ j i ≡ true → leb_ℤ j i ≡ true
+lt_le (pos a) (pos b) p = grind_qf
+lt_le (pos a) (negsuc b) p = grind_qf
+lt_le (negsuc a) (pos b) p = grind_qf
+lt_le (negsuc a) (negsuc b) p = grind_qf
+
+-- ---- Values
+
+pub int_parts : {t u : IntTy} {i j : ℤ} → Value.int t i ≡ Value.int u j → (t ≡ u) × (i ≡ j)
+int_parts {t} {i = i} p =
+    (ap (λ (v : Value). elim v as (λ _. IntTy) [ int s _ ↦ s | _ ↦ t ]) p,
+      ap (λ (v : Value). elim v as (λ _. ℤ) [ int _ n ↦ n | _ ↦ i ]) p)
+
+pub bool_part : {a b : Bool} → Value.bool a ≡ Value.bool b → a ≡ b
+bool_part {a} p = ap (λ (v : Value). elim v as (λ _. Bool) [ bool c ↦ c | _ ↦ a ]) p
+
+pub value_of : {a b : Value} → some a ≡ some b → a ≡ b
+value_of {a} {b} p = some-injective a b p
+
+-- The target's word is `u32` or `u64`.
+pub word_cases : (context : Context)
+    → (word_of context ≡ u32) ⊎ (word_of context ≡ u64)
+word_cases context = by_size context.declarations.target.pointer_size refl
+  where
+    by_size : (s : PointerSize)
+        → context.declarations.target.pointer_size ≡ s
+        → (word_of context ≡ u32) ⊎ (word_of context ≡ u64)
+    by_size bits32 p = inl (ap (λ (it : PointerSize). elim it as (λ _. IntTy) [ bits32 ↦ u32 | bits64 ↦ u64 ]) p)
+    by_size bits64 p = inr (ap (λ (it : PointerSize). elim it as (λ _. IntTy) [ bits32 ↦ u32 | bits64 ↦ u64 ]) p)
+
+
+neg32 : (a : ℕ) → fits u32 (negsuc a) ≡ false
+neg32 a = grind_qf
+
+neg64 : (a : ℕ) → fits u64 (negsuc a) ≡ false
+neg64 a = grind_qf
+
+-- A word that fits is a natural number.
+pub natural_word : (context : Context) (i : ℤ) → fits (word_of context) i ≡ true
+    → (a : ℕ) × (i ≡ pos a)
+natural_word _ (pos a) _ = (a, refl)
+natural_word context (negsuc a) fit =
+    absurd (false≢true (sym (by_word (word_cases context)) ∙ fit))
+  where
+    by_word : (word_of context ≡ u32) ⊎ (word_of context ≡ u64)
+        → fits (word_of context) (negsuc a) ≡ false
+    by_word (inl is) = ap (λ w. fits w (negsuc a)) is ∙ neg32 a
+    by_word (inr is) = ap (λ w. fits w (negsuc a)) is ∙ neg64 a
+
+-- One, as a word.
+pub one_word : (context : Context) → from_bits (word_of context) 1 ≡ pos 1
+one_word context = by_word (word_cases context)
+  where
+    by_word : (word_of context ≡ u32) ⊎ (word_of context ≡ u64) → from_bits (word_of context) 1 ≡ pos 1
+    by_word (inl is) = ap (λ w. from_bits w 1) is
+    by_word (inr is) = ap (λ w. from_bits w 1) is
+
+-- The frame: facts that a body can't change.
+abbrev pub FreeBy : (Fact → Bool) → Facts → Bool
+FreeBy _ [] = true
+FreeBy p (f ∷ rest) = p f && FreeBy p rest
+
+abbrev pub Free : Facts → Body → Bool
+Free facts body = FreeBy (λ f. frees f body) facts
+
+-- ---- What the facts say
+
+mod _ (context : Context) where
+  abbrev pub HoldsOne : Locals → Fact → Type 0
+  HoldsOne m (small x) =
+      (n : ℤ) × (m x ≡ some (int (word_of context) n)) × (fits (word_of context) n ≡ true)
+  HoldsOne m (ordered x y) =
+      (t : IntTy) × (i : ℤ) × (j : ℤ) × (m x ≡ some (int t i)) × (m y ≡ some (int t j))
+      × (ltb_ℤ i j ≡ true)
+  HoldsOne m (positive y) = (t : IntTy) × (j : ℤ) × (m y ≡ some (int t j)) × (ltb_ℤ (pos 0) j ≡ true)
+  HoldsOne m (holds c v) = m c ≡ some (bool v)
+  HoldsOne m (given c v f) = m c ≡ some (bool v) → HoldsOne m f
+
+  abbrev pub Holds : Locals → Facts → Type 0
+  Holds _ [] = Unit
+  Holds m (f ∷ rest) = HoldsOne m f × Holds m rest
+
+  pub holds_append : (m : Locals) (a b : Facts) → Holds m a → Holds m b → Holds m (a ++ b)
+  holds_append _ [] _ _ hb = hb
+  holds_append m (_ ∷ rest) b ha hb = (ha.0, holds_append m rest b ha.1 hb)
+
+  pub holds_first : (m : Locals) (a b : Facts) → Holds m (a ++ b) → Holds m a
+  holds_first _ [] _ _ = tt
+  holds_first m (_ ∷ rest) b h = (h.0, holds_first m rest b h.1)
+
+  pub holds_second : (m : Locals) (a b : Facts) → Holds m (a ++ b) → Holds m b
+  holds_second _ [] _ h = h
+  holds_second m (_ ∷ rest) b h = holds_second m rest b h.1
+
+  keep_or : (m : Locals) (f : Fact) (rest : Facts) (b : Bool)
+      → HoldsOne m f → Holds m rest → Holds m (cond b (f ∷ rest) rest)
+  keep_or _ _ _ true h hs = (h, hs)
+  keep_or _ _ _ false _ hs = hs
+
+  pub holds_only : (m : Locals) (p : Fact → Bool) (facts : Facts) → Holds m facts
+      → Holds m (only p facts)
+  holds_only _ _ [] _ = tt
+  holds_only m p (f ∷ rest) h = keep_or m f (only p rest) (p f) h.0 (holds_only m p rest h.1)
+
+  -- One fact of the list that the test finds.
+  pub any_holds : (m : Locals) (p : Fact → Bool) (facts : Facts) → any p facts ≡ true
+      → Holds m facts → (f : Fact) × (p f ≡ true) × HoldsOne m f
+  any_holds _ _ [] found _ = absurd (false≢true found)
+  any_holds m p (f ∷ rest) found h = elim (either_true (p f) (any p rest) found) [
+    | inl here ↦ (f, here, h.0)
+    | inr later ↦ any_holds m p rest later h.1
+  ]
+
+  -- ---- Writing a local
+
+  pub update_off : (m : Locals) (x z : Local) (v : Value) → off x z ≡ true → update m x v z ≡ m z
+  update_off m x z v p = ap (λ b. cond b (some v) (m z)) (not_true (eqb z x) p)
+
+  pub update_at : (m : Locals) (x : Local) (v : Value) → update m x v x ≡ some v
+  update_at m x v = ap (λ b. cond b (some v) (m x)) ((eqb-eq-true_iff x x).1 refl)
+
+  pub stays_one : (m : Locals) (x : Local) (v : Value) (f : Fact) → ignores x f ≡ true
+      → HoldsOne m f → HoldsOne (update m x v) f
+  stays_one m x v (small z) p h = let (n, hz, fit) = h in (n, update_off m x z v p ∙ hz, fit)
+  stays_one m x v (ordered a b) p h =
+      let (pa, pb) = both_true _ _ p in
+      let (t, i, j, ha, hb, lt) = h in
+      (t, i, j, update_off m x a v pa ∙ ha, update_off m x b v pb ∙ hb, lt)
+  stays_one m x v (positive z) p h = let (t, j, hz, gt) = h in (t, j, update_off m x z v p ∙ hz, gt)
+  stays_one m x v (holds c w) p h = update_off m x c v p ∙ h
+  stays_one m x v (given c w f) p h =
+      let (pc, pf) = both_true _ _ p in
+      λ is. stays_one m x v f pf (h (sym (update_off m x c v pc) ∙ is))
+
+  kill_or : (m : Locals) (x : Local) (v : Value) (f : Fact) (rest : Facts) (b : Bool)
+      → ignores x f ≡ b → HoldsOne m f → Holds (update m x v) rest
+      → Holds (update m x v) (cond b (f ∷ rest) rest)
+  kill_or m x v f _ true p h hs = (stays_one m x v f p h, hs)
+  kill_or _ _ _ _ _ false _ _ hs = hs
+
+  pub holds_kill : (m : Locals) (x : Local) (v : Value) (facts : Facts) → Holds m facts
+      → Holds (update m x v) (kill x facts)
+  holds_kill _ _ _ [] _ = tt
+  holds_kill m x v (f ∷ rest) h =
+      kill_or m x v f (kill x rest) (ignores x f) refl h.0 (holds_kill m x v rest h.1)
+
+  -- The frame stays: no fact of it mentions what the statement writes.
+  pub holds_frame : (m : Locals) (x : Local) (v : Value) (s : Statement) (K : Facts)
+      → ((f : Fact) → frees_one f s ≡ true → ignores x f ≡ true)
+      → Free K (s ⨾ skip) ≡ true → Holds m K → Holds (update m x v) K
+  holds_frame _ _ _ _ [] _ _ _ = tt
+  holds_frame m x v s (f ∷ rest) writes free h =
+      let (here, later) = both_true _ _ free in
+      let (one, _) = both_true _ _ here in
+      (stays_one m x v f (writes f one) h.0, holds_frame m x v s rest writes later h.1)
+
+  -- What holds in a branch.
+  pub holds_fired : (m : Locals) (c : Local) (v : Bool) (facts : Facts) → m c ≡ some (bool v)
+      → Holds m facts → Holds m (fired c v facts)
+  holds_fired _ _ _ [] _ _ = tt
+  holds_fired m c v (small _ ∷ rest) is h = holds_fired m c v rest is h.1
+  holds_fired m c v (ordered _ _ ∷ rest) is h = holds_fired m c v rest is h.1
+  holds_fired m c v (positive _ ∷ rest) is h = holds_fired m c v rest is h.1
+  holds_fired m c v (holds _ _ ∷ rest) is h = holds_fired m c v rest is h.1
+  holds_fired m c v (given d w f ∷ rest) is h =
+      by_cases (eqb d c && same_bool v w) refl (holds_fired m c v rest is h.1)
+    where
+      by_cases : (b : Bool) → eqb d c && same_bool v w ≡ b → Holds m (fired c v rest)
+          → Holds m (cond b (f ∷ fired c v rest) (fired c v rest))
+      by_cases true p later =
+          let (same_d, same_w) = both_true _ _ p in
+          let d_is : d ≡ c = eq_of d c same_d in
+          let w_is : w ≡ v = same_of v w same_w in
+          (h.0 (ap m d_is ∙ is ∙ ap (λ b. some (Value.bool b)) (sym w_is)),
+            later)
+      by_cases false _ later = later
+
+-- ---- Comparisons
+
+abbrev pub op_of : Compare → BinaryOp
+op_of (less_than _ _) = BinaryOp.lt
+op_of (at_least _ _) = BinaryOp.ge
+op_of (more_than _ _) = BinaryOp.gt
+
+abbrev pub left_of : Compare → Operand
+left_of (less_than a _) = a
+left_of (at_least a _) = a
+left_of (more_than a _) = a
+
+abbrev pub right_of : Compare → Operand
+right_of (less_than _ b) = b
+right_of (at_least _ b) = b
+right_of (more_than _ b) = b
+
+abbrev pub test_of : Compare → ℤ → ℤ → Bool
+test_of (less_than _ _) i j = ltb_ℤ i j
+test_of (at_least _ _) i j = leb_ℤ j i
+test_of (more_than _ _) i j = ltb_ℤ j i
+
+assoc : (first second : Option Value) (f : Value → Value → Option Value)
+    → bind first (λ a. bind second λ b. bind (f a b) gives)
+      ≡ bind (bind first λ a. bind second λ b. f a b) gives
+assoc none _ _ = refl
+assoc (some _) none _ = refl
+assoc (some a) (some b) f = by_found (f a b)
+  where
+    by_found : (found : Option Value) → bind found gives ≡ bind found gives
+    by_found _ = refl
+
+mod _ (context : Context) where
+  abbrev pub W : IntTy
+  W = word_of context
+
+  -- What a comparison gives, before it is given.
+  abbrev pub found_of : Locals → Compare → Option Value
+  found_of m k =
+      bind (read_as context m usize (left_of k))
+        λ a. bind (read context m (right_of k)) λ b. binary_value (op_of k) a b
+
+  pub evaluated : (m : Locals) (k : Compare)
+      → evaluate context m (rvalue_of k) ≡ bind (found_of m k) gives
+  evaluated m (less_than a b) =
+      assoc (read_as context m usize a) (read context m b) (binary_value BinaryOp.lt)
+  evaluated m (at_least a b) =
+      assoc (read_as context m usize a) (read context m b) (binary_value BinaryOp.ge)
+  evaluated m (more_than a b) =
+      assoc (read_as context m usize a) (read context m b) (binary_value BinaryOp.gt)
+
+  pub record Compared (m : Locals) (k : Compare) (v : Value) : Type 0 where
+    pub i : ℤ
+    pub j : ℤ
+    pub left : read context m (left_of k) ≡ some (int W i)
+    pub fit : fits W i ≡ true
+    pub right : read context m (right_of k) ≡ some (int W j)
+    pub result : v ≡ bool (test_of k i j)
+
+  by_same : (v : Value) (t : IntTy) (j : ℤ) (r : Bool) (s : Bool) → eqb_IntTy W t ≡ s
+      → cond s (some (bool r)) none ≡ some v
+      → (Value.int t j ≡ int W j) × (v ≡ bool r)
+  by_same v t j r true same p =
+      (ap (λ u. Value.int u j) (sym (eq_of_eqb_IntTy W t same)), sym (value_of p))
+  by_same v _ _ _ false _ p = absurd (none-ne-some v p)
+
+  by_value : (k : Compare) (v : Value) (i : ℤ) (y : Value)
+      → binary_value (op_of k) (int W i) y ≡ some v
+      → (j : ℤ) × (y ≡ int W j) × (v ≡ bool (test_of k i j))
+  by_value (less_than _ _) v i (int t j) p =
+      let (same, result) = by_same v t j (ltb_ℤ i j) (eqb_IntTy W t) refl p in (j, same, result)
+  by_value (at_least _ _) v i (int t j) p =
+      let (same, result) = by_same v t j (leb_ℤ j i) (eqb_IntTy W t) refl p in (j, same, result)
+  by_value (more_than _ _) v i (int t j) p =
+      let (same, result) = by_same v t j (ltb_ℤ j i) (eqb_IntTy W t) refl p in (j, same, result)
+  by_value (less_than _ _) v _ unit p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (bool _) p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (float _ _) p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (maybe_nan _ _) p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (ptr _) p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (any_bytes _ _) p = absurd (none-ne-some v p)
+  by_value (less_than _ _) v _ (aggregate _ _ _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ unit p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (bool _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (float _ _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (maybe_nan _ _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (ptr _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (any_bytes _ _) p = absurd (none-ne-some v p)
+  by_value (at_least _ _) v _ (aggregate _ _ _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ unit p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (bool _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (float _ _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (maybe_nan _ _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (ptr _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (any_bytes _ _) p = absurd (none-ne-some v p)
+  by_value (more_than _ _) v _ (aggregate _ _ _) p = absurd (none-ne-some v p)
+
+  pub compared : (m : Locals) (k : Compare) (v : Value) → found_of m k ≡ some v → Compared m k v
+  compared m k v p =
+      let (x, has_x, more) = bind_found (read_as context m usize (left_of k)) _ p in
+      let (own, has_own, checked) = bind_found (read context m (left_of k)) _ has_x in
+      let (typed, same) = only_if_found (has_type context own usize) own checked in
+      let (i, is_i, fit) = int_of_type context usize W refl own typed in
+      let (y, has_y, computes) = bind_found (read context m (right_of k)) _ more in
+      let (j, is_j, result) =
+        by_value k v i y
+          (subst (λ it. binary_value (op_of k) it y ≡ some v) (sym same ∙ is_i) computes) in
+      record {
+        i = i;
+        j = j;
+        left = has_own ∙ ap some is_i;
+        fit = fit;
+        right = has_y ∙ ap some is_j;
+        result = result;
+      }
+
+  -- ---- Deciding
+
+  pub ordered_found : (m : Locals) (facts : Facts) (x y : Local) (i j : ℤ)
+      → any (is_ordered x y) facts ≡ true → Holds context m facts
+      → m x ≡ some (int W i) → m y ≡ some (int W j) → ltb_ℤ i j ≡ true
+  ordered_found m facts x y i j found h hx hy =
+      let (f, is, hf) = any_holds context m (is_ordered x y) facts found h in
+      by_fact f is hf
+    where
+      by_fact : (f : Fact) → is_ordered x y f ≡ true → HoldsOne context m f → ltb_ℤ i j ≡ true
+      by_fact (ordered a b) is hf =
+          let (pa, pb) = both_true _ _ is in
+          let (t, i', j', ha, hb, below) = hf in
+          let (_, si) = int_parts (value_of (sym ha ∙ ap m (eq_of a x pa) ∙ hx)) in
+          let (_, sj) = int_parts (value_of (sym hb ∙ ap m (eq_of b y pb) ∙ hy)) in
+          subst₂ (λ p q. ltb_ℤ p q ≡ true) si sj below
+      by_fact (small _) is _ = absurd (false≢true is)
+      by_fact (positive _) is _ = absurd (false≢true is)
+      by_fact (holds _ _) is _ = absurd (false≢true is)
+      by_fact (given _ _ _) is _ = absurd (false≢true is)
+
+  pub order_ok : (m : Locals) (facts : Facts) (x y : Local) (i j : ℤ) (test if_less w : Bool)
+      → Holds context m facts → m x ≡ some (int W i) → m y ≡ some (int W j)
+      → (ltb_ℤ i j ≡ true → test ≡ if_less) → (ltb_ℤ j i ≡ true → test ≡ not if_less)
+      → by_order facts x y if_less ≡ some w → test ≡ w
+  order_ok m facts x y i j test if_less w h hx hy less more d =
+      by_first (any (is_ordered x y) facts) refl
+        (by_second (any (is_ordered y x) facts) refl) d
+    where
+      by_second : (b : Bool) → any (is_ordered y x) facts ≡ b
+          → cond b (some (not if_less)) none ≡ some w → test ≡ w
+      by_second true found d = more (ordered_found m facts y x j i found h hy hx) ∙ some-injective _ _ d
+      by_second false _ d = absurd (none-ne-some w d)
+
+      by_first : (b : Bool) → any (is_ordered x y) facts ≡ b
+          → (cond (any (is_ordered y x) facts) (some (not if_less)) none ≡ some w → test ≡ w)
+          → cond b (some if_less) (cond (any (is_ordered y x) facts) (some (not if_less)) none)
+            ≡ some w
+          → test ≡ w
+      by_first true found _ d = less (ordered_found m facts x y i j found h hx hy) ∙ some-injective _ _ d
+      by_first false _ next d = next d
+
+  -- A constant word that reads as one is one.
+  pub one_read : (m : Locals) (n : ℕ) (j : ℤ) → n ≡ 1
+      → read context m (constant usize n) ≡ some (int W j) → j ≡ pos 1
+  one_read m n j is_one found =
+      let (bits, fit) = constant_bits context usize n (int W j) found in
+      sym (from_bits-to_bits W j fit) ∙ ap (from_bits W) (bits ∙ is_one) ∙ one_word context
+
+  too_big : (n : ℕ) → n ≡ max_less_one → n < 2 ^ 32 → ⊥
+  too_big n is under =
+      false≢true ((ltb-eq-true_iff max_less_one (2 ^ 32)).1 (subst (λ k. k < 2 ^ 32) is under))
+
+  max_case : (j i n : ℤ) → to_bits W j ≡ max_less_one → fits W j ≡ true → fits W n ≡ true
+      → ltb_ℤ i n ≡ true → (W ≡ u32) ⊎ (W ≡ u64) → ltb_ℤ j i ≡ false
+  max_case j i n bits fj fn below (inl is) =
+      let under : to_bits u32 j < 2 ^ 32 =
+        subst (λ w. to_bits w j < 2 ^ width w) is (to_bits-lt W j) in
+      absurd (too_big (to_bits u32 j) (sym (ap (λ w. to_bits w j) is) ∙ bits) under)
+  max_case j i n bits fj fn below (inr is) =
+      let bits' : to_bits u64 j ≡ max_less_one = sym (ap (λ w. to_bits w j) is) ∙ bits in
+      let fj' : fits u64 j ≡ true = sym (ap (λ w. fits w j) is) ∙ fj in
+      let fn' : fits u64 n ≡ true = sym (ap (λ w. fits w n) is) ∙ fn in
+      let j_is : j ≡ pos max_less_one =
+        sym (from_bits-to_bits u64 j fj') ∙ ap (from_bits u64) bits' in
+      ap (λ z. ltb_ℤ z i) j_is ∙ below_max i n below fn'
+
+  pub positive_found : (m : Locals) (facts : Facts) (y : Local)
+      → any (is_positive y) facts ≡ true → Holds context m facts
+      → (t : IntTy) × (j : ℤ) × (m y ≡ some (int t j)) × (ltb_ℤ (pos 0) j ≡ true)
+  positive_found m facts y found h =
+      let (f, is, hf) = any_holds context m (is_positive y) facts found h in by_fact f is hf
+    where
+      by_fact : (f : Fact) → is_positive y f ≡ true → HoldsOne context m f
+          → (t : IntTy) × (j : ℤ) × (m y ≡ some (int t j)) × (ltb_ℤ (pos 0) j ≡ true)
+      by_fact (positive z) is hf =
+          let (t, j, hz, above) = hf in (t, j, ap m (sym (eq_of z y is)) ∙ hz, above)
+      by_fact (small _) is _ = absurd (false≢true is)
+      by_fact (ordered _ _) is _ = absurd (false≢true is)
+      by_fact (holds _ _) is _ = absurd (false≢true is)
+      by_fact (given _ _ _) is _ = absurd (false≢true is)
+
+  pub small_found : (m : Locals) (facts : Facts) (b : Local)
+      → any (is_small b) facts ≡ true → Holds context m facts
+      → (n : ℤ) × (m b ≡ some (int W n)) × (fits W n ≡ true)
+  small_found m facts b found h =
+      let (f, is, hf) = any_holds context m (is_small b) facts found h in by_fact f is hf
+    where
+      by_fact : (f : Fact) → is_small b f ≡ true → HoldsOne context m f
+          → (n : ℤ) × (m b ≡ some (int W n)) × (fits W n ≡ true)
+      by_fact (small z) is hf =
+          let (n, hz, fit) = hf in (n, ap m (sym (eq_of z b is)) ∙ hz, fit)
+      by_fact (positive _) is _ = absurd (false≢true is)
+      by_fact (ordered _ _) is _ = absurd (false≢true is)
+      by_fact (holds _ _) is _ = absurd (false≢true is)
+      by_fact (given _ _ _) is _ = absurd (false≢true is)
+
+  pub bounded_found : (m : Locals) (facts : Facts) (x : Local) (i : ℤ)
+      → any (is_bounded facts x) facts ≡ true → Holds context m facts
+      → m x ≡ some (int W i)
+      → (bound : ℤ) × (ltb_ℤ i bound ≡ true) × (fits W bound ≡ true)
+  bounded_found m facts x i found h hx =
+      let (f, is, hf) = any_holds context m (is_bounded facts x) facts found h in
+      by_fact f is hf
+    where
+      by_fact : (f : Fact) → is_bounded facts x f ≡ true → HoldsOne context m f
+          → (bound : ℤ) × (ltb_ℤ i bound ≡ true) × (fits W bound ≡ true)
+      by_fact (ordered a b) is hf =
+          let (pa, pb) = both_true _ _ is in
+          let (t, i', j', ha, hb, below) = hf in
+          let (n, hn, fit) = small_found m facts b pb h in
+          let (_, si) = int_parts (value_of (sym ha ∙ ap m (eq_of a x pa) ∙ hx)) in
+          let (_, sj) = int_parts (value_of (sym hb ∙ hn)) in
+          (n, subst₂ (λ p q. ltb_ℤ p q ≡ true) si sj below, fit)
+      by_fact (small _) is _ = absurd (false≢true is)
+      by_fact (positive _) is _ = absurd (false≢true is)
+      by_fact (holds _ _) is _ = absurd (false≢true is)
+      by_fact (given _ _ _) is _ = absurd (false≢true is)
+
+  -- What the facts decide of a comparison is what it gives.
+  pub decided_ok : (m : Locals) (facts : Facts) (k : Compare) (v : Value) (w : Bool)
+      → Holds context m facts → found_of m k ≡ some v → decide_on facts k ≡ some w → v ≡ bool w
+  decided_ok m facts (less_than (copy x) (copy y)) v w h p d =
+      let c = compared m (less_than (copy x) (copy y)) v p in
+      c.result
+      ∙ ap Value.bool
+          (order_ok m facts x y c.i c.j (ltb_ℤ c.i c.j) true w h c.left c.right (λ q. q)
+            (λ q. lt_not_gt c.j c.i q) d)
+  decided_ok m facts (less_than (copy y) (constant usize n)) v w h p d =
+      by_test (eqb n 1 && any (is_positive y) facts) refl d
+        (compared m (less_than (copy y) (constant usize n)) v p)
+    where
+      by_test : (b : Bool) → eqb n 1 && any (is_positive y) facts ≡ b
+          → cond b (some false) none ≡ some w → Compared m (less_than (copy y) (constant usize n)) v
+          → v ≡ bool w
+      by_test true q d c =
+          let (is_one, found) = both_true _ _ q in
+          let (t, j', hy, above) = positive_found m facts y found h in
+          let (_, si) = int_parts (value_of (sym hy ∙ c.left)) in
+          let j_one = one_read m n c.j (eq_of n 1 is_one) c.right in
+          c.result
+          ∙ ap Value.bool
+              (ap (λ z. ltb_ℤ z c.j) (sym si) ∙ ap (ltb_ℤ j') j_one
+                ∙ positive_not_below_one j' above ∙ some-injective _ _ d)
+      by_test false _ d _ = absurd (none-ne-some w d)
+  decided_ok m facts (at_least (copy x) (copy y)) v w h p d =
+      let c = compared m (at_least (copy x) (copy y)) v p in
+      c.result
+      ∙ ap Value.bool
+          (order_ok m facts x y c.i c.j (leb_ℤ c.j c.i) false w h c.left c.right
+            (λ q. lt_not_ge c.i c.j q) (λ q. lt_le c.i c.j q) d)
+  decided_ok m facts (more_than (copy x) (constant usize n)) v w h p d =
+      by_test (eqb n max_less_one && any (is_bounded facts x) facts) refl d
+        (compared m (more_than (copy x) (constant usize n)) v p)
+    where
+      by_test : (b : Bool) → eqb n max_less_one && any (is_bounded facts x) facts ≡ b
+          → cond b (some false) none ≡ some w
+          → Compared m (more_than (copy x) (constant usize n)) v
+          → v ≡ bool w
+      by_test true q d c =
+          let (is_max, found) = both_true _ _ q in
+          let (bound, below, fit_bound) = bounded_found m facts x c.i found h c.left in
+          let (bits, fit_j) = constant_bits context usize n (int W c.j) c.right in
+          c.result
+          ∙ ap Value.bool
+              (max_case c.j c.i bound (bits ∙ eq_of n max_less_one is_max) fit_j fit_bound below
+                (word_cases context)
+                ∙ some-injective _ _ d)
+      by_test false _ d _ = absurd (none-ne-some w d)
+  decided_ok _ _ _ v w _ _ d = absurd (none-ne-some w d)
+
+  -- ---- Learning
+
+  pub decided_holds : (m : Locals) (facts : Facts) (c : Local) (k : Compare) (v : Value)
+      → Holds context m facts → found_of m k ≡ some v
+      → (o : Option Bool) → decide_on facts k ≡ o
+      → Holds context (update m c v) (decided_of c o)
+  decided_holds _ _ _ _ _ _ _ none _ = tt
+  decided_holds m facts c k v h p (some w) d =
+      (update_at context m c v ∙ ap some (decided_ok m facts k v w h p d), tt)
+
+  pub left_small_holds : (m : Locals) (c : Local) (v : Value) (a : Operand) (i : ℤ)
+      → read context m a ≡ some (int W i) → fits W i ≡ true
+      → Holds context (update m c v) (left_small c a)
+  left_small_holds m c v (copy x) i hx fit = by_off (off c x) refl
+    where
+      by_off : (b : Bool) → off c x ≡ b
+          → Holds context (update m c v) (cond b [ small x ] [])
+      by_off true p = ((i, update_off context m c x v p ∙ hx, fit), tt)
+      by_off false _ = tt
+  left_small_holds _ _ _ (constant _ _) _ _ _ = tt
+
+  -- When the comparison gives `r`, the left side is less than `y`.
+  pub less_if_holds : (m : Locals) (c : Local) (v : Value) (r : Bool) (a : Operand) (y : Local)
+      (i j : ℤ)
+      → read context m a ≡ some (int W i) → fits W i ≡ true → m y ≡ some (int W j)
+      → (v ≡ bool r → ltb_ℤ i j ≡ true)
+      → Holds context (update m c v) (less_if c r a y)
+  less_if_holds m c v r (copy x) y i j hx fit hy less = by_off (off c x && off c y) refl
+    where
+      above : v ≡ bool r → ltb_ℤ (pos 0) j ≡ true
+      above is =
+          let (n, is_n) = natural_word context i fit in
+          above_natural n j (subst (λ z. ltb_ℤ z j ≡ true) is_n (less is))
+
+      given_r : update m c v c ≡ some (bool r) → v ≡ bool r
+      given_r is = value_of (sym (update_at context m c v) ∙ is)
+
+      by_off : (b : Bool) → off c x && off c y ≡ b
+          → Holds context (update m c v)
+              (cond b [ given c r (ordered x y), given c r (positive y) ] [])
+      by_off true p =
+          let (px, py) = both_true _ _ p in
+          ((λ is.
+              (W, i, j, update_off context m c x v px ∙ hx, update_off context m c y v py ∙ hy, less (given_r is))),
+            ((λ is. (W, j, update_off context m c y v py ∙ hy, above (given_r is))), tt))
+      by_off false _ = tt
+  less_if_holds m c v r (constant t n) y i j hx fit hy less = by_off (off c y) refl
+    where
+      by_off : (b : Bool) → off c y ≡ b
+          → Holds context (update m c v) (cond b [ given c r (positive y) ] [])
+      by_off true py =
+          ((λ is.
+              let (a, is_a) = natural_word context i fit in
+              (W, j, update_off context m c y v py ∙ hy,
+                above_natural a j
+                  (subst (λ z. ltb_ℤ z j ≡ true) is_a
+                    (less (value_of (sym (update_at context m c v) ∙ is)))))),
+            tt)
+      by_off false _ = tt
+
+  pub learned_holds : (m : Locals) (c : Local) (k : Compare) (v : Value)
+      → found_of m k ≡ some v → Holds context (update m c v) (learned_on c k)
+  learned_holds m c (less_than a (copy y)) v p =
+      let r = compared m (less_than a (copy y)) v p in
+      holds_append context (update m c v) _ _
+        (left_small_holds m c v a r.i r.left r.fit)
+        (less_if_holds m c v true a y r.i r.j r.left r.fit r.right
+          λ is. bool_part (sym r.result ∙ is))
+  learned_holds m c (less_than a (constant t n)) v p =
+      let r = compared m (less_than a (constant t n)) v p in
+      left_small_holds m c v a r.i r.left r.fit
+  learned_holds m c (at_least a (copy y)) v p =
+      let r = compared m (at_least a (copy y)) v p in
+      holds_append context (update m c v) _ _
+        (left_small_holds m c v a r.i r.left r.fit)
+        (less_if_holds m c v false a y r.i r.j r.left r.fit r.right
+          λ is. not_ge_lt r.i r.j (bool_part (sym r.result ∙ is)))
+  learned_holds m c (at_least a (constant t n)) v p =
+      let r = compared m (at_least a (constant t n)) v p in
+      left_small_holds m c v a r.i r.left r.fit
+  learned_holds m c (more_than a b) v p =
+      let r = compared m (more_than a b) v p in
+      left_small_holds m c v a r.i r.left r.fit
+
+  -- ---- Writing
+
+  word_head : (types : List Ty) (m : Locals) (x : Local) (v : Value) (ty : Ty) → has_type context v ty ≡ true
+      → Holds context (update m x v) (cond (is_word types (some ty)) [ small x ] [])
+  word_head _ m x v usize typed =
+      let (n, is, fit) = int_of_type context usize W refl v typed in
+      ((n, update_at context m x v ∙ ap some is, fit), tt)
+  word_head _ _ _ _ _ _ = tt
+
+  pub written_holds : (types : List Ty) (m : Locals) (x : Local) (v : Value) (facts : Facts)
+      (ty : Ty) → get_elem? types x ≡ some ty → has_type context v ty ≡ true
+      → Holds context m facts → Holds context (update m x v) (written types x facts)
+  written_holds types m x v facts ty found typed h =
+      holds_append context (update m x v) _ _
+        (subst (λ o. Holds context (update m x v) (cond (is_word types o) [ small x ] [])) (sym found)
+          (word_head types m x v ty typed))
+        (holds_kill context m x v facts h)
+
+-- ---- Equal operands (as in `WasmBackend.Proof.Sinking`)
+
+abbrev pub Same : Operand → Operand → Type 0
+Same a b = a ≡ b
+
+pub same_each : (list : List Operand) → EachBy Same list list
+same_each [] = both_empty
+same_each (_ ∷ rest) = both_next refl (same_each rest)
+
+pub same_place : (p : Place) → PlaceBy Same p p
+same_place (deref _ ty) = in_deref ty refl
+same_place (field_of p variant index) = in_field variant index (same_place p)
+same_place (element_of p _) = in_element (same_place p) refl
+same_place (further p _) = in_further (same_place p) refl
+same_place (unaligned p) = in_unaligned (same_place p)
+
+pub same_argument : (g : GenericArg) → ArgumentBy Same g g
+same_argument (known index) = in_known index
+same_argument (from_table _) = in_table refl
+same_argument (table_part _ index) = in_part index refl
+
+pub same_arguments : (list : List GenericArg) → EachBy (ArgumentBy Same) list list
+same_arguments [] = both_empty
+same_arguments (g ∷ rest) = both_next (same_argument g) (same_arguments rest)
+
+pub same_callee : (f : FunctionRef) → CalleeBy Same f f
+same_callee (function id arguments) = in_function id (same_arguments arguments)
+same_callee (method witness trait index arguments) =
+    in_method trait index (same_argument witness) (same_arguments arguments)
+same_callee (indirect _) = in_indirect refl
+same_callee (indirect_c _) = in_indirect_c refl
+
+pub same_rvalue : (e : Rvalue) → RvalueBy Same e e
+same_rvalue (operand _) = in_operand refl
+same_rvalue (unary operator ty _) = in_unary operator ty refl
+same_rvalue (binary operator ty _ _) = in_binary operator ty refl refl
+same_rvalue (mul_add mode ty _ _ _) = in_mul_add mode ty refl refl refl
+same_rvalue (cast from to _) = in_cast from to refl
+same_rvalue (truncating_cast from to _) = in_truncating_cast from to refl
+same_rvalue (saturating_cast from to _) = in_saturating_cast from to refl
+same_rvalue (bit_cast from to _) = in_bit_cast from to refl
+same_rvalue (rounding_cast mode from to _) = in_rounding_cast mode from to refl
+same_rvalue (choose_bits format _) = in_choose_bits format refl
+same_rvalue (construct ty variant fields) = in_construct ty variant (same_each fields)
+same_rvalue (extract _ variant index) = in_extract variant index refl
+same_rvalue (variant_of _) = in_variant_of refl
+same_rvalue (load p) = in_load (same_place p)
+same_rvalue (address_of p) = in_address_of (same_place p)
+same_rvalue (variant_at p) = in_variant_at (same_place p)
+same_rvalue (size_of ty) = in_size_of ty
+same_rvalue (align_of ty) = in_align_of ty
+same_rvalue (size_from g) = in_size_from (same_argument g)
+same_rvalue (align_from g) = in_align_from (same_argument g)
+same_rvalue (const_value index) = in_const_value index
+same_rvalue (is_same g h) = in_is_same (same_argument g) (same_argument h)
+same_rvalue (function_pointer f) = in_function_pointer (same_callee f)
+same_rvalue (c_function_pointer id) = in_c_function_pointer id
+same_rvalue (table_pointer index) = in_table_pointer index
+same_rvalue (static_pointer id) = in_static_pointer id
+same_rvalue (thread_local_pointer id) = in_thread_local_pointer id
+same_rvalue (intrinsic name sources) = in_intrinsic name (same_each sources)
+
+pub reads_same : (context : Context) {P : Relation} → ((l m : Locals) → P l m → l ≡ m)
+    → ReadAlike context P Same
+reads_same context equal = record {
+  at_most = λ l m h a b same.
+      subst (λ c. AtMost (read context m a) (read context l c)) same
+        (at_most_equal (ap (λ n. read context n a) (sym (equal l m h))));
+  same_nans = λ l m h a b same.
+      ap (λ r. holds_of r has_nan)
+        (ap (λ n. read context n a) (sym (equal l m h)) ∙ ap (read context l) same);
+}
+
+-- A comparison on words, as the pass finds it.
+pub compare_some : (e : Rvalue) (k : Compare) → compare_of e ≡ some k → e ≡ rvalue_of k
+compare_some (binary BinaryOp.lt usize a b) k p = ap rvalue_of (some-injective _ _ p)
+compare_some (binary BinaryOp.ge usize a b) k p = ap rvalue_of (some-injective _ _ p)
+compare_some (binary BinaryOp.gt usize a b) k p = ap rvalue_of (some-injective _ _ p)
+compare_some _ k p = absurd (none-ne-some k p)
+
+-- ---- The frame
+
+pub free_map : (p q : Fact → Bool) (K : Facts) → ((f : Fact) → p f ≡ true → q f ≡ true)
+    → FreeBy p K ≡ true → FreeBy q K ≡ true
+free_map _ _ [] _ _ = refl
+free_map p q (f ∷ rest) each free =
+    let (here, later) = both_true _ _ free in
+    ap (λ b. b && FreeBy q rest) (each f here) ∙ free_map p q rest each later
+
+pub free_append : (p : Fact → Bool) (K J : Facts) → FreeBy p K ≡ true → FreeBy p J ≡ true
+    → FreeBy p (K ++ J) ≡ true
+free_append _ [] _ _ free = free
+free_append p (f ∷ rest) J free more =
+    let (here, later) = both_true _ _ free in
+    ap (λ b. b && FreeBy p (rest ++ J)) here ∙ free_append p rest J later more
+
+free_or : (p : Fact → Bool) (f : Fact) (rest : Facts) (b : Bool) → p f ≡ b
+    → FreeBy p rest ≡ true → FreeBy p (cond b (f ∷ rest) rest) ≡ true
+free_or p f rest true is free = ap (λ b. b && FreeBy p rest) is ∙ free
+free_or _ _ _ false _ free = free
+
+pub free_only : (p : Fact → Bool) (G : Facts) → FreeBy p (only p G) ≡ true
+free_only _ [] = refl
+free_only p (f ∷ rest) = free_or p f (only p rest) (p f) refl (free_only p rest)
+
+pub free_split : (K : Facts) (s : Statement) (rest : Body) → Free K (s ⨾ rest) ≡ true
+    → (Free K (s ⨾ skip) ≡ true) × (Free K rest ≡ true)
+free_split K s rest free =
+    (free_map _ (λ g. frees g (s ⨾ skip)) K
+        (λ g q. ap (λ b. b && true) (both_true _ _ q).0) free,
+      free_map _ (λ g. frees g rest) K (λ g q. (both_true _ _ q).1) free)
+
+-- From a statement alone to a part of it.
+pub free_in : (K : Facts) (s : Statement) (part : Body)
+    → ((g : Fact) → frees_one g s ≡ true → frees g part ≡ true)
+    → Free K (s ⨾ skip) ≡ true → Free K part ≡ true
+free_in K s part inner free =
+    free_map _ (λ g. frees g part) K (λ g q. inner g (both_true _ _ q).0) free
+
+-- The frame grows by what the region around keeps.
+pub free_kept : (K G : Facts) (s : Statement) (part : Body)
+    → ((g : Fact) → frees_one g s ≡ true → frees g part ≡ true)
+    → Free K (s ⨾ skip) ≡ true → Free (K ++ keep (s ⨾ skip) G) part ≡ true
+free_kept K G s part inner free =
+    free_append (λ g. frees g part) K (keep (s ⨾ skip) G) (free_in K s part inner free)
+      (free_map _ (λ g. frees g part) (keep (s ⨾ skip) G)
+        (λ g q. inner g (both_true _ _ q).0) (free_only (λ g. frees g (s ⨾ skip)) G))
+
+-- ---- The simulation
+
+mod _ (setting : Setting) (context : Context) (types : List Ty) where
+  abbrev pub sides : Sides
+  sides = record { setting = setting; context = context; old_types = types; new_types = types }
+
+  -- The locals are the same, and both the frame's facts and the current ones hold.
+  abbrev pub Rel : Facts → Facts → Locals → Locals → Type 0
+  Rel K G l m = (l ≡ m) × Holds context m K × Holds context m G
+
+  abbrev pub Out : Facts → Option Facts → Locals → Locals → Type 0
+  Out K (some G) l m = Rel K G l m
+  Out _ none _ _ = ⊥
+
+  abbrev pub ExitsOk : Facts → (ℕ → Relation) → Type 0
+  ExitsOk K exits = (depth : ℕ) (l m : Locals) → l ≡ m → Holds context m K → exits depth l m
+
+  never : {exits : ℕ → Relation} {P after : Relation} {old new : Body}
+      → ((l m : Locals) → P l m → ⊥) → Simulates sides exits P old new after
+  never none_of = record { runs = λ l m h. absurd (none_of l m h) }
+
+  either : {exits : ℕ → Relation} {P after : Relation} {a a' b b' : Body} (test : Bool)
+      → Simulates sides exits P a a' after → Simulates sides exits P b b' after
+      → Simulates sides exits P (cond test a b) (cond test a' b') after
+  either true first _ = first
+  either false _ second = second
+
+  out_rel : (K J : Facts) (o : Option Facts) (l m : Locals) → Out (K ++ J) o l m → Rel K J l m
+  out_rel K J (some _) l m h =
+      (h.0, holds_first context m K J h.1, holds_second context m K J h.1)
+  out_rel _ _ none _ _ h = absurd h
+
+  out_unit : (K : Facts) (o : Option Facts) (l m : Locals) → Out K o l m → Rel K [] l m
+  out_unit _ (some _) _ _ h = (h.0, h.1, tt)
+  out_unit _ none _ _ h = absurd h
+
+  loop_back : (K J : Facts) (o : Option Facts) (l m : Locals) → Out (K ++ J) o l m
+      → Rel (K ++ J) J l m
+  loop_back K J (some _) l m h = (h.0, h.1, holds_second context m K J h.1)
+  loop_back _ _ none _ _ h = absurd h
+
+  join_left : (K J : Facts) (o o' : Option Facts) (l m : Locals) → Out (K ++ J) o l m
+      → Out K (join types o o' J) l m
+  join_left _ _ none _ _ _ h = absurd h
+  join_left K J (some _) none l m h = (h.0, holds_first context m K J h.1, h.2)
+  join_left K J (some _) (some _) l m h =
+      (h.0, holds_first context m K J h.1, holds_second context m K J h.1)
+
+  join_right : (K J : Facts) (o o' : Option Facts) (l m : Locals) → Out (K ++ J) o' l m
+      → Out K (join types o o' J) l m
+  join_right _ _ _ none _ _ h = absurd h
+  join_right K J none (some _) l m h = (h.0, holds_first context m K J h.1, h.2)
+  join_right K J (some _) (some _) l m h =
+      (h.0, holds_first context m K J h.1, holds_second context m K J h.1)
+
+  exits_more : (K J : Facts) (exits : ℕ → Relation) → ExitsOk K exits → ExitsOk (K ++ J) exits
+  exits_more K J _ ok depth l m e h = ok depth l m e (holds_first context m K J h)
+
+  exits_block : (K J : Facts) (exits : ℕ → Relation) → ExitsOk K exits
+      → ExitsOk (K ++ J) (push (Rel K J) exits)
+  exits_block K J _ _ zero l m e h =
+      (e, holds_first context m K J h, holds_second context m K J h)
+  exits_block K J _ ok (suc depth) l m e h = ok depth l m e (holds_first context m K J h)
+
+  exits_loop : (K J : Facts) (exits : ℕ → Relation) → ExitsOk K exits
+      → ExitsOk (K ++ J) (push (Rel (K ++ J) J) exits)
+  exits_loop K J _ _ zero l m e h = (e, h, holds_second context m K J h)
+  exits_loop K J _ ok (suc depth) l m e h = ok depth l m e (holds_first context m K J h)
+
+  -- The facts kept around a region hold where it starts.
+  kept_holds : (K G : Facts) (body : Body) (l m : Locals) → Rel K G l m
+      → Rel (K ++ keep body G) G l m
+  kept_holds K G body l m h =
+      (h.0, holds_append context m K (keep body G) h.1 (holds_only context m _ G h.2), h.2)
+
+  -- ---- Writing a local
+
+  pub rewrite : (K G : Facts) (x : Local) (s : Statement)
+      → ((f : Fact) → frees_one f s ≡ true → ignores x f ≡ true)
+      → Free K (s ⨾ skip) ≡ true
+      → WriteAlike sides (Rel K G) x x (Rel K (written types x G))
+  rewrite K G x s w free l m h v fit =
+      (fit, (ap (λ n. update n x v) h.0, holds_frame context m x v s K w free h.1,
+        written_holds context types m x v G fit.ty fit.found fit.typed h.2))
+
+  -- Where a comparison has run in the old body and not yet in the new one.
+  abbrev pub Mid : Facts → Facts → Local → Compare → Locals → Locals → Type 0
+  Mid K G x k l m' =
+      (m : Locals) × (v : Value) × (l ≡ m) × (m' ≡ update m x v) × (found_of context m k ≡ some v)
+      × Fits context types x v × Holds context m K × Holds context m G
+
+  pub compare_sim : (K G : Facts) (x : Local) (k : Compare) (exits : ℕ → Relation)
+      → Free K (assign x (rvalue_of k) ⨾ skip) ≡ true
+      → Simulates sides exits (Rel K G) (assign x (rvalue_of k) ⨾ skip)
+          (assign x (rvalue_of k) ⨾ skip)
+          (Rel K (decided_on G x (some k) ++ (learned_from x (some k) ++ written types x G)))
+  compare_sim K G x k exits free =
+      by_append {middle = Mid K G x k}
+        (by_old_assign x (rvalue_of k) λ l m h.
+          (found_of context m k, record { keeps = λ action q. sym (evaluated context m k) ∙ q },
+            λ v found fit. (m, v, h.0, refl, found, fit, h.1, h.2)))
+        (by_new_assign x (rvalue_of k) λ l m' mid.
+          let (m, v, e, is_m', found, fit, hK, hG) = mid in
+          let after = decided_of x (decide_on G k) ++ (learned_on x k ++ written types x G) in
+          (v,
+            record {
+              is_given =
+                  evaluated context l k
+                  ∙ ap (λ n. bind (found_of context n k) gives) e
+                  ∙ ap (λ o. bind o gives) found;
+            },
+            fit,
+            (ap (λ n. update n x v) e ∙ sym is_m',
+              subst (λ n. Holds context n K) (sym is_m')
+                (holds_frame context m x v (assign x (rvalue_of k)) K (λ _ p. p) free hK),
+              subst (λ n. Holds context n after) (sym is_m')
+                (holds_append context (update m x v) _ _
+                  (decided_holds context m G x k v hG found (decide_on G k) refl)
+                  (holds_append context (update m x v) _ _
+                    (learned_holds context m x k v found)
+                    (written_holds context types m x v G fit.ty fit.found fit.typed hG))))))
+
+  pub assign_sim : (K G : Facts) (x : Local) (e : Rvalue) (exits : ℕ → Relation)
+      → Free K (assign x e ⨾ skip) ≡ true
+      → (o : Option Compare) → compare_of e ≡ o
+      → Simulates sides exits (Rel K G) (assign x e ⨾ skip) (assign x e ⨾ skip)
+          (Rel K (decided_on G x o ++ (learned_from x o ++ written types x G)))
+  assign_sim K G x e exits free none _ =
+      by_definition Same (reads_same context λ _ _ h. h.0) x x (in_assign (same_rvalue e))
+        (λ _ p. p) (rewrite K G x (assign x e) (λ _ p. p) free)
+  assign_sim K G x e exits free (some k) p =
+      subst
+        (λ e'. Free K (assign x e' ⨾ skip) ≡ true
+          → Simulates sides exits (Rel K G) (assign x e' ⨾ skip) (assign x e' ⨾ skip)
+              (Rel K (decided_on G x (some k) ++ (learned_from x (some k) ++ written types x G))))
+        (sym (compare_some e k p)) (compare_sim K G x k exits) free
+
+  -- ---- Branches
+
+  inside_holds : (m : Locals) (a : Operand) (v : Bool) (G : Facts)
+      → read context m a ≡ some (bool v) → Holds context m G
+      → Holds context m (inside types a v G)
+  inside_holds m (copy c) v G hc h =
+      holds_append context m _ _ (holds_fired context m c v G hc h) (hc, h)
+  inside_holds _ (constant _ _) _ _ _ h = h
+
+  holding_found : (m : Locals) (G : Facts) (c : Local) (w : Bool)
+      → any (is_holding c w) G ≡ true → Holds context m G → m c ≡ some (bool w)
+  holding_found m G c w found h =
+      let (f, is, hf) = any_holds context m (is_holding c w) G found h in by_fact f is hf
+    where
+      by_fact : (f : Fact) → is_holding c w f ≡ true → HoldsOne context m f
+          → m c ≡ some (bool w)
+      by_fact (holds d w') is hf =
+          let (pd, pw) = both_true _ _ is in
+          ap m (sym (eq_of d c pd)) ∙ hf ∙ ap (λ b. some (Value.bool b)) (same_of w w' pw)
+      by_fact (small _) is _ = absurd (false≢true is)
+      by_fact (ordered _ _) is _ = absurd (false≢true is)
+      by_fact (positive _) is _ = absurd (false≢true is)
+      by_fact (given _ _ _) is _ = absurd (false≢true is)
+
+  -- What the facts know of a condition holds.
+  known_holds : (m : Locals) (G : Facts) (c : Local) (v : Bool) → Holds context m G
+      → knows types G (copy c) ≡ some v → m c ≡ some (bool v)
+  known_holds m G c v h p = by_first (any (is_holding c true) G) refl p
+    where
+      by_second : (b : Bool) → any (is_holding c false) G ≡ b
+          → cond b (some false) none ≡ some v → m c ≡ some (bool v)
+      by_second true found q =
+          holding_found m G c false found h
+          ∙ ap (λ b. some (Value.bool b)) (some-injective _ _ q)
+      by_second false _ q = absurd (none-ne-some v q)
+
+      by_first : (b : Bool) → any (is_holding c true) G ≡ b
+          → cond b (some true) (cond (any (is_holding c false) G) (some false) none) ≡ some v
+          → m c ≡ some (bool v)
+      by_first true found q =
+          holding_found m G c true found h ∙ ap (λ b. some (Value.bool b)) (some-injective _ _ q)
+      by_first false _ q = by_second (any (is_holding c false) G) refl q
+
+  -- A body's simulation, from any facts and frame.
+  abbrev pub SimOf : Body → Type 1
+  SimOf body =
+      (K G : Facts) (exits : ℕ → Relation) → Free K body ≡ true → plain body ≡ true
+      → ExitsOk K exits
+      → Simulates sides exits (Rel K G) body (check_body types G body).0
+          (Out K (check_body types G body).1)
+
+  in_true : (g : Fact) (a : Operand) (t f : Body)
+      → frees_one g (Statement.cond a t f) ≡ true → frees g t ≡ true
+  in_true _ _ _ _ q = (both_true _ _ q).0
+
+  in_false : (g : Fact) (a : Operand) (t f : Body)
+      → frees_one g (Statement.cond a t f) ≡ true → frees g f ≡ true
+  in_false _ _ _ _ q = (both_true _ _ q).1
+
+  -- An `if` the facts don't decide: both branches stay, each knowing its condition.
+  branch : (K G : Facts) (a : Operand) (t f : Body) (exits : ℕ → Relation) → SimOf t → SimOf f
+      → Free K (Statement.cond a t f ⨾ skip) ≡ true → plain t && plain f ≡ true → ExitsOk K exits
+      → (b : Bool)
+      → Simulates sides exits (λ l m. Rel K G l m × Reads context l a (bool b))
+          (cond b t f)
+          (cond b (check_body types (inside types a true G) t).0
+            (check_body types (inside types a false G) f).0)
+          (Out K
+            (join types (check_body types (inside types a true G) t).1
+              (check_body types (inside types a false G) f).1
+              (keep (Statement.cond a t f ⨾ skip) G)))
+  branch K G a t f exits on_t _ free plain ok true =
+      let J = keep (Statement.cond a t f ⨾ skip) G in
+      by_weakening
+        (λ l m h.
+          let (n, reads) = h in
+          let k = kept_holds K G (Statement.cond a t f ⨾ skip) l m n in
+          (n.0, k.1,
+            inside_holds m a true G (ap (λ z. read context z a) (sym n.0) ∙ reads.is_read) n.2))
+        (λ l m h. join_left K J _ _ l m h)
+        (on_t (K ++ J) (inside types a true G) exits
+          (free_kept K G (Statement.cond a t f) t (λ g q. in_true g a t f q) free)
+          (both_true _ _ plain).0 (exits_more K J exits ok))
+  branch K G a t f exits _ on_f free plain ok false =
+      let J = keep (Statement.cond a t f ⨾ skip) G in
+      by_weakening
+        (λ l m h.
+          let (n, reads) = h in
+          let k = kept_holds K G (Statement.cond a t f ⨾ skip) l m n in
+          (n.0, k.1,
+            inside_holds m a false G (ap (λ z. read context z a) (sym n.0) ∙ reads.is_read) n.2))
+        (λ l m h. join_right K J _ _ l m h)
+        (on_f (K ++ J) (inside types a false G) exits
+          (free_kept K G (Statement.cond a t f) f (λ g q. in_false g a t f q) free)
+          (both_true _ _ plain).1 (exits_more K J exits ok))
+
+  unknown_cond : (K G : Facts) (a : Operand) (t f : Body) (exits : ℕ → Relation)
+      → SimOf t → SimOf f
+      → Free K (Statement.cond a t f ⨾ skip) ≡ true → plain t && plain f ≡ true → ExitsOk K exits
+      → Simulates sides exits (Rel K G) (Statement.cond a t f ⨾ skip)
+          (Statement.cond a (check_body types (inside types a true G) t).0
+            (check_body types (inside types a false G) f).0 ⨾ skip)
+          (Out K
+            (join types (check_body types (inside types a true G) t).1
+              (check_body types (inside types a false G) f).1
+              (keep (Statement.cond a t f ⨾ skip) G)))
+  unknown_cond K G a t f exits on_t on_f free plain ok =
+      by_cond Same (reads_same context λ _ _ h. h.0) refl written_cond
+        (branch K G a t f exits on_t on_f free plain ok)
+
+  -- What the pass makes of an `if`, given what the facts know of its condition.
+  abbrev pub cond_result : Facts → Operand → Body → Body → Option Bool → Body × Option Facts
+  cond_result facts a on_true on_false found = elim found [
+    | some v ↦ elim v [
+      | true ↦ check_body types facts on_true
+      | false ↦ check_body types facts on_false
+    ]
+    | none ↦
+        let both = keep (Statement.cond a on_true on_false ⨾ skip) facts in
+        let t = check_body types (inside types a true facts) on_true in
+        let f = check_body types (inside types a false facts) on_false in
+        (Statement.cond a t.0 f.0 ⨾ skip, join types t.1 f.1 both)
+  ]
+
+  -- An `if` whose condition the facts know becomes the branch it takes.
+  known_cond : (K G : Facts) (c : Local) (t f : Body) (exits : ℕ → Relation) → SimOf t → SimOf f
+      → Free K (Statement.cond (copy c) t f ⨾ skip) ≡ true → plain t && plain f ≡ true
+      → ExitsOk K exits
+      → (o : Option Bool) → knows types G (copy c) ≡ o
+      → Simulates sides exits (Rel K G) (Statement.cond (copy c) t f ⨾ skip)
+          (cond_result G (copy c) t f o).0 (Out K (cond_result G (copy c) t f o).1)
+  known_cond K G c t f exits on_t on_f free plain ok none _ =
+      unknown_cond K G (copy c) t f exits on_t on_f free plain ok
+  known_cond K G c t f exits on_t _ free plain ok (some true) p =
+      by_old_cond (copy c) t f (λ is_true. by_branch is_true)
+    where
+      by_branch : (is_true : Bool)
+          → Simulates sides exits (λ l m. Rel K G l m × Reads context m (copy c) (bool is_true))
+              (cond is_true t f) (check_body types G t).0 (Out K (check_body types G t).1)
+      by_branch true =
+          by_weakening (λ _ _ h. h.0) (λ _ _ h. h)
+            (on_t K G exits (free_in K (Statement.cond (copy c) t f) t (λ g q. in_true g (copy c) t f q) free)
+              (both_true _ _ plain).0 ok)
+      by_branch false = never λ l m h.
+          false≢true
+            (bool_part (value_of (sym h.1.is_read ∙ known_holds m G c true h.0.2 p)))
+  known_cond K G c t f exits _ on_f free plain ok (some false) p =
+      by_old_cond (copy c) t f (λ is_true. by_branch is_true)
+    where
+      by_branch : (is_true : Bool)
+          → Simulates sides exits (λ l m. Rel K G l m × Reads context m (copy c) (bool is_true))
+              (cond is_true t f) (check_body types G f).0 (Out K (check_body types G f).1)
+      by_branch false =
+          by_weakening (λ _ _ h. h.0) (λ _ _ h. h)
+            (on_f K G exits (free_in K (Statement.cond (copy c) t f) f (λ g q. in_false g (copy c) t f q) free)
+              (both_true _ _ plain).1 ok)
+      by_branch true = never λ l m h.
+          false≢true
+            (bool_part (value_of (sym (known_holds m G c false h.0.2 p) ∙ h.1.is_read)))
+
+  -- What the pass makes of a body, given what it made of its first statement.
+  abbrev pub then_rest : Facts → Body → Body × Option Facts → Body × Option Facts
+  then_rest facts rest done = elim done.1 [
+    | none ↦ (append done.0 rest, none)
+    | some after ↦ let next = check_body types after rest in (append done.0 next.0, next.1)
+  ]
+
+  by_done : (K G : Facts) (first : Statement) (rest : Body) (exits : ℕ → Relation)
+      (done : Body × Option Facts)
+      → Simulates sides exits (Rel K G) (first ⨾ skip) done.0 (Out K done.1)
+      → ((G' : Facts)
+          → Simulates sides exits (Rel K G') rest (check_body types G' rest).0
+              (Out K (check_body types G' rest).1))
+      → Simulates sides exits (Rel K G) (first ⨾ rest) (then_rest G rest done).0
+          (Out K (then_rest G rest done).1)
+  by_done _ _ _ _ _ (_, none) first _ = by_append first (never λ _ _ h. h)
+  by_done _ _ _ _ _ (_, some after) first more = by_append first (more after)
+
+  -- ---- Bodies
+
+  -- A statement's simulation, from any facts and frame.
+  abbrev pub StatementSim : Statement → Type 1
+  StatementSim s =
+      (K G : Facts) (exits : ℕ → Relation) → Free K (s ⨾ skip) ≡ true → plain_one s ≡ true
+      → ExitsOk K exits
+      → Simulates sides exits (Rel K G) (s ⨾ skip) (check_statement types G s).0
+          (Out K (check_statement types G s).1)
+
+  -- Each arm's, where after it only the frame is known.
+  abbrev pub ArmsSim : Arms → Type 1
+  ArmsSim arms =
+      (K G : Facts) (exits : ℕ → Relation) → FreeBy (λ g. frees_arms g arms) K ≡ true
+      → plain_arms arms ≡ true → ExitsOk K exits → (bits : ℕ)
+      → Simulates sides exits (Rel K G) (arm_for arms bits)
+          (arm_for (check_arms types G arms) bits) (Rel K [])
+
+  mutual
+    pub sim_body : (body : Body) → SimOf body
+    sim_body skip _ _ _ _ _ _ = by_skip λ _ _ h. h
+    sim_body (first ⨾ rest) K G exits free plain ok =
+        let (free_first, free_rest) = free_split K first rest free in
+        let (plain_first, plain_rest) = both_true _ _ plain in
+        by_done K G first rest exits (check_statement types G first)
+          (sim_statement first K G exits free_first plain_first ok)
+          (λ G'. sim_body rest K G' exits free_rest plain_rest ok)
+
+    pub sim_statement : (s : Statement) → StatementSim s
+    sim_statement (assign x e) K G exits free _ _ =
+        assign_sim K G x e exits free (compare_of e) refl
+    sim_statement (store p a) K G exits _ _ _ =
+        by_store Same (reads_same context λ _ _ h. h.0) p p refl λ l m h.
+          (record {
+            leads = λ next.
+                place_at_most context m l ((reads_same context {P = Rel K G} λ _ _ h. h.0).at_most l m h)
+                  (same_place p) next;
+            align = refl;
+          }, h)
+    sim_statement (vector _ _) _ _ _ _ plain _ = absurd (false≢true plain)
+    sim_statement (bulk x operation sources) K G exits free _ _ =
+        by_definition Same (reads_same context λ _ _ h. h.0) x x
+          (in_bulk operation (same_each sources)) (λ _ p. p)
+          (rewrite K G x (bulk x operation sources) (λ _ p. p) free)
+    sim_statement (call x f arguments) K G exits free _ _ =
+        by_definition Same (reads_same context λ _ _ h. h.0) x x
+          (in_call (same_callee f) (same_each arguments)) (λ _ p. p)
+          (rewrite K G x (call x f arguments) (λ _ p. p) free)
+    sim_statement (read_constant x witness trait index) K G exits free _ _ =
+        by_definition Same (reads_same context λ _ _ h. h.0) x x
+          (in_read_constant trait index (same_argument witness)) (λ _ p. p)
+          (rewrite K G x (read_constant x witness trait index) (λ _ p. p) free)
+    sim_statement (with_storage x ty body) K G exits free plain ok =
+        by_storage x ty
+          (λ l m h v fit.
+            (fit, (ap (λ n. update n x v) h.0,
+              holds_frame context m x v (with_storage x ty body) K (λ _ p. (both_true _ _ p).0)
+                free h.1,
+              holds_kill context m x v G h.2)))
+          (sim_body body K (kill x G) exits
+            (free_in K (with_storage x ty body) body (λ _ q. (both_true _ _ q).1) free) plain ok)
+    sim_statement (with_witness _ _ _ _ _) _ _ _ _ plain _ = absurd (false≢true plain)
+    sim_statement (Statement.cond (copy c) t f) K G exits free plain ok =
+        known_cond K G c t f exits (sim_body t) (sim_body f) free plain ok
+          (knows types G (copy c)) refl
+    sim_statement (Statement.cond (constant ty n) t f) K G exits free plain ok =
+        unknown_cond K G (constant ty n) t f exits (sim_body t) (sim_body f) free plain ok
+    sim_statement (switch a arms) K G exits free plain ok =
+        let J = keep (switch a arms ⨾ skip) G in
+        by_switch Same (reads_same context λ _ _ h. h.0) refl written_switch λ ty n.
+          by_weakening (λ l m h. kept_holds K G (switch a arms ⨾ skip) l m h.0)
+            (λ l m h. (h.0, holds_first context m K J h.1, holds_second context m K J h.1))
+            (sim_arms arms (K ++ J) G exits
+              (free_append (λ g. frees_arms g arms) K J
+                (free_map _ (λ g. frees_arms g arms) K (λ _ q. (both_true _ _ q).0) free)
+                (free_map _ (λ g. frees_arms g arms) J (λ _ q. (both_true _ _ q).0)
+                  (free_only (λ g. frees g (switch a arms ⨾ skip)) G)))
+              plain (exits_more K J exits ok) (to_bits ty n))
+    sim_statement (block body) K G exits free plain ok =
+        let J = keep body G in
+        by_block
+          (by_weakening (λ l m h. kept_holds K G body l m h) (λ l m h. out_rel K J _ l m h)
+            (sim_body body (K ++ J) G (push (Rel K J) exits)
+              (free_append (λ g. frees g body) K J
+                (free_in K (block body) body (λ _ q. q) free) (free_only (λ g. frees g body) G))
+              plain (exits_block K J exits ok)))
+    sim_statement (loop body) K G exits free plain ok =
+        let J = keep body G in
+        by_weakening
+          (λ l m h.
+            let k = kept_holds K G body l m h in (k.0, k.1, holds_only context m _ G h.2))
+          (λ _ _ h. h)
+          (by_loop
+            (by_weakening (λ _ _ h. h) (λ l m h. loop_back K J _ l m h)
+              (sim_body body (K ++ J) J (push (Rel (K ++ J) J) exits)
+                (free_append (λ g. frees g body) K J
+                  (free_in K (loop body) body (λ _ q. q) free) (free_only (λ g. frees g body) G))
+                plain (exits_loop K J exits ok))))
+    sim_statement (exit depth) _ _ _ _ _ ok = by_exit depth λ l m h. ok depth l m h.0 h.1
+    sim_statement (return a) _ _ _ _ _ _ =
+        by_return Same (reads_same context λ _ _ h. h.0) refl
+    sim_statement (label number) _ _ _ _ _ _ =
+        by_statement _ _ refl λ l m h. refines_pure (normally l) (normally m) h
+    sim_statement (abort kind) _ _ _ _ _ _ = by_abort kind
+    sim_statement unreachable _ _ _ _ _ _ = by_fault unreachable λ _ _ _. refl
+
+    pub sim_arms : (arms : Arms) → ArmsSim arms
+    sim_arms (arm keys body rest) K G exits free plain ok bits =
+        let (plain_body, plain_rest) = both_true _ _ plain in
+        either _
+          (by_weakening (λ _ _ h. h) (λ l m h. out_unit K _ l m h)
+            (sim_body body K G exits
+              (free_map _ (λ g. frees g body) K (λ _ q. (both_true _ _ q).0) free) plain_body ok))
+          (sim_arms rest K G exits
+            (free_map _ (λ g. frees_arms g rest) K (λ _ q. (both_true _ _ q).1) free) plain_rest ok
+            bits)
+    sim_arms (otherwise body) K G exits free plain ok _ =
+        by_weakening (λ _ _ h. h) (λ l m h. out_unit K _ l m h)
+          (sim_body body K G exits free plain ok)

@@ -1,0 +1,61 @@
+-- MIR that writes 0, 3, 6 and so on to memory, and then adds up what it finds there. Compiled by
+-- `body_code`, encoded by the model's encoder, and run by the model and by Node (`test/example.mjs`).
+
+from Prim.Native.Nat use ℕ, ◌*◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, copy, u64, ◌⨾◌, skip, wrapping
+from Wasm.Observed use module_bytes, observed
+from Wasm.Syntax use Module, i64, i64_of, int, unreachable, ◌then◌
+use Wasm.Syntax as W
+from WasmCompiler.Compile use body_code
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- Locals: 0 count, 1 pointer, 2 index, 3 sum, 4 scratch, 5 condition, 6 start.
+word : ℕ → Mir.Operand
+word n = Mir.constant (Mir.int u64) n
+
+example : Body
+example =
+    Mir.assign 2 (Mir.operand (word 0))
+    ⨾ Mir.assign 6 (Mir.operand (copy 1))
+    ⨾ Mir.block (
+      Mir.loop (
+        Mir.assign 5 (Mir.binary Mir.lt (Mir.int u64) (copy 2) (copy 0))
+        ⨾ Mir.cond (copy 5) skip (Mir.exit 1 ⨾ skip)
+        ⨾ Mir.assign 4 (Mir.binary (Mir.mul wrapping) (Mir.int u64) (copy 2) (word 3))
+        ⨾ Mir.store (Mir.deref (copy 1) (Mir.int u64)) (copy 4)
+        ⨾ Mir.assign 4 (Mir.load (Mir.deref (copy 1) (Mir.int u64)))
+        ⨾ Mir.assign 3 (Mir.binary (Mir.add wrapping) (Mir.int u64) (copy 3) (copy 4))
+        ⨾ Mir.assign 2 (Mir.binary (Mir.add wrapping) (Mir.int u64) (copy 2) (word 1))
+        ⨾ skip)
+      ⨾ skip)
+    ⨾ Mir.return (copy 3)
+    ⨾ skip
+
+m : Module
+m = record {
+  imports = [];
+  functions = [ record {
+    type = record { parameters = [ int i64, int i64 ]; results = [ int i64 ] };
+    locals = [ int i64, int i64, int i64, int i64, int i64 ];
+    body = elim (body_code (λ depth. depth) example) [
+      | some code ↦ code then W.◌⨾◌ unreachable W.done
+      | none ↦ W.done
+    ];
+  } ];
+  table = [];
+  globals = [];
+  pages = 1;
+  max_pages = 1;
+  data_segments = [];
+}
+
+pub results : List (List ℕ)
+results = [
+  module_bytes m,
+  observed m 0 [ i64_of 64, i64_of 0 ] [ 64 ],
+  observed m 0 [ i64_of 64, i64_of 1 ] [ 64 ],
+  observed m 0 [ i64_of 128, i64_of 10 ] [ 128 ],
+  observed m 0 [ i64_of 65528, i64_of 100 ] [ 65528 ]
+]

@@ -1,0 +1,285 @@
+-- What is proved of each rvalue: it yields its value in its home. Computed rvalues are proved here;
+-- the others, each in its own module, as the bootstrap does.
+--
+-- After the bootstrap's `RattleMiniProof.Simple.Claims` (Apache-2.0, Anthropic PBC).
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use run_action, run_rvalue
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals
+
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Intrinsic, Local, Rvalue, Statement, local_types
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMini.Frames use Home
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object, set
+use RattleMini.Operands as Operands
+from RattleMini.Operands use reader
+from RattleMini.Simple use evaluate, simple
+from RattleMini.Statements.Scalars use computed
+from RattleMini.Words use Command
+from RattleMiniProof.Arithmetic use GivesValue
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Objects.Claims use Writes
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Computed use computed_gives
+
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Proof.Assigning use
+    IsDoneBy, Poised, SameRights, WritesHome, Yields, can_write_home, home_is, is_owed, object_of, same_rights, scene_at,
+    view_of
+from WasmBackend.Proof.Frame use Activation, Described, PublicIn, Scope, encoding_in, rights_in, the_frame
+from WasmBackend.Proof.Homes use home_address, home_facts
+from WasmBackend.Proof.Moves use At, Computation, along, giving, no_action, regrouped, unless_fault
+from WasmBackend.Proof.Promoting use Placed
+from WasmBackend.Proof.Statements use IsDonePlaced
+from WasmBackend.Proof.WordCode use PlacedWord, framed_misses
+from WasmBackend.Words use Promoted, is_framed
+from Prim.Native.Nat use ◌/◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use finish_with
+from RattleDenotation.Expressions use update
+from RattleDenotation.Operations use Call, Op
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use width
+from RattleMemory.Memory use Memory
+from RattleMini.Objects use as_integer, store_integer, width_for
+from RattleMiniProof.Machine.Meaning use Frame
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree
+from native.List use get_elem?
+from WasmBackend.Proof.Reading use is_for_x86, local_found, reads
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The rvalues that the bootstrap proves each in a module of its own (`Simple.Scalars`, `Aggregates`,
+-- `Memory` and `Tables`), as `RattleMiniProof.Simple.evaluates` sorts them; the others are computed.
+abbrev pub IsComputed : Rvalue → Bool
+IsComputed (Syn.operand _) = false
+IsComputed (Syn.choose_bits _ _) = false
+IsComputed (Syn.size_of _) = false
+IsComputed (Syn.align_of _) = false
+IsComputed (Syn.const_value _) = false
+IsComputed (Syn.construct _ _ _) = false
+IsComputed (Syn.extract _ _ _) = false
+IsComputed (Syn.variant_of _) = false
+IsComputed (Syn.load _) = false
+IsComputed (Syn.address_of _) = false
+IsComputed (Syn.variant_at _) = false
+IsComputed (Syn.static_pointer _) = false
+IsComputed (Syn.thread_local_pointer _) = false
+IsComputed (Syn.size_from _) = false
+IsComputed (Syn.align_from _) = false
+IsComputed (Syn.is_same _ _) = false
+IsComputed (Syn.function_pointer _) = false
+IsComputed (Syn.table_pointer _) = false
+IsComputed (Syn.intrinsic (Syn.wide _ _) _) = false
+IsComputed (Syn.intrinsic (Intrinsic.select _) _) = false
+IsComputed (Syn.intrinsic (Syn.black_box _) _) = false
+IsComputed (Syn.intrinsic Syn.prefetch _) = false
+IsComputed (Syn.intrinsic Syn.spin_loop _) = false
+IsComputed (Syn.intrinsic (Syn.repeat _) _) = false
+IsComputed (Syn.intrinsic (Syn.transmute _ _) _) = false
+IsComputed (Syn.intrinsic Syn.expose_provenance _) = false
+IsComputed (Syn.intrinsic Syn.with_exposed_provenance _) = false
+IsComputed _ = true
+
+-- The simple statements other than assignments.
+abbrev pub IsAssignment : Statement → Bool
+IsAssignment (Syn.assign _ _) = true
+IsAssignment _ = false
+
+-- A number that is set in a home, from placed words.
+pub set_placed : (promoted : List Promoted) (frame : Frame) (bytes : ℕ → ℕ) (to : Object) (it : Number) (command : Command)
+    → set to it ≡ some command → is_framed to.address ≡ true
+    → PlacedWord promoted frame bytes it.low → PlacedWord promoted frame bytes it.high
+    → Placed promoted frame bytes command
+unfolding set store_integer
+set_placed promoted frame bytes to it command found at low high =
+    let (ty, _, same) = bind_found (as_integer to.type) _ found in
+    subst (Placed promoted frame bytes) (some-injective _ _ same) (by_width ty (width_for (width ty / 8)) refl)
+  where
+    by_width : (ty : IntTy) (o : Option Width) → width_for (width ty / 8) ≡ o
+        → Placed promoted frame bytes (store_integer ty to.address it)
+    by_width _ (some w) is =
+        let there = framed_misses promoted frame bytes to.address (byte_count w) at in rw is (there.0, low, there.1)
+    by_width _ none is =
+        let there = framed_misses promoted frame bytes to.address 16 at in rw is (there.0, low, high, there.1)
+
+mod _ {this : Activation} {scope : Scope this} where
+  pub sets_home :
+      {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+      (now : Poised this scope locals h bytes) (local : Local) (home : Home) (result : Number)
+      (command : Command) (value : Value) (n : ℤ)
+      → this.plan.home local ≡ some home
+      → set (object_of home) result ≡ some command
+      → number_of value ≡ some n
+      → HasPublicProvenance (PublicIn this h.memory) value
+      → GivesValue (scene_at now) result value
+      → WritesHome now command home value
+  sets_home {h = h} {bytes = bytes} now local home result command value n is_home found is_number
+        is_public given is_of =
+      let on_x86 = is_for_x86 {this = this} in
+      let facts = home_facts this local home is_home in
+      let same : scalar_size value ≡ home.size = some-injective _ _ (
+        sym (
+          scalar_has_size this.context.declarations on_x86 (Described this) h.memory value home.type
+            n is_number is_of)
+        ∙ facts.has_size) in
+      subst
+        (λ size.
+          Writes this.context.declarations (encoding_in this h.memory) (scene_at now) command
+            (home_address this home) size value)
+        same
+        (set_writes this.context.declarations on_x86 (Described this) h.memory (scene_at now)
+          (object_of home) result command (home_address this home) value n found is_of is_number
+          is_public (home_is this h bytes now.well_formed.has_bytes home facts)
+          (subst⁻¹ (AllIn (rights_in this h).may_write (home_address this home)) same
+            (can_write_home now home facts))
+          given)
+
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- A statement that compiles to one command. After `RattleMiniProof.Simple.Claims.IsSimple`.
+  abbrev pub IsSimple : Statement → Type 1
+  IsSimple statement =
+      (command : Command)
+      → simple this.context this.plan this.places statement ≡ some command
+      → IsDoneBy target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) statement locals) command
+
+  abbrev pub Evaluates : Rvalue → Type 1
+  Evaluates rvalue =
+      (local : Local) (home : Home) (command : Command)
+      → this.plan.home local ≡ some home
+      → evaluate this.context this.plan this.places local (object_of home) rvalue ≡ some command
+      → Yields target this scope (λ locals. run_action (Mir.evaluate this.context locals rvalue))
+          command home
+
+  -- ---- With the premise that some homes are promoted takes
+
+  -- As `Assigning.Yields`, and the command's access through MIR's pointer is placed.
+  abbrev pub YieldsPlaced : (Locals → Tree (Op ⊕ Call) Value) → Command → Home → Type 1
+  YieldsPlaced tree command it =
+      (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+      (next : Value → Computation)
+      → Poised this scope locals h bytes
+      → ((value : Value) (later : Heap) → SameRights this h later
+          → (now : Poised this scope locals later bytes)
+          → WritesHome now command it value
+          → (IsOf this.context.declarations value it.type → Placed this.promoted (the_frame this) bytes command)
+          → At target Goal later.memory (next value))
+      → At target Goal h.memory (tree locals >>= next)
+
+  -- What MIR writes to a local is of its home's type. As in `Assigning.is_owed`.
+  written_is_of : (locals : Locals) (local : Local) (it : Home) (value : Value) (changed : Locals)
+      → this.plan.home local ≡ some it
+      → Den.write this.context (local_types this.f) locals local value ≡ some changed
+      → IsOf this.context.declarations value it.type
+  written_is_of locals local it value changed is_home written =
+      let (ty, listed, kept) = bind_found (get_elem? (local_types this.f) local) _ written in
+      let (is_typed, _) =
+        only_if_found (has_type this.context value ty) (update locals local value) kept in
+      let (own, _, also, is_concrete, _, _, _, _) = this.is_planned.is_home local it is_home in
+      is_of_type this.context value ty it.type
+        (rw (← some-injective own ty (sym also ∙ listed)) is_concrete) is_typed
+
+  -- As `Assigning.assigns`.
+  pub assigns_placed :
+      (tree : Locals → Tree (Op ⊕ Call) Value) (command : Command) (local : Local) (it : Home)
+      → this.plan.home local ≡ some it
+      → YieldsPlaced tree command it
+      → IsDonePlaced this.promoted target this scope
+          (λ locals. tree locals >>= finish_with this.context (local_types this.f) locals local) command
+  assigns_placed tree command local it is_home yields Goal locals h bytes rest now next =
+      regrouped target _ _ rest (
+        yields Goal locals h bytes _ now λ value later same still writes placed.
+          unless_fault target _ λ flow found.
+            let (changed, written, is_flow) =
+              bind_found (Den.write this.context (local_types this.f) locals local value) _ found in
+            along target (ap rest (sym (some-injective _ _ is_flow)))
+              (next changed later same (is_owed still local it command value changed is_home written writes)
+                (placed (written_is_of locals local it value changed is_home written))))
+
+  -- Forgetting that the command is placed.
+  pub unplaced : {tree : Locals → Tree (Op ⊕ Call) Value} {command : Command} {home : Home}
+      → YieldsPlaced tree command home → Yields target this scope tree command home
+  unplaced yields Goal locals h bytes next now rest =
+      yields Goal locals h bytes next now λ value later same still writes _. rest value later same still writes
+
+  -- As `Claims.Evaluates`, and the command is placed.
+  abbrev pub EvaluatesPlaced : Rvalue → Type 1
+  EvaluatesPlaced rvalue =
+      (local : Local) (home : Home) (command : Command)
+      → this.plan.home local ≡ some home
+      → evaluate this.context this.plan this.places local (object_of home) rvalue ≡ some command
+      → YieldsPlaced (λ locals. run_action (Mir.evaluate this.context locals rvalue)) command home
+
+  -- An assignment of such an rvalue, which is one action.
+  pub assign_placed : (index : Local) (rvalue : Rvalue) (command : Command)
+      → simple this.context this.plan this.places (Syn.assign index rvalue) ≡ some command
+      → ((action : Option Action) → Den.run_rvalue this.context.declarations.target rvalue action ≡ run_action action)
+      → EvaluatesPlaced rvalue
+      → IsDonePlaced this.promoted target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) (Syn.assign index rvalue) locals) command
+  unfolding simple
+  assign_placed index rvalue command found is_action evaluates =
+      let (to, is_local, is_evaluated) =
+        bind_found (Operands.local this.context this.plan this.places index) _ found in
+      let (home, is_home, same) = local_found {this = this} index to is_local in
+      let compiled = rw same at is_evaluated in
+      assigns_placed
+        (λ locals. Den.run_rvalue this.context.declarations.target rvalue (Mir.evaluate this.context locals rvalue))
+        command index home is_home
+        λ Goal locals h bytes next now rest.
+          along target (ap (λ tr. tr >>= next) (is_action (Mir.evaluate this.context locals rvalue)))
+            (evaluates index home command is_home compiled Goal locals h bytes next now rest)
+
+  -- Such an rvalue, forgetting that its command is placed.
+  pub evaluates_unplaced : (rvalue : Rvalue) → EvaluatesPlaced rvalue → Evaluates rvalue
+  evaluates_unplaced rvalue evaluates local home command is_home found =
+      unplaced {command = command} {home = home} (evaluates local home command is_home found)
+
+  -- An rvalue that the backend computes as a number.
+  pub by_computing : (rvalue : Rvalue) (local : Local) (home : Home) (command : Command)
+      → this.plan.home local ≡ some home
+      → bind
+          (computed this.context (reader this.context this.plan this.places) rvalue)
+          (set (object_of home))
+        ≡ some command
+      → Yields target this scope
+          (λ locals. run_action (Mir.evaluate this.context locals rvalue))
+          command home
+  by_computing rvalue local home command is_home found Goal locals h bytes next now rest =
+      by_action (Mir.evaluate this.context locals rvalue) refl
+    where
+      by_action : (action : Option Action)
+          → Mir.evaluate this.context locals rvalue ≡ action
+          → At target Goal h.memory (run_action action >>= next)
+      by_action none _ = no_action target next
+      by_action (some action) is_action =
+          let (result, is_computed, is_set) = bind_found _ (set (object_of home)) found in
+          let it =
+            computed_gives this.context locals (PublicIn this h.memory) (scene_at now) _ rvalue
+              result action (is_for_x86 {this = this}) (reads (view_of now)) is_computed is_action in
+          along target (ap (λ a. run_action (some a) >>= next) it.is_value) (
+            giving target next it.value (
+              rest it.value h (same_rights this h) now (
+                sets_home now local home result command it.value it.n is_home is_set it.is_number
+                  it.is_public it.gives)))

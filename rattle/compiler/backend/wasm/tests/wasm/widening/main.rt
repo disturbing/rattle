@@ -1,0 +1,19 @@
+// A system call's narrow operands go to the host widened with zeros, as Rattle's x86-64 backend
+// passes them: a `u32` that wrapped, one made from a negative `i32`, and one from a `u8` that
+// wrapped, are each the descriptor 1, whatever the bytes above them held. Plain Rattle: `as` must
+// fit, so the narrow values come from wrapping arithmetic and `cast_unsigned`.
+#![targets("x86_64-linux")]
+
+#[unconfined]
+fn main() {
+    let most: u32 = 4294967295;
+    let wrapped = most.wrapping_add(2);
+    let wide: i32 = -2147483647;
+    let from_i32 = wide.cast_unsigned() ^ 0x8000_0000;
+    let byte = 255u8.wrapping_add(2);
+    let from_u8 = byte as u32;
+    let a = std::os::linux::write(wrapped, b"from a wrapped u32\n");
+    let b = std::os::linux::write(from_i32, b"from an i32\n");
+    let c = std::os::linux::write(from_u8, b"from a u8\n");
+    println!("{a} {b} {c}");
+}

@@ -1,0 +1,538 @@
+-- A thread local's address: MIR finds the thread's copy, or makes it, where the code computes it,
+-- at the thread pointer (0) plus the thread local's place in the image (`Areas`).
+--
+-- After Rattle's bootstrap proof, `bootstrap/proof/src/Simple/Memory.antt` (Apache-2.0, Anthropic
+-- PBC): `local_layout`, `thread_is` and the shape of `evaluates_thread_local_pointer` are its.
+-- `clear_unless_shared` is `RattleFunction.Proofs.Moves`' (Apache-2.0, Anthropic PBC).
+--
+-- MIR's machine may make the copy at any address that is aligned, not null and clear of the live
+-- blocks (`RattleMemory.ThreadLocals.own_copy`); the run where it makes it at the thread local's
+-- area is one of MIR's runs, and the one the code follows. The area is always the code's to reach
+-- (`Frame.rights_in`), so making the copy changes no rights.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Context use performs, type_layout
+from RattleDenotation.Denotation use or_fault
+from RattleDenotation.Operations use find_thread_local, on_world
+from RattleTrees.Node use op
+from RattleTrees.Tree use node, ◌>>=◌
+from WasmBackend.Proof.Moves use At
+from RattleDenotation.Expressions use Locals
+from RattleMiniProof.Invariant use Heap
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_real
+from RattleFunction.Proofs.Blocks use
+    Changes, any_at, any_found, append_changes, by_equality, by_test, unknown_block
+from RattleFunction.Proofs.Frame use InFrame, after_change, block_found, change_agrees, change_grows, own_view
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target, address_space, x86_64
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleLanguage.Value use BlockId, byte, no_provenance, ptr
+from RattleMemory.Memory use
+    Block, Memory, allocate, find_block, has_address, is_clear_of, new_block, pointer_into,
+    thread_local
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMini.Words use Word
+from RattleFunction.Processor use Setting
+from RattleMini.Item use Places, local_item
+from RattleMini.Operands use item_address
+from RattleMini.Simple use evaluate
+from RattleMini.Words use thread_pointer
+from RattleMiniProof.Machine.Scene use Is, Scene
+from RattleMiniProof.Objects.Addresses use sum_is
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
+from WasmBackend.Proof.Alone use main_thread
+from WasmBackend.Proof.Areas use
+    Area, HasNoCopy, InArea, Ready, copy_kind, found_in, kind_copy, none_found, same_area
+from WasmBackend.Proof.Assigning use Poised, SameRights, same_rights, scene_at
+from WasmBackend.Proof.Claims use Evaluates
+from WasmBackend.Proof.Exposed use fresh_keeps_real
+from WasmBackend.Proof.Frame use Activation, Described, Scope
+from WasmBackend.Proof.Homes use home_facts, still_has_value
+from WasmBackend.Proof.Moves use along, if_found, stepping
+from WasmBackend.Proof.Reaches use local_step
+from WasmBackend.Proof.Reading use item_found
+from WasmBackend.Proof.Stack use append_nil
+from WasmBackend.Proof.Steps use gives_word, sets_home
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+any_snoc : {A : Type 0} (test : A → Bool) (xs : List A) (y : A)
+    → any test (xs ++ [ y ]) ≡ (any test xs || test y)
+any_snoc _ [] _ = grind_qf
+any_snoc test (_ ∷ xs) y = grind_qf only (any_snoc test xs y)
+
+all_of : {A : Type 0} (test : A → Bool) (xs : List A)
+    → ((k : ℕ) (x : A) → get_elem? xs k ≡ some x → test x ≡ true)
+    → all test xs ≡ true
+all_of _ [] _ = refl
+all_of test (x ∷ xs) each =
+    grind_qf only (each 0 x refl, all_of test xs (λ k y found. each (suc k) y found))
+
+clear_unless_shared : (new : RattleLanguage.Bytes.Range) (old : Block)
+    → ((address : ℕ) → in_range new address ≡ true → ¬ (has_address old address ≡ true))
+    → is_clear_of new old ≡ true
+clear_unless_shared new old apart =
+    by_test (old.live && RattleLanguage.Bytes.overlap old.addresses new)
+      (λ overlaps. rw overlaps (
+        all_below_of_forall new.size (λ i. not (has_address old (new.start + i)))
+          λ i less.
+            by_test (has_address old (new.start + i))
+              (λ has. absurd (apart (new.start + i) (grind_qf only less) has)) (ap not)))
+      λ is_apart. rw is_apart
+
+-- MIR's layout of a thread local, as `layout_of_local` has it.
+local_layout :
+    (declarations : Declarations) (id : StaticId) (item : Mir.ThreadLocal)
+    (environment : Environment) (layout : Layout)
+    → declarations.thread_locals id ≡ some item
+    → instantiate declarations (record { parameter_count = 0; terms = item.terms }) []
+      ≡ some environment
+    → type_layout (record { declarations = declarations; environment = environment }) item.type
+      ≡ some layout
+    → layout_of_local declarations id ≡ some layout
+local_layout declarations _ item _ _ has_item has_environment has_layout =
+    let typed = λ (it : Mir.ThreadLocal) (terms : Environment).
+      type_layout (record { declarations = declarations; environment = terms }) it.type in
+    ap
+      (λ found. bind found λ (it : Mir.ThreadLocal).
+        bind (instantiate declarations (record { parameter_count = 0; terms = it.terms }) [])
+          (typed it))
+      has_item
+    ∙ ap (λ found. bind found (typed item)) has_environment
+    ∙ has_layout
+
+thread_is : (scene : Scene) → Is scene thread_pointer scene.frame.thread
+unfolding RattleMiniProof.Machine.Meaning.CanCompute RattleMiniProof.Machine.Meaning.value
+thread_is _ = record { can_compute = tt; has_value = refl }
+
+-- ## Making the copy at its area
+
+mod _ (setting : Setting) (image : ℕ) (places : Places) {memory : Memory} {bytes : ℕ → ℕ}
+    (ready : Ready setting image places memory bytes)
+    (id : StaticId) (area : Area setting.program.declarations image places id)
+    (none_yet : HasNoCopy setting image places memory id) where
+  abbrev pub start : ℕ
+  start = image + area.offset
+
+  abbrev pub copy : Block
+  copy =
+      new_block (thread_local id main_thread) (range start area.layout.size)
+        λ _. byte 0 no_provenance
+
+  abbrev pub after : Memory
+  after = memory ++ [ copy ]
+
+  page_is : x86_64.page_size ≡ 4096
+  page_is = refl
+
+  -- The copy's addresses are its area's.
+  abbrev pub in_copy : (a : ℕ) → has_address copy a ≡ true
+      → InArea setting.program.declarations image places a
+  in_copy a has = record { id = id; area = area; inside = (grind_qf only has, grind_qf only has) }
+
+  pub fits_here :
+      (x86_64.page_size ≤ start) × (start + area.layout.size < 2 ^ 32)
+        × (start % area.layout.align ≡ 0)
+  fits_here = ready.fits id area
+
+  pub copy_is_real : is_real copy ≡ true
+  copy_is_real = grind_qf only (fits_here.0, fits_here.1, page_is)
+
+  pub changes : Changes memory (length memory) copy after
+  changes =
+      subst (λ m. Changes memory (length m) copy (m ++ [ copy ])) (append_nil memory)
+        (append_changes memory 0 copy).1
+
+  pub is_fresh : get_elem? memory (length memory) ≡ none
+  is_fresh =
+      subst (λ m. get_elem? memory (length m) ≡ none) (append_nil memory)
+        (append_changes memory 0 copy).0
+
+  -- No block has an address in the area: there is no copy yet.
+  pub clear : (k : BlockId) (block : Block) (a : ℕ)
+      → get_elem? memory k ≡ some block
+      → has_address block a ≡ true
+      → has_address copy a ≡ true
+      → ⊥
+  clear k block a found has mine =
+      let kind = ready.only_copy k block a (in_copy a mine) found has in
+      cc only (sym (kind_copy id main_thread block kind) ∙ none_yet k block found)
+
+  pub allocates : (tg : Target) → address_space tg ≡ 2 ^ 64
+      → allocate tg copy area.layout.align memory
+        ≡ RattleMemory.Result.done (pointer_into (length memory) start, after)
+  allocates tg space =
+      let first : (ltb 0 start && eqb (start % area.layout.align) 0) ≡ true =
+        grind_qf only (fits_here.0, fits_here.2, page_is) in
+      let second : ltb (start + area.layout.size) (address_space tg) ≡ true =
+        grind_qf only (fits_here.1, space) in
+      let third : all (is_clear_of (range start area.layout.size)) memory ≡ true =
+        all_of (is_clear_of (range start area.layout.size)) memory λ k block found.
+          clear_unless_shared (range start area.layout.size) block λ a inside has.
+            clear k block a found has (grind_qf only inside) in
+      rw (first, second, third) refl
+
+  -- Each block after: the copy, or one before.
+  pub block_after : (k : BlockId) (block : Block)
+      → get_elem? after k ≡ some block
+      → ((k ≡ length memory) × (block ≡ copy)) ⊎ (get_elem? memory k ≡ some block)
+        ⊎ (block ≡ unknown_block)
+  block_after k block get =
+      by_equality k (length memory)
+        (λ same. inl (same, some-injective _ _ (sym get ∙ ap (get_elem? after) same ∙ changes.here)))
+        λ differs. elim (changes.elsewhere k differs) [
+          | inl kept ↦ inr (inl (sym kept ∙ get))
+          | inr (_, unknown) ↦ inr (inr (some-injective _ _ (sym get ∙ unknown)))
+        ]
+
+  pub still : (k : BlockId) (block : Block) → get_elem? memory k ≡ some block
+      → get_elem? after k ≡ some block
+  still k block found =
+      by_equality k (length memory)
+        (λ same.
+          absurd (none-ne-some block (sym is_fresh ∙ ap (get_elem? memory) (sym same) ∙ found)))
+        λ differs. elim (changes.elsewhere k differs) [
+          | inl kept ↦ kept ∙ found
+          | inr (never, _) ↦ absurd (none-ne-some block (sym never ∙ found))
+        ]
+
+  -- What holds of the areas once the copy is made.
+  pub copy_ready : Ready setting image places after bytes
+  copy_ready = record {
+    fits = ready.fits;
+    off_stack = ready.off_stack;
+    not_outside = ready.not_outside;
+    apart = ready.apart;
+    copy_at = λ k block own owner get kind. elim (block_after k block get) [
+      | inl (_, is_copy) ↦
+          let kinds : thread_local id main_thread ≡ thread_local own owner =
+            ap (λ (b : Block). b.kind) (sym is_copy) ∙ kind in
+          let same : id ≡ own =
+            ap (λ kd. elim kd [ thread_local x _ ↦ x | _ ↦ id ]) kinds in
+          subst
+            (λ x. (it : Area setting.program.declarations image places x)
+              × (block.addresses ≡ range (image + it.offset) it.layout.size))
+            same (area, ap (λ (b : Block). b.addresses) is_copy)
+      | inr (inl was) ↦ ready.copy_at k block own owner was kind
+      | inr (inr unknown) ↦ absurd (cc only (ap (λ (b : Block). b.kind) (sym unknown) ∙ kind))
+    ];
+    only_copy = λ k block a it get has. elim (block_after k block get) [
+      | inl (_, is_copy) ↦
+          let mine : has_address copy a ≡ true =
+            subst (λ (b : Block). has_address b a ≡ true) is_copy has in
+          let same : it.id ≡ id = ready.apart a it (in_copy a mine) in
+          ap (λ (b : Block). b.kind) is_copy ∙ ap (λ x. thread_local x main_thread) (sym same)
+      | inr (inl was) ↦ ready.only_copy k block a it was has
+      | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+    ];
+    zeros = λ a it none_after. ready.zeros a it λ k block found. none_after k block (still k block found);
+  }
+
+  -- The block that has a byte, after.
+  byte_found : (a : ℕ) (k : BlockId) (block : Block)
+      → get_elem? after k ≡ some block
+      → has_byte a block ≡ true
+      → ((k ≡ length memory) × (block ≡ copy)) ⊎ (get_elem? memory k ≡ some block)
+  byte_found a k block get has = elim (block_after k block get) [
+    | inl it ↦ inl it
+    | inr (inl old) ↦ inr old
+    | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+  ]
+
+  -- MIR's memory is still well formed: the copy is real, in the image, and apart from the stack,
+  -- the image's constants and every other block.
+  pub copy_formed : IsWellFormed setting memory bytes → IsWellFormed setting after bytes
+  copy_formed formed = record {
+    has_bytes = formed.has_bytes;
+    has_image = formed.has_image;
+    is_mapped = λ a holds.
+        by_test (any (has_byte a) after)
+          (λ yes.
+            let (k, block, get, has) = any_found (has_byte a) after yes in
+            elim (byte_found a k block get has) [
+              | inl (_, is_copy) ↦
+                  let it = in_copy a (grind_qf only (rw is_copy at has)) in
+                  (omega only (it.inside, fits_here.0, page_is),
+                    omega only (it.inside, fits_here.1, page_is))
+              | inr old ↦
+                  formed.is_mapped a (grind_qf only (any_at (has_byte a) memory k block old has))
+            ])
+          λ no. formed.is_mapped a (grind_qf only (holds, no, any_snoc (has_byte a) memory copy));
+    image_is_apart = λ a out.
+        let old = formed.image_is_apart a out in
+        by_test (any (λ (b : Block). has_byte a b && b.writable) after)
+          (λ yes.
+            let (k, block, get, passes) =
+              any_found (λ (b : Block). has_byte a b && b.writable) after yes in
+            let has : has_byte a block ≡ true = grind_qf only passes in
+            elim (byte_found a k block get has) [
+              | inl (_, is_copy) ↦
+                  let it = in_copy a (grind_qf only (rw is_copy at has)) in
+                  absurd (grind_qf only (out, ready.not_outside a it))
+              | inr was ↦
+                  absurd (grind_qf only (old,
+                    any_at (λ (b : Block). has_byte a b && b.writable) memory k block was passes))
+            ])
+          λ no. grind_qf only (old, no);
+    cache_is_apart = λ a cached.
+        let old = formed.cache_is_apart a cached in
+        by_test (any (has_byte a) after)
+          (λ yes.
+            let (k, block, get, has) = any_found (has_byte a) after yes in
+            elim (byte_found a k block get has) [
+              | inl (_, is_copy) ↦
+                  let it = in_copy a (grind_qf only (rw is_copy at has)) in
+                  absurd (grind_qf only (cached, ready.not_outside a it))
+              | inr was ↦ absurd (grind_qf only (old, any_at (has_byte a) memory k block was has))
+            ])
+          λ no. grind_qf only (old, no);
+    has_statics = λ k block item get holds. elim (block_after k block get) [
+      | inl (_, is_copy) ↦ absurd (grind_qf only (rw is_copy at holds))
+      | inr (inl was) ↦ formed.has_statics k block item was holds
+      | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at holds))
+    ];
+    are_disjoint = λ x y a both.
+        let (bx, getx, hx) = block_found (has_byte a) after x (grind_qf only both) in
+        let (by, gety, hy) = block_found (has_byte a) after y (grind_qf only both) in
+        elim (byte_found a x bx getx hx) [
+          | inl (x_is, x_copy) ↦ elim (byte_found a y by gety hy) [
+              | inl (y_is, _) ↦ x_is ∙ sym y_is
+              | inr y_was ↦
+                  absurd (clear y by a y_was (grind_qf only hy)
+                    (grind_qf only (rw x_copy at hx)))
+            ]
+          | inr x_was ↦ elim (byte_found a y by gety hy) [
+              | inl (_, y_copy) ↦
+                  absurd (clear x bx a x_was (grind_qf only hx) (grind_qf only (rw y_copy at hy)))
+              | inr y_was ↦
+                  formed.are_disjoint x y a
+                    (grind_qf only (ap (λ o. elim o [ some b ↦ has_byte a b | none ↦ false ]) x_was ∙ hx,
+                      ap (λ o. elim o [ some b ↦ has_byte a b | none ↦ false ]) y_was ∙ hy))
+            ]
+        ];
+    owns_stack = λ k block a get has inside. elim (block_after k block get) [
+      | inl (_, is_copy) ↦
+          let it = in_copy a (subst (λ (b : Block). has_address b a ≡ true) is_copy has) in
+          absurd (grind_qf only (inside, ready.off_stack a it, it.inside, fits_here.1))
+      | inr (inl was) ↦ formed.owns_stack k block a was has inside
+      | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+    ];
+  }
+
+-- ## The frame, once the copy is made
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes)
+    (id : StaticId) (area : Area this.setting.program.declarations this.image this.places id)
+    (none_yet : HasNoCopy this.setting this.image this.places h.memory id) where
+  abbrev ready : Ready this.setting this.image this.places h.memory bytes
+  ready = now.frame.is_laid_out.locals_ready
+
+  abbrev made : Memory
+  made = after this.setting this.image this.places ready id area none_yet
+
+  abbrev the_copy : Block
+  the_copy = copy this.setting this.image this.places ready id area none_yet
+
+  abbrev pub later : Heap
+  later = record { memory = made; touched = h.touched }
+
+  -- The copy's bytes are zeros, as the area's were.
+  in_frame_later : InFrame this.start (Described this) scope.blocks made bytes
+  in_frame_later =
+      let in_frame = now.frame.is_laid_out.in_frame in
+      let changed = changes this.setting this.image this.places ready id area none_yet in
+      let fresh = is_fresh this.setting this.image this.places ready id area none_yet in
+      let grows = change_grows {setting = this.setting} changed λ old found.
+        absurd (none-ne-some old (sym fresh ∙ found)) in
+      let was_none :
+          own_view this.setting none
+          ≡ RattleFunction.Proofs.Frame.or_else (scope.blocks (length h.memory))
+              (RattleFunction.Agreement.own_part this.setting this.start.memory (length h.memory)) =
+        ap (own_view this.setting) (sym fresh) ∙ in_frame.blocks (length h.memory) in
+      after_change in_frame scope.blocks bytes changed grows
+        (change_agrees changed (Described this) bytes bytes grows in_frame.agree
+          (λ a has.
+            let it = in_copy this.setting this.image this.places ready id area none_yet a
+              (grind_qf only has) in
+            (ready.zeros a it none_yet, tt))
+          λ _ _ _ _ _ _. refl)
+        (λ _ _ _. refl) (λ _ _. refl)
+        was_none
+        λ part is_slot.
+          absurd (none-ne-some part (was_none ∙ ap (λ s. RattleFunction.Proofs.Frame.or_else s
+            (RattleFunction.Agreement.own_part this.setting this.start.memory (length h.memory)))
+            is_slot))
+
+  -- Where MIR's memory and the frame are, once the copy is made.
+  pub poised_later : Poised this scope locals later bytes
+  poised_later =
+      let changed = changes this.setting this.image this.places ready id area none_yet in
+      let fresh = is_fresh this.setting this.image this.places ready id area none_yet in
+      let grows = change_grows {setting = this.setting} changed λ old found.
+        absurd (none-ne-some old (sym fresh ∙ found)) in
+      record {
+        frame = record {
+          is_laid_out = record {
+            in_frame = in_frame_later;
+            has_result_address = now.frame.is_laid_out.has_result_address;
+            exposed_are_real =
+                fresh_keeps_real changed refl
+                  (λ _. copy_is_real this.setting this.image this.places ready id area none_yet)
+                  now.frame.is_laid_out.exposed_are_real;
+            locals_ready = copy_ready this.setting this.image this.places ready id area none_yet;
+          };
+          has_values = λ local value is_set.
+              still_has_value this bytes (now.frame.has_values local value is_set) grows
+                λ _ _ _. refl;
+        };
+        well_formed = copy_formed this.setting this.image this.places ready id area none_yet
+          now.well_formed;
+      }
+
+  -- The copy's bytes were the code's to reach already.
+  not_copy : (a : ℕ) → this.has_tables.in_locals a ≡ false → has_byte a the_copy ≡ false
+  not_copy a not_local =
+      by_test (has_byte a the_copy)
+        (λ yes. absurd (grind_qf only (not_local,
+          this.has_tables.locals_in a
+            (in_copy this.setting this.image this.places ready id area none_yet a
+              (grind_qf only yes)))))
+        λ missing. missing
+
+  pub same_rights_later : SameRights this h later
+  same_rights_later =
+      (λ a. by_test (this.has_tables.in_locals a)
+          (λ yes. grind_qf only yes)
+          λ outside. grind_qf only (outside, not_copy a outside, any_snoc (has_byte a) h.memory the_copy),
+        λ a. by_test (this.has_tables.in_locals a)
+          (λ yes. grind_qf only yes)
+          λ outside.
+            grind_qf only (outside, not_copy a outside, any_snoc (has_byte a) h.memory the_copy,
+            any_snoc (λ (b : Block). has_byte a b && b.writable) h.memory the_copy))
+
+-- ## The rvalue
+
+mod _ (tg : Target) (this : Activation) (scope : Scope this) (target_is : tg ≡ x86_64) where
+  page_size_is : x86_64.page_size ≡ 4096
+  page_size_is = refl
+
+  pub evaluates_thread_local_pointer :
+      (id : StaticId) → Evaluates tg this scope (Mir.thread_local_pointer id)
+  unfolding evaluate
+  evaluates_thread_local_pointer id target home command is_home found goal locals h bytes next now
+        rest =
+      let (word, is_item, sets) =
+        bind_found (item_address this.context this.plan this.places (local_item id)) _ found in
+      let (address, is_at, _, is) = item_found {this = this} (local_item id) word is_item in
+      let declarations = this.context.declarations in
+      let facts = home_facts this target home is_home in
+      let space : address_space tg ≡ 2 ^ 64 =
+        subst (λ t. address_space t ≡ 2 ^ 64) (sym target_is) refl in
+      if_found tg next
+        (cond declarations.target.has_thread_locals (declarations.thread_locals id) none) _
+        λ item is_declared.
+          let has_item = (cond_found _ _ is_declared).1 in
+          if_found tg next
+            (instantiate declarations (record { parameter_count = 0; terms = item.terms }) []) _
+            λ environment has_environment.
+              if_found tg next
+                (type_layout (record this.context { environment = environment }) item.type)
+                (λ (layout : Layout). performs (on_world (find_thread_local id layout.size layout.align))
+                  λ pointer. some (ptr pointer))
+                λ layout has_layout.
+                  let is_layout =
+                    local_layout declarations id item environment layout has_item has_environment
+                      has_layout in
+                  let area : Area this.setting.program.declarations this.image this.places id =
+                    record {
+                      offset = is_at.0;
+                      layout = layout;
+                      is_placed = is_at.1;
+                      has_layout =
+                          subst (λ d. layout_of_local d id ≡ some layout) this.same_declarations
+                            is_layout;
+                    } in
+                  let start = this.image + is_at.0 in
+                  let ready = now.frame.is_laid_out.locals_ready in
+                  let fits = ready.fits id area in
+                  -- The code's word: the thread pointer, 0, plus the area's place.
+                  let word_is = λ (later : Heap) (still : Poised this scope locals later bytes)
+                      (bits : ℕ) (same : bits ≡ start).
+                    let scene = scene_at still in
+                    let sum =
+                      sum_is scene thread_pointer word scene.frame.thread address (thread_is scene)
+                        (is scene refl) in
+                    gives_word scene 8 _ bits sum.can_compute
+                      (omega only (sum.has_value, this.no_thread, is_at.2, fits.1, same)) in
+                  along tg (node-bind _ next) (
+                    (elim (find_block (is_copy_of id main_thread) 0 h.memory)
+                      as (λ f. find_block (is_copy_of id main_thread) 0 h.memory ≡ f
+                        → At tg goal h.memory
+                            (node (op (inl (on_world (find_thread_local id layout.size layout.align)))
+                              (λ p. or_fault (some (ptr p)) >>= next)))) [
+                      | some fd ↦ λ is_found.
+                          let (index, k_is, get, passes) =
+                            found_in (is_copy_of id main_thread) 0 h.memory fd.0 fd.1 is_found in
+                          let kind = copy_kind id main_thread fd.1 passes in
+                          let (other, addresses) = ready.copy_at index fd.1 id main_thread get kind in
+                          let same =
+                            same_area this.setting.program.declarations this.image this.places other
+                              area in
+                          let start_is : fd.1.addresses.start ≡ start =
+                            ap (λ (r : RattleLanguage.Bytes.Range). r.start) addresses
+                            ∙ ap (λ o. this.image + o) same.0 in
+                          let get_it : get_elem? h.memory fd.0 ≡ some fd.1 =
+                            ap (get_elem? h.memory) (omega only k_is) ∙ get in
+                          let real : is_real fd.1 ≡ true =
+                            grind_qf only (start_is, fits.0, fits.1, page_size_is) in
+                          let does :
+                              own_copy tg main_thread id layout.size layout.align start h.memory
+                              ≡ RattleMemory.Result.done
+                                  (pointer_into fd.0 fd.1.addresses.start, h.memory) =
+                            rw is_found refl in
+                          let p = pointer_into fd.0 fd.1.addresses.start in
+                          stepping (local_step {address = start} (root-node _) does) (
+                            along tg (pure-bind (ptr p) next) (
+                              rest (ptr p) h (same_rights this h) now (
+                                sets_home now home _ command (ptr p) _ facts sets refl
+                                  (ap (λ o. elim o [ some b ↦ is_real b | none ↦ false ]) get_it
+                                    ∙ real)
+                                  (word_is h now fd.1.addresses.start start_is))))
+                      | none ↦ λ is_none.
+                          let none_yet : HasNoCopy this.setting this.image this.places h.memory id =
+                            λ k b get. none_found (is_copy_of id main_thread) 0 h.memory is_none k b get in
+                          let made = later now id area none_yet in
+                          let still = poised_later now id area none_yet in
+                          let does :
+                              own_copy tg main_thread id layout.size layout.align start h.memory
+                              ≡ RattleMemory.Result.done
+                                  (pointer_into (length h.memory) start, made.memory) =
+                            rw is_none
+                              (allocates this.setting this.image this.places ready id area none_yet
+                                tg space) in
+                          let changed = changes this.setting this.image this.places ready id area none_yet in
+                          let p = pointer_into (length h.memory) start in
+                          stepping (local_step {address = start} (root-node _) does) (
+                            along tg (pure-bind (ptr p) next) (
+                              rest (ptr p) made (same_rights_later now id area none_yet) still (
+                                sets_home still home _ command (ptr p) _ facts sets refl
+                                  (ap (λ o. elim o [ some b ↦ is_real b | none ↦ false ]) changed.here
+                                    ∙ copy_is_real this.setting this.image this.places ready id area
+                                        none_yet)
+                                  (word_is made still start refl))))
+                    ]) refl)

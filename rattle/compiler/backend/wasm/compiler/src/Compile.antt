@@ -1,0 +1,90 @@
+-- The compiler. It takes MIR's structured control as it is, and each local to a WebAssembly local.
+--
+-- Every value is an `i64`: a `u64`, a pointer's 64-bit address, or a `bool` as 0 or 1. MIR's
+-- pointers stay 64 bits wide, as Rattle's library wants, while the memory's addresses have 32: each
+-- access drops the top half, which is zero in every address that exists.
+
+use Prim.Native.Nat
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    Body, Operand, Place, Rvalue, Statement, Ty, copy, constant, deref, exit, int, seq, skip, u64, wrapping
+from RattleLanguage.Target use Target, x86_64
+use RattleLanguage.Syntax as Mir
+from Wasm.Syntax use
+    Code, Instr, add, binary, bits64, block, br, change, compare, const, done, eq, extend_i32, i64, i64_of,
+    if, local_get, local_set, loop, lt, mul, plain, return, sub, unreachable, unsigned, wrap_i64,
+    ◌then◌, ◌⨾◌
+use Wasm.Syntax as W
+from native.Bool use ltb
+from std.Bool use false
+from std.Option use Option, none, some
+
+-- What WebAssembly offers a program that is alone in its module.
+abbrev pub wasm : Target
+wasm = record x86_64 {
+  page_size = 65536;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}
+
+abbrev pub operand_code : Operand → Option Instr
+operand_code (copy local) = some (local_get local)
+operand_code (constant (int u64) bits) = only_if (ltb bits (2 ^ 64)) (const (i64_of bits))
+operand_code (constant Mir.bool bits) = only_if (ltb bits 2) (const (i64_of bits))
+operand_code _ = none
+
+abbrev pub operator_code : Mir.BinaryOp → Option Code
+operator_code (Mir.add wrapping) = some (binary i64 add ⨾ done)
+operator_code (Mir.sub wrapping) = some (binary i64 sub ⨾ done)
+operator_code (Mir.mul wrapping) = some (binary i64 mul ⨾ done)
+operator_code Mir.eq = some (compare i64 eq ⨾ change (extend_i32 unsigned) ⨾ done)
+operator_code Mir.lt =
+    some (compare i64 (lt unsigned) ⨾ change (extend_i32 unsigned) ⨾ done)
+operator_code _ = none
+
+-- Leaves the value on the stack.
+abbrev pub rvalue_code : Rvalue → Option Code
+rvalue_code (Rvalue.operand source) = bind (operand_code source) λ i. some (i ⨾ done)
+rvalue_code (Rvalue.binary op (int u64) left right) = bind (operand_code left) λ a.
+    bind (operand_code right) λ b. bind (operator_code op) λ code. some (a ⨾ b ⨾ code)
+rvalue_code (Rvalue.load (deref pointer (int u64))) = bind (operand_code pointer) λ p.
+    some (p ⨾ change wrap_i64 ⨾ W.load i64 bits64 unsigned 0 ⨾ done)
+rvalue_code _ = none
+
+-- `labels` says which WebAssembly label each of MIR's exits is.
+abbrev pub under : (labels : ℕ → ℕ) → ℕ → ℕ
+under labels zero = 0
+under labels (suc depth) = suc (labels depth)
+
+abbrev mutual
+  pub statement_code : (labels : ℕ → ℕ) → Statement → Option Code
+  statement_code _ (Statement.assign target rvalue) =
+      bind (rvalue_code rvalue) λ code. some (code then local_set target ⨾ done)
+  statement_code _ (Statement.store (deref pointer (int u64)) source) =
+      bind (operand_code pointer) λ p. bind (operand_code source) λ value.
+        some (p ⨾ change wrap_i64 ⨾ value ⨾ W.store i64 bits64 0 ⨾ done)
+  -- WebAssembly's `if` is a label too, and MIR's is not.
+  statement_code labels (Statement.cond condition on_true on_false) =
+      bind (operand_code condition) λ c.
+        bind (body_code (λ depth. suc (labels depth)) on_true) λ yes_code.
+          bind (body_code (λ depth. suc (labels depth)) on_false) λ no_code.
+            some (c ⨾ change wrap_i64 ⨾ if plain yes_code no_code ⨾ done)
+  statement_code labels (Statement.block body) =
+      bind (body_code (under labels) body) λ code. some (block plain code ⨾ done)
+  -- MIR's loop goes round at the end of its body, and WebAssembly's only at a branch.
+  statement_code labels (Statement.loop body) =
+      bind (body_code (under labels) body) λ code. some (loop plain (code then br 0 ⨾ done) ⨾ done)
+  statement_code labels (exit depth) = some (br (labels depth) ⨾ done)
+  statement_code _ (Statement.return source) =
+      bind (operand_code source) λ value. some (value ⨾ return ⨾ done)
+  statement_code _ (Statement.abort _) = some (unreachable ⨾ done)
+  statement_code _ Statement.unreachable = some (unreachable ⨾ done)
+  statement_code _ _ = none
+
+  pub body_code : (labels : ℕ → ℕ) → Body → Option Code
+  body_code _ skip = some done
+  body_code labels (seq first rest) = bind (statement_code labels first) λ code.
+      bind (body_code labels rest) λ others. some (code then others)

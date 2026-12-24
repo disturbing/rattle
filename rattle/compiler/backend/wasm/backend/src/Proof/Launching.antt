@@ -1,0 +1,667 @@
+-- MIR's first memory, as the module starts: `Whole.Launch`.
+--
+-- `initial_memory` gives one block for each listed static, in order, at its place in the data
+-- segment; the blocks are apart, and each byte is the segment's, as `gives` says the static's
+-- value encodes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each, each_at, each_weaken
+from RattleDenotation.Context use type_layout
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Options use any, is_some, only_if
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use x86_64
+from RattleDenotation.Program use Program
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMemory.Memory use Block, Memory, has_address, holds_static
+from RattleFunction.Agreement use
+    Agree, Encodes, IsWellFormed, block_is, has_byte, is_outside_mir, is_own, is_private, is_real,
+    own_part
+from RattleFunction.Processor use Image, Setting
+from RattleInstances.Program use no_instances
+from Wasm.Observed use initial, initial_bytes, initial_pages
+from Wasm.Syntax use Module
+from RattleLanguage.Value use BlockId, uninit
+from RattleMiniProof.Data.Chunks use byte_at
+from WasmBackend.Proof.Convention use Shown
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Areas use InArea
+from RattleMemory.Result use done
+from RattleMini.Chunks use Datum, total
+from RattleMini.Item use Item, descriptor_item, static_item, table_item
+from RattleMini.Program use are_distinct, statics_with
+from RattleMini.Source use Source
+from WasmBackend.Program use Tree, data_bytes, datum_of, image, page, places_in, stack_bottom, stack_size
+from WasmBackend.Proof.Emitted use
+    AllKept, Described, IsKept, Laid, address, distinct, each_is_kept, is_at, is_emitted, placement, program
+from WasmBackend.Proof.Segment use data_small, in_data, in_order
+from WasmBackend.Proof.Starting use AreApart, IsEmitted, blocks_of, block_of, first_memory, place_of
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_table_part : Item → Bool
+is_table_part (descriptor_item _) = true
+is_table_part (table_item _) = true
+is_table_part _ = false
+
+pub trichotomy : (x y : ℕ) → (x < y) ⊎ ((x ≡ y) ⊎ (y < x))
+trichotomy x y =
+    by_test (ltb x y) (λ below. inl (grind_qf only below)) λ not_below.
+      by_test (eqb x y) (λ same. inr (inl (grind_qf only same))) λ differs.
+        inr (inr (grind_qf only (not_below, differs)))
+
+pub apart_ranges : (s t m n : ℕ) → (s + m ≤ t) ⊎ (t + n ≤ s) → overlap (range s m) (range t n) ≡ false
+apart_ranges _ _ _ _ (inl before) = grind_qf only before
+apart_ranges _ _ _ _ (inr after) = grind_qf only after
+
+mod _ (source : Source) (statics : List StaticId) (tree : Tree)
+    (is_for_x86 : source.declarations.target ≡ x86_64)
+    (fits : (item : Item) (offset : ℕ) → places_in tree item ≡ some offset → offset < 2 ^ 31)
+    (are_kept : AllKept source (places_in tree) statics)
+    (once : are_distinct statics ≡ true)
+    (datums : List Item) (bytes : List ℕ)
+    (has_bytes : data_bytes source statics (places_in tree) 0 datums ≡ some bytes)
+    (small : image + length bytes + 8 < 2 ^ 31)
+    (from_datums : (id : StaticId) (offset : ℕ) → places_in tree (static_item id) ≡ some offset
+      → (j : ℕ) × (get_elem? datums j ≡ some (static_item id))) where
+  abbrev pub mir : Program
+  mir = program source statics tree
+
+  abbrev pub chosen : Placement source.declarations.target
+  chosen = placement source statics tree
+
+  abbrev pub Emitted : Static → Type 0
+  Emitted = IsEmitted mir chosen is_for_x86
+
+  -- A static with what its datum says of it.
+  abbrev pub Full : Static → Type 0
+  Full item =
+      (it : Emitted item)
+      × Laid source statics tree is_for_x86 fits are_kept datums bytes has_bytes small from_datums
+          item it
+
+  abbrev pub listed : List Static
+  listed = statics_with source statics
+
+  pub fulls : Each Full listed
+  fulls =
+      each_weaken (λ (item : Static). IsKept source (places_in tree) item.id item) Full
+        (λ item kept.
+          is_emitted source statics tree is_for_x86 fits are_kept datums bytes has_bytes small
+            from_datums item kept)
+        listed (each_is_kept source (places_in tree) statics are_kept)
+
+  abbrev pub emitted_of : (items : List Static) → Each Full items → Each Emitted items
+  emitted_of [] _ = tt
+  emitted_of (first ∷ rest) (full, each) = (full.0, emitted_of rest each)
+
+  pub record At (items : List Static) (k : ℕ) (block : Block) : Type 0 where
+    pub item : Static
+    pub is_item : get_elem? items k ≡ some item
+    pub full : Full item
+    pub is_block : block ≡ block_of mir chosen is_for_x86 item full.0 full.0.bytes
+
+  pub block_at : (items : List Static) (each : Each Full items) (k : ℕ) (block : Block)
+      → get_elem? (blocks_of mir chosen is_for_x86 (λ b. b) items (emitted_of items each)) k
+        ≡ some block
+      → At items k block
+  block_at [] _ _ _ never = absurd (none-ne-some _ never)
+  block_at (first ∷ _) (full, _) zero block found =
+      let same : block_of mir chosen is_for_x86 first full.0 full.0.bytes ≡ block =
+        some-injective _ _ found in
+      record {
+        item = first;
+        is_item = refl;
+        full = full;
+        is_block = sym same;
+      }
+  block_at (_ ∷ rest) (_, each) (suc k) block found =
+      let later = block_at rest each k block found in
+      record {
+        item = later.item;
+        is_item = later.is_item;
+        full = later.full;
+        is_block = later.is_block;
+      }
+
+  -- Any two layouts of a static are the same.
+  pub same_layout : (item : Static) (a b : Emitted item) → a.layout ≡ b.layout
+  same_layout item a b =
+      let environment : a.context.environment ≡ b.context.environment =
+        some-injective _ _ (sym a.has_context.1 ∙ b.has_context.1) in
+      let declarations = a.has_context.0 ∙ sym b.has_context.0 in
+      let context : a.context ≡ b.context = λ i. record {
+        declarations = declarations i;
+        environment = environment i;
+      } in
+      some-injective _ _
+        (sym a.has_layout ∙ ap (λ c. type_layout c item.type) context ∙ b.has_layout)
+
+  item_same : (a b : Static) (j : ℕ)
+      → get_elem? datums j ≡ some (static_item a.id)
+      → get_elem? datums j ≡ some (static_item b.id)
+      → a.id ≡ b.id
+  item_same a b _ found_a found_b =
+      ap {B = StaticId} (λ (it : Item). elim it [ static_item id ↦ id | _ ↦ a.id ])
+        (some-injective _ _ (sym found_a ∙ found_b))
+
+  -- Two statics' datums: the earlier ends before the later starts.
+  before : (a b : Static) (fa : Full a) (fb : Full b) → fa.1.index < fb.1.index
+      → fa.1.at + fa.0.layout.size ≤ fb.1.at
+  before a b fa fb lt =
+      let la = fa.1 in
+      let lb = fb.1 in
+      let order =
+        in_order source statics (places_in tree) (address source statics tree)
+          (is_at source statics tree) 0 datums bytes has_bytes la.index lb.index (static_item a.id)
+          (static_item b.id) lt la.is_listed lb.is_listed la.at la.datum lb.at la.has_at
+          la.has_datum lb.has_at in
+      omega only (order, la.size)
+
+  -- Two statics with different ids are at places apart.
+  pub apart_pair : (a b : Static) → Full a → Full b → ¬ (a.id ≡ b.id)
+      → (ea : Emitted a) (eb : Emitted b)
+      → overlap (place_of mir chosen is_for_x86 a ea) (place_of mir chosen is_for_x86 b eb) ≡ false
+  apart_pair a b fa fb differ ea eb =
+      let size_a : ea.layout.size ≡ fa.0.layout.size =
+        ap (λ (l : Layout). l.size) (same_layout a ea fa.0) in
+      let size_b : eb.layout.size ≡ fb.0.layout.size =
+        ap (λ (l : Layout). l.size) (same_layout b eb fb.0) in
+      let start_a = fa.1.is_start in
+      let start_b = fb.1.is_start in
+      let s = chosen.of_static a.id in
+      let t = chosen.of_static b.id in
+      elim (trichotomy fa.1.index fb.1.index) [
+        | inl lt ↦
+            apart_ranges s t ea.layout.size eb.layout.size
+              (inl (omega only (before a b fa fb lt, size_a, start_a, start_b)))
+        | inr rest ↦ elim rest [
+            | inl same ↦
+                absurd (differ (item_same a b fa.1.index fa.1.is_listed
+                  (subst (λ j. get_elem? datums j ≡ some (static_item b.id)) (sym same) fb.1.is_listed)))
+            | inr gt ↦
+                apart_ranges s t ea.layout.size eb.layout.size
+                  (inr (omega only (before b a fb fa gt, size_b, start_a, start_b)))
+          ]
+      ]
+
+  apart_each : (first : Static) (full : Full first) (emitted : Emitted first)
+      (rest : List Static) → Each Full rest
+      → Each (λ (other : Static). ¬ (first.id ≡ other.id)) rest
+      → Each
+          (λ (other : Static). (later : Emitted other)
+            → overlap (place_of mir chosen is_for_x86 first emitted)
+                (place_of mir chosen is_for_x86 other later)
+              ≡ false)
+          rest
+  apart_each _ _ _ [] _ _ = tt
+  apart_each first full emitted (other ∷ rest) (other_full, each) (differs, more) =
+      (λ later. apart_pair first other full other_full differs emitted later,
+        apart_each first full emitted rest each more)
+
+  pub apart_all : (items : List Static) → Each Full items → AreDistinct items
+      → AreApart mir chosen is_for_x86 items
+  apart_all [] _ _ = tt
+  apart_all (first ∷ rest) (full, each) (differs, distinct_rest) =
+      (λ emitted. apart_each first full emitted rest each differs,
+        apart_all rest each distinct_rest)
+
+  pub are_distinct_here : AreDistinct listed
+  are_distinct_here = distinct source (places_in tree) statics are_kept once
+
+  -- MIR's first memory: the listed statics' blocks, in order.
+  pub first : (memory : Memory) × (initial_memory mir chosen ≡ done memory)
+      × (length memory ≡ length listed)
+      × (memory ≡ blocks_of mir chosen is_for_x86 (λ b. b) listed (emitted_of listed fulls))
+  first =
+      let (memory, is_done, _, count, is_memory) =
+        first_memory mir chosen is_for_x86 (emitted_of listed fulls) are_distinct_here
+          (apart_all listed fulls are_distinct_here) in
+      (memory, is_done, count, is_memory)
+
+  abbrev pub memory : Memory
+  memory = first.0
+
+  pub block_in : (k : ℕ) (block : Block) → get_elem? memory k ≡ some block → At listed k block
+  block_in k block found =
+      block_at listed fulls k block
+        (subst (λ (it : Memory). get_elem? it k ≡ some block) first.3 found)
+
+  -- ---- Lists
+
+  pub any_found : {A : Type 0} (test : A → Bool) (xs : List A) → any test xs ≡ true
+      → (k : ℕ) × (x : A) × (get_elem? xs k ≡ some x) × (test x ≡ true)
+  any_found _ [] never = absurd (cc only never)
+  any_found test (first ∷ rest) passes =
+      by_test (test first) (λ is. (0, first, refl, is)) λ is_not.
+        let (k, x, found, holds) = any_found test rest (grind_qf only (passes, is_not)) in
+        (suc k, x, found, holds)
+
+  pub any_none : {A : Type 0} (test : A → Bool) (xs : List A)
+      → ((k : ℕ) (x : A) → get_elem? xs k ≡ some x → test x ≡ false)
+      → any test xs ≡ false
+  any_none _ [] _ = refl
+  any_none test (first ∷ rest) each =
+      grind_qf only (each 0 first refl, any_none test rest (λ k x found. each (suc k) x found))
+
+  pub not_none : {A : Type 0} (xs : List A) (k : ℕ) → k < length xs → get_elem? xs k ≡ none → ⊥
+  not_none [] _ never _ = omega only never
+  not_none (_ ∷ _) zero _ is = none-ne-some _ (sym is)
+  not_none (_ ∷ rest) (suc k) inside is = not_none rest k (omega only inside) is
+
+  -- ---- What the image holds: descriptors and method tables
+
+  abbrev pub holds_at : (address : ℕ) → Item → Bool
+  holds_at a item = elim (places_in tree item) [
+    | some at ↦ elim (datum_of source statics (places_in tree) item) [
+        | some datum ↦ in_range (range (image + at) (total datum.chunks)) a
+        | none ↦ false
+      ]
+    | none ↦ false
+  ]
+
+  abbrev pub in_tables : (address : ℕ) → Bool
+  in_tables a = any (λ item. is_table_part item && holds_at a item) datums
+
+  -- An item that holds an address: where it is, and what it holds.
+  pub record Holds (a : ℕ) (item : Item) : Type 0 where
+    pub at : ℕ
+    pub has_at : places_in tree item ≡ some at
+    pub datum : Datum
+    pub has_datum : datum_of source statics (places_in tree) item ≡ some datum
+    pub inside : (image + at ≤ a) × (a < image + at + total datum.chunks)
+
+  holds_datum : (a at : ℕ) (item : Item) → places_in tree item ≡ some at
+      → (found : Option Datum) → datum_of source statics (places_in tree) item ≡ found
+      → (elim found as (λ _. Bool) [
+        | some datum ↦ in_range (range (image + at) (total datum.chunks)) a
+        | none ↦ false
+      ])
+        ≡ true
+      → Holds a item
+  holds_datum _ at _ has_at (some datum) has_datum inside = record {
+    at = at;
+    has_at = has_at;
+    datum = datum;
+    has_datum = has_datum;
+    inside = (grind_qf only inside, grind_qf only inside);
+  }
+  holds_datum _ _ _ _ none _ never = absurd (cc only never)
+
+  holds_place : (a : ℕ) (item : Item) (found : Option ℕ) → places_in tree item ≡ found
+      → (elim found as (λ _. Bool) [
+        | some at ↦ elim (datum_of source statics (places_in tree) item) [
+            | some datum ↦ in_range (range (image + at) (total datum.chunks)) a
+            | none ↦ false
+          ]
+        | none ↦ false
+      ])
+        ≡ true
+      → Holds a item
+  holds_place a item (some at) has_at passes =
+      holds_datum a at item has_at (datum_of source statics (places_in tree) item) refl passes
+  holds_place _ _ none _ never = absurd (cc only never)
+
+  pub holds : (a : ℕ) (item : Item) → holds_at a item ≡ true → Holds a item
+  holds a item = holds_place a item (places_in tree item) refl
+
+  -- ---- Where each address is
+
+  pub in_block : (k : ℕ) (block : Block) (a : ℕ) → get_elem? memory k ≡ some block
+      → has_address block a ≡ true
+      → (at : At listed k block) × (image + at.full.1.at ≤ a)
+        × (a < image + at.full.1.at + at.full.0.layout.size)
+  in_block k block a found has =
+      let at = block_in k block found in
+      let on : has_address (block_of mir chosen is_for_x86 at.item at.full.0 at.full.0.bytes) a ≡ true =
+        subst (λ (b : Block). has_address b a ≡ true) at.is_block has in
+      let bounds :
+          (chosen.of_static at.item.id ≤ a) × (a < chosen.of_static at.item.id + at.full.0.layout.size) =
+        (grind_qf only on, grind_qf only on) in
+      let start = at.full.1.is_start in
+      (at, omega only (bounds.0, start), omega only (bounds.1, start))
+
+  pub in_table : (a : ℕ) → in_tables a ≡ true
+      → (j : ℕ) × (item : Item) × (get_elem? datums j ≡ some item) × (is_table_part item ≡ true)
+        × (h : Holds a item) × (h.at + total h.datum.chunks ≤ length bytes)
+  in_table a passes =
+      let (j, item, found, test) =
+        any_found (λ (it : Item). is_table_part it && holds_at a it) datums passes in
+      let h = holds a item (grind_qf only test) in
+      let placed =
+        in_data source statics (places_in tree) (address source statics tree)
+          (is_at source statics tree) 0 datums bytes has_bytes j item found in
+      let same_at : placed.at ≡ h.at = some-injective _ _ (sym placed.has_at ∙ h.has_at) in
+      let same_datum : placed.datum ≡ h.datum =
+        some-injective _ _ (sym placed.has_datum ∙ h.has_datum) in
+      (j, item, found, grind_qf only test, h,
+        omega only (placed.inside, same_at, ap (λ (d : Datum). total d.chunks) same_datum))
+
+  -- A descriptor's or table's bytes are outside every static's.
+  pub table_not_static : (a j : ℕ) (item : Item) → get_elem? datums j ≡ some item
+      → is_table_part item ≡ true → (h : Holds a item)
+      → (s : Static) (full : Full s)
+      → (a < image + full.1.at) ⊎ (image + full.1.at + full.0.layout.size ≤ a)
+  table_not_static a j item found part h s full =
+      let order = λ (k k' : ℕ) (x y : Item) (lt : k < k') (fx : get_elem? datums k ≡ some x)
+          (fy : get_elem? datums k' ≡ some y) (at_x : ℕ) (datum : Datum) (at_y : ℕ)
+          (px : places_in tree x ≡ some at_x)
+          (dx : datum_of source statics (places_in tree) x ≡ some datum)
+          (py : places_in tree y ≡ some at_y).
+        in_order source statics (places_in tree) (address source statics tree)
+          (is_at source statics tree) 0 datums bytes has_bytes k k' x y lt fx fy at_x datum at_y px dx
+          py in
+      elim (trichotomy j full.1.index) [
+        | inl lt ↦
+            inl (omega only (h.inside.1,
+              order j full.1.index item (static_item s.id) lt found full.1.is_listed h.at h.datum
+                full.1.at h.has_at h.has_datum full.1.has_at))
+        | inr rest ↦ elim rest [
+            | inl same ↦
+                let is_static : item ≡ static_item s.id =
+                  some-injective _ _
+                    (sym found
+                      ∙ subst (λ k. get_elem? datums k ≡ some (static_item s.id)) (sym same)
+                          full.1.is_listed) in
+                absurd (grind_qf only (part, ap is_table_part is_static))
+            | inr gt ↦
+                inr (omega only (h.inside.0, full.1.size,
+                  order full.1.index j (static_item s.id) item gt full.1.is_listed found full.1.at
+                    full.1.datum h.at full.1.has_at full.1.has_datum h.has_at))
+          ]
+      ]
+
+  pub block_found : (test : Block → Bool) (id : BlockId) → block_is test memory id ≡ true
+      → (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+  block_found test id = by_found (get_elem? memory id) refl
+    where
+      by_found : (found : Option Block) → get_elem? memory id ≡ found
+          → (elim found as (λ _. Bool) [ some block ↦ test block | none ↦ false ]) ≡ true
+          → (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+      by_found (some block) is passes = (block, is, passes)
+      by_found none _ never = absurd (cc only never)
+
+  pub distinct_at : (items : List Static) → AreDistinct items
+      → (k k' : ℕ) (a b : Static) → k < k'
+      → get_elem? items k ≡ some a → get_elem? items k' ≡ some b
+      → ¬ (a.id ≡ b.id)
+  distinct_at [] _ _ _ _ _ _ never _ = absurd (none-ne-some _ never)
+  distinct_at (first ∷ rest) (differs, _) zero (suc k') a b _ found_a found_b =
+      subst (λ (x : Static). ¬ (x.id ≡ b.id)) (some-injective _ _ found_a)
+        (each_at (λ (other : Static). ¬ (first.id ≡ other.id)) rest differs k' b found_b)
+  distinct_at (_ ∷ rest) (_, more) (suc k) (suc k') a b lt found_a found_b =
+      distinct_at rest more k k' a b (omega only lt) found_a found_b
+  distinct_at (_ ∷ _) _ zero zero _ _ never _ _ = absurd (omega only never)
+  distinct_at (_ ∷ _) _ (suc _) zero _ _ never _ _ = absurd (omega only never)
+
+  pub block_real : (k : ℕ) (block : Block) (found : get_elem? memory k ≡ some block)
+      → (is_real block ≡ true)
+        × (block.addresses.start ≡ chosen.of_static (block_in k block found).item.id)
+  block_real k block found =
+      let at = block_in k block found in
+      let start = at.full.1.is_start in
+      let image_value : image ≡ 1114112 = refl in
+      let real :
+          (ltb 0 (chosen.of_static at.item.id) && ltb (chosen.of_static at.item.id) (2 ^ 63)) ≡ true =
+        grind_qf only (start, at.full.1.inside, small, image_value) in
+      (subst (λ (b : Block). is_real b ≡ true) (sym at.is_block) real,
+        ap (λ (b : Block). b.addresses.start) at.is_block)
+
+  -- Every block of MIR's first memory is a static, which other code can reach.
+  pub exposed_real : ExposedAreReal memory
+  exposed_real id block found =
+      let real = (block_real id block found).0 in
+      (λ _. real, λ _. real)
+
+  cond_small : (c : Bool) (x : ℕ) → x < 256 → cond c x 0 < 256
+  cond_small true _ small_x = small_x
+  cond_small false _ _ = omega
+
+  -- ---- The module's store, and the setting
+
+  mod _ (m : Module) (has_segments : m.data_segments ≡ [ record { start = image; contents = bytes } ])
+      (has_pages : m.pages ≡ (image + length bytes) / page + 2) where
+    abbrev pub store_bytes : ℕ → ℕ
+    store_bytes = (initial m).memory.bytes
+
+    pub store_at : (a : ℕ)
+        → store_bytes a
+          ≡ cond (leb image a && ltb a (image + length bytes)) (get_or bytes (a - image) 0) 0
+    store_at a = initial_bytes m image bytes has_segments a
+
+    pub store_small : (a : ℕ) → store_bytes a < 256
+    store_small a =
+        subst (λ n. n < 256) (sym (store_at a))
+          (cond_small (leb image a && ltb a (image + length bytes)) (get_or bytes (a - image) 0)
+            (data_small source statics (places_in tree) (address source statics tree)
+              (is_at source statics tree) 0 datums bytes has_bytes (a - image)))
+
+    pub store_in : (a : ℕ) → image ≤ a → a < image + length bytes
+        → store_bytes a ≡ get_or bytes (a - image) 0
+    store_in a low high =
+        let inside : (leb image a && ltb a (image + length bytes)) ≡ true = grind_qf only (low, high) in
+        store_at a ∙ ap (λ c. cond c (get_or bytes (a - image) 0) 0) inside
+
+    abbrev pub image_here : Image
+    image_here = record {
+      bytes = λ a. cond (in_tables a) (some (store_bytes a)) none;
+      code = range 0 0;
+      entry = λ _. none;
+      static_address = λ id. address source statics tree (static_item id);
+      thread_local_offset = λ _ _ _. none;
+      cache_words = range 0 0;
+      table_space = range 0 0;
+      instance = no_instances;
+    }
+
+    abbrev pub setting_here : Setting
+    setting_here = record {
+      program = mir;
+      image = image_here;
+      stack = range stack_bottom stack_size;
+      thread_pointer = 0;
+    }
+
+    pub image_is_tables : (a : ℕ) → is_some (image_here.bytes a) ≡ true → in_tables a ≡ true
+    image_is_tables a passes =
+        by_test (in_tables a) (λ yes. yes) λ no.
+          let none_here : is_some (image_here.bytes a) ≡ false =
+            ap (λ c. is_some (cond c (some (store_bytes a)) none)) no in
+          absurd (grind_qf only (passes, none_here))
+
+    pub outside_is_tables : (a : ℕ) → is_outside_mir setting_here a ≡ true → in_tables a ≡ true
+    outside_is_tables a outside =
+        by_test (is_some (image_here.bytes a)) (image_is_tables a) λ no.
+          absurd (grind_qf only (outside, no))
+
+    -- Every address that MIR or the image has is in the stack or the data segment.
+    pub in_block_any : (a : ℕ) → any (has_byte a) memory ≡ true
+        → (image ≤ a) × (a < image + length bytes)
+    in_block_any a passes =
+        let (k, block, found, has) = any_found (has_byte a) memory passes in
+        let (at, low, high) = in_block k block a found (grind_qf only has) in
+        (omega only low, omega only (high, at.full.1.inside))
+
+    pub in_image : (a : ℕ) → in_tables a ≡ true → (image ≤ a) × (a < image + length bytes)
+    in_image a passes =
+        let (_, _, _, _, h, bound) = in_table a passes in
+        (omega only h.inside.0, omega only (h.inside.1, bound))
+
+    abbrev pub Somewhere : ℕ → Type 0
+    Somewhere a = (stack_bottom ≤ a) × (a < image + length bytes)
+
+    pub somewhere : (a : ℕ)
+        → (any (has_byte a) memory || in_range (range stack_bottom stack_size) a
+            || is_some (image_here.bytes a))
+          ≡ true
+        → Somewhere a
+    somewhere a passes =
+        let image_value : image ≡ 1114112 = refl in
+        let bottom : stack_bottom ≡ 65536 = refl in
+        let size : stack_size ≡ 1048576 = refl in
+        by_test (any (has_byte a) memory)
+          (λ yes. omega only (in_block_any a yes, image_value, bottom)) λ no_block.
+            by_test (in_range (range stack_bottom stack_size) a)
+              (λ yes.
+                let inside : (stack_bottom ≤ a) × (a < stack_bottom + stack_size) =
+                  (grind_qf only yes, grind_qf only yes) in
+                omega only (inside, image_value, bottom, size)) λ no_stack.
+                omega only (in_image a (image_is_tables a (grind_qf only (passes, no_block, no_stack))),
+                  image_value, bottom)
+
+    -- ---- What holds at all times
+
+    pub well_formed : IsWellFormed setting_here memory store_bytes
+    well_formed =
+        let image_value : image ≡ 1114112 = refl in
+        let bottom : stack_bottom ≡ 65536 = refl in
+        let size : stack_size ≡ 1048576 = refl in
+        record {
+          has_bytes = store_small;
+          has_image = λ a n found.
+              by_test (in_tables a)
+                (λ yes.
+                  some-injective _ _
+                    (ap (λ c. cond c (some (store_bytes a)) none) (sym yes) ∙ found))
+                λ no.
+                  absurd (none-ne-some _
+                    (ap (λ c. cond c (some (store_bytes a)) none) (sym no) ∙ found));
+          is_mapped = λ a passes.
+              let at = somewhere a (
+                by_test (is_outside_mir setting_here a)
+                  (λ outside.
+                    let tables = outside_is_tables a outside in
+                    let some_here : is_some (image_here.bytes a) ≡ true =
+                      ap (λ c. is_some (cond c (some (store_bytes a)) none)) tables in
+                    grind_qf only some_here)
+                  λ inside. grind_qf only (passes, inside)) in
+              (omega only (at, bottom), omega only (at, small));
+          image_is_apart = λ a outside.
+              let tables = outside_is_tables a outside in
+              let (j, item, found, part, h, bound) = in_table a tables in
+              let above : image ≤ a = omega only h.inside.0 in
+              let no_stack : in_range (range stack_bottom stack_size) a ≡ false =
+                grind_qf only (above, image_value, bottom, size) in
+              let no_block =
+                any_none (λ (block : Block). has_byte a block && block.writable) memory
+                  λ k block found_block.
+                    by_test (has_address block a)
+                      (λ has.
+                        let (at, low, high) = in_block k block a found_block has in
+                        elim (table_not_static a j item found part h at.item at.full) [
+                          | inl below ↦ absurd (omega only (below, low))
+                          | inr after ↦ absurd (omega only (after, high))
+                        ])
+                      λ has_not. grind_qf only has_not in
+              grind_qf only (no_stack, no_block);
+          cache_is_apart = λ a inside. absurd (grind_qf only inside);
+          has_statics = λ id block item found holds_it.
+              let at = block_in id block found in
+              let kind : holds_static item (block_of mir chosen is_for_x86 at.item at.full.0 at.full.0.bytes)
+                  ≡ true =
+                subst (λ (b : Block). holds_static item b ≡ true) at.is_block holds_it in
+              let is_id : at.item.id ≡ item = grind_qf only kind in
+              let (real, start) = block_real id block found in
+              (real, start ∙ ap (λ id'. chosen.of_static id') is_id);
+          are_disjoint = λ id other a both.
+              let (block, found, has) = block_found (has_byte a) id (grind_qf only both) in
+              let (block', found', has') = block_found (has_byte a) other (grind_qf only both) in
+              let (at, low, high) = in_block id block a found (grind_qf only has) in
+              let (at', low', high') = in_block other block' a found' (grind_qf only has') in
+              elim (trichotomy id other) [
+                | inl lt ↦
+                    let differ = distinct_at listed are_distinct_here id other at.item at'.item lt
+                      at.is_item at'.is_item in
+                    let apart = apart_pair at.item at'.item at.full at'.full differ at.full.0 at'.full.0 in
+                    absurd (grind_qf only (apart, low, high, low', high', at.full.1.is_start,
+                      at'.full.1.is_start))
+                | inr rest ↦ elim rest [
+                    | inl same ↦ same
+                    | inr gt ↦
+                        let differ = distinct_at listed are_distinct_here other id at'.item at.item gt
+                          at'.is_item at.is_item in
+                        let apart =
+                          apart_pair at'.item at.item at'.full at.full differ at'.full.0 at.full.0 in
+                        absurd (grind_qf only (apart, low, high, low', high', at.full.1.is_start,
+                          at'.full.1.is_start))
+                  ]
+              ];
+          owns_stack = λ id block a found has in_stack.
+              let (at, low, high) = in_block id block a found has in
+              absurd (grind_qf only (in_stack, low, high, at.full.1.inside, small, image_value, bottom,
+                size));
+        }
+
+    -- ---- What MIR's bytes say of the store's
+
+    pub reals : (id : BlockId) → id < length listed → block_is is_real memory id ≡ true
+    reals id inside = by_found (get_elem? memory id) refl
+      where
+        by_found : (found : Option Block) → get_elem? memory id ≡ found
+            → block_is is_real memory id ≡ true
+        by_found (some block) is = rw is (block_real id block is).0
+        by_found none is = absurd (not_none memory id (omega only (inside, first.2)) is)
+
+    pub agree : Agree (Described source statics tree) memory store_bytes
+    agree id block a found has =
+        let (at, low, high) = in_block id block a found (grind_qf only has) in
+        let full = at.full in
+        let start = full.1.is_start in
+        let s = chosen.of_static at.item.id in
+        let i = a - s in
+        let inside : in_range (range s full.0.layout.size) a ≡ true = grind_qf only (low, high, start) in
+        let contents_is : block.contents a ≡ full.0.bytes i =
+          ap (λ (b : Block). b.contents a) at.is_block ∙ rw inside refl in
+        let small_i : i < full.0.layout.size = omega only (low, high, start) in
+        let byte_is : store_bytes a ≡ byte_at (address source statics tree) full.1.datum.chunks i =
+          store_in a (omega only low) (omega only (high, full.1.inside))
+          ∙ ap (λ k. get_or bytes k 0) (omega only (low, start))
+          ∙ full.1.in_segment i small_i in
+        let encodes = full.1.encodes i small_i memory reals in
+        subst (λ x. Encodes (Described source statics tree) memory x (store_bytes a)) (sym contents_is)
+          (subst (λ n. Encodes (Described source statics tree) memory (full.0.bytes i) n) (sym byte_is)
+            encodes)
+
+    -- The thread locals' areas are in the data segment (`Held.locals_in_segment`).
+    pub shown : ((a : ℕ) → InArea source.declarations image (places_in tree) a → a < image + length bytes)
+        → Shown setting_here image (places_in tree) memory store_bytes (initial m)
+    shown in_segment =
+        let image_value : image ≡ 1114112 = refl in
+        let pages = initial_pages m ∙ has_pages in
+        record {
+          small = omega only (pages, small, image_value);
+          readable = λ a readable.
+              let at = somewhere a (
+                by_test (is_private setting_here memory a)
+                  (λ private.
+                    let in_stack : in_range (range stack_bottom stack_size) a ≡ true =
+                      grind_qf only private in
+                    grind_qf only in_stack)
+                  λ not_private. grind_qf only (readable, not_private)) in
+              omega only (at, pages, image_value);
+          has_bytes = λ _ _. refl;
+          locals_shown = λ a it. (omega only (in_segment a it, pages, image_value), refl);
+        }
+
+    pub no_own : (id : BlockId) → own_part setting_here memory id ≡ none
+    no_own id = by_found (get_elem? memory id) refl
+      where
+        by_found : (found : Option Block) → get_elem? memory id ≡ found
+            → own_part setting_here memory id ≡ none
+        by_found none is = rw is refl
+        by_found (some block) is =
+            let at = block_in id block is in
+            rw is (
+              subst
+                (λ (b : Block).
+                  only_if (b.live && is_own setting_here b)
+                    (cond (is_real b) (record b { contents = λ _. uninit; exposed = false }) b)
+                  ≡ none)
+                (sym at.is_block) refl)

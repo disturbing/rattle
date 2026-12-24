@@ -1,0 +1,63 @@
+-- What the image holds that MIR reads but never writes: descriptors and method tables.
+--
+-- `HasTables` is the bootstrap's (`bootstrap/proof/src/Host.antt` in Rattle, Apache-2.0, Anthropic
+-- PBC), with one change: a descriptor holds the function's number, which is its entry in the
+-- WebAssembly table, where the bootstrap's holds the address of its code.
+--
+-- It also says which addresses are thread locals' areas (`in_locals`), which `Held` proves from the
+-- layout.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleDenotation.Expressions use declares_method, impl_of, method_of
+from RattleFunction.Processor use Image
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Impl, TraitId
+from RattleLanguage.Types use Concrete, Declarations, part_of
+from RattleLanguage.Value use Callee, to_function
+from RattleMini.Item use Places, descriptor_item, function_item, table_item
+from RattleMiniProof.Host use Describes, HasWord, IsAt
+from native.List use length
+from std.Bool use Bool, true
+from WasmBackend.Proof.Areas use InArea
+from std.List use []
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record HasTables (declarations : Declarations) (image : Image) (start : ℕ) (places : Places)
+    : Type 0 where
+  pub descriptor : (callee : Callee) (address : ℕ)
+      → IsAt start places (descriptor_item callee) address
+      → (code : ℕ) × (places (function_item callee) ≡ some code) × HasWord image address code
+  pub method : (witness : Concrete) (address : ℕ) (trait : TraitId) (index : ℕ) (callee : Callee)
+      → IsAt start places (table_item witness) address
+      → method_of declarations witness trait index [] ≡ some callee
+      → (origin : ℕ) × Describes start places (to_function origin callee)
+        × HasWord image (address + 16 * index) origin
+  pub part : (witness : Concrete) (address index : ℕ) (own : Concrete)
+      → IsAt start places (table_item witness) address
+      → part_of declarations declarations.limits.max_type_depth witness index ≡ some own
+      → (table : ℕ) × IsAt start places (table_item own) table
+        × HasWord image (address + 16 * index + 8) table
+  -- Nothing that a table's impl declares is too deep.
+  pub has_all : (witness : Concrete) (address : ℕ) (impl : Impl) (index : ℕ)
+      → IsAt start places (table_item witness) address
+      → impl_of declarations witness ≡ some impl
+      → (index < length impl.parts
+          → is_some (part_of declarations declarations.limits.max_type_depth witness index) ≡ true)
+        × ((trait : TraitId)
+            → declares_method witness trait index impl ≡ true
+            → is_some (method_of declarations witness trait index []) ≡ true)
+  pub layout : (ty : Concrete) (address : ℕ) (it : Layout)
+      → IsAt start places (table_item ty) address
+      → layout_of declarations ty ≡ some it
+      → HasWord image address it.size × HasWord image (address + 8) it.align
+  pub differ : (a b : Concrete) (address : ℕ)
+      → IsAt start places (table_item a) address
+      → IsAt start places (table_item b) address
+      → a ≡ b
+  -- Which addresses are in a thread local's area (`Areas.InArea`), as a test: the code may always
+  -- read and write them.
+  pub in_locals : (address : ℕ) → Bool
+  pub locals_in : (address : ℕ) → InArea declarations start places address → in_locals address ≡ true
+  pub locals_are : (address : ℕ) → in_locals address ≡ true → InArea declarations start places address

@@ -1,0 +1,371 @@
+-- What one step of a program does, after section 4.4.
+--
+-- The specification rewrites a sequence in which values are instructions, inside a context. Here
+-- each sequence has its values on a stack beside it, top first. So a rule of the specification
+-- such as `v₁ v₂ add ↪ v` is one constructor, and the context `E[_]` is what it leaves alone.
+-- A `br` or a `return` also climbs out of one label at a time, where the specification names all
+-- of them at once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Wasm.Memory use Memory, copied, filled, grown, is_inside, read_number, size_of, write_number
+from Wasm.Floats use
+    Answer, Changed, allows, answers, changed, float_binary_of, float_compare_of, float_unary_of,
+    float_width, is_float, is_int, is_value
+from Wasm.Numbers use
+    binary_bits, compare_bits, extend, flag, unary_bits, value, width, width_bits, zero_of
+from RattleIeee.Float use Float
+from Wasm.Syntax use
+    BinaryOp, Callee, Code, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy,
+    FloatUnaryOp, Function, FunctionType, Instr, Module, Sign, Ty, UnaryOp, Value, ValueTy, Width,
+    binary, block, br, br_if, br_table, call, call_indirect, change, compare, const, done, drop, eqz,
+    f32, f64, float, float_binary, float_compare, float_of, float_unary, frame, function_in,
+    global_get, global_set, host, i32, i32_of, i64, i64_of, if, int, label, load, load_float,
+    local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size, nop,
+    own, return, select, store, store_float, type_of, unary, unreachable, ◌then◌, ◌⨾◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Stack : Type 0
+Stack = List Value
+
+-- One request to the host, and its reply. This is all that the world sees of a program, and all
+-- that a program sees of the world. The host may read and write the memory.
+pub record Event : Type 0 where
+  pub function : ℕ
+  pub arguments : List Value  -- the last one first
+  pub sent : Memory
+  pub results : List Value  -- the last one first
+  pub received : Memory
+
+pub record Store : Type 0 where
+  pub memory : Memory
+  pub globals : List Value
+  pub history : List Event  -- the latest first
+
+pub record State : Type 0 where
+  pub store : Store
+  pub locals : List Value
+
+pub data Next : Type 0 where
+  going : State → Stack → Code → Next
+  trapped : Next
+  exhausted : Next  -- an engine may run out of stack at any call
+
+abbrev pub with_memory : State → Memory → State
+with_memory s memory = record s { store.memory = memory }
+
+abbrev pub same_ty : ValueTy → ValueTy → Bool
+same_ty (int i32) (int i32) = true
+same_ty (int i64) (int i64) = true
+same_ty (float f32) (float f32) = true
+same_ty (float f64) (float f64) = true
+same_ty _ _ = false
+
+abbrev pub same_types : List ValueTy → List ValueTy → Bool
+same_types [] [] = true
+same_types (a ∷ rest) (b ∷ others) = same_ty a b && same_types rest others
+same_types _ _ = false
+
+abbrev pub ty_of : Value → ValueTy
+ty_of (i32_of _) = int i32
+ty_of (i64_of _) = int i64
+ty_of (float_of ty _) = float ty
+
+abbrev pub fits : Value → Bool
+fits (i32_of a) = ltb a (2 ^ 32)
+fits (i64_of a) = ltb a (2 ^ 64)
+fits (float_of ty a) = ltb a (2 ^ float_width ty)
+
+abbrev pub all_fit : List Value → Bool
+all_fit [] = true
+all_fit (v ∷ rest) = fits v && all_fit rest
+
+abbrev pub same_type : FunctionType → FunctionType → Bool
+same_type a b = same_types a.parameters b.parameters && same_types a.results b.results
+
+-- The first `n` values, and the rest.
+abbrev pub split : ℕ → Stack → Option (Stack × Stack)
+split zero vs = some ([], vs)
+split (suc n) [] = none
+split (suc n) (v ∷ vs) = elim (split n vs) [ some (top, rest) ↦ some (v ∷ top, rest) | none ↦ none ]
+
+abbrev pub entered : Function → (arguments : Stack) → List Value
+entered f arguments = reverse arguments ++ map zero_of f.locals
+
+-- What a host may answer: values of the right types, and a memory that has not shrunk.
+abbrev pub is_reply : Module → FunctionType → (sent : Memory) → (results : Stack) → (received : Memory) → Bool
+is_reply m type sent results received =
+    same_types (reverse (map ty_of results)) type.results && all_fit results
+    && leb sent.pages received.pages && leb received.pages m.max_pages
+
+abbrev pub answered : State → ℕ → (arguments results : Stack) → (received : Memory) → State
+answered s x arguments results received = record s {
+  store.memory = received;
+  store.history = (record {
+    function = x;
+    arguments = arguments;
+    sent = s.store.memory;
+    results = results;
+    received = received;
+  }) ∷ s.store.history;
+}
+
+abbrev pub entry_in : Module → (index : ℕ) → Option ℕ
+entry_in m index = elim (get_elem? m.table index) [ some entry ↦ entry | none ↦ none ]
+
+pub data Becomes : Changed → Option Value → Type 0 where
+  an_int : {ty : Ty} {a : ℕ} → Becomes (is_int ty (some a)) (some (value ty a))
+  no_int : {ty : Ty} → Becomes (is_int ty none) none
+  a_float : {to : FloatTy} {all_canonical : Bool} {x : Float} {a : ℕ}
+      → allows to all_canonical x a ≡ true
+      → Becomes (is_float to all_canonical x) (some (float_of to a))
+  a_value : {v : Value} → Becomes (is_value v) (some v)
+
+-- An instruction that only works on the top of the stack: what it takes and gives. `none` where it
+-- traps.
+pub data Gives : Instr → (before : Stack) → Option Stack → Type 0 where
+  nops : Gives nop [] (some [])
+  drops : {v : Value} → Gives drop [ v ] (some [])
+  selects : {a b : Value} {c : ℕ}
+      → Gives select [ i32_of c, b, a ] (some [ cond (eqb c 0) b a ])
+  consts : {v : Value} → Gives (const v) [] (some [ v ])
+  unaries : {ty : Ty} {op : UnaryOp} {a : ℕ}
+      → Gives (unary ty op) [ value ty a ] (some [ value ty (unary_bits op (width ty) a) ])
+  binaries : {ty : Ty} {op : BinaryOp} {a b c : ℕ}
+      → binary_bits op (width ty) a b ≡ some c
+      → Gives (binary ty op) [ value ty b, value ty a ] (some [ value ty c ])
+  binary_traps : {ty : Ty} {op : BinaryOp} {a b : ℕ}
+      → binary_bits op (width ty) a b ≡ none
+      → Gives (binary ty op) [ value ty b, value ty a ] none
+  compares : {ty : Ty} {op : Comparison} {a b : ℕ}
+      → Gives (compare ty op) [ value ty b, value ty a ]
+          (some [ flag (compare_bits op (width ty) a b) ])
+  tests : {ty : Ty} {a : ℕ} → Gives (eqz ty) [ value ty a ] (some [ flag (eqb a 0) ])
+  float_unaries : {ty : FloatTy} {op : FloatUnaryOp} {a c : ℕ}
+      → answers ty [ a ] (float_unary_of ty op a) c ≡ true
+      → Gives (float_unary ty op) [ float_of ty a ] (some [ float_of ty c ])
+  float_binaries : {ty : FloatTy} {op : FloatBinaryOp} {a b c : ℕ}
+      → answers ty [ a, b ] (float_binary_of ty op a b) c ≡ true
+      → Gives (float_binary ty op) [ float_of ty b, float_of ty a ] (some [ float_of ty c ])
+  float_compares : {ty : FloatTy} {op : FloatComparison} {a b : ℕ}
+      → Gives (float_compare ty op) [ float_of ty b, float_of ty a ]
+          (some [ flag (float_compare_of ty op a b) ])
+  changes : {c : Conversion} {v : Value} {result : Option Value}
+      → Becomes (changed c v) result
+      → Gives (change c) [ v ] (elim result [ some w ↦ some [ w ] | none ↦ none ])
+
+mod _ (m : Module) where
+  pub data Step : State → Stack → Code → Next → Type 0 where
+    computes : {s : State} {i : Instr} {before after vs : Stack} {es : Code}
+        → Gives i before (some after)
+        → Step s (before ++ vs) (i ⨾ es) (going s (after ++ vs) es)
+    computes_trap : {s : State} {i : Instr} {before vs : Stack} {es : Code}
+        → Gives i before none
+        → Step s (before ++ vs) (i ⨾ es) trapped
+    stops : {s : State} {vs : Stack} {es : Code} → Step s vs (unreachable ⨾ es) trapped
+
+    -- Variables
+    gets_local : {s : State} {vs : Stack} {es : Code} {x : ℕ} {v : Value}
+        → get_elem? s.locals x ≡ some v
+        → Step s vs (local_get x ⨾ es) (going s (v ∷ vs) es)
+    sets_local : {s : State} {vs : Stack} {es : Code} {x : ℕ} {v : Value}
+        → x < length s.locals
+        → Step s (v ∷ vs) (local_set x ⨾ es) (going (record s { locals = set s.locals x v }) vs es)
+    tees_local : {s : State} {vs : Stack} {es : Code} {x : ℕ} {v : Value}
+        → x < length s.locals
+        → Step s (v ∷ vs) (local_tee x ⨾ es)
+            (going (record s { locals = set s.locals x v }) (v ∷ vs) es)
+    gets_global : {s : State} {vs : Stack} {es : Code} {x : ℕ} {v : Value}
+        → get_elem? s.store.globals x ≡ some v
+        → Step s vs (global_get x ⨾ es) (going s (v ∷ vs) es)
+    sets_global : {s : State} {vs : Stack} {es : Code} {x : ℕ} {v : Value}
+        → x < length s.store.globals
+        → Step s (v ∷ vs) (global_set x ⨾ es)
+            (going (record s { store.globals = set s.store.globals x v }) vs es)
+
+    -- Memory
+    loads : {s : State} {vs : Stack} {es : Code} {ty : Ty} {w : Width} {sign : Sign}
+        {offset address : ℕ}
+        → is_inside s.store.memory (address + offset) (size_of w) ≡ true
+        → Step s (i32_of address ∷ vs) (load ty w sign offset ⨾ es)
+            (going s
+              (value ty
+                (extend sign (width_bits w) (width ty)
+                  (read_number s.store.memory.bytes (address + offset) (size_of w)))
+              ∷ vs)
+              es)
+    load_traps : {s : State} {vs : Stack} {es : Code} {ty : Ty} {w : Width} {sign : Sign}
+        {offset address : ℕ}
+        → is_inside s.store.memory (address + offset) (size_of w) ≡ false
+        → Step s (i32_of address ∷ vs) (load ty w sign offset ⨾ es) trapped
+    stores : {s : State} {vs : Stack} {es : Code} {ty : Ty} {w : Width} {offset address a : ℕ}
+        → is_inside s.store.memory (address + offset) (size_of w) ≡ true
+        → Step s (value ty a ∷ i32_of address ∷ vs) (store ty w offset ⨾ es)
+            (going
+              (with_memory s (record s.store.memory {
+                bytes = write_number s.store.memory.bytes (address + offset) (size_of w) a;
+              }))
+              vs es)
+    store_traps : {s : State} {vs : Stack} {es : Code} {ty : Ty} {w : Width}
+        {offset address a : ℕ}
+        → is_inside s.store.memory (address + offset) (size_of w) ≡ false
+        → Step s (value ty a ∷ i32_of address ∷ vs) (store ty w offset ⨾ es) trapped
+    loads_float : {s : State} {vs : Stack} {es : Code} {ty : FloatTy} {offset address : ℕ}
+        → is_inside s.store.memory (address + offset) (float_width ty / 8) ≡ true
+        → Step s (i32_of address ∷ vs) (load_float ty offset ⨾ es)
+            (going s
+              (float_of ty (read_number s.store.memory.bytes (address + offset) (float_width ty / 8)) ∷ vs)
+              es)
+    load_float_traps : {s : State} {vs : Stack} {es : Code} {ty : FloatTy} {offset address : ℕ}
+        → is_inside s.store.memory (address + offset) (float_width ty / 8) ≡ false
+        → Step s (i32_of address ∷ vs) (load_float ty offset ⨾ es) trapped
+    stores_float : {s : State} {vs : Stack} {es : Code} {ty : FloatTy} {offset address a : ℕ}
+        → is_inside s.store.memory (address + offset) (float_width ty / 8) ≡ true
+        → Step s (float_of ty a ∷ i32_of address ∷ vs) (store_float ty offset ⨾ es)
+            (going
+              (with_memory s (record s.store.memory {
+                bytes = write_number s.store.memory.bytes (address + offset) (float_width ty / 8) a;
+              }))
+              vs es)
+    store_float_traps : {s : State} {vs : Stack} {es : Code} {ty : FloatTy} {offset address a : ℕ}
+        → is_inside s.store.memory (address + offset) (float_width ty / 8) ≡ false
+        → Step s (float_of ty a ∷ i32_of address ∷ vs) (store_float ty offset ⨾ es) trapped
+    copies : {s : State} {vs : Stack} {es : Code} {to from size : ℕ}
+        → (is_inside s.store.memory from size && is_inside s.store.memory to size) ≡ true
+        → Step s (i32_of size ∷ i32_of from ∷ i32_of to ∷ vs) (memory_copy ⨾ es)
+            (going
+              (with_memory s (record s.store.memory {
+                bytes = copied s.store.memory.bytes to from size;
+              }))
+              vs es)
+    copy_traps : {s : State} {vs : Stack} {es : Code} {to from size : ℕ}
+        → (is_inside s.store.memory from size && is_inside s.store.memory to size) ≡ false
+        → Step s (i32_of size ∷ i32_of from ∷ i32_of to ∷ vs) (memory_copy ⨾ es) trapped
+    fills : {s : State} {vs : Stack} {es : Code} {to a size : ℕ}
+        → is_inside s.store.memory to size ≡ true
+        → Step s (i32_of size ∷ i32_of a ∷ i32_of to ∷ vs) (memory_fill ⨾ es)
+            (going
+              (with_memory s (record s.store.memory {
+                bytes = filled s.store.memory.bytes to size (a % 256);
+              }))
+              vs es)
+    fill_traps : {s : State} {vs : Stack} {es : Code} {to a size : ℕ}
+        → is_inside s.store.memory to size ≡ false
+        → Step s (i32_of size ∷ i32_of a ∷ i32_of to ∷ vs) (memory_fill ⨾ es) trapped
+    sizes : {s : State} {vs : Stack} {es : Code}
+        → Step s vs (memory_size ⨾ es) (going s (i32_of s.store.memory.pages ∷ vs) es)
+    grows : {s : State} {vs : Stack} {es : Code} {more : ℕ}
+        → s.store.memory.pages + more ≤ m.max_pages
+        → Step s (i32_of more ∷ vs) (memory_grow ⨾ es)
+            (going (with_memory s (grown s.store.memory more)) (i32_of s.store.memory.pages ∷ vs)
+              es)
+    -- An engine may always refuse.
+    refuses_growth : {s : State} {vs : Stack} {es : Code} {more : ℕ}
+        → Step s (i32_of more ∷ vs) (memory_grow ⨾ es) (going s (i32_of (2 ^ 32 - 1) ∷ vs) es)
+
+    -- Control
+    enters_block : {s : State} {vs arguments rest : Stack} {es body : Code} {type : FunctionType}
+        → split (length type.parameters) vs ≡ some (arguments, rest)
+        → Step s vs (block type body ⨾ es)
+            (going s rest (label (length type.results) done arguments body ⨾ es))
+    -- A branch to a loop starts it again, with new arguments.
+    enters_loop : {s : State} {vs arguments rest : Stack} {es body : Code} {type : FunctionType}
+        → split (length type.parameters) vs ≡ some (arguments, rest)
+        → Step s vs (loop type body ⨾ es)
+            (going s rest
+              (label (length type.parameters) (loop type body ⨾ done) arguments body ⨾ es))
+    enters_if : {s : State} {vs : Stack} {es on_true on_false : Code} {type : FunctionType} {c : ℕ}
+        → Step s (i32_of c ∷ vs) (if type on_true on_false ⨾ es)
+            (going s vs (block type (cond (eqb c 0) on_false on_true) ⨾ es))
+    branches : {s : State} {vs : Stack} {es : Code} {depth c : ℕ}
+        → Step s (i32_of c ∷ vs) (br_if depth ⨾ es)
+            (going s vs (cond (eqb c 0) es (br depth ⨾ es)))
+    picks : {s : State} {vs : Stack} {es : Code} {depths : List ℕ} {last c : ℕ}
+        → Step s (i32_of c ∷ vs) (br_table depths last ⨾ es)
+            (going s vs (br (get_or depths c last) ⨾ es))
+    inside_label : {s s' : State} {vs inner inner' : Stack} {es after code code' : Code} {n : ℕ}
+        → Step s inner code (going s' inner' code')
+        → Step s vs (label n after inner code ⨾ es) (going s' vs (label n after inner' code' ⨾ es))
+    label_traps : {s : State} {vs inner : Stack} {es after code : Code} {n : ℕ}
+        → Step s inner code trapped
+        → Step s vs (label n after inner code ⨾ es) trapped
+    label_exhausts : {s : State} {vs inner : Stack} {es after code : Code} {n : ℕ}
+        → Step s inner code exhausted
+        → Step s vs (label n after inner code ⨾ es) exhausted
+    leaves_label : {s : State} {vs inner : Stack} {es after : Code} {n : ℕ}
+        → Step s vs (label n after inner done ⨾ es) (going s (inner ++ vs) es)
+    reaches_label : {s : State} {vs inner top rest : Stack} {es after dead : Code} {n : ℕ}
+        → split n inner ≡ some (top, rest)
+        → Step s vs (label n after inner (br 0 ⨾ dead) ⨾ es) (going s (top ++ vs) (after then es))
+    passes_label : {s : State} {vs inner : Stack} {es after dead : Code} {n depth : ℕ}
+        → Step s vs (label n after inner (br (suc depth) ⨾ dead) ⨾ es)
+            (going s inner (br depth ⨾ dead))
+    returns_through : {s : State} {vs inner : Stack} {es after dead : Code} {n : ℕ}
+        → Step s vs (label n after inner (return ⨾ dead) ⨾ es) (going s inner (return ⨾ dead))
+
+    -- Calls
+    calls : {s : State} {vs arguments rest : Stack} {es : Code} {x : ℕ} {f : Function}
+        → function_in m x ≡ some (own f)
+        → split (length f.type.parameters) vs ≡ some (arguments, rest)
+        → Step s vs (call x ⨾ es)
+            (going s rest
+              (frame (length f.type.results) (entered f arguments) []
+                (label (length f.type.results) done [] f.body ⨾ done)
+              ⨾ es))
+    -- The host may answer anything of the right types, or never return, as when it ends the program.
+    asks : {s : State} {vs arguments rest results : Stack} {es : Code} {x : ℕ} {type : FunctionType}
+        {received : Memory}
+        → function_in m x ≡ some (host type)
+        → split (length type.parameters) vs ≡ some (arguments, rest)
+        → is_reply m type s.store.memory results received ≡ true
+        → Step s vs (call x ⨾ es) (going (answered s x arguments results received) (results ++ rest) es)
+    host_ends : {s : State} {vs : Stack} {es : Code} {x : ℕ} {type : FunctionType}
+        → function_in m x ≡ some (host type)
+        → Step s vs (call x ⨾ es) trapped
+    call_exhausts : {s : State} {vs : Stack} {es : Code} {x : ℕ} → Step s vs (call x ⨾ es) exhausted
+    calls_entry : {s : State} {vs : Stack} {es : Code} {type : FunctionType} {i x : ℕ} {f : Callee}
+        → entry_in m i ≡ some x
+        → function_in m x ≡ some f
+        → same_type (type_of f) type ≡ true
+        → Step s (i32_of i ∷ vs) (call_indirect type ⨾ es) (going s vs (call x ⨾ es))
+    no_entry : {s : State} {vs : Stack} {es : Code} {type : FunctionType} {i : ℕ}
+        → entry_in m i ≡ none
+        → Step s (i32_of i ∷ vs) (call_indirect type ⨾ es) trapped
+    wrong_entry :
+        {s : State} {vs : Stack} {es : Code} {type : FunctionType} {i x : ℕ} {f : Callee}
+        → entry_in m i ≡ some x
+        → function_in m x ≡ some f
+        → same_type (type_of f) type ≡ false
+        → Step s (i32_of i ∷ vs) (call_indirect type ⨾ es) trapped
+    inside_frame : {s : State} {store : Store} {vs inner inner' : Stack} {es code code' : Code}
+        {n : ℕ} {own own' : List Value}
+        → Step (record { store = s.store; locals = own }) inner code
+            (going (record { store = store; locals = own' }) inner' code')
+        → Step s vs (frame n own inner code ⨾ es)
+            (going (record s { store = store }) vs (frame n own' inner' code' ⨾ es))
+    frame_traps : {s : State} {vs inner : Stack} {es code : Code} {n : ℕ} {own : List Value}
+        → Step (record { store = s.store; locals = own }) inner code trapped
+        → Step s vs (frame n own inner code ⨾ es) trapped
+    frame_exhausts : {s : State} {vs inner : Stack} {es code : Code} {n : ℕ} {own : List Value}
+        → Step (record { store = s.store; locals = own }) inner code exhausted
+        → Step s vs (frame n own inner code ⨾ es) exhausted
+    leaves_frame : {s : State} {vs inner : Stack} {es : Code} {n : ℕ} {own : List Value}
+        → Step s vs (frame n own inner done ⨾ es) (going s (inner ++ vs) es)
+    returns : {s : State} {vs inner top rest : Stack} {es dead : Code} {n : ℕ} {own : List Value}
+        → split n inner ≡ some (top, rest)
+        → Step s vs (frame n own inner (return ⨾ dead) ⨾ es) (going s (top ++ vs) es)
+
+  pub data Steps : State → Stack → Code → Next → Type 0 where
+    here : {s : State} {vs : Stack} {es : Code} → Steps s vs es (going s vs es)
+    further : {s s' : State} {vs vs' : Stack} {es es' : Code} {last : Next}
+        → Step s vs es (going s' vs' es')
+        → Steps s' vs' es' last
+        → Steps s vs es last
+    ends_trapped : {s : State} {vs : Stack} {es : Code} → Step s vs es trapped → Steps s vs es trapped
+    ends_exhausted : {s : State} {vs : Stack} {es : Code}
+        → Step s vs es exhausted
+        → Steps s vs es exhausted

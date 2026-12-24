@@ -1,0 +1,246 @@
+-- Words that a call passes past the sixth go to the bottom of the caller's frame, below its scratch:
+-- the callee finds them just above its own frame pointer.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from RattleMini.Words use Command, skip, store
+from RattleMini.Words use ◌⨾◌ as seq
+from RattleMini.Statements.Calls use Passed, a_number, address_at, word_at
+from RattleMini.Words use below
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, value
+from RattleMiniProof.Control.Passing use stored_elsewhere
+from RattleMiniProof.Activation.Changes use same_load
+from WasmBackend.Proof.Returning use passed_is_small
+use Wasm.Syntax as W
+from WasmBackend.Bodies use spared, spilled
+from RattleMini.Frames use spare_depth
+from WasmBackend.Proof.Frame use Activation, IsLaidOut, Scope, frame_pointer, rights_in, the_frame
+from WasmBackend.Proof.Homes use frame_is_readable, frame_is_writable, is_ordered
+from WasmBackend.Proof.Passing use IsInside, passed_is_word, word_for, word_of
+from WasmBackend.Proof.WordCode use code_frame, memory_when_empty
+from WasmBackend.Words use command_code
+from WasmCompiler.Correct use then-then
+from RattleFunction.Agreement use IsWellFormed
+from RattleMemory.Memory use Memory
+from std.List use List, [], ◌∷◌
+from native.List use get_elem?, length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The stores, one word each, from the `index`th up.
+unfoldable pub spills : (size index : ℕ) → List Passed → Command
+spills _ _ [] = skip
+spills size index (first ∷ rest) =
+    seq (store Bits64 (below (size - 8 * index)) (word_of first)) (spills size (suc index) rest)
+
+-- Their code is the call's.
+pub spills_code : (frame : WasmBackend.Words.Frame) (stack_limit t size index : ℕ) (passed : List Passed)
+    → frame.promoted ≡ []
+    → command_code frame t (spills size index passed) ≡ some (spilled frame stack_limit size index passed)
+unfolding spills spilled command_code WasmBackend.Words.word_code
+spills_code frame stack_limit t size index [] _ = refl
+spills_code frame stack_limit t size index (first ∷ rest) empty =
+    rw (memory_when_empty frame empty (below (size - 8 * index)) Bits64,
+        passed_is_word frame stack_limit first empty, spills_code frame stack_limit t size (suc index) rest empty,
+        then-then (WasmBackend.Bodies.passed_code frame stack_limit first)
+          (W.store W.i64 W.bits64 0 W.⨾ W.done) (spilled frame stack_limit size (suc index) rest))
+      refl
+
+-- ---- The fifth and sixth words, in the callee's spare slots
+
+-- The stores, one word each, from the `index`th spare slot on: the callee's frame pointer is
+-- `size + 16` below the caller's.
+unfoldable pub spares : (size index : ℕ) → List Passed → Command
+spares _ _ [] = skip
+spares size index (first ∷ rest) =
+    seq (store Bits64 (below (size + 16 + spare_depth index)) (word_of first)) (spares size (suc index) rest)
+
+-- Their code is the call's.
+pub spares_code : (frame : WasmBackend.Words.Frame) (stack_limit t size index : ℕ) (passed : List Passed)
+    → frame.promoted ≡ []
+    → command_code frame t (spares size index passed) ≡ some (spared frame stack_limit size index passed)
+unfolding spares spared command_code WasmBackend.Words.word_code
+spares_code frame stack_limit t size index [] _ = refl
+spares_code frame stack_limit t size index (first ∷ rest) empty =
+    rw (memory_when_empty frame empty (below (size + 16 + spare_depth index)) Bits64,
+        passed_is_word frame stack_limit first empty, spares_code frame stack_limit t size (suc index) rest empty,
+        then-then (WasmBackend.Bodies.passed_code frame stack_limit first)
+          (W.store W.i64 W.bits64 0 W.⨾ W.done) (spared frame stack_limit size (suc index) rest))
+      refl
+
+pick : {P : ℕ → Passed → Type 0} (first : Passed) (rest : List Passed)
+    → P zero first
+    → ((j : ℕ) (it : Passed) → get_elem? rest j ≡ some it → P (suc j) it)
+    → (j : ℕ) (it : Passed) → get_elem? (first ∷ rest) j ≡ some it → P j it
+pick {P} first _ at_zero _ zero it found = subst (P zero) (some-injective _ _ found) at_zero
+pick _ _ _ later (suc j) it found = later j it found
+
+mod _ (this : Activation) where
+  abbrev pub AreInside : List Passed → Type 0
+  AreInside [] = Unit
+  AreInside (first ∷ rest) = IsInside this first × AreInside rest
+
+  pub inside_at : (passed : List Passed) → AreInside passed
+      → (j : ℕ) (it : Passed) → get_elem? passed j ≡ some it → IsInside this it
+  inside_at [] _ _ _ never = absurd (cc only never)
+  inside_at (first ∷ _) (inside, _) zero it found = rw (← some-injective _ _ found) inside
+  inside_at (_ ∷ rest) (_, others) (suc j) it found = inside_at rest others j it found
+
+
+mod _ (this : Activation) (scope : Scope this) (memory : Memory) {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope memory bytes) {some_bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed this.setting memory some_bytes) (h : Heap) (same_memory : h.memory ≡ memory)
+    where
+  -- A passed word can be computed, and is what the call passes.
+  pub passed_computes : (now : ℕ → ℕ) (it : Passed) → IsInside this it
+      → CanCompute (the_frame this) (rights_in this h) now (word_of it)
+        × (value (the_frame this) now (word_of it) ≡ word_for this now it)
+  unfolding CanCompute value
+  passed_computes now (word_at depth) inside =
+      let order = is_ordered this in
+      ((omega only (inside, order.has_frame, order.has_plan),
+          frame_is_readable frame well_formed h same_memory _ 8
+            λ a low high. inl (inl (omega only (inside, low, high, order.has_frame, order.has_plan)))),
+        refl)
+  passed_computes now (address_at depth) inside =
+      let order = is_ordered this in (omega only (inside, order.has_frame, order.has_plan), refl)
+  passed_computes now (a_number n) _ = (tt, refl)
+
+  -- Where the `index`th word goes.
+  abbrev pub spill_at : (size index : ℕ) → ℕ
+  spill_at size index = frame_pointer this - size + 8 * index
+
+  pub record Spilled (size index : ℕ) (passed : List Passed) (now : ℕ → ℕ) : Type 0 where
+    pub can_run : CanRun (the_frame this) (rights_in this h) now (spills size index passed)
+    pub keeps : (a : ℕ)
+        → (a < spill_at size index) ⊎ (spill_at size (index + length passed) ≤ a)
+        → after (the_frame this) (spills size index passed) now a ≡ now a
+    pub holds : (j : ℕ) (it : Passed) → get_elem? passed j ≡ some it
+        → load 8 (spill_at size (index + j)) (after (the_frame this) (spills size index passed) now)
+          ≡ word_for this now it
+
+  -- A store below the frame's scratch leaves the passed words as they were.
+  pub store_keeps_word : (address word : ℕ) (now : ℕ → ℕ) (it : Passed) → IsInside this it
+      → address + 8 + this.plan.limit ≤ frame_pointer this
+      → word_for this (stored 8 address word now) it ≡ word_for this now it
+  store_keeps_word address word now (word_at depth) inside low =
+      let order = is_ordered this in
+      load_unchanged 8 _ (stored_writes 8 _ _ now)
+        (inr (omega only (inside, low, order.has_frame, order.has_plan)))
+  store_keeps_word _ _ _ (address_at _) _ _ = refl
+  store_keeps_word _ _ _ (a_number _) _ _ = refl
+
+  -- The words go below the frame's scratch, and above the stack's start.
+  pub spills_run : (size index : ℕ) (passed : List Passed) (now : ℕ → ℕ)
+      → AreInside this passed
+      → this.plan.limit + 8 * (index + length passed) ≤ size
+      → size ≡ this.plan.size
+      → Spilled size index passed now
+  unfolding spills CanRun after CanCompute value
+  spills_run size index [] now _ _ _ = record {
+    can_run = tt;
+    keeps = λ _ _. refl;
+    holds = λ _ _ never. absurd (cc only never);
+  }
+  spills_run size index (first ∷ rest) now (inside, others) fits is_size =
+      let order = is_ordered this in
+      let address = frame_pointer this - (size - 8 * index) in
+      let at : address ≡ spill_at size index =
+        omega only (fits, is_size, order.has_frame, order.has_plan) in
+      let (computes, is_word) = passed_computes now first inside in
+      let word = word_for this now first in
+      let middle = stored 8 address word now in
+      let later = spills_run size (suc index) rest middle others (omega only fits) is_size in
+      let final = after (the_frame this) (spills size (suc index) rest) middle in
+      let lands : address ≡ spill_at size (index + 0) = omega only at in
+      let first_holds : load 8 (spill_at size (index + 0)) final ≡ word =
+        same_load 8 _ final middle
+          (λ a low high. later.keeps a (inl (omega only (low, high, at))))
+        ∙ subst (λ a. load 8 a middle ≡ word) (lands)
+            (omega only (load-stored 8 address word now, passed_is_small this now first)) in
+      record {
+        can_run = (
+            (omega only (fits, is_size, order.has_frame, order.has_plan), computes,
+              (frame_is_writable frame well_formed h same_memory address 8
+                (inl (omega only (fits, is_size, order.has_frame, order.has_plan)))
+                λ a low high. inr (inl (omega only (low, high, fits, is_size, order.has_reserve,
+                  order.has_frame, order.has_plan, scope.has_top))))),
+            rw is_word later.can_run);
+        keeps = λ a apart.
+            rw is_word (later.keeps a (omega only (apart, at)))
+            ∙ stored_elsewhere 8 address word now a (omega only (apart, at));
+        holds = λ j it found.
+            rw is_word (pick {P = λ k it'. load 8 (spill_at size (index + k)) final ≡ word_for this now it'}
+              first rest first_holds
+              (λ k it' found'.
+                subst (λ n. load 8 (spill_at size n) final ≡ word_for this now it') omega
+                  (later.holds k it' found'
+                    ∙ store_keeps_word address word now it' (inside_at this rest others k it' found')
+                        (omega only (fits, is_size, order.has_frame, order.has_plan))))
+              j it found);
+      }
+
+  -- The fifth and sixth words, in the callee's spare slots.
+
+  pub record Spared (size index : ℕ) (passed : List Passed) (now : ℕ → ℕ) : Type 0 where
+    pub can_run : CanRun (the_frame this) (rights_in this h) now (spares size index passed)
+    pub keeps : (a : ℕ)
+        → (a + size + 80 < frame_pointer this) ⊎ (frame_pointer this ≤ a + size + 32 + 8 * index)
+        → after (the_frame this) (spares size index passed) now a ≡ now a
+    pub holds : (j : ℕ) (it : Passed) → get_elem? passed j ≡ some it
+        → load 8 (frame_pointer this - (size + 16 + spare_depth (index + j))) (after (the_frame this) (spares size index passed) now)
+          ≡ word_for this now it
+
+  -- The words go below the frame, above the stack's start: the frame has the `margin` below it.
+  pub spares_run : (size index : ℕ) (passed : List Passed) (now : ℕ → ℕ)
+      → AreInside this passed
+      → index + length passed ≤ 6
+      → size ≡ this.plan.size
+      → Spared size index passed now
+  unfolding spares CanRun after CanCompute value
+  spares_run size index [] now _ _ _ = record {
+    can_run = tt;
+    keeps = λ _ _. refl;
+    holds = λ _ _ never. absurd (cc only never);
+  }
+  spares_run size index (first ∷ rest) now (inside, others) fits is_size =
+      let order = is_ordered this in
+      let room = this.has_room in
+      let address = frame_pointer this - (size + 16 + spare_depth index) in
+      let (computes, is_word) = passed_computes now first inside in
+      let word = word_for this now first in
+      let middle = stored 8 address word now in
+      let later = spares_run size (suc index) rest middle others (omega only fits) is_size in
+      let final = after (the_frame this) (spares size (suc index) rest) middle in
+      let lands : address ≡ frame_pointer this - (size + 16 + spare_depth (index + 0)) = omega only in
+      let first_holds : load 8 (frame_pointer this - (size + 16 + spare_depth (index + 0))) final ≡ word =
+        same_load 8 _ final middle
+          (λ a low high. later.keeps a (inr (omega only (low, high, fits, is_size, room, order.has_frame))))
+        ∙ subst (λ a. load 8 a middle ≡ word) lands
+            (omega only (load-stored 8 address word now, passed_is_small this now first)) in
+      record {
+        can_run = (
+            (omega only (fits, is_size, room, order.has_frame, order.has_plan), computes,
+              (frame_is_writable frame well_formed h same_memory address 8
+                (inl (omega only (fits, is_size, room, order.has_frame, order.has_plan)))
+                λ a low high. inr (inl (omega only (low, high, fits, is_size, room, order.has_reserve,
+                  order.has_frame, order.has_plan, scope.has_top))))),
+            rw is_word later.can_run);
+        keeps = λ a apart.
+            rw is_word (later.keeps a (omega only (apart, fits, is_size, room, order.has_frame)))
+            ∙ stored_elsewhere 8 address word now a (omega only (apart, fits, is_size, room, order.has_frame));
+        holds = λ j it found.
+            rw is_word (pick {P = λ k it'. load 8 (frame_pointer this - (size + 16 + spare_depth (index + k))) final ≡ word_for this now it'}
+              first rest first_holds
+              (λ k it' found'.
+                subst (λ n. load 8 (frame_pointer this - (size + 16 + spare_depth n)) final ≡ word_for this now it') omega
+                  (later.holds k it' found'
+                    ∙ store_keeps_word address word now it'
+                        (inside_at this rest others k it' found')
+                        (omega only (fits, is_size, room, order.has_frame, order.has_plan))))
+              j it found);
+      }

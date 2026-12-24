@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>program</title><pre id="out"></pre>
+<script type="module">
+// Runs program.wasm with host.mjs and reports its output and ending to the server that served it.
+import { run } from './host.mjs';
+const base64 = (bytes) => btoa(String.fromCharCode(...bytes));
+const stdin = new Uint8Array(await (await fetch('stdin')).arrayBuffer());
+const bytes = await (await fetch('program.wasm')).arrayBuffer();
+const r = await run(bytes, { stdin });
+const report = { agent: navigator.userAgent, outcome: r.outcome, stdout: base64(r.stdout), stderr: base64(r.stderr) };
+document.getElementById('out').textContent = JSON.stringify(report);
+await fetch('/report', { method: 'POST', body: JSON.stringify(report) });
+</script>

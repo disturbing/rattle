@@ -1,0 +1,308 @@
+-- LEB128, the variable-length integers of the binary format (section 5.2.2), in their shortest
+-- form: an encoder for unsigned and signed numbers; a decoder that follows the specification's
+-- grammar, with its bounds; and proofs that the decoder gives back what was encoded.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use two-pow-le-two-pow
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use pow-add
+from std.Bool use Bool, cond, false, true
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- ---- Encoding
+
+-- Seven bits a byte, the lowest first; a top bit says that more follow. The fuel is the most bytes
+-- that it may take.
+pub unsigned_leb : (fuel n : ℕ) → Bytes
+unsigned_leb zero _ = []
+unsigned_leb (suc fuel) n =
+    cond (ltb n 128) [ n ] ((128 + n % 128) ∷ unsigned_leb fuel (n / 128))
+
+-- Of the number that `bits` is in two's complement over `width` bits. It stops at the first byte
+-- whose seven bits, as a number in two's complement, are the whole number; the rest of the number
+-- is the arithmetic shift, which over `width - 7` bits is `bits / 128`.
+pub signed_leb : (fuel width bits : ℕ) → Bytes
+signed_leb zero _ _ = []
+signed_leb (suc fuel) width bits =
+    cond (leb (2 ^ (width - 1)) bits)
+      (cond (leb (2 ^ width) (bits + 64)) [ bits + 128 - 2 ^ width ]
+        ((128 + bits % 128) ∷ signed_leb fuel (width - 7) (bits / 128)))
+      (cond (ltb bits 64) [ bits ] ((128 + bits % 128) ∷ signed_leb fuel (width - 7) (bits / 128)))
+
+-- ---- Decoding, after the grammar of section 5.2.2
+
+-- The number that a byte with its top bit makes with the number after it.
+abbrev continued : (n : ℕ) → Option (ℕ × Bytes) → Option (ℕ × Bytes)
+continued n found = elim found [ some (m, rest) ↦ some (128 * m + (n - 128), rest) | none ↦ none ]
+
+-- u_width: a byte below 128 ends the number, and must be below 2 ^ width.
+pub read_unsigned : (fuel width : ℕ) → Bytes → Option (ℕ × Bytes)
+read_unsigned zero _ _ = none
+read_unsigned (suc _) _ [] = none
+read_unsigned (suc fuel) width (n ∷ rest) =
+    cond (leb 256 n) none (
+      cond (ltb n 128) (cond (ltb n (2 ^ width)) (some (n, rest)) none)
+        (cond (ltb 7 width) (continued n (read_unsigned fuel (width - 7) rest)) none))
+
+-- s_width, as a number in two's complement over `width` bits: a byte below 128 ends the number, and
+-- its seven bits, in two's complement, must fit in `width` bits.
+pub read_signed : (fuel width : ℕ) → Bytes → Option (ℕ × Bytes)
+read_signed zero _ _ = none
+read_signed (suc _) _ [] = none
+read_signed (suc fuel) width (n ∷ rest) =
+    cond (leb 256 n) none (
+      cond (ltb n 128)
+        (cond (ltb n 64)
+          (cond (ltb n (2 ^ (width - 1))) (some (n, rest)) none)
+          (cond (leb 128 (n + 2 ^ (width - 1))) (some (n + 2 ^ width - 128, rest)) none))
+        (cond (ltb 7 width) (continued n (read_signed fuel (width - 7) rest)) none))
+
+-- ---- Facts
+
+by_bool : {P : Type 0} (b : Bool) → (b ≡ true → P) → (b ≡ false → P) → P
+by_bool true on_true _ = on_true refl
+by_bool false _ on_false = on_false refl
+
+split_pow : (width : ℕ) → 7 ≤ width → 2 ^ width ≡ 128 * 2 ^ (width - 7)
+split_pow width wide =
+    let same : width ≡ 7 + (width - 7) = omega only wide in
+    ap (λ e. 2 ^ e) same ∙ pow-add 2 7 (width - 7)
+
+-- A number of 128 or more needs more than seven bits.
+wide_enough : (width n : ℕ) → n < 2 ^ width → 128 ≤ n → 7 < width
+wide_enough width n below big = by_bool (ltb 7 width)
+  (λ wide. (ltb-eq-true_iff 7 width).0 wide)
+  (λ narrow. absurd (omega only (below, big,
+    two-pow-le-two-pow width 7 ((ltb-eq-false_iff 7 width).0 narrow))))
+
+-- ---- Unsigned: decoding the encoding gives the number back
+
+unsigned_small : (fuel width n : ℕ) (rest : Bytes) → n < 2 ^ width → ltb n 128 ≡ true
+    → read_unsigned (suc fuel) width (unsigned_leb (suc fuel) n ++ rest) ≡ some (n, rest)
+unfolding read_unsigned unsigned_leb
+unsigned_small fuel width n rest below small =
+    let byte : leb 256 n ≡ false =
+      (leb-eq-false_iff 256 n).1 (omega only ((ltb-eq-true_iff n 128).0 small)) in
+    let fits : ltb n (2 ^ width) ≡ true = (ltb-eq-true_iff n (2 ^ width)).1 below in
+    rw (small, byte, small, fits) refl
+
+unsigned_big : (fuel width n : ℕ) (rest : Bytes) → ltb n 128 ≡ false → 7 < width
+    → read_unsigned fuel (width - 7) (unsigned_leb fuel (n / 128) ++ rest) ≡ some (n / 128, rest)
+    → read_unsigned (suc fuel) width (unsigned_leb (suc fuel) n ++ rest) ≡ some (n, rest)
+unfolding read_unsigned unsigned_leb
+unsigned_big fuel width n rest big wide next =
+    let byte : leb 256 (128 + n % 128) ≡ false = (leb-eq-false_iff 256 (128 + n % 128)).1 omega in
+    let top : ltb (128 + n % 128) 128 ≡ false = (ltb-eq-false_iff (128 + n % 128) 128).1 omega in
+    let more : ltb 7 width ≡ true = (ltb-eq-true_iff 7 width).1 wide in
+    let back : 128 * (n / 128) + (128 + n % 128 - 128) ≡ n = omega in
+    rw (big, byte, top, more, next) (ap (λ x. some (x, rest)) back)
+
+pub unsigned_round_trip : (fuel width n : ℕ) (rest : Bytes) → n < 2 ^ width → width ≤ 7 * suc fuel
+    → read_unsigned (suc fuel) width (unsigned_leb (suc fuel) n ++ rest) ≡ some (n, rest)
+unsigned_round_trip zero width n rest below short = by_bool (ltb n 128)
+  (λ small. unsigned_small zero width n rest below small)
+  (λ big. absurd (omega only (short,
+    wide_enough width n below ((ltb-eq-false_iff n 128).0 big))))
+unsigned_round_trip (suc fuel) width n rest below short = by_bool (ltb n 128)
+  (λ small. unsigned_small (suc fuel) width n rest below small)
+  (λ big.
+    let big' : 128 ≤ n = (ltb-eq-false_iff n 128).0 big in
+    let wide : 7 < width = wide_enough width n below big' in
+    let split : 2 ^ width ≡ 128 * 2 ^ (width - 7) = split_pow width (omega only wide) in
+    unsigned_big (suc fuel) width n rest big wide
+      (unsigned_round_trip fuel (width - 7) (n / 128) rest (omega only (below, split, big'))
+        (omega only (short, wide))))
+
+-- ---- Signed: decoding the encoding gives the number back
+
+half_pow : (width : ℕ) → 1 ≤ width → 2 ^ width ≡ 2 * 2 ^ (width - 1)
+half_pow width one =
+    let same : width ≡ 1 + (width - 1) = omega only one in
+    ap (λ e. 2 ^ e) same ∙ pow-add 2 1 (width - 1)
+
+small_half : (width : ℕ) → width ≤ 7 → 2 ^ (width - 1) ≤ 64
+small_half width narrow = two-pow-le-two-pow (width - 1) 6 (omega only narrow)
+
+-- A byte with its top bit, then the rest of the number.
+signed_more : (fuel width bits : ℕ) (rest : Bytes) → 7 < width
+    → read_signed fuel (width - 7) (signed_leb fuel (width - 7) (bits / 128) ++ rest)
+      ≡ some (bits / 128, rest)
+    → read_signed (suc fuel) width (((128 + bits % 128) ∷ signed_leb fuel (width - 7) (bits / 128)) ++ rest)
+      ≡ some (bits, rest)
+unfolding read_signed
+signed_more fuel width bits rest wide next =
+    let byte : leb 256 (128 + bits % 128) ≡ false = (leb-eq-false_iff 256 (128 + bits % 128)).1 omega in
+    let top : ltb (128 + bits % 128) 128 ≡ false = (ltb-eq-false_iff (128 + bits % 128) 128).1 omega in
+    let more : ltb 7 width ≡ true = (ltb-eq-true_iff 7 width).1 wide in
+    let back : 128 * (bits / 128) + (128 + bits % 128 - 128) ≡ bits = omega in
+    rw (byte, top, more, next) (ap (λ x. some (x, rest)) back)
+
+-- A negative number that fits in one byte.
+signed_negative : (fuel width bits : ℕ) (rest : Bytes) → bits < 2 ^ width
+    → 2 ^ width ≡ 2 * 2 ^ (width - 1)
+    → 2 ^ (width - 1) ≤ bits → 2 ^ width ≤ bits + 64
+    → read_signed (suc fuel) width ([ bits + 128 - 2 ^ width ] ++ rest) ≡ some (bits, rest)
+unfolding read_signed
+signed_negative fuel width bits rest below half negative small =
+    let b = bits + 128 - 2 ^ width in
+    let byte : leb 256 b ≡ false = (leb-eq-false_iff 256 b).1 (omega only (below, small)) in
+    let top : ltb b 128 ≡ true = (ltb-eq-true_iff b 128).1 (omega only (below, small)) in
+    let high : ltb b 64 ≡ false = (ltb-eq-false_iff b 64).1 (omega only (below, small)) in
+    let fits : leb 128 (b + 2 ^ (width - 1)) ≡ true =
+      (leb-eq-true_iff 128 (b + 2 ^ (width - 1))).1 (omega only (below, half, small, negative)) in
+    let back : b + 2 ^ width - 128 ≡ bits = omega only (below, small) in
+    rw (byte, top, high, fits) (ap (λ x. some (x, rest)) back)
+
+-- A number that is not negative and fits in one byte.
+signed_positive : (fuel width bits : ℕ) (rest : Bytes) → bits < 2 ^ (width - 1) → bits < 64
+    → read_signed (suc fuel) width ([ bits ] ++ rest) ≡ some (bits, rest)
+unfolding read_signed
+signed_positive fuel width bits rest positive small =
+    let byte : leb 256 bits ≡ false = (leb-eq-false_iff 256 bits).1 (omega only small) in
+    let top : ltb bits 128 ≡ true = (ltb-eq-true_iff bits 128).1 (omega only small) in
+    let low : ltb bits 64 ≡ true = (ltb-eq-true_iff bits 64).1 small in
+    let fits : ltb bits (2 ^ (width - 1)) ≡ true = (ltb-eq-true_iff bits (2 ^ (width - 1))).1 positive in
+    rw (byte, top, low, fits) refl
+
+signed_step : (fuel width bits : ℕ) (rest : Bytes) → 1 ≤ width → bits < 2 ^ width
+    → (7 < width → read_signed fuel (width - 7) (signed_leb fuel (width - 7) (bits / 128) ++ rest)
+      ≡ some (bits / 128, rest))
+    → read_signed (suc fuel) width (signed_leb (suc fuel) width bits ++ rest) ≡ some (bits, rest)
+unfolding signed_leb
+signed_step fuel width bits rest one below next =
+  let half : 2 ^ width ≡ 2 * 2 ^ (width - 1) = half_pow width one in
+  by_bool (leb (2 ^ (width - 1)) bits)
+    (λ negative.
+      let negative' : 2 ^ (width - 1) ≤ bits = (leb-eq-true_iff (2 ^ (width - 1)) bits).0 negative in
+      by_bool (leb (2 ^ width) (bits + 64))
+        (λ small. rw (negative, small)
+          (signed_negative fuel width bits rest below half negative'
+            ((leb-eq-true_iff (2 ^ width) (bits + 64)).0 small)))
+        (λ big.
+          let big' : bits + 64 < 2 ^ width = (leb-eq-false_iff (2 ^ width) (bits + 64)).0 big in
+          let wide : 7 < width = by_bool (ltb 7 width) (λ w. (ltb-eq-true_iff 7 width).0 w)
+            (λ w. absurd (omega only (negative', big', half,
+              small_half width ((ltb-eq-false_iff 7 width).0 w)))) in
+          rw (negative, big) (signed_more fuel width bits rest wide (next wide))))
+    (λ positive.
+      let positive' : bits < 2 ^ (width - 1) = (leb-eq-false_iff (2 ^ (width - 1)) bits).0 positive in
+      by_bool (ltb bits 64)
+        (λ small. rw (positive, small)
+          (signed_positive fuel width bits rest positive' ((ltb-eq-true_iff bits 64).0 small)))
+        (λ big.
+          let big' : 64 ≤ bits = (ltb-eq-false_iff bits 64).0 big in
+          let wide : 7 < width = by_bool (ltb 7 width) (λ w. (ltb-eq-true_iff 7 width).0 w)
+            (λ w. absurd (omega only (positive', big',
+              small_half width ((ltb-eq-false_iff 7 width).0 w)))) in
+          rw (positive, big) (signed_more fuel width bits rest wide (next wide))))
+
+-- `bits` in two's complement over `width` bits, which `fuel + 1` bytes are enough for.
+pub signed_round_trip : (fuel width bits : ℕ) (rest : Bytes) → 1 ≤ width → bits < 2 ^ width
+    → width ≤ 7 * suc fuel
+    → read_signed (suc fuel) width (signed_leb (suc fuel) width bits ++ rest) ≡ some (bits, rest)
+signed_round_trip zero width bits rest one below short =
+    signed_step zero width bits rest one below (λ wide. absurd (omega only (wide, short)))
+signed_round_trip (suc fuel) width bits rest one below short =
+    signed_step (suc fuel) width bits rest one below (λ wide.
+      signed_round_trip fuel (width - 7) (bits / 128) rest (omega only wide)
+        (omega only (below, split_pow width (omega only wide))) (omega only (short, wide)))
+
+-- ---- The encoding is the shortest
+--
+-- A number of `k + 1` bytes has 7 (k + 1) bits, so a number that needs more takes more bytes. Each
+-- encoding takes no more than that: when the number fits in 7 (k + 1) bits (in two's complement, for
+-- a signed one), it takes at most `k + 1` bytes.
+
+shift_pow : (a b : ℕ) → a ≡ 7 + b → 2 ^ a ≡ 128 * 2 ^ b
+shift_pow a b same = ap (λ e. 2 ^ e) same ∙ pow-add 2 7 b
+
+pub unsigned_shortest : (fuel k n : ℕ) → n < 2 ^ (7 * k + 7) → length (unsigned_leb fuel n) ≤ suc k
+unfolding unsigned_leb
+unsigned_shortest zero _ _ _ = omega
+unsigned_shortest (suc fuel) zero n below =
+    rw ((ltb-eq-true_iff n 128).1 (omega only below)) omega
+unsigned_shortest (suc fuel) (suc j) n below = by_bool (ltb n 128)
+  (λ small. rw small omega)
+  (λ big.
+    let split : 2 ^ (7 * suc j + 7) ≡ 128 * 2 ^ (7 * j + 7) = shift_pow (7 * suc j + 7) (7 * j + 7) omega in
+    rw big (omega only (unsigned_shortest fuel j (n / 128) (omega only (below, split)))))
+
+pub signed_shortest_positive : (fuel k width bits : ℕ) → 7 * k + 7 ≤ width
+    → bits < 2 ^ (7 * k + 6) → length (signed_leb fuel width bits) ≤ suc k
+unfolding signed_leb
+signed_shortest_positive zero _ _ _ _ _ = omega
+signed_shortest_positive (suc fuel) zero width bits room below =
+    let positive : leb (2 ^ (width - 1)) bits ≡ false = (leb-eq-false_iff (2 ^ (width - 1)) bits).1
+      (omega only (below, two-pow-le-two-pow 6 (width - 1) (omega only room))) in
+    rw (positive, (ltb-eq-true_iff bits 64).1 (omega only below)) omega
+signed_shortest_positive (suc fuel) (suc j) width bits room below =
+    let positive : leb (2 ^ (width - 1)) bits ≡ false = (leb-eq-false_iff (2 ^ (width - 1)) bits).1
+      (omega only (below, two-pow-le-two-pow (7 * suc j + 6) (width - 1) (omega only room))) in
+    by_bool (ltb bits 64)
+      (λ small. rw (positive, small) omega)
+      (λ big.
+        let split : 2 ^ (7 * suc j + 6) ≡ 128 * 2 ^ (7 * j + 6) =
+          shift_pow (7 * suc j + 6) (7 * j + 6) omega in
+        rw (positive, big) (omega only (signed_shortest_positive fuel j (width - 7) (bits / 128)
+          (omega only room) (omega only (below, split)))))
+
+pub signed_shortest_negative : (fuel k width bits : ℕ) → 7 * k + 7 ≤ width → bits < 2 ^ width
+    → 2 ^ width ≤ bits + 2 ^ (7 * k + 6) → length (signed_leb fuel width bits) ≤ suc k
+unfolding signed_leb
+signed_shortest_negative zero _ _ _ _ _ _ = omega
+signed_shortest_negative (suc fuel) zero width bits room below above =
+    let half : 2 ^ width ≡ 2 * 2 ^ (width - 1) = half_pow width (omega only room) in
+    let negative : leb (2 ^ (width - 1)) bits ≡ true = (leb-eq-true_iff (2 ^ (width - 1)) bits).1
+      (omega only (above, half, two-pow-le-two-pow 6 (width - 1) (omega only room))) in
+    rw (negative, (leb-eq-true_iff (2 ^ width) (bits + 64)).1 (omega only above)) omega
+signed_shortest_negative (suc fuel) (suc j) width bits room below above =
+    let half : 2 ^ width ≡ 2 * 2 ^ (width - 1) = half_pow width (omega only room) in
+    let negative : leb (2 ^ (width - 1)) bits ≡ true = (leb-eq-true_iff (2 ^ (width - 1)) bits).1
+      (omega only (above, half, two-pow-le-two-pow (7 * suc j + 6) (width - 1) (omega only room))) in
+    by_bool (leb (2 ^ width) (bits + 64))
+      (λ small. rw (negative, small) omega)
+      (λ big.
+        let split : 2 ^ (7 * suc j + 6) ≡ 128 * 2 ^ (7 * j + 6) =
+          shift_pow (7 * suc j + 6) (7 * j + 6) omega in
+        let whole : 2 ^ width ≡ 128 * 2 ^ (width - 7) = split_pow width (omega only room) in
+        rw (negative, big) (omega only (signed_shortest_negative fuel j (width - 7) (bits / 128)
+          (omega only room) (omega only (below, whole)) (omega only (above, split, whole)))))
+
+-- ---- The sizes that the binary format uses
+
+pub u32 : ℕ → Bytes
+u32 = unsigned_leb 5
+
+pub s32 : ℕ → Bytes
+s32 = signed_leb 5 32
+
+pub s33 : ℕ → Bytes
+s33 = signed_leb 5 33
+
+pub s64 : ℕ → Bytes
+s64 = signed_leb 10 64
+
+pub u32_round_trip : (n : ℕ) (rest : Bytes) → n < 2 ^ 32 → read_unsigned 5 32 (u32 n ++ rest) ≡ some (n, rest)
+unfolding u32
+u32_round_trip n rest below = unsigned_round_trip 4 32 n rest below omega
+
+pub s32_round_trip : (bits : ℕ) (rest : Bytes) → bits < 2 ^ 32
+    → read_signed 5 32 (s32 bits ++ rest) ≡ some (bits, rest)
+unfolding s32
+s32_round_trip bits rest below = signed_round_trip 4 32 bits rest omega below omega
+
+pub s33_round_trip : (bits : ℕ) (rest : Bytes) → bits < 2 ^ 33
+    → read_signed 5 33 (s33 bits ++ rest) ≡ some (bits, rest)
+unfolding s33
+s33_round_trip bits rest below = signed_round_trip 4 33 bits rest omega below omega
+
+pub s64_round_trip : (bits : ℕ) (rest : Bytes) → bits < 2 ^ 64
+    → read_signed 10 64 (s64 bits ++ rest) ≡ some (bits, rest)
+unfolding s64
+s64_round_trip bits rest below = signed_round_trip 9 64 bits rest omega below omega

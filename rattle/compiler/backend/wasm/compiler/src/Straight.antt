@@ -1,0 +1,151 @@
+-- Code without control flow, run at one go. An interpreter's fuel is no matter to it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Wasm.Interpreter use Host, Outcome, Spent, compute, finished, out_of_fuel, perform, run
+from Wasm.Step use Stack, State
+from Wasm.Syntax use Code, Instr, Module, done, ◌then◌, ◌⨾◌
+use Wasm.Interpreter
+use Wasm.Syntax as W
+from std.Bool use Bool, false, true, true≢false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, none-ne-some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_straight : Instr → Bool
+is_straight (W.const _) = true
+is_straight (W.binary _ _) = true
+is_straight (W.compare _ _) = true
+is_straight (W.change _) = true
+is_straight (W.local_get _) = true
+is_straight (W.local_set _) = true
+is_straight (W.load _ _ _ _) = true
+is_straight (W.store _ _ _) = true
+is_straight (W.unary _ _) = true
+is_straight (W.eqz _) = true
+is_straight W.nop = true
+is_straight W.drop = true
+is_straight W.select = true
+is_straight (W.local_tee _) = true
+is_straight W.memory_copy = true
+is_straight W.memory_fill = true
+is_straight _ = false
+
+abbrev pub goes : Bool → Outcome → (State → Stack → Option (State × Stack)) → Option (State × Stack)
+goes true (finished s vs) next = next s vs
+goes _ _ _ = none
+
+abbrev pub execute : Code → State → Stack → Option (State × Stack)
+execute done s vs = some (s, vs)
+execute (i ⨾ code) s vs = goes (is_straight i) (compute i s vs) (execute code)
+
+performs : (h : Host) (m : Module) (fuel : ℕ) (s : State) (vs : Stack) (i : Instr)
+    → is_straight i ≡ true
+    → perform h m (suc fuel) s vs i ≡ compute i s vs
+unfolding perform
+performs _ _ _ _ _ (W.const _) _ = refl
+performs _ _ _ _ _ (W.binary _ _) _ = refl
+performs _ _ _ _ _ (W.compare _ _) _ = refl
+performs _ _ _ _ _ (W.change _) _ = refl
+performs _ _ _ _ _ (W.local_get _) _ = refl
+performs _ _ _ _ _ (W.local_set _) _ = refl
+performs _ _ _ _ _ (W.load _ _ _ _) _ = refl
+performs _ _ _ _ _ (W.store _ _ _) _ = refl
+performs _ _ _ _ _ (W.unary _ _) _ = refl
+performs _ _ _ _ _ (W.eqz _) _ = refl
+performs _ _ _ _ _ W.nop _ = refl
+performs _ _ _ _ _ W.drop _ = refl
+performs _ _ _ _ _ W.select _ = refl
+performs _ _ _ _ _ (W.local_tee _) _ = refl
+performs _ _ _ _ _ W.memory_copy _ = refl
+performs _ _ _ _ _ W.memory_fill _ = refl
+performs _ _ _ _ _ W.unreachable is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.return is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.global_get _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.global_set _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.memory_size is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.memory_grow is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_unary _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_binary _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_compare _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.load_float _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.store_float _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.block _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.loop _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.if _ _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br_if _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br_table _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.call _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.call_indirect _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.label _ _ _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.frame _ _ _ _) is = absurd (true≢false (sym is))
+
+-- What is left to run after the code, unless the fuel ends in it.
+-- Run with `fuel`, the code runs out of it, or goes on to `rest` with no more fuel than it had.
+abbrev pub Goes : Host → Module → (fuel : ℕ) → Outcome → State → Stack → Code → Type 0
+Goes h m fuel outcome s vs rest =
+    Spent (outcome) ⊎ ((more : ℕ) × (more ≤ fuel) × (outcome ≡ run h m more s vs rest))
+
+pub goes_within : {h : Host} {m : Module} {fuel fuel' : ℕ} {o : Outcome} {s : State} {vs : Stack}
+    {rest : Code}
+    → fuel ≤ fuel' → Goes h m fuel o s vs rest → Goes h m fuel' o s vs rest
+goes_within _ (inl ran_out) = inl ran_out
+goes_within less (inr (more, within, is)) = inr (more, omega only (less, within), is)
+
+abbrev go_on : Host → Module → (fuel : ℕ) → Code → Outcome → Outcome
+go_on h m fuel code (finished s vs) = run h m fuel s vs code
+go_on _ _ _ _ other = other
+
+begins : (h : Host) (m : Module) (fuel : ℕ) (s : State) (vs : Stack) (i : Instr) (code : Code)
+    → run h m (suc fuel) s vs (i ⨾ code) ≡ go_on h m fuel code (perform h m fuel s vs i)
+unfolding run
+begins h m fuel s vs i code = by_outcome (perform h m fuel s vs i)
+  where
+    by_outcome : (o : Outcome)
+        → elim o [ finished s' vs' ↦ run h m fuel s' vs' code | other ↦ other ] ≡ go_on h m fuel code o
+    by_outcome (finished _ _) = refl
+    by_outcome (Interpreter.branching _ _ _) = refl
+    by_outcome (Interpreter.returning _ _) = refl
+    by_outcome (Interpreter.trapping _) = refl
+    by_outcome Interpreter.stuck = refl
+    by_outcome (out_of_fuel _) = refl
+
+mod _ (h : Host) (m : Module) (rest : Code) (s' : State) (vs' : Stack) where
+  abbrev Runs : Code → Type 0
+  Runs code = (fuel : ℕ) (s : State) (vs : Stack)
+      → execute code s vs ≡ some (s', vs')
+      → Goes h m fuel (run h m fuel s vs (code then rest)) s' vs' rest
+
+  one_more : (fuel : ℕ) (i : Instr) (code : Code)
+      → Runs code
+      → (straight : Bool) (o : Outcome)
+      → goes straight o (execute code) ≡ some (s', vs')
+      → (straight ≡ true → Goes h m fuel (go_on h m fuel (code then rest) o) s' vs' rest)
+  one_more fuel _ _ code_runs true (finished s vs) is _ = code_runs fuel s vs is
+  one_more _ _ _ _ true (Interpreter.branching _ _ _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (Interpreter.returning _ _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (Interpreter.trapping _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true Interpreter.stuck is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (out_of_fuel _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ false _ _ is = absurd (true≢false (sym is))
+
+  is_true : (b : Bool) (o : Outcome) (next : State → Stack → Option (State × Stack))
+      → goes b o next ≡ some (s', vs')
+      → b ≡ true
+  is_true true _ _ _ = refl
+  is_true false _ _ is = absurd (none-ne-some _ is)
+
+  pub straight : (code : Code) → Runs code
+  unfolding run perform
+  straight done fuel s vs is =
+      inr (fuel, omega, ap (λ end. elim end [ some (a, b) ↦ run h m fuel a b rest | none ↦ Interpreter.stuck ]) is)
+  straight (_ ⨾ _) zero _ _ _ = inl (_, refl)
+  straight (_ ⨾ _) (suc zero) _ _ _ = inl (_, refl)
+  straight (i ⨾ code) (suc (suc fuel)) s vs is =
+      let is_so = is_true (is_straight i) (compute i s vs) (execute code) is in
+      subst (λ o. Goes h m (suc (suc fuel)) o s' vs' rest)
+        (sym (
+          begins h m (suc fuel) s vs i (code then rest)
+          ∙ ap (go_on h m (suc fuel) (code then rest)) (performs h m fuel s vs i is_so)))
+        (goes_within (omega only)
+          (one_more (suc fuel) i code (straight code) (is_straight i) (compute i s vs) is is_so))

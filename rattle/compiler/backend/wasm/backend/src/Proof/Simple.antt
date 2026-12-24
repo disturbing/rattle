@@ -1,0 +1,186 @@
+-- A statement that compiles to a command is done by it.
+--
+-- After the bootstrap's `RattleMiniProof.Simple` and `Simple.Claims` (Apache-2.0, Anthropic PBC), for
+-- the WebAssembly frame. The bootstrap's `computed_gives` (`RattleMiniProof.Simple.Computed`), which
+-- knows no processor, does the arithmetic.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use run_action, run_rvalue
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals
+
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Intrinsic, Local, Operand, Rvalue, Statement, local_types
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMini.Frames use Home
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object, set
+use RattleMini.Operands as Operands
+from RattleMini.Operands use reader
+from RattleMini.Simple use evaluate, run_intrinsic, simple
+from RattleMini.Statements.Scalars use computed
+from RattleMini.Words use Command
+from RattleMiniProof.Arithmetic use GivesValue
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Objects.Claims use Writes
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Computed use computed_gives
+
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Proof.Assigning use
+    IsDoneBy, Poised, WritesHome, Yields, assigns, can_write_home, home_is, object_of, scene_at, view_of
+from WasmBackend.Proof.Frame use Activation, Described, PublicIn, Scope, encoding_in, rights_in
+from WasmBackend.Proof.Homes use home_address, home_facts
+from WasmBackend.Proof.Moves use At, along, giving, no_action
+from WasmBackend.Proof.Reading use is_for_x86, local_found, reads
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+from WasmBackend.Proof.Claims use Evaluates, IsSimple, assign_placed, by_computing
+from WasmBackend.Proof.Scalars use
+    evaluates_align_of, evaluates_black_box, evaluates_choose_bits, evaluates_const_value,
+    evaluates_operand, evaluates_prefetch, evaluates_select, evaluates_size_of, evaluates_spin_loop,
+    evaluates_wide
+from WasmBackend.Proof.Aggregates use
+    evaluates_construct, evaluates_extract, evaluates_repeat, evaluates_transmute, evaluates_variant_of
+from WasmBackend.Proof.Tables use
+    evaluates_align_from, evaluates_function_pointer, evaluates_is_same, evaluates_size_from,
+    evaluates_table_pointer
+from WasmBackend.Proof.Tables use
+    places_align_from, places_function_pointer, places_is_same, places_size_from, places_table_pointer
+from WasmBackend.Proof.Bulk use bulk_is_placed, simple_bulk
+from WasmBackend.Proof.Memory use places_variant_at, read_constant_is_placed
+use WasmBackend.Proof.Placing as Placing
+from WasmBackend.Proof.Placing use store_is_placed
+from WasmBackend.Proof.Statements use IsDonePlaced
+from WasmBackend.Bodies use is_access
+from WasmBackend.Proof.Provenance use evaluates_expose, evaluates_with_exposed
+from WasmBackend.Proof.Memory use
+    evaluates_address_of, evaluates_load, evaluates_static_pointer, evaluates_variant_at,
+    read_constant_is_simple, store_is_simple
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- What is not proved here: the rvalue that finds a thread local, and the vector statements.
+  pub record Apart : Type 1 where
+    pub thread_local : (id : RattleLanguage.Syntax.StaticId)
+        → Evaluates target this scope (Syn.thread_local_pointer id)
+    pub vectors : (local : Local) (op : _) → IsSimple target this scope (Syn.Statement.vector local op)
+
+  evaluates_intrinsic : Apart → (name : Intrinsic) (operands : List Operand)
+      → Evaluates target this scope (Syn.intrinsic name operands)
+  unfolding evaluate run_intrinsic
+  evaluates_intrinsic _ (Syn.wide op t) operands = evaluates_wide target this scope op t operands
+  evaluates_intrinsic _ (Intrinsic.select t) operands = evaluates_select target this scope t operands
+  evaluates_intrinsic _ (Syn.black_box t) operands = evaluates_black_box target this scope t operands
+  evaluates_intrinsic _ Syn.prefetch operands = evaluates_prefetch target this scope operands
+  evaluates_intrinsic _ Syn.spin_loop operands = evaluates_spin_loop target this scope operands
+  evaluates_intrinsic _ (Syn.repeat t) operands = evaluates_repeat target this scope t operands
+  evaluates_intrinsic _ (Syn.transmute a b) operands =
+      evaluates_transmute target this scope a b operands
+  evaluates_intrinsic _ Syn.expose_provenance operands = evaluates_expose target this scope operands
+  evaluates_intrinsic _ Syn.with_exposed_provenance operands =
+      evaluates_with_exposed target this scope operands
+  evaluates_intrinsic _ name operands = by_computing target this scope (Syn.intrinsic name operands)
+
+  pub evaluates : Apart → (rvalue : Rvalue) → Evaluates target this scope rvalue
+  unfolding evaluate
+  evaluates _ (Syn.operand a) = evaluates_operand target this scope a
+  evaluates _ (Syn.choose_bits f a) = evaluates_choose_bits target this scope f a
+  evaluates _ (Syn.size_of t) = evaluates_size_of target this scope t
+  evaluates _ (Syn.align_of t) = evaluates_align_of target this scope t
+  evaluates _ (Syn.const_value t) = evaluates_const_value target this scope t
+  evaluates _ (Syn.construct t v o) = evaluates_construct target this scope t v o
+  evaluates _ (Syn.extract a v i) = evaluates_extract target this scope a v i
+  evaluates _ (Syn.variant_of a) = evaluates_variant_of target this scope a
+  evaluates _ (Syn.load p) = evaluates_load target this scope p
+  evaluates _ (Syn.address_of p) = evaluates_address_of target this scope p
+  evaluates _ (Syn.variant_at p) = evaluates_variant_at target this scope p
+  evaluates _ (Syn.static_pointer id) = evaluates_static_pointer target this scope id
+  evaluates apart (Syn.thread_local_pointer id) = apart.thread_local id
+  evaluates _ (Syn.size_from t) = evaluates_size_from target this scope t
+  evaluates _ (Syn.align_from t) = evaluates_align_from target this scope t
+  evaluates _ (Syn.is_same a b) = evaluates_is_same target this scope a b
+  evaluates _ (Syn.function_pointer n) = evaluates_function_pointer target this scope n
+  evaluates _ (Syn.table_pointer t) = evaluates_table_pointer target this scope t
+  evaluates apart (Syn.intrinsic name operands) = evaluates_intrinsic apart name operands
+  evaluates _ rvalue = by_computing target this scope rvalue
+
+  -- Only a `fetch` is more than one action, and it compiles to no command.
+  is_action : (rvalue : Rvalue) (local : Local) (to : Object) (command : Command)
+      → evaluate this.context this.plan this.places local to rvalue ≡ some command
+      → (action : Option Action)
+      → run_rvalue this.context.declarations.target rvalue action ≡ run_action action
+  unfolding evaluate run_intrinsic computed
+  is_action (Syn.intrinsic (Syn.fetch _ _ _) _) _ _ command found _ =
+      absurd (none-ne-some command found)
+  is_action (Syn.intrinsic _ _) _ _ _ _ _ = refl
+  is_action _ _ _ _ _ _ = refl
+
+  -- After `RattleMiniProof.Simple.simple_is_done`.
+  pub simple_is_done : Apart → (statement : Statement) (command : Command)
+      → simple this.context this.plan this.places statement ≡ some command
+      → IsDoneBy target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) statement locals) command
+  unfolding simple
+  simple_is_done apart (Syn.assign local rvalue) command found =
+      let (to, is_local, is_evaluated) =
+        bind_found (Operands.local this.context this.plan this.places local) _ found in
+      let (home, is_home, same) = local_found {this = this} local to is_local in
+      let compiled = rw same at is_evaluated in
+      assigns target this scope
+        (λ locals.
+          run_rvalue this.context.declarations.target rvalue (Mir.evaluate this.context locals rvalue))
+        command local home is_home
+        λ Goal locals h bytes next now rest.
+          along target (ap (λ tr. tr >>= next) (is_action rvalue local _ command compiled _)) (
+            evaluates apart rvalue local home command is_home compiled Goal locals h bytes next now
+              rest)
+  simple_is_done _ (Syn.store to a) command found = store_is_simple target this scope to a command found
+  simple_is_done apart (Syn.Statement.vector local op) command found = apart.vectors local op command found
+  simple_is_done _ (Syn.bulk local op operands) command found = simple_bulk target this scope local op operands command found
+  simple_is_done _ (Syn.read_constant local witness trait index) command found =
+      read_constant_is_simple target this scope local witness trait index command found
+  simple_is_done _ _ command found = absurd (none-ne-some command found)
+
+  -- The statements that `Bodies.is_access` lists: their commands are placed, too (`Promoting.Placed`).
+  pub access_is_done : (statement : Statement) (command : Command)
+      → is_access statement ≡ true
+      → simple this.context this.plan this.places statement ≡ some command
+      → IsDonePlaced this.promoted target this scope
+          (λ locals. Den.run_statement this.context (local_types this.f) statement locals) command
+  access_is_done (Syn.assign local (Syn.load p)) command _ found =
+      assign_placed target this scope local (Syn.load p) command found (λ _. refl)
+        (Placing.evaluates_load target this scope p)
+  access_is_done (Syn.assign local (Syn.variant_at p)) command _ found =
+      assign_placed target this scope local (Syn.variant_at p) command found (λ _. refl)
+        (places_variant_at target this scope p)
+  access_is_done (Syn.assign local (Syn.size_from t)) command _ found =
+      assign_placed target this scope local (Syn.size_from t) command found (λ _. refl)
+        (places_size_from target this scope t)
+  access_is_done (Syn.assign local (Syn.align_from t)) command _ found =
+      assign_placed target this scope local (Syn.align_from t) command found (λ _. refl)
+        (places_align_from target this scope t)
+  access_is_done (Syn.assign local (Syn.is_same a b)) command _ found =
+      assign_placed target this scope local (Syn.is_same a b) command found (λ _. refl)
+        (places_is_same target this scope a b)
+  access_is_done (Syn.assign local (Syn.function_pointer n)) command _ found =
+      assign_placed target this scope local (Syn.function_pointer n) command found (λ _. refl)
+        (places_function_pointer target this scope n)
+  access_is_done (Syn.assign local (Syn.table_pointer t)) command _ found =
+      assign_placed target this scope local (Syn.table_pointer t) command found (λ _. refl)
+        (places_table_pointer target this scope t)
+  access_is_done (Syn.store to a) command _ found = store_is_placed target this scope to a command found
+  access_is_done (Syn.bulk local op operands) command _ found = bulk_is_placed target this scope local op operands command found
+  access_is_done (Syn.read_constant local witness trait index) command _ found =
+      read_constant_is_placed target this scope local witness trait index command found
+  access_is_done _ _ never _ = absurd (cc only never)

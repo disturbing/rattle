@@ -1,0 +1,281 @@
+-- The claim: a module built from a verified program keeps the program's claim, with any host that
+-- keeps the contract.
+--
+-- After Rattle's x86-64 chain (`Rattle.linux.specs.Claim.KeepsClaim` and `Rattle.linux.specs.Lemmas.
+-- Claim.executable_meets_claim`, Apache-2.0, Anthropic PBC; `among_calls` and `as_shown` are
+-- adapted from the latter, and so is `PlatformSafety.same_parts`): a run of the entry that ends
+-- shows a status and a trace (`PlatformSafety.WasmShows`), and what it shows keeps the claim
+-- (`KeepsClaim`): it hasn't crashed, it panics only if the claim may, `always` holds of its
+-- requests and replies, `ensures` holds of them with the exit status, and it asks only for what
+-- `main`'s limit allows.
+--
+-- `module_meets_claim` takes `IsVerified` (`RattleGuarantees.Verified`) for x86-64, as the backend
+-- lays out its types, with Linux's system calls and loader: the program that the crates link to is
+-- correct for every input that the loader gives, and so for `no_inputs`, which the host gives
+-- (`PlatformLoader.correct_setting`). What it assumes beyond that and the host's contract
+-- (`Host.HostContract`, which has the host end the program when the module calls `overflows` or
+-- `panics`, or asks to exit once `main` has returned):
+-- - `AreIndices`: the build's indices are the crates', with the statics that Linux's loader adds
+--   for no inputs (`Loading`; every build checks it by computing, as `Checked.are_indices`);
+-- - nothing of a run that runs out of fuel: the machine may have run as far (`MayHaveTrace`), and
+--   the host has seen its calls (`PlatformSafety.RunsOut`); whether it would end is not claimed.
+-- Termination (`Claim.total`, `detaches`) is not claimed. Where `main` returns, the host, asked to
+-- exit, has seen just the requests and replies that the claim speaks of (`HostHistory.Seen`, in
+-- `PlatformSafety.WasmShows.exits`).
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Status, crashed, exited, panicked, status_for
+from RattleDenotation.Operations use Builtin, Invocation, abort
+from RattleDenotation.Platform use Event, SystemCall, calls_in, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs
+from RattleGuarantees.Limit use RequestsOnly
+from RattleGuarantees.Verified use IsVerified
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMini.Index use Indices, source_of
+from WasmBackend.Loading use AreIndices, no_inputs
+use WasmBackend.Proof.PlatformLoader as L
+from WasmBackend.Proof.PlatformEnds use EndsAs, EndsAsClaimed, EndsWithin, from_correct
+from RattleIntegers.Integer use pos
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use
+    AbortKind, FunctionId, heap_overflow, stack_overflow, table_overflow, type_overflow, u8, user_abort
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use int
+from RattleMachine.Machine use
+    MayEnd, MayHaveTrace, Starts, State, Steps, aborted, first_step, halted, no_steps, returned, stopped
+from RattleMini.Source use Source
+from Rattle.linux.specs.Lemmas.Traces use HeldBeforeExit, before_exit, no_exit_at_start
+from Wasm.Interpreter use Host, out_of_fuel
+use Wasm.Interpreter as I
+from Wasm.Syntax use Module
+from WasmBackend.Program use Layout, module_of
+from WasmBackend.Proof.Host use HostContract
+from WasmBackend.Proof.PlatformSolo use one_step, steps_then
+use WasmBackend.Proof.PlatformSafety as S
+from WasmBackend.Proof.PlatformSafety use same_parts
+from WasmBackend.Proof.Alone use main_thread
+from std.Bool use Bool, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a run keeps
+
+-- What shows of `KeepsWithin`, after `Rattle.linux.specs.Claim.ShowsOnly`, by the program's table.
+abbrev pub ShowsOnly :
+    (table : String → Option SystemCall) (limit : Option (Builtin → Type 0)) → Status → List Event
+    → Type 0
+ShowsOnly _ none _ _ = Unit {0}
+ShowsOnly table (some Allowed) status shown =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly table (λ operation. may operation ≡ true) shown ∥₁
+      × (status ≡ panicked → may (abort user_abort) ≡ true)
+
+-- A run that ends with `status`, its requests and replies `shown`, keeps the claim.
+pub record KeepsClaim {κ μ} (table : String → Option SystemCall) (claim : Claim {κ, μ}) (status : Status)
+    (shown : List Event) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (status ≡ crashed)
+  pub may_panic : status ≡ panicked → claim.may_panic ≡ true
+  pub always : claim.always shown
+  pub ensures : (code : ℕ) → status ≡ exited code → claim.ensures code shown
+  pub limit : ShowsOnly table claim.limit status shown
+
+-- ---- Traces
+
+among_calls : (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (calls_in trace)
+among_calls _ _ [] _ = tt
+among_calls table Allowed (Event.requested _ _ ∷ rest) (first, more) =
+    (first, among_calls table Allowed rest more)
+among_calls table Allowed (_ ∷ rest) more = among_calls table Allowed rest more
+
+is_true : (b : Bool) → ∥ b ≡ true ∥₁ → b ≡ true
+is_true true _ = refl
+is_true false it = absurd (∥∥₁_elim it ⊥_prop λ never. cc only never)
+
+-- Only a user's abort panics, and no abort exits or crashes.
+only_user : (kind : AbortKind) → status_for kind ≡ panicked → kind ≡ user_abort
+only_user user_abort _ = refl
+only_user stack_overflow never = absurd (cc only never)
+only_user heap_overflow never = absurd (cc only never)
+only_user type_overflow never = absurd (cc only never)
+only_user table_overflow never = absurd (cc only never)
+
+never_exits : (kind : AbortKind) (code : ℕ) → ¬ (status_for kind ≡ exited code)
+never_exits user_abort _ never = cc only never
+never_exits stack_overflow _ never = cc only never
+never_exits heap_overflow _ never = cc only never
+never_exits type_overflow _ never = cc only never
+never_exits table_overflow _ never = cc only never
+
+never_crashes : (kind : AbortKind) → ¬ (status_for kind ≡ crashed)
+never_crashes user_abort never = cc only never
+never_crashes stack_overflow never = cc only never
+never_crashes heap_overflow never = cc only never
+never_crashes type_overflow never = cc only never
+never_crashes table_overflow never = cc only never
+
+mod _ (program : Program) (main : Invocation) where
+  -- Each state of a run had its trace, and a run that has stopped had the one before its exit.
+  held_along : {first a b : State} → Starts program main first → Steps program first a
+      → Steps program a b
+      → HeldBeforeExit (MayHaveTrace program main) a
+      → HeldBeforeExit (MayHaveTrace program main) b
+  held_along _ _ (no_steps _) held = held
+  held_along {first} {a} starts before (first_step step more) held =
+      held_along starts (steps_then before (one_step step)) more
+        (before_exit (MayHaveTrace program main) step (first, a, starts, before, refl) held)
+
+  -- A program that stops by a request had the trace before it.
+  pub before_stop : {earlier : List Event} {last : Event}
+      → MayEnd program main stopped (earlier ++ [ last ])
+      → MayHaveTrace program main earlier
+  before_stop {earlier} {last} (first, starts, steps) =
+      let (earlier', last', same, had) =
+        held_along starts (no_steps first) steps
+          (no_exit_at_start (MayHaveTrace program main) main _ first starts.1) in
+      subst (MayHaveTrace program main) (same_parts earlier' earlier last' last same).0 had
+
+  pub ended_with : {outcome : RattleMachine.Machine.Outcome} {trace : List Event}
+      → MayEnd program main outcome trace → MayHaveTrace program main trace
+  ended_with {outcome} {trace} (first, starts, steps) = (first, halted outcome trace, starts, steps, refl)
+
+-- ---- A run of the module
+
+mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of source layout ≡ some m)
+    (h : Host) (is_for_x86 : source.declarations.target ≡ x86_64)
+    where
+  abbrev pub program : Program
+  program = (S.setting source layout m is_module h is_for_x86).program
+
+  abbrev pub main : Invocation
+  main = S.main source layout m is_module h is_for_x86
+
+  abbrev pub WasmShows : I.Outcome → Status → List Event → Type 0
+  WasmShows = S.WasmShows source layout m is_module h is_for_x86
+
+  -- What the run does: runs out of fuel, having run as the machine may with the host seeing its
+  -- calls, or ends showing a status and a trace that keep the claim.
+  abbrev pub WasmKeeps {κ μ} : Claim {κ, μ} → I.Outcome → Type (κ ⊔ μ)
+  WasmKeeps claim o =
+      S.RunsOut source layout m is_module h is_for_x86 o
+      ⊎ ∥ ((status : Status) × (shown : List Event) × WasmShows o status shown
+          × KeepsClaim program.system_calls claim status shown) ∥₁
+
+  -- What a run shows is a trace that MIR may have.
+  shown_trace : {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+      → (trace : List Event) × MayHaveTrace program main trace × (calls_in trace ≡ shown)
+  shown_trace (S.WasmShows.aborts {trace = trace} ends _ _ _) = (trace, ended_with program main ends, refl)
+  shown_trace (S.WasmShows.calls_exit {earlier = earlier} _ ends _ _) = (earlier, before_stop program main ends, refl)
+  shown_trace (S.WasmShows.exits {trace = trace} _ _ ends _ _) = (trace, ended_with program main ends, refl)
+
+  mod _ {κ μ} {claim : Claim {κ, μ}} (correct : EndsAsClaimed program source.main claim) where
+    -- What the status says of the claim, from how MIR's run ends.
+    ends_well : {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+        → ∥ ((status ≡ panicked → claim.may_panic ≡ true)
+            × ((code : ℕ) → status ≡ exited code → claim.ensures code shown)) ∥₁
+    ends_well (S.WasmShows.aborts {kind} {trace} ends _ _ _) =
+        ∥∥₁_map (correct.ends_well (aborted kind) trace ends) λ it.
+          (λ panics.
+            (subst (λ k. EndsAs claim (aborted k) trace) (only_user kind panics) it).lower,
+            λ code exits. absurd (never_exits kind code exits))
+    ends_well (S.WasmShows.calls_exit {earlier} {last} {code} has_code ends _ _) =
+        ∥∥₁_map (correct.ends_well stopped (earlier ++ [ requested main_thread last ]) ends)
+          λ (earlier', last', status, same, exit, ensures).
+            let (same_earlier, same_last) = same_parts earlier' earlier last' (requested main_thread last) same in
+            let same_status : status % 256 ≡ code % 256 =
+              grind_qf only (exit.is_it ∙ same_last, has_code, exit.arguments) in
+            (λ never. absurd (cc only never),
+              λ code' exits.
+                let is_code : status % 256 ≡ code' = same_status ∙ grind_qf only exits in
+                subst (λ c. claim.ensures c (calls_in earlier)) is_code
+                  (subst (λ t. claim.ensures (status % 256) (calls_in t)) same_earlier ensures))
+    ends_well (S.WasmShows.exits {code} {trace} _ _ ends _ _) =
+        ∥∥₁_map (correct.ends_well (returned (int u8 (pos code))) trace ends)
+          λ (status, _, is_value, ensures).
+            let same : status ≡ code = grind_qf only is_value in
+            (λ never. absurd (cc only never),
+              λ code' exits.
+                subst (λ c. claim.ensures c (calls_in trace)) (same ∙ grind_qf only exits) ensures)
+
+    has_not_crashed : {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+        → ¬ (status ≡ crashed)
+    has_not_crashed (S.WasmShows.aborts {kind} _ _ _ _) = never_crashes kind
+    has_not_crashed (S.WasmShows.calls_exit _ _ _ _) = λ never. cc only never
+    has_not_crashed (S.WasmShows.exits _ _ _ _ _) = λ never. cc only never
+
+    -- A panic is a user's abort.
+    panic_is : {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+        → status ≡ panicked
+        → (trace : List Event) × MayEnd program main (aborted user_abort) trace
+    panic_is (S.WasmShows.aborts {kind} {trace} ends _ _ _) panics =
+        (trace, subst (λ k. MayEnd program main (aborted k) trace) (only_user kind panics) ends)
+    panic_is (S.WasmShows.calls_exit _ _ _ _) never = absurd (cc only never)
+    panic_is (S.WasmShows.exits _ _ _ _ _) never = absurd (cc only never)
+
+    shows_only : (limit : Option (Builtin → Type 0))
+        → EndsWithin program main limit
+        → {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+        → ShowsOnly program.system_calls limit status shown
+    shows_only none _ _ = tt
+    shows_only (some _) keeps shows = λ may passes.
+        let within = keeps may passes in
+        let (_, _, ends, seen) = S.shows_mir source layout m is_module h is_for_x86 shows in
+        (within.requests ends seen,
+          λ panics.
+            let (aborting, ends) = panic_is shows panics in
+            is_true _ (within.panics aborting ends))
+
+    -- What a run that ends shows keeps the claim.
+    keeps : {o : I.Outcome} {status : Status} {shown : List Event} → WasmShows o status shown
+        → ∥ KeepsClaim program.system_calls claim status shown ∥₁
+    keeps {shown = shown} shows =
+        let (_, _, ends, seen) = S.shows_mir source layout m is_module h is_for_x86 shows in
+        ∥∥₁_elim (ends_well shows) ∥∥₁_prop λ (may_panic, ensures).
+          ∥∥₁_map (correct.always ends seen) λ always.
+            record {
+              has_not_crashed = has_not_crashed shows;
+              may_panic = may_panic;
+              always = always;
+              ensures = ensures;
+              limit = shows_only claim.limit correct.keeps_limit shows;
+            }
+
+    -- Every run of the entry keeps the claim, or runs out of fuel.
+    pub wasm_keeps_claim : HostContract h (S.setting source layout m is_module h is_for_x86)
+        → (fuel : ℕ) → WasmKeeps claim (S.runs source layout m is_module h is_for_x86 fuel)
+    wasm_keeps_claim contract fuel =
+        elim (S.wasm_is_safe source layout m is_module h is_for_x86 correct contract fuel) [
+          | inl spent ↦ inl spent
+          | inr shown ↦ inr (∥∥₁_elim shown ∥∥₁_prop λ (status, seen, shows).
+              ∥∥₁_map (keeps shows) λ kept. (status, seen, shows, kept))
+        ]
+
+-- ---- The claim
+
+-- A module that the backend builds from verified crates keeps their claim, for no inputs (what the
+-- host gives), with any host that keeps the contract: each run of its entry ends showing a status
+-- and a trace that keep the claim, or runs out of fuel. The build's indices are the crates', with
+-- the loader's statics (`AreIndices`, which the build checks).
+pub module_meets_claim {κ μ} :
+    {limits : CompilationConfig} {crates : List CrateCode} {it : Indices} {main : FunctionId}
+    {claim : Inputs → Claim {κ, μ}}
+    → IsVerified x86_64 limits linux_calls linux_loader crates main claim
+    → (layout : Layout) (m : Module) (is_module : module_of (source_of limits it main) layout ≡ some m)
+    → AreIndices limits crates it main layout.statics
+    → (h : Host) → HostContract h (S.setting (source_of limits it main) layout m is_module h refl)
+    → (fuel : ℕ)
+    → WasmKeeps (source_of limits it main) layout m is_module h refl (claim no_inputs)
+        (S.runs (source_of limits it main) layout m is_module h refl fuel)
+module_meets_claim {limits = limits} {crates = crates} {it = it} {main = main} verified layout m is_module
+      are h =
+    wasm_keeps_claim (source_of limits it main) layout m is_module h refl
+      (from_correct (L.correct_setting limits crates it main layout m is_module h are verified))

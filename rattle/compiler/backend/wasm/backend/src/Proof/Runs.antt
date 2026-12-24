@@ -1,0 +1,485 @@
+-- Code that runs from one state to another, joined piece by piece. The interpreter's fuel is no
+-- matter here: each fact holds unless the fuel runs out first, which an engine may also do at any
+-- call, and which the model counts as running out of stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Wasm.Interpreter use
+    Host, Outcome, Spent, after_label, branching, compute, finished, out_of_fuel, perform, returning, run, stuck,
+    trapping
+from Wasm.Step use Stack, State, Store, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, FunctionType, Instr, Module, ValueTy, done, i32_of, ◌then◌, ◌⨾◌
+from WasmCompiler.Correct use then-done, then-then
+from WasmCompiler.Straight use execute
+from WasmBackend.Proof.Kept use Goes, Spends, execute_same, goes_within, straight
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A function type without parameters, as the backend's blocks have.
+abbrev pub giving : List ValueTy → FunctionType
+giving results = record { parameters = []; results = results }
+
+mod _ (h : Host) (m : Module) where
+  -- From `s` and `vs`, the code ends in `s'` and `vs'`, whatever comes after it.
+  -- A record, so that the checker sees the code and the states without unfolding anything.
+  pub record Leads (s : State) (vs : Stack) (code : Code) (s' : State) (vs' : Stack) : Type 0 where
+    pub goes : (rest : Code) (fuel : ℕ) → Goes h m fuel (run h m fuel s vs (code then rest)) s' vs' rest
+    -- It calls no import: the host's history stays.
+    pub keeps : s'.store.history ≡ s.store.history
+
+  pub leads_done : {s : State} {vs : Stack} → Leads s vs done s vs
+  leads_done {s} {vs} = record { goes = λ rest fuel. inr (fuel, omega, refl); keeps = refl }
+
+  pub leads_straight : {s s' : State} {vs vs' : Stack} (code : Code)
+      → execute code s vs ≡ some (s', vs')
+      → Leads s vs code s' vs'
+  leads_straight {s} {s'} {vs} {vs'} code is =
+      record { goes = λ rest fuel. straight h m rest s' vs' code fuel s vs is; keeps = execute_same code s s' vs vs' is }
+
+  pub leads_then : {s s₁ s₂ : State} {vs vs₁ vs₂ : Stack} {a b : Code}
+      → Leads s vs a s₁ vs₁
+      → Leads s₁ vs₁ b s₂ vs₂
+      → Leads s vs (a then b) s₂ vs₂
+  leads_then {s} {s₁} {s₂} {vs} {vs₁} {vs₂} {a} {b} first second = record { goes = joined; keeps = second.keeps ∙ first.keeps }
+    where
+      go : (rest : Code) (fuel : ℕ) {o : Outcome} → Goes h m fuel o s₁ vs₁ (b then rest)
+          → Goes h m fuel o s₂ vs₂ rest
+      go rest fuel (inl spent) = inl (spent.0, spent.1, spent.2 ∙ sym second.keeps)
+      go rest fuel (inr (more, within, is)) =
+          subst (λ o. Goes h m fuel o s₂ vs₂ rest) (sym is) (goes_within within (second.goes rest more))
+
+      joined : (rest : Code) (fuel : ℕ) → Goes h m fuel (run h m fuel s vs ((a then b) then rest)) s₂ vs₂ rest
+      joined rest fuel =
+          subst (λ code. Goes h m fuel (run h m fuel s vs code) s₂ vs₂ rest) (sym (then-then a b rest))
+            (go rest fuel (first.goes (b then rest) fuel))
+
+  -- The same code, from equal states.
+  pub leads_as : {s s' t' : State} {vs vs' ws' : Stack} {code : Code}
+      → s' ≡ t'
+      → vs' ≡ ws'
+      → Leads s vs code s' vs'
+      → Leads s vs code t' ws'
+  leads_as {s} {vs = vs} {code = code} same_state same_stack it =
+      subst (λ t. Leads s vs code t _) same_state (subst (λ ws. Leads s vs code _ ws) same_stack it)
+
+  -- As `Leads`, for code that may call the host once: the host's history may grow. Where the fuel
+  -- runs out, the history is that of `s` or of `s'`.
+  abbrev pub PassSpends : State → State → Outcome → Type 0
+  PassSpends s s' o =
+      (t : Store) × (o ≡ out_of_fuel t) × ((t.history ≡ s.store.history) ⊎ (t.history ≡ s'.store.history))
+
+  abbrev pub PassGoes : (fuel : ℕ) → Outcome → State → State → Stack → Code → Type 0
+  PassGoes fuel o s s' vs' rest =
+      PassSpends s s' o ⊎ ((more : ℕ) × (more ≤ fuel) × (o ≡ run h m more s' vs' rest))
+
+  pass_within : {fuel fuel' : ℕ} {o : Outcome} {s s' : State} {vs' : Stack} {rest : Code}
+      → fuel ≤ fuel' → PassGoes fuel o s s' vs' rest → PassGoes fuel' o s s' vs' rest
+  pass_within _ (inl ran_out) = inl ran_out
+  pass_within less (inr (more, within, is)) = inr (more, omega only (less, within), is)
+
+  pub record Passes (s : State) (vs : Stack) (code : Code) (s' : State) (vs' : Stack) : Type 0 where
+    pub goes : (rest : Code) (fuel : ℕ) → PassGoes fuel (run h m fuel s vs (code then rest)) s s' vs' rest
+
+  pub passes : {s s' : State} {vs vs' : Stack} {code : Code} → Leads s vs code s' vs' → Passes s vs code s' vs'
+  passes it = record { goes = λ rest fuel. elim (it.goes rest fuel) [
+    | inl spent ↦ inl (spent.0, spent.1, inr spent.2)
+    | inr go ↦ inr go
+  ] }
+
+  -- Code that keeps the history, then code that may call the host.
+  pub leads_passes : {s s₁ s₂ : State} {vs vs₁ vs₂ : Stack} {a b : Code}
+      → Leads s vs a s₁ vs₁
+      → Passes s₁ vs₁ b s₂ vs₂
+      → Passes s vs (a then b) s₂ vs₂
+  leads_passes {s} {s₁} {s₂} {vs} {vs₁} {vs₂} {a} {b} first second = record { goes = joined }
+    where
+      back : {fuel : ℕ} {o : Outcome} {rest : Code} → PassGoes fuel o s₁ s₂ vs₂ rest → PassGoes fuel o s s₂ vs₂ rest
+      back (inl (t, is, inl same)) = inl (t, is, inl (same ∙ first.keeps))
+      back (inl (t, is, inr same)) = inl (t, is, inr same)
+      back (inr go) = inr go
+
+      go : (rest : Code) (fuel : ℕ) {o : Outcome} → Goes h m fuel o s₁ vs₁ (b then rest)
+          → PassGoes fuel o s s₂ vs₂ rest
+      go rest fuel (inl spent) = inl (spent.0, spent.1, inl (spent.2 ∙ first.keeps))
+      go rest fuel (inr (more, within, is)) =
+          subst (λ o. PassGoes fuel o s s₂ vs₂ rest) (sym is) (back {fuel = fuel} {rest = rest}
+            (pass_within {fuel = more} {fuel' = fuel} {s = s₁} {s' = s₂} {vs' = vs₂} {rest = rest} within
+              (second.goes rest more)))
+
+      joined : (rest : Code) (fuel : ℕ) → PassGoes fuel (run h m fuel s vs ((a then b) then rest)) s s₂ vs₂ rest
+      joined rest fuel =
+          subst (λ code. PassGoes fuel (run h m fuel s vs code) s s₂ vs₂ rest) (sym (then-then a b rest))
+            (go rest fuel (first.goes (b then rest) fuel))
+
+  -- Code that may call the host, then code that keeps the history.
+  pub passes_leads : {s s₁ s₂ : State} {vs vs₁ vs₂ : Stack} {a b : Code}
+      → Passes s vs a s₁ vs₁
+      → Leads s₁ vs₁ b s₂ vs₂
+      → Passes s vs (a then b) s₂ vs₂
+  passes_leads {s} {s₁} {s₂} {vs} {vs₁} {vs₂} {a} {b} first second = record { goes = joined }
+    where
+      go : (rest : Code) (fuel : ℕ) {o : Outcome} → PassGoes fuel o s s₁ vs₁ (b then rest)
+          → PassGoes fuel o s s₂ vs₂ rest
+      go rest fuel (inl (t, is, inl same)) = inl (t, is, inl same)
+      go rest fuel (inl (t, is, inr same)) = inl (t, is, inr (same ∙ sym second.keeps))
+      go rest fuel (inr (more, within, is)) = elim (second.goes rest more) [
+        | inl spent ↦ inl (spent.0, is ∙ spent.1, inr spent.2)
+        | inr (more', within', is') ↦ inr (more', omega only (within, within'), is ∙ is')
+      ]
+
+      joined : (rest : Code) (fuel : ℕ) → PassGoes fuel (run h m fuel s vs ((a then b) then rest)) s s₂ vs₂ rest
+      joined rest fuel =
+          subst (λ code. PassGoes fuel (run h m fuel s vs code) s s₂ vs₂ rest) (sym (then-then a b rest))
+            (go rest fuel (first.goes (b then rest) fuel))
+
+  -- ---- Instructions with a body
+
+  -- What is left to do once an instruction has given its outcome.
+  abbrev pub after_it : (fuel : ℕ) → Code → Outcome → Outcome
+  after_it fuel rest (finished s vs) = run h m fuel s vs rest
+  after_it _ _ o = o
+
+  pub begins : (fuel : ℕ) (s : State) (vs : Stack) (i : Instr) (rest : Code)
+      → run h m (suc fuel) s vs (i ⨾ rest) ≡ after_it fuel rest (perform h m fuel s vs i)
+  unfolding run
+  begins fuel s vs i rest = by_outcome (perform h m fuel s vs i)
+    where
+      by_outcome : (o : Outcome)
+          → elim o [ finished s' vs' ↦ run h m fuel s' vs' rest | other ↦ other ]
+            ≡ after_it fuel rest o
+      by_outcome (finished _ _) = refl
+      by_outcome (branching _ _ _) = refl
+      by_outcome (returning _ _) = refl
+      by_outcome (trapping _) = refl
+      by_outcome stuck = refl
+      by_outcome (out_of_fuel _) = refl
+
+  -- What a label that gives `results` makes of its body's outcome.
+  abbrev pub label_end : List ValueTy → Stack → Outcome → Outcome
+  label_end results vs (branching zero s inner) = elim (split (length results) inner) [
+    | some (top, _) ↦ finished s (top ++ vs)
+    | none ↦ stuck
+  ]
+  label_end _ vs o = after_label vs o
+
+  pub block_performs : (fuel : ℕ) (s : State) (vs : Stack) (results : List ValueTy) (body : Code)
+      → perform h m (suc fuel) s vs (W.block (giving results) body)
+        ≡ label_end results vs (run h m fuel s [] body)
+  unfolding perform
+  block_performs fuel s vs results body = by_outcome (run h m fuel s [] body)
+    where
+      by_outcome : (o : Outcome)
+          → elim o [
+              | branching zero s' inner ↦ elim (split (length results) inner) [
+                | some (top, _) ↦ finished s' (top ++ vs)
+                | none ↦ stuck
+              ]
+              | other ↦ after_label vs other
+            ] ≡ label_end results vs o
+      by_outcome (finished _ _) = refl
+      by_outcome (branching zero _ _) = refl
+      by_outcome (branching (suc _) _ _) = refl
+      by_outcome (returning _ _) = refl
+      by_outcome (trapping _) = refl
+      by_outcome stuck = refl
+      by_outcome (out_of_fuel _) = refl
+
+  pub if_performs : (fuel : ℕ) (s : State) (vs : Stack) (c : ℕ) (results : List ValueTy)
+      (on_true on_false : Code)
+      → perform h m (suc (suc fuel)) s (i32_of c ∷ vs) (W.if (giving results) on_true on_false)
+        ≡ label_end results vs (run h m fuel s [] (cond (eqb c 0) on_false on_true))
+  unfolding perform
+  if_performs fuel s vs c results on_true on_false =
+      block_performs fuel s vs results (cond (eqb c 0) on_false on_true)
+
+  -- A body that leads from an empty stack to `inner` ends so, or runs out of fuel.
+  pub ends_so : {s s' : State} {inner : Stack} {body : Code}
+      → Leads s [] body s' inner
+      → (fuel : ℕ) → Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ finished s' inner)
+  unfolding run
+  ends_so {s} {s'} {inner} {body} it fuel = by_goes (it.goes done fuel)
+    where
+      by_goes : Goes h m fuel (run h m fuel s [] (body then done)) s' inner done
+          → Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ finished s' inner)
+      by_goes (inl spent) = inl (spent.0, ap (run h m fuel s []) (sym (then-done body)) ∙ spent.1, spent.2 ∙ it.keeps)
+      by_goes (inr (zero, _, is)) = inl (_, ap (run h m fuel s []) (sym (then-done body)) ∙ is, it.keeps)
+      by_goes (inr (suc _, _, is)) = inr (ap (run h m fuel s []) (sym (then-done body)) ∙ is)
+
+  block_goes : {s s' : State} {vs inner : Stack} {results : List ValueTy} {body : Code}
+      → Leads s [] body s' inner
+      → (rest : Code) (fuel : ℕ)
+      → Goes h m fuel (run h m fuel s vs ((W.block (giving results) body ⨾ done) then rest)) s' (inner ++ vs) rest
+  unfolding run perform after_label
+  block_goes {s} {s'} {vs} {inner} {results} {body} it rest zero = inl (_, refl, sym it.keeps)
+  block_goes {s} {s'} {vs} {inner} {results} {body} it rest (suc zero) = inl (_, refl, sym it.keeps)
+  block_goes {s} {s'} {vs} {inner} {results} {body} it rest (suc (suc fuel)) =
+      subst (λ o. Goes h m (suc (suc fuel)) o s' (inner ++ vs) rest)
+        (sym (begins (suc fuel) s vs (W.block (giving results) body) rest
+          ∙ ap (after_it (suc fuel) rest) (block_performs fuel s vs results body)))
+        (by_end (ends_so it fuel))
+    where
+      by_end : Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ finished s' inner)
+          → Goes h m (suc (suc fuel)) (after_it (suc fuel) rest (label_end results vs (run h m fuel s [] body)))
+              s' (inner ++ vs) rest
+      by_end (inl spent) =
+          inl (spent.0, ap (λ o. after_it (suc fuel) rest (label_end results vs o)) spent.1, spent.2 ∙ sym it.keeps)
+      by_end (inr ends) =
+          inr (suc fuel, omega, ap (λ o. after_it (suc fuel) rest (label_end results vs o)) ends)
+
+  -- A block whose body leads from an empty stack to `inner` puts `inner` above what it found.
+  pub leads_block : {s s' : State} {vs inner : Stack} {results : List ValueTy} {body : Code}
+      → Leads s [] body s' inner
+      → Leads s vs (W.block (giving results) body ⨾ done) s' (inner ++ vs)
+  unfolding run perform after_label
+  leads_block {s} {s'} {vs} {inner} {results} {body} it = record { goes = block_goes it; keeps = it.keeps }
+
+  if_goes : {s s' : State} {vs inner : Stack} {c : ℕ} {results : List ValueTy} {yes no : Code}
+      → Leads s [] (cond (eqb c 0) no yes) s' inner
+      → (rest : Code) (fuel : ℕ)
+      → Goes h m fuel (run h m fuel s (i32_of c ∷ vs) ((W.if (giving results) yes no ⨾ done) then rest)) s' (inner ++ vs) rest
+  unfolding run perform after_label
+  if_goes it rest zero = inl (_, refl, sym it.keeps)
+  if_goes it rest (suc zero) = inl (_, refl, sym it.keeps)
+  if_goes it rest (suc (suc zero)) = inl (_, refl, sym it.keeps)
+  if_goes {s} {s'} {vs} {inner} {c} {results} {yes} {no} it rest (suc (suc (suc fuel))) =
+      subst (λ o. Goes h m (suc (suc (suc fuel))) o s' (inner ++ vs) rest)
+        (sym (begins (suc (suc fuel)) s (i32_of c ∷ vs) (W.if (giving results) yes no) rest
+          ∙ ap (after_it (suc (suc fuel)) rest) (if_performs fuel s vs c results yes no)))
+        (by_end (ends_so it fuel))
+    where
+      body : Code
+      body = cond (eqb c 0) no yes
+
+      by_end : Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ finished s' inner)
+          → Goes h m (suc (suc (suc fuel))) (after_it (suc (suc fuel)) rest (label_end results vs (run h m fuel s [] body)))
+              s' (inner ++ vs) rest
+      by_end (inl spent) =
+          inl (spent.0, ap (λ o. after_it (suc (suc fuel)) rest (label_end results vs o)) spent.1, spent.2 ∙ sym it.keeps)
+      by_end (inr ends) =
+          inr (suc (suc fuel), omega, ap (λ o. after_it (suc (suc fuel)) rest (label_end results vs o)) ends)
+
+  -- An `if` runs the arm that its test picks, as a block.
+  pub leads_if : {s s' : State} {vs inner : Stack} {c : ℕ} {results : List ValueTy} {yes no : Code}
+      → Leads s [] (cond (eqb c 0) no yes) s' inner
+      → Leads s (i32_of c ∷ vs) (W.if (giving results) yes no ⨾ done) s' (inner ++ vs)
+  unfolding run perform after_label
+  leads_if {s} {s'} {vs} {inner} {c} {results} {yes} {no} it = record { goes = if_goes it; keeps = it.keeps }
+
+  -- ---- Code that ends in a branch
+
+  -- From `s` and `vs`, the code branches out of `depth` labels with `s'` and `vs'`, whatever comes
+  -- after it, unless the fuel runs out first.
+  pub record Exits (s : State) (vs : Stack) (code : Code) (depth : ℕ) (s' : State) (vs' : Stack) : Type 0 where
+    pub goes : (rest : Code) (fuel : ℕ)
+        → Spends s (run h m fuel s vs (code then rest))
+          ⊎ (run h m fuel s vs (code then rest) ≡ branching depth s' vs')
+    pub keeps : s'.store.history ≡ s.store.history
+
+  pub exits_br : {s : State} {vs : Stack} (depth : ℕ) → Exits s vs (W.br depth ⨾ done) depth s vs
+  unfolding compute perform run
+  exits_br {s} {vs} depth = record { goes = by_fuel; keeps = refl }
+    where
+      by_fuel : (rest : Code) (fuel : ℕ)
+          → Spends s (run h m fuel s vs (W.br depth ⨾ rest))
+            ⊎ (run h m fuel s vs (W.br depth ⨾ rest) ≡ branching depth s vs)
+      by_fuel rest zero = inl (_, refl, refl)
+      by_fuel rest (suc zero) = inl (_, refl, refl)
+      by_fuel rest (suc (suc fuel)) = inr refl
+
+  -- A `br_if` whose test is not 0 branches.
+  pub exits_br_if : {s : State} {vs : Stack} {c : ℕ} (depth : ℕ) → eqb c 0 ≡ false
+      → Exits s (i32_of c ∷ vs) (W.br_if depth ⨾ done) depth s vs
+  unfolding compute perform run
+  exits_br_if {s} {vs} {c} depth taken = record { goes = by_fuel; keeps = refl }
+    where
+      by_fuel : (rest : Code) (fuel : ℕ)
+          → Spends s (run h m fuel s (i32_of c ∷ vs) (W.br_if depth ⨾ rest))
+            ⊎ (run h m fuel s (i32_of c ∷ vs) (W.br_if depth ⨾ rest) ≡ branching depth s vs)
+      by_fuel rest zero = inl (_, refl, refl)
+      by_fuel rest (suc zero) = inl (_, refl, refl)
+      by_fuel rest (suc (suc fuel)) = inr (rw taken refl)
+
+  -- A `br_if` whose test is 0 goes on.
+  pub leads_br_if : {s : State} {vs : Stack} {c : ℕ} (depth : ℕ) → eqb c 0 ≡ true
+      → Leads s (i32_of c ∷ vs) (W.br_if depth ⨾ done) s vs
+  unfolding compute perform run
+  leads_br_if {s} {vs} {c} depth kept = record { goes = by_fuel; keeps = refl }
+    where
+      by_fuel : (rest : Code) (fuel : ℕ) → Goes h m fuel (run h m fuel s (i32_of c ∷ vs) (W.br_if depth ⨾ rest)) s vs rest
+      by_fuel rest zero = inl (_, refl, refl)
+      by_fuel rest (suc zero) = inl (_, refl, refl)
+      by_fuel rest (suc (suc fuel)) = inr (suc fuel, omega, rw kept refl)
+
+  pub exits_after : {s s₁ s' : State} {vs vs₁ vs' : Stack} {a b : Code} {depth : ℕ}
+      → Leads s vs a s₁ vs₁
+      → Exits s₁ vs₁ b depth s' vs'
+      → Exits s vs (a then b) depth s' vs'
+  exits_after {s} {s₁} {s'} {vs} {vs₁} {vs'} {a} {b} {depth} first second = record { goes = joined; keeps = second.keeps ∙ first.keeps }
+    where
+      go : (rest : Code) (fuel : ℕ) (o : Outcome) → Goes h m fuel o s₁ vs₁ (b then rest)
+          → Spends s (o) ⊎ (o ≡ branching depth s' vs')
+      go rest fuel o (inl spent) = inl (spent.0, spent.1, spent.2 ∙ first.keeps)
+      go rest fuel o (inr (more, _, is)) = by_end (second.goes rest more)
+        where
+          by_end : Spends s₁ (run h m more s₁ vs₁ (b then rest))
+                ⊎ (run h m more s₁ vs₁ (b then rest) ≡ branching depth s' vs')
+              → Spends s (o) ⊎ (o ≡ branching depth s' vs')
+          by_end (inl spent) = inl (spent.0, is ∙ spent.1, spent.2 ∙ first.keeps)
+          by_end (inr out) = inr (is ∙ out)
+
+      joined : (rest : Code) (fuel : ℕ)
+          → Spends s (run h m fuel s vs ((a then b) then rest))
+            ⊎ (run h m fuel s vs ((a then b) then rest) ≡ branching depth s' vs')
+      joined rest fuel =
+          subst (λ code. Spends s (run h m fuel s vs code) ⊎ (run h m fuel s vs code ≡ branching depth s' vs'))
+            (sym (then-then a b rest))
+            (go rest fuel _ (first.goes (b then rest) fuel))
+
+  pub exits_before : {s s' : State} {vs vs' : Stack} {a b : Code} {depth : ℕ}
+      → Exits s vs a depth s' vs' → Exits s vs (a then b) depth s' vs'
+  exits_before {s} {s'} {vs} {vs'} {a} {b} {depth} it = record { goes = by_fuel; keeps = it.keeps }
+    where
+      by_fuel : (rest : Code) (fuel : ℕ)
+          → Spends s (run h m fuel s vs ((a then b) then rest))
+            ⊎ (run h m fuel s vs ((a then b) then rest) ≡ branching depth s' vs')
+      by_fuel rest fuel =
+          subst (λ code. Spends s (run h m fuel s vs code) ⊎ (run h m fuel s vs code ≡ branching depth s' vs'))
+            (sym (then-then a b rest)) (it.goes (b then rest) fuel)
+
+  -- ---- Loops
+
+  -- How a body that exits ends, run by itself.
+  exits_alone : {s s' : State} {body : Code} {depth : ℕ}
+      → Exits s [] body depth s' [] → (fuel : ℕ)
+      → Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ branching depth s' [])
+  exits_alone {s} {s'} {body} {depth} it fuel = by_end (it.goes done fuel)
+    where
+      by_end : Spends s (run h m fuel s [] (body then done))
+            ⊎ (run h m fuel s [] (body then done) ≡ branching depth s' [])
+          → Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ branching depth s' [])
+      by_end (inl spent) = inl (spent.0, ap (run h m fuel s []) (sym (then-done body)) ∙ spent.1, spent.2)
+      by_end (inr out) = inr (ap (run h m fuel s []) (sym (then-done body)) ∙ out)
+
+  -- A loop of `body`, in a block of its own. What it does depends only on the body; how its rounds go
+  -- is for the modules below.
+  mod _ (body : Code) where
+    abbrev pub Ends : State → State → Type 0
+    Ends s s' = (fuel : ℕ)
+        → Spends s (perform h m fuel s [] (W.loop W.plain body))
+          ⊎ (perform h m fuel s [] (W.loop W.plain body) ≡ branching 0 s' [])
+
+    loop_out : (s s' : State) → Exits s [] body 1 s' [] → Ends s s'
+    unfolding perform after_label
+    loop_out _ _ _ zero = inl (_, refl, refl)
+    loop_out s s' it (suc fuel) = by_end (exits_alone it fuel)
+      where
+        by_end : Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ branching 1 s' [])
+            → Spends s (perform h m (suc fuel) s [] (W.loop W.plain body))
+              ⊎ (perform h m (suc fuel) s [] (W.loop W.plain body) ≡ branching 0 s' [])
+        by_end (inl spent) = inl (spent.0, rw spent.1 refl, spent.2)
+        by_end (inr is) = inr (rw is refl)
+
+    loop_again : (s s₁ s' : State) → Exits s [] body 0 s₁ [] → Ends s₁ s' → Ends s s'
+    unfolding perform after_label
+    loop_again _ _ _ _ _ zero = inl (_, refl, refl)
+    loop_again s s₁ s' it later (suc fuel) = by_end (exits_alone it fuel) (later fuel)
+      where
+        by_end : Spends s (run h m fuel s [] body) ⊎ (run h m fuel s [] body ≡ branching 0 s₁ [])
+            → Spends s₁ (perform h m fuel s₁ [] (W.loop W.plain body))
+              ⊎ (perform h m fuel s₁ [] (W.loop W.plain body) ≡ branching 0 s' [])
+            → Spends s (perform h m (suc fuel) s [] (W.loop W.plain body))
+              ⊎ (perform h m (suc fuel) s [] (W.loop W.plain body) ≡ branching 0 s' [])
+        by_end (inl spent) _ = inl (spent.0, rw spent.1 refl, spent.2)
+        by_end (inr is) (inl spent) = inl (spent.0, rw is spent.1, spent.2 ∙ it.keeps)
+        by_end (inr is) (inr ends) = inr (rw is ends)
+
+    -- A loop that ends so, in a block of its own: what the backend's loops look like.
+    pub leads_ending : (s s' : State) → Ends s s' → s'.store.history ≡ s.store.history → {vs : Stack}
+        → Leads s vs (W.block W.plain (W.loop W.plain body ⨾ done) ⨾ done) s' vs
+    unfolding run perform after_label
+    leads_ending s s' ends kept {vs} = record { goes = by_fuel; keeps = kept }
+      where
+        inner : (fuel : ℕ)
+            → Spends s (run h m fuel s [] (W.loop W.plain body ⨾ done))
+              ⊎ (run h m fuel s [] (W.loop W.plain body ⨾ done) ≡ branching 0 s' [])
+        inner zero = inl (_, refl, refl)
+        inner (suc fuel) = by_end (ends fuel)
+          where
+            by_end : Spends s (perform h m fuel s [] (W.loop W.plain body))
+                  ⊎ (perform h m fuel s [] (W.loop W.plain body) ≡ branching 0 s' [])
+                → Spends s (run h m (suc fuel) s [] (W.loop W.plain body ⨾ done))
+                  ⊎ (run h m (suc fuel) s [] (W.loop W.plain body ⨾ done) ≡ branching 0 s' [])
+            by_end (inl spent) = inl (spent.0, rw spent.1 refl, spent.2)
+            by_end (inr is) = inr (rw is refl)
+
+        by_fuel : (rest : Code) (fuel : ℕ)
+            → Goes h m fuel (run h m fuel s vs (W.block W.plain (W.loop W.plain body ⨾ done) ⨾ rest)) s' vs rest
+        by_fuel rest zero = inl (_, refl, sym kept)
+        by_fuel rest (suc zero) = inl (_, refl, sym kept)
+        by_fuel rest (suc (suc fuel)) =
+            subst (λ o. Goes h m (suc (suc fuel)) o s' vs rest)
+              (sym (begins (suc fuel) s vs (W.block W.plain (W.loop W.plain body ⨾ done)) rest
+                ∙ ap (after_it (suc fuel) rest) (block_performs fuel s vs [] (W.loop W.plain body ⨾ done))))
+              (by_end (inner fuel))
+          where
+            by_end : Spends s (run h m fuel s [] (W.loop W.plain body ⨾ done))
+                  ⊎ (run h m fuel s [] (W.loop W.plain body ⨾ done) ≡ branching 0 s' [])
+                → Goes h m (suc (suc fuel)) (after_it (suc fuel) rest (label_end [] vs (run h m fuel s [] (W.loop W.plain body ⨾ done))))
+                    s' vs rest
+            by_end (inl spent) = inl (spent.0, rw spent.1 refl, spent.2 ∙ sym kept)
+            by_end (inr is) = inr (suc fuel, omega, rw is refl)
+
+    -- A loop whose body keeps `Inv`, with one less each time it branches back, until it branches out
+    -- of the label around the loop at 0.
+    mod _ (Inv : ℕ → State → Type 0) (Final : State → Type 0)
+        (again : (k : ℕ) (s : State) → Inv (suc k) s → (s₁ : State) × Exits s [] body 0 s₁ [] × Inv k s₁)
+        (out : (s : State) → Inv 0 s → (s' : State) × Exits s [] body 1 s' [] × Final s') where
+      pub record Looped (s : State) : Type 0 where
+        pub state : State
+        pub final : Final state
+        pub ends : Ends s state
+        pub kept : state.store.history ≡ s.store.history
+
+      pub loops : (n : ℕ) (s : State) → Inv n s → Looped s
+      loops zero s inv =
+          let o = out s inv in record { state = o.0; final = o.2; ends = loop_out s o.0 o.1; kept = o.1.keeps }
+      loops (suc k) s inv =
+          let step = again k s inv in
+          let later = loops k step.0 step.2 in
+          record { state = later.state; final = later.final; ends = loop_again s step.0 later.state step.1 later.ends;
+            kept = later.kept ∙ step.1.keeps }
+
+      pub leads_loop : (n : ℕ) (s : State) (inv : Inv n s) {vs : Stack}
+          → Leads s vs (W.block W.plain (W.loop W.plain body ⨾ done) ⨾ done) (loops n s inv).state vs
+      leads_loop n s inv {vs} = leads_ending s (loops n s inv).state (loops n s inv).ends (loops n s inv).kept {vs = vs}
+
+    -- As above, but a round may also branch out of the label around the loop, with `Final`.
+    mod _ (Inv : ℕ → State → Type 0) (Final : State → Type 0)
+        (step : (k : ℕ) (s : State) → Inv (suc k) s
+          → ((s₁ : State) × Exits s [] body 0 s₁ [] × Inv k s₁) ⊎ ((s' : State) × Exits s [] body 1 s' [] × Final s'))
+        (out : (s : State) → Inv 0 s → (s' : State) × Exits s [] body 1 s' [] × Final s') where
+      pub record Stopped (s : State) : Type 0 where
+        pub state : State
+        pub final : Final state
+        pub ends : Ends s state
+        pub kept : state.store.history ≡ s.store.history
+
+      pub stops : (n : ℕ) (s : State) → Inv n s → Stopped s
+      stops zero s inv =
+          let o = out s inv in record { state = o.0; final = o.2; ends = loop_out s o.0 o.1; kept = o.1.keeps }
+      stops (suc k) s inv = elim (step k s inv) [
+        | inl next ↦
+            let later = stops k next.0 next.2 in
+            record { state = later.state; final = later.final; ends = loop_again s next.0 later.state next.1 later.ends;
+              kept = later.kept ∙ next.1.keeps }
+        | inr o ↦ record { state = o.0; final = o.2; ends = loop_out s o.0 o.1; kept = o.1.keeps }
+      ]
+
+      pub leads_stopping : (n : ℕ) (s : State) (inv : Inv n s) {vs : Stack}
+          → Leads s vs (W.block W.plain (W.loop W.plain body ⨾ done) ⨾ done) (stops n s inv).state vs
+      leads_stopping n s inv {vs} = leads_ending s (stops n s inv).state (stops n s inv).ends (stops n s inv).kept {vs = vs}

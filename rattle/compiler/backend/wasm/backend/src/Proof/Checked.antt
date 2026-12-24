@@ -1,0 +1,357 @@
+-- Checking keeps what a program does (`checking_composes`), and crates with their functions checked
+-- link to the program that checks the functions of theirs (`checked_to`), with the indices checked
+-- the same way (`checked_are_indices`).
+--
+-- A function's body refines the body it was checked from (`Proof.Checking`). Over calls, programs,
+-- crates and indices this is `WasmBackend.Proof.Sunk` with the pass changed, which follows Rattle's
+-- proof of folding loads of statics (`RattleStaticReads.Proofs.Theorem`, Apache-2.0, Anthropic
+-- PBC), with nothing told of the statics' starts.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, denotation, exiting, goes_on, normally, or_fault, returned_value,
+    returning, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program, enter, no_foreign_code, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleGuarantees.Crates use CrateCode, all_code, any_trait_id, link, with_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Body, Function, FunctionId, StaticId, Ty, local_types, type_overflow
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Environment, instantiate
+from RattleLanguage.Value use Value
+from RattleLinuxInputs.Inputs use input_statics
+from RattleMini.Index use Index, Indices, empty, node
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Foreign use IsTame, no_code_is_tame
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
+from RattleMirOptimizer.Proofs.Hiding.Confined use calls_are_confined, enters_hiding
+from RattleMirOptimizer.Proofs.Hiding.Relation use ProgramHides
+from RattleMirOptimizer.Proofs.Locals.Simulation use Flows, refines_at
+from RattleMirOptimizer.Proofs.Programs.Hidden use hidden_is_explained, hidden_is_safe
+from RattleMirOptimizer.Proofs.Refinement use
+    enters_refining, refines_after, refines_bind, refines_fault, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Expected use context_for
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    Code, EntersRefining, Refines, Same, Setting, for_calls
+from RattleStaticReads.Folded use Explains
+from RattleStaticReads.Proofs.Bodies use whole
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from WasmBackend.Loading use AreIndices, index_of, insert, no_inputs
+from WasmBackend.Proof.Checking use Out, sim_body
+from WasmBackend.Checks use
+    Facts, check_body, check_function, checked_crates, checked_functions, checked_index,
+    checked_indices, checked_with, plain
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each call is checked against the whole source, with nothing told of the statics' starts.
+abbrev pub setting_for : Program → Setting
+setting_for source = for_calls (record (whole source) { begins = none })
+
+-- ---- A function
+
+-- What a body returns, if it returns, is the same.
+returned : (setting : Setting) (context : Context) (types : List Ty) (ty : Ty) (o : Option Facts)
+    (new old : Flow) → Flows (Out setting context types [] o) (λ _ l m. l ≡ m) new old
+    → Refines setting Same
+        (or_fault (returned_value context ty new)) (or_fault (returned_value context ty old))
+returned _ _ _ _ _ (normally _) (normally _) _ = refines_refl _
+returned _ _ _ _ _ (exiting _ _) (exiting _ _) _ = refines_refl _
+returned setting context _ ty _ (returning _) (returning old) same =
+    refines_at (ap (λ value. or_fault (returned_value context ty (returning value))) same) refl
+      (refines_refl _)
+returned _ _ _ _ _ _ _ never = absurd never
+
+mod _ (source : Program) (old : Function) (is_plain : plain old.body ≡ true)
+    (generic_args : List Concrete) (values : List Value) (result : Concrete) where
+  abbrev new : Function
+  new = checked_with old true
+
+  abbrev setting : Setting
+  setting = setting_for source
+
+  abbrev after_tables : Function → Context → Code Value
+  after_tables f context =
+      cond (goes_on context f values result)
+        (or_fault (check_result context f result) >>= λ _. run_function context f values)
+        (aborting type_overflow)
+
+  by_types : (terms : Environment) (typed : Bool)
+      → let context = context_for source.declarations terms in
+        let rest = λ (f : Function) (locals : Locals).
+          run_body context (local_types f) f.body locals >>= λ (flow : Flow).
+          or_fault (returned_value context f.result flow) in
+        have_types context values old.parameters ≡ typed
+        → Refines setting Same
+            (or_fault (only_if typed (get_elem? values)) >>= rest new)
+            (or_fault (only_if typed (get_elem? values)) >>= rest old)
+  by_types _ false _ = refines_at refl (fault-bind _) refines_fault
+  by_types terms true _ =
+      let context = context_for source.declarations terms in
+      let types = local_types old in
+      refines_at (pure-bind _ _) (pure-bind _ _) (
+        refines_bind
+          ((sim_body setting context types old.body [] [] (λ _ l m. l ≡ m) refl is_plain
+              (λ _ _ _ same _. same)).runs
+            (get_elem? values) (get_elem? values) (refl, tt, tt))
+          λ a b flows.
+            returned setting context types old.result (check_body types [] old.body).1 a b flows)
+
+  by_start : (terms : Environment) (goes : Bool)
+      → let context = context_for source.declarations terms in
+        let checked = λ (f : Function).
+          or_fault (check_result context f result) >>= λ _. run_function context f values in
+        Refines setting Same
+          (cond goes (checked new) (aborting type_overflow))
+          (cond goes (checked old) (aborting type_overflow))
+  by_start _ false = refines_refl _
+  by_start terms true = refines_after _ λ _. by_types terms _ refl
+
+  by_terms : (found : Option Environment)
+      → let context = or_fault (bind found λ it. some (context_for source.declarations it)) in
+        Refines setting Same (context >>= after_tables new) (context >>= after_tables old)
+  by_terms none = refines_at refl (fault-bind _) refines_fault
+  by_terms (some terms) =
+      let context = context_for source.declarations terms in
+      refines_at (pure-bind context _) (pure-bind context _)
+        (by_start terms (goes_on context old values result))
+
+  body_enters :
+      EntersRefining setting
+        (denotation source.declarations new generic_args values result)
+        (denotation source.declarations old generic_args values result)
+  body_enters =
+      enters_refining (builds_tables new) (builds_tables old)
+        (by_terms (instantiate source.declarations old.generics generic_args))
+
+function_enters : (source : Program) (old : Function) (b : Bool)
+    → plain old.body ≡ b
+    → (generic_args : List Concrete) (values : List Value) (result : Concrete)
+    → EntersRefining (setting_for source)
+        (denotation source.declarations (checked_with old b) generic_args values result)
+        (denotation source.declarations old generic_args values result)
+function_enters source old true is_plain generic_args values result =
+    body_enters source old is_plain generic_args values result
+function_enters _ _ false _ _ _ _ = inl (refines_refl _)
+
+pub function_refines : (source : Program) (old : Function)
+    (generic_args : List Concrete) (values : List Value) (result : Concrete)
+    → EntersRefining (setting_for source)
+        (denotation source.declarations (check_function old) generic_args values result)
+        (denotation source.declarations old generic_args values result)
+function_refines source old = function_enters source old _ refl
+
+-- ---- A program
+
+abbrev pub checked_at : Option Function → Option Function
+checked_at found = bind found λ f. some (check_function f)
+
+-- Each function checked.
+pub record IsChecked (source : Program) (functions : Functions) : Type 0 where
+  pub each : (id : FunctionId) → functions id ≡ checked_at (source.functions id)
+  pub is_tame : IsTame source.foreign
+
+found_refines : (source : Program) (own : Invocation) (found : Option Function)
+    → EntersRefining (setting_for source) (tree_for source (checked_at found) own) (tree_for source found own)
+found_refines source (call callee values result) (some f) =
+    function_refines source f callee.generic_args values result
+found_refines _ _ none = inl (refines_refl _)
+
+call_refines : {source : Program} {functions : Functions}
+    → IsChecked source functions
+    → (it : Invocation)
+    → EntersRefining (setting_for source) (enter (with_functions source functions) it) (enter source it)
+call_refines {source} it (call callee values result) =
+    let own = call callee values result in
+    subst
+      (λ found.
+        EntersRefining (setting_for source) (tree_for source found own)
+          (tree_for source (source.functions callee.id) own))
+      (sym (it.each callee.id))
+      (found_refines source own (source.functions callee.id))
+
+program_hides : {source : Program} {functions : Functions}
+    → IsChecked source functions
+    → ProgramHides (setting_for source) (with_functions source functions)
+program_hides {source} it = record {
+  same_calls = elim [
+    | call callee values result ↦ inr (refl,
+        let own = call callee values result in
+          let confined = calls_are_confined source (tame_ignores_ids source it.is_tame) in
+          enters_hiding own own confined (λ _ _ never. absurd never) (confined own)
+            (call_refines it own))
+  ];
+  replaced_calls = λ _ _ never. absurd never;
+}
+
+-- If the original is safe, so is the copy, and what the copy may do, the original may.
+pub checking_composes :
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → IsChecked source functions
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → Explains (record { program = source; main = main; config = config })
+        (record { program = with_functions source functions; main = main; config = config })
+checking_composes config source functions main it no_ids ignore_ids safe =
+    (hidden_is_safe (whole source) functions config it.is_tame ignore_ids (program_hides it) main
+        no_ids safe,
+      λ _ _ allowed. ∥∥₁_map allowed (
+        hidden_is_explained (whole source) functions config it.is_tame ignore_ids
+          (program_hides it) main no_ids safe))
+
+-- A program with its functions checked.
+pub record IsCheckedTo (old new : Program) : Type 0 where
+  pub same_rest : new ≡ with_functions old new.functions
+  pub checked : IsChecked old new.functions
+
+-- ---- The crates
+
+checked_append : (a b : List (ℕ × Function))
+    → checked_functions (a ++ b) ≡ checked_functions a ++ checked_functions b
+checked_append [] _ = refl
+checked_append (first ∷ rest) b = ap (λ l. (first.0, check_function first.1) ∷ l) (checked_append rest b)
+
+pub all_functions : (crates : List CrateCode)
+    → (all_code (checked_crates crates)).functions ≡ checked_functions (all_code crates).functions
+all_functions [] = refl
+all_functions (one ∷ rest) =
+    ap (λ l. checked_functions one.functions ++ l) (all_functions rest)
+    ∙ sym (checked_append one.functions (all_code rest).functions)
+
+pub same_types : (crates : List CrateCode)
+    → (all_code (checked_crates crates)).types ≡ (all_code crates).types
+same_types [] = refl
+same_types (one ∷ rest) = ap (λ l. one.types ++ l) (same_types rest)
+
+pub same_impls : (crates : List CrateCode)
+    → (all_code (checked_crates crates)).impls ≡ (all_code crates).impls
+same_impls [] = refl
+same_impls (one ∷ rest) = ap (λ l. one.impls ++ l) (same_impls rest)
+
+pub same_statics : (crates : List CrateCode)
+    → (all_code (checked_crates crates)).statics ≡ (all_code crates).statics
+same_statics [] = refl
+same_statics (one ∷ rest) = ap (λ l. one.statics ++ l) (same_statics rest)
+
+pub same_thread_locals : (crates : List CrateCode)
+    → (all_code (checked_crates crates)).thread_locals ≡ (all_code crates).thread_locals
+same_thread_locals [] = refl
+same_thread_locals (one ∷ rest) = ap (λ l. one.thread_locals ++ l) (same_thread_locals rest)
+
+first_with : (item : ℕ × Function) (rest : List (ℕ × Function)) (id : ℕ) (b : Bool)
+    → with_id (checked_functions rest) id ≡ checked_at (with_id rest id)
+    → elim b [ true ↦ some (check_function item.1) | false ↦ with_id (checked_functions rest) id ]
+      ≡ checked_at (elim b [ true ↦ some item.1 | false ↦ with_id rest id ])
+first_with _ _ _ true _ = refl
+first_with _ _ _ false others = others
+
+pub checked_with_id : (list : List (ℕ × Function)) (id : ℕ)
+    → with_id (checked_functions list) id ≡ checked_at (with_id list id)
+checked_with_id [] _ = refl
+checked_with_id (item ∷ rest) id = first_with item rest id (eqb item.0 id) (checked_with_id rest id)
+
+mod _ (target : Target) (limits : CompilationConfig)
+    (system_calls : String → Option SystemCall) where
+  -- Crates with their functions checked link to the program with its functions checked.
+  pub checked_to : (crates : List CrateCode)
+      → IsCheckedTo (link target limits system_calls crates)
+          (link target limits system_calls (checked_crates crates))
+  checked_to crates = record {
+    same_rest = λ i. record {
+      declarations = record {
+        target = target;
+        limits = limits;
+        types = with_id (same_types crates i);
+        impls = with_id (same_impls crates i);
+        any_trait = any_trait_id;
+        thread_locals = with_id (same_thread_locals crates i);
+      };
+      functions = with_id (all_code (checked_crates crates)).functions;
+      statics = same_statics crates i;
+      system_calls = system_calls;
+      foreign = no_foreign_code;
+    };
+    checked = record {
+      each = λ id.
+          ap (λ l. with_id l id) (all_functions crates)
+          ∙ checked_with_id (all_code crates).functions id;
+      is_tame = no_code_is_tame;
+    };
+  }
+
+-- ---- The indices
+
+insert_step : (id : ℕ) (f : Function) (lower : Index Function) (own : ℕ) (value : Unit {0} → Function)
+    (higher : Index Function) (b c : Bool)
+    → checked_index (insert id f lower) ≡ insert id (check_function f) (checked_index lower)
+    → checked_index (insert id f higher) ≡ insert id (check_function f) (checked_index higher)
+    → checked_index (elim b [
+        | true ↦ node lower own (λ _. f) higher
+        | false ↦ elim c [
+          | true ↦ node (insert id f lower) own value higher
+          | false ↦ node lower own value (insert id f higher)
+        ]
+      ])
+      ≡ elim b [
+        | true ↦ node (checked_index lower) own (λ _. check_function f) (checked_index higher)
+        | false ↦ elim c [
+          | true ↦
+              node (insert id (check_function f) (checked_index lower)) own
+                (λ u. check_function (value u)) (checked_index higher)
+          | false ↦
+              node (checked_index lower) own (λ u. check_function (value u))
+                (insert id (check_function f) (checked_index higher))
+        ]
+      ]
+insert_step _ _ _ _ _ _ true _ _ _ = refl
+insert_step _ _ _ own value higher false true lower_is _ =
+    ap (λ l. node l own (λ u. check_function (value u)) (checked_index higher)) lower_is
+insert_step _ _ lower own value _ false false _ higher_is =
+    ap (λ h. node (checked_index lower) own (λ u. check_function (value u)) h) higher_is
+
+pub checked_insert : (id : ℕ) (f : Function) (index : Index Function)
+    → checked_index (insert id f index) ≡ insert id (check_function f) (checked_index index)
+checked_insert _ _ empty = refl
+checked_insert id f (node lower own value higher) =
+    insert_step id f lower own value higher (eqb own id) (ltb id own)
+      (checked_insert id f lower) (checked_insert id f higher)
+
+pub checked_index_of : (list : List (ℕ × Function))
+    → checked_index (index_of list) ≡ index_of (checked_functions list)
+checked_index_of [] = refl
+checked_index_of (first ∷ rest) =
+    checked_insert first.0 first.1 (index_of rest)
+    ∙ ap (insert first.0 (check_function first.1)) (checked_index_of rest)
+
+-- The indices of checked crates are the crates' indices, checked.
+pub checked_are_indices : {limits : CompilationConfig} {crates : List CrateCode} {it : Indices}
+    {main : FunctionId} {ids : List StaticId}
+    → AreIndices limits crates it main ids
+    → AreIndices limits (checked_crates crates) (checked_indices it) main ids
+checked_are_indices {crates = crates} are = record {
+  types = are.types ∙ ap index_of (sym (same_types crates));
+  impls = are.impls ∙ ap index_of (sym (same_impls crates));
+  functions =
+      ap checked_index are.functions
+      ∙ checked_index_of (all_code crates).functions
+      ∙ ap index_of (sym (all_functions crates));
+  thread_locals = are.thread_locals ∙ ap index_of (sym (same_thread_locals crates));
+  statics =
+      are.statics
+      ∙ ap (λ l. l ++ input_statics no_inputs)
+          (sym (same_statics crates));
+}

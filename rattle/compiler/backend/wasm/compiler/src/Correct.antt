@@ -1,0 +1,1139 @@
+-- The compiler is correct: whatever a compiled body does, its MIR may do, unless the MIR can fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, as_bool, as_pointer, gives, has_type, performs
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, choose_nans, after_iteration, and_then, exiting, finish_with, normally, or_fault, reserving, returning, run_action, run_body, run_rvalue, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, update
+from RattleDenotation.Operations use Call, Op, for_tables, on_memory
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Options use bind, is_some, only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use AbortKind, Body, Local, Operand, Rvalue, Statement, u64
+from RattleLanguage.Types use Declarations, Environment
+from RattleLanguage.Bytes use Bytes, number_bytes, read_digits
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Value use Pointer, Value, bool, from_bits, int, ptr
+from RattleMemory.Memory use Memory, perform_memory
+use RattleMemory.Result as R
+from RattleTrees.Node use fault, fin, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, iterate_unfold, root-node
+from RattleTrees.Tree use Tree, iterate, node, pure, root, step, ◌>>=◌
+from Wasm.Interpreter use
+    Host, Outcome, Spent, Trapped, after_label, branching, compute, finished, out_of_fuel, perform, returning, run, trapping
+from Wasm.Memory use page_size, read_number
+from Wasm.Step use Stack, State, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Instr, Module, done, i64_of, ◌then◌, ◌⨾◌
+from WasmCompiler.Blocks use Holds, in_list, loads, set_other, set_same, stored, stores
+from WasmCompiler.Compile use body_code, operand_code, operator_code, rvalue_code, statement_code, under, wasm
+from WasmCompiler.Reaches use
+    End, Reaches, aborted, aborts, aborts-bind, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
+from WasmCompiler.Straight use Goes, execute, goes, is_straight, straight
+from WasmCompiler.Values use difference_bits, only_if-some, product_bits, sum_bits, word_bits
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_elem?-eq-none, length, length-set, set
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use RattleLanguage.Value as V
+
+-- ---- How the two sides correspond
+
+pub data Shows : Value → ℕ → Type 0 where
+  number : (n : ℕ) → n < 2 ^ 64 → Shows (int u64 (pos n)) n
+  truth : (b : Bool) → Shows (bool b) (cond b 1 0)
+  address : (p : Pointer) → p.address < 2 ^ 64 → Shows (ptr p) p.address
+
+pub record Agrees (count : ℕ) (blocks : Memory) (locals : Locals) (s : State) : Type 0 where
+  pub shown : (x : Local) (v : Value)
+      → locals x ≡ some v
+      → (n : ℕ) × Shows v n × (get_elem? s.locals x ≡ some (i64_of n))
+  pub room : length s.locals ≡ count
+  pub holds : Holds blocks s.store.memory
+
+-- ---- Options
+
+abbrev pub IfSome : {A : Type 0} → Option A → (A → Type 0) → Type 0
+IfSome (some a) P = P a
+IfSome none _ = Unit
+
+pub both : {A B : Type 0} {Q : A → Type 0} {P : B → Type 0} (o : Option A) {f : A → Option B}
+    → IfSome o Q
+    → ((a : A) → Q a → IfSome (f a) P)
+    → IfSome (bind o f) P
+both (some a) q next = next a q
+both none _ _ = tt
+
+-- ---- Code
+
+pub then-then : (a b c : Code) → ((a then b) then c) ≡ (a then (b then c))
+then-then done _ _ = refl
+then-then (i ⨾ a) b c = ap (λ rest. i ⨾ rest) (then-then a b c)
+
+pub then-done : (a : Code) → (a then done) ≡ a
+then-done done = refl
+then-done (i ⨾ a) = ap (λ rest. i ⨾ rest) (then-done a)
+
+mod _ (h : Host) (m : Module) (base : Declarations) (environment : Environment) (types : List Mir.Ty) where
+  abbrev pub context : Context
+  context = record { declarations = record base { target = wasm }; environment = environment }
+
+  abbrev pub Fits : Memory → Locals → State → Type 0
+  Fits = Agrees (length types)
+
+  -- How the outcome of compiled code follows its MIR's tree `t`. `rest` is the code after it.
+  pub data After (labels : ℕ → ℕ) (before : Memory) (t : Tree (Op ⊕ Call) Flow) (vs : Stack)
+      (rest : Code) (o : Outcome) : Type 0 where
+    spent : Spent o → After labels before t vs rest o
+    may_fault : {after : Memory} → Reaches wasm before t after faulted → After labels before t vs rest o
+    stops : {after : Memory} {kind : AbortKind}
+        → Reaches wasm before t after (aborted kind)
+        → Trapped o
+        → After labels before t vs rest o
+    goes_on : {after : Memory} {locals : Locals} {s : State} {fuel : ℕ}
+        → Reaches wasm before t after (returned (normally locals))
+        → Fits after locals s
+        → o ≡ run h m fuel s vs rest
+        → After labels before t vs rest o
+    leaves : {after : Memory} {depth : ℕ} {locals : Locals} {s : State} {inner : Stack}
+        → Reaches wasm before t after (returned (exiting depth locals))
+        → Fits after locals s
+        → o ≡ branching (labels depth) s inner
+        → After labels before t vs rest o
+    hands_back : {after : Memory} {v : Value} {n : ℕ} {s : State} {inner : Stack}
+        → Reaches wasm before t after (returned (Flow.returning v))
+        → Shows v n
+        → Holds after s.store.memory
+        → o ≡ Outcome.returning s (i64_of n ∷ inner)
+        → After labels before t vs rest o
+
+  prefixed : {labels : ℕ → ℕ} {A : Type 0} {before middle : Memory} {t : Tree (Op ⊕ Call) A} {a : A}
+      {f : A → Tree (Op ⊕ Call) Flow} {vs : Stack} {rest : Code} {o : Outcome}
+      → Reaches wasm before t middle (returned a)
+      → After labels middle (f a) vs rest o
+      → After labels before (t >>= f) vs rest o
+  prefixed _ (spent is) = spent is
+  prefixed {f = f} first (may_fault it) = may_fault (reaches-bind f first it)
+  prefixed {f = f} first (stops it is) = stops (reaches-bind f first it) is
+  prefixed {f = f} first (goes_on {fuel = fuel} it fits is) =
+      goes_on {fuel = fuel} (reaches-bind f first it) fits is
+  prefixed {f = f} first (leaves {depth = depth} it fits is) =
+      leaves {depth = depth} (reaches-bind f first it) fits is
+  prefixed {f = f} first (hands_back it shows holds is) = hands_back (reaches-bind f first it) shows holds is
+
+  once : {A : Type 0} {before after : Memory} {t : Tree (Op ⊕ Call) A} {end : End A}
+      → Reaches wasm before t after end
+      → Reaches wasm before (step t) after end
+  once it = chooses {arity = fin 0} {next = λ _. _} (root-node _) (0, omega) it
+
+  -- What is wanted of a statement or a body, given its tree from each start.
+  abbrev Follows : (labels : ℕ → ℕ) → (Locals → Tree (Op ⊕ Call) Flow) → Code → Type 0
+  Follows labels tree code =
+      (rest : Code) (fuel : ℕ) (before : Memory) (locals : Locals) (s : State) (vs : Stack)
+      → Fits before locals s
+      → After labels before (tree locals) vs rest (run h m fuel s vs (code then rest))
+
+  returns : {A : Type 0} {memory : Memory} (a : A) → Reaches wasm memory (pure {E = Op ⊕ Call} a) memory (returned a)
+  returns a = ends (root-node _)
+
+  sequence : {labels : ℕ → ℕ} {first second : Locals → Tree (Op ⊕ Call) Flow} {a b : Code}
+      → Follows labels first a
+      → Follows labels second b
+      → Follows labels (λ locals. first locals >>= and_then second) (a then b)
+  sequence {labels} {first} {second} {a} {b} first_ok second_ok rest fuel before locals s vs fits =
+      subst (λ code. After labels before (first locals >>= and_then second) vs rest (run h m fuel s vs code))
+        (sym (then-then a b rest)) (continue (first_ok (b then rest) fuel before locals s vs fits))
+    where
+      continue : {o : Outcome}
+          → After labels before (first locals) vs (b then rest) o
+          → After labels before (first locals >>= and_then second) vs rest o
+      continue (spent is) = spent is
+      continue (may_fault it) = may_fault (faults-bind (and_then second) it)
+      continue (stops it is) = stops (aborts-bind (and_then second) it) is
+      continue (goes_on {after = after} {locals = locals'} {s = s'} {fuel = fuel'} it fits' is) =
+          subst (After labels before (first locals >>= and_then second) vs rest) (sym is)
+            (prefixed it (second_ok rest fuel' after locals' s' vs fits'))
+      continue (leaves {depth = depth} it fits' is) =
+          leaves {depth = depth} (reaches-bind (and_then second) it (returns _)) fits' is
+      continue (hands_back it shows holds is) =
+          hands_back (reaches-bind (and_then second) it (returns _)) shows holds is
+
+  -- ---- Labels
+
+  -- What is left to do once an instruction has given its outcome.
+  abbrev after_it : (fuel : ℕ) → (vs : Stack) → Code → Outcome → Outcome
+  after_it fuel _ rest (finished s vs) = run h m fuel s vs rest
+  after_it _ _ _ o = o
+
+  starts : (fuel : ℕ) (s : State) (vs : Stack) (i : Instr) (rest : Code)
+      → run h m (suc fuel) s vs (i ⨾ rest) ≡ after_it fuel vs rest (perform h m fuel s vs i)
+  unfolding run
+  starts fuel s vs i rest = by_outcome (perform h m fuel s vs i)
+    where
+      by_outcome : (o : Outcome)
+          → elim o [ finished s' vs' ↦ run h m fuel s' vs' rest | other ↦ other ]
+            ≡ after_it fuel vs rest o
+      by_outcome (finished _ _) = refl
+      by_outcome (branching _ _ _) = refl
+      by_outcome (Outcome.returning _ _) = refl
+      by_outcome (trapping _) = refl
+      by_outcome Outcome.stuck = refl
+      by_outcome (out_of_fuel _) = refl
+
+  -- What a block without a result makes of its body's outcome.
+  abbrev block_end : Stack → Outcome → Outcome
+  block_end vs (branching zero s _) = finished s vs
+  block_end vs o = after_label vs o
+
+  blocks_perform : (fuel : ℕ) (s : State) (vs : Stack) (code : Code)
+      → perform h m (suc fuel) s vs (W.block W.plain code) ≡ block_end vs (run h m fuel s [] code)
+  unfolding perform
+  blocks_perform fuel s vs code = by_outcome (run h m fuel s [] code)
+    where
+      by_outcome : (o : Outcome)
+          → elim o [
+              | branching zero s' inner ↦ elim (split 0 inner) [
+                | some (top, _) ↦ finished s' (top ++ vs)
+                | none ↦ Outcome.stuck
+              ]
+              | other ↦ after_label vs other
+            ] ≡ block_end vs o
+      by_outcome (finished _ _) = refl
+      by_outcome (branching zero _ _) = refl
+      by_outcome (branching (suc _) _ _) = refl
+      by_outcome (Outcome.returning _ _) = refl
+      by_outcome (trapping _) = refl
+      by_outcome Outcome.stuck = refl
+      by_outcome (out_of_fuel _) = refl
+
+  abbrev loop_end : (again : State → Outcome) → Stack → Outcome → Outcome
+  loop_end again _ (branching zero s _) = again s
+  loop_end _ vs o = after_label vs o
+
+  loops_perform : (fuel : ℕ) (s : State) (vs : Stack) (code : Code)
+      → perform h m (suc fuel) s vs (W.loop W.plain code)
+        ≡ loop_end (λ s'. perform h m fuel s' vs (W.loop W.plain code)) vs (run h m fuel s [] code)
+  unfolding perform
+  loops_perform fuel s vs code = by_outcome (run h m fuel s [] code)
+    where
+      by_outcome : (o : Outcome)
+          → elim o [
+              | branching zero s' _ ↦ perform h m fuel s' vs (W.loop W.plain code)
+              | other ↦ after_label vs other
+            ] ≡ loop_end (λ s'. perform h m fuel s' vs (W.loop W.plain code)) vs o
+      by_outcome (finished _ _) = refl
+      by_outcome (branching zero _ _) = refl
+      by_outcome (branching (suc _) _ _) = refl
+      by_outcome (Outcome.returning _ _) = refl
+      by_outcome (trapping _) = refl
+      by_outcome Outcome.stuck = refl
+      by_outcome (out_of_fuel _) = refl
+
+  -- How a body that ran inside a label of its own ends, seen from outside.
+  abbrev outside : (fuel : ℕ) (vs : Stack) → Code → Outcome → Outcome
+  outside fuel vs rest o = after_it fuel vs rest (block_end vs o)
+
+  abbrev Labelled : (labels : ℕ → ℕ) (before : Memory) (t : Tree (Op ⊕ Call) Flow) (vs : Stack)
+      (rest : Code) (fuel : ℕ) → Outcome → Type 0
+  Labelled labels before t vs rest fuel o =
+      After labels before t vs rest (outside fuel vs rest o)
+
+  nothing_left : (fuel : ℕ) (s : State) (vs : Stack)
+      → Spent (run h m fuel s vs done) ⊎ (run h m fuel s vs done ≡ finished s vs)
+  unfolding run
+  nothing_left zero _ _ = inl (_, refl)
+  nothing_left (suc _) _ _ = inr refl
+
+  mod _ (labels : ℕ → ℕ) (vs : Stack) (rest : Code) where
+    leaves_block : (fuel : ℕ) {before : Memory} {t : Tree (Op ⊕ Call) Flow} {o : Outcome}
+        → After (under labels) before t [] done o
+        → Labelled labels before (t >>= λ flow. pure (after_block flow)) vs rest fuel o
+    unfolding after_label
+    leaves_block fuel (spent is) = spent (is.0, ap (outside fuel vs rest) is.1)
+    leaves_block fuel (may_fault it) = may_fault (faults-bind _ it)
+    leaves_block fuel (stops it is) = stops (aborts-bind _ it) (is.0, ap (outside fuel vs rest) is.1)
+    leaves_block fuel (goes_on {s = s'} {fuel = fuel'} it fits is) = elim (nothing_left fuel' s' []) [
+      | inl ended ↦ spent (ended.0, ap (outside fuel vs rest) (is ∙ ended.1))
+      | inr ended ↦
+          goes_on {fuel = fuel} (reaches-bind _ it (returns _)) fits
+            (ap (outside fuel vs rest) (is ∙ ended))
+    ]
+    leaves_block fuel (leaves {depth = zero} it fits is) =
+        goes_on {fuel = fuel} (reaches-bind _ it (returns _)) fits (ap (outside fuel vs rest) is)
+    leaves_block fuel (leaves {depth = suc depth} it fits is) =
+        leaves {depth = depth} (reaches-bind _ it (returns _)) fits (ap (outside fuel vs rest) is)
+    leaves_block fuel (hands_back it shows holds is) =
+        hands_back (reaches-bind _ it (returns _)) shows holds (ap (outside fuel vs rest) is)
+
+    -- A branch of an `if`: its end is a label, which MIR doesn't count.
+    leaves_if : (fuel : ℕ) {before : Memory} {t : Tree (Op ⊕ Call) Flow} {o : Outcome}
+        → After (λ depth. suc (labels depth)) before t [] done o
+        → Labelled labels before t vs rest fuel o
+    unfolding after_label
+    leaves_if fuel (spent is) = spent (is.0, ap (outside fuel vs rest) is.1)
+    leaves_if fuel (may_fault it) = may_fault it
+    leaves_if fuel (stops it is) = stops it (is.0, ap (outside fuel vs rest) is.1)
+    leaves_if fuel (goes_on {s = s'} {fuel = fuel'} it fits is) = elim (nothing_left fuel' s' []) [
+      | inl ended ↦ spent (ended.0, ap (outside fuel vs rest) (is ∙ ended.1))
+      | inr ended ↦ goes_on {fuel = fuel} it fits (ap (outside fuel vs rest) (is ∙ ended))
+    ]
+    leaves_if fuel (leaves {depth = depth} it fits is) =
+        leaves {depth = depth} it fits (ap (outside fuel vs rest) is)
+    leaves_if fuel (hands_back it shows holds is) = hands_back it shows holds (ap (outside fuel vs rest) is)
+
+  only_then : (code : Code) (tree : Tree (Op ⊕ Call) Flow) (labels : ℕ → ℕ) (before : Memory) (fuel : ℕ) (s : State)
+      → After labels before tree [] done (run h m fuel s [] (code then done))
+      → After labels before tree [] done (run h m fuel s [] code)
+  only_then code tree labels before fuel s =
+      subst (λ all. After labels before tree [] done (run h m fuel s [] all)) (then-done code)
+
+  block_ok : {labels : ℕ → ℕ} {tree : Locals → Tree (Op ⊕ Call) Flow} {code : Code}
+      → Follows (under labels) tree code
+      → Follows labels (λ locals. tree locals >>= λ flow. pure (after_block flow))
+          (W.block W.plain code ⨾ done)
+  unfolding run perform
+  block_ok body_ok rest zero before locals s vs fits = spent (_, refl)
+  block_ok body_ok rest (suc zero) before locals s vs fits = spent (_, refl)
+  block_ok {labels} {tree} {code} body_ok rest (suc (suc fuel)) before locals s vs fits =
+      subst (After labels before (tree locals >>= λ flow. pure (after_block flow)) vs rest)
+        (sym (
+          starts (suc fuel) s vs (W.block W.plain code) rest
+          ∙ ap (after_it (suc fuel) vs rest) (blocks_perform fuel s vs code)))
+        (leaves_block labels vs rest (suc fuel)
+          (only_then code (tree locals) (under labels) before fuel s
+            (body_ok done fuel before locals s [] fits)))
+
+  if_ok : {labels : ℕ → ℕ} {tree : Locals → Tree (Op ⊕ Call) Flow} {code : Code}
+      → Follows (λ depth. suc (labels depth)) tree code
+      → Follows labels tree (W.block W.plain code ⨾ done)
+  unfolding run perform
+  if_ok body_ok rest zero before locals s vs fits = spent (_, refl)
+  if_ok body_ok rest (suc zero) before locals s vs fits = spent (_, refl)
+  if_ok {labels} {tree} {code} body_ok rest (suc (suc fuel)) before locals s vs fits =
+      subst (After labels before (tree locals) vs rest)
+        (sym (
+          starts (suc fuel) s vs (W.block W.plain code) rest
+          ∙ ap (after_it (suc fuel) vs rest) (blocks_perform fuel s vs code)))
+        (leaves_if labels vs rest (suc fuel)
+          (only_then code (tree locals) (λ depth. suc (labels depth)) before fuel s
+            (body_ok done fuel before locals s [] fits)))
+
+  -- ---- Loops
+
+  abbrev round : (Locals → Tree (Op ⊕ Call) Flow) → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  round tree current = tree current >>= λ flow. pure (after_iteration flow)
+
+  abbrev around : Code → Instr
+  around code = W.loop W.plain (code then W.br 0 ⨾ done)
+
+  back : (fuel : ℕ) (s : State) (vs : Stack)
+      → Spent (run h m fuel s vs (W.br 0 ⨾ done)) ⊎ (run h m fuel s vs (W.br 0 ⨾ done) ≡ branching 0 s vs)
+  unfolding run perform compute
+  back zero _ _ = inl (_, refl)
+  back (suc zero) _ _ = inl (_, refl)
+  back (suc (suc _)) _ _ = inr refl
+
+  mod _ (labels : ℕ → ℕ) (tree : Locals → Tree (Op ⊕ Call) Flow) (code : Code)
+      (body_ok : Follows (under labels) tree code) (vs : Stack) (rest : Code) (left : ℕ) where
+    Loops : (fuel : ℕ) → Type 0
+    Loops fuel = (before : Memory) (locals : Locals) (s : State)
+        → Fits before locals s
+        → After labels before (iterate (round tree) locals) vs rest
+            (after_it left vs rest (perform h m fuel s vs (around code)))
+
+    abbrev seen : (fuel : ℕ) → Outcome → Outcome
+    seen fuel o = after_it left vs rest (loop_end (λ s'. perform h m fuel s' vs (around code)) vs o)
+
+    -- One more time round, from the top.
+    goes_round : (fuel : ℕ) → Loops fuel
+        → {before after : Memory} {locals locals' : Locals} {s' : State} {o : Outcome}
+        → Reaches wasm before (round tree locals) after (returned (inl locals'))
+        → Fits after locals' s'
+        → o ≡ after_it left vs rest (perform h m fuel s' vs (around code))
+        → After labels before (iterate (round tree) locals) vs rest o
+    unfolding Loops
+    goes_round fuel later {before} {after} {locals} {locals'} {s'} {o} it fits is =
+        subst (λ t. After labels before t vs rest o) (sym (iterate_unfold (round tree) locals))
+          (prefixed it
+            (steps (subst (After labels after (iterate (round tree) locals') vs rest) (sym is) (later after locals' s' fits))))
+      where
+        steps : {o : Outcome}
+            → After labels after (iterate (round tree) locals') vs rest o
+            → After labels after (again (round tree) (inl locals')) vs rest o
+        steps (spent is) = spent is
+        steps (may_fault it) = may_fault (once it)
+        steps (stops it is) = stops (once it) is
+        steps (goes_on {fuel = fuel} it fits is) = goes_on {fuel = fuel} (once it) fits is
+        steps (leaves {depth = depth} it fits is) = leaves {depth = depth} (once it) fits is
+        steps (hands_back it shows holds is) = hands_back (once it) shows holds is
+
+    unrolled : {before after : Memory} {locals : Locals} {end : End Flow}
+        → Reaches wasm before (round tree locals >>= again (round tree)) after end
+        → Reaches wasm before (iterate (round tree) locals) after end
+    unrolled {before} {after} {locals} {end} it =
+        subst (λ t. Reaches wasm before t after end) (sym (iterate_unfold (round tree) locals)) it
+
+    loops : (fuel : ℕ) → Loops fuel
+    unfolding Loops perform after_label
+    loops zero _ _ _ _ = spent (_, refl)
+    loops (suc fuel) before locals s fits =
+        subst (After labels before (iterate (round tree) locals) vs rest)
+          (sym (ap (after_it left vs rest) (loops_perform fuel s vs (code then W.br 0 ⨾ done))))
+          (once_round (loops fuel) (body_ok (W.br 0 ⨾ done) fuel before locals s [] fits))
+      where
+        once_round : Loops fuel
+            → {o : Outcome}
+            → After (under labels) before (tree locals) [] (W.br 0 ⨾ done) o
+            → After labels before (iterate (round tree) locals) vs rest (seen fuel o)
+        once_round later (spent is) = spent (is.0, ap (seen fuel) is.1)
+        once_round later (may_fault it) = may_fault (unrolled (faults-bind _ (faults-bind _ it)))
+        once_round later (stops it is) =
+            stops (unrolled (aborts-bind _ (aborts-bind _ it))) (is.0, ap (seen fuel) is.1)
+        once_round later (goes_on {s = s'} {fuel = fuel'} it fits' is) = elim (back fuel' s' []) [
+          | inl ended ↦ spent (ended.0, ap (seen fuel) (is ∙ ended.1))
+          | inr ended ↦
+              goes_round fuel later (reaches-bind _ it (returns _)) fits'
+                (ap (seen fuel) (is ∙ ended))
+        ]
+        once_round later (leaves {depth = zero} it fits' is) =
+            goes_round fuel later (reaches-bind _ it (returns _)) fits' (ap (seen fuel) is)
+        once_round later (leaves {depth = suc depth} it fits' is) =
+            leaves {depth = depth}
+              (unrolled (reaches-bind _ (reaches-bind _ it (returns _)) (returns _)))
+              fits' (ap (seen fuel) is)
+        once_round later (hands_back it shows holds is) =
+            hands_back (unrolled (reaches-bind _ (reaches-bind _ it (returns _)) (returns _))) shows holds
+              (ap (seen fuel) is)
+
+  loop_ok : {labels : ℕ → ℕ} {tree : Locals → Tree (Op ⊕ Call) Flow} {code : Code}
+      → Follows (under labels) tree code
+      → Follows labels (iterate (round tree)) (around code ⨾ done)
+  unfolding run Loops
+  loop_ok body_ok rest zero before locals s vs fits = spent (_, refl)
+  loop_ok {labels} {tree} {code} body_ok rest (suc fuel) before locals s vs fits =
+      subst (After labels before (iterate (round tree) locals) vs rest)
+        (sym (starts fuel s vs (around code) rest))
+        (loops labels tree code body_ok vs rest fuel fuel before locals s fits)
+
+  exit_ok : {labels : ℕ → ℕ} (depth : ℕ)
+      → Follows labels (λ locals. pure (exiting depth locals)) (W.br (labels depth) ⨾ done)
+  unfolding run perform compute
+  exit_ok _ _ zero _ _ _ _ _ = spent (_, refl)
+  exit_ok _ _ (suc zero) _ _ _ _ _ = spent (_, refl)
+  exit_ok depth _ (suc (suc _)) _ _ _ _ fits = leaves {depth = depth} (returns _) fits refl
+
+  abort_ok : {labels : ℕ → ℕ} (kind : AbortKind)
+      → Follows labels (λ _. aborting kind) (W.unreachable ⨾ done)
+  unfolding run perform compute
+  abort_ok _ _ zero _ _ _ _ _ = spent (_, refl)
+  abort_ok _ _ (suc zero) _ _ _ _ _ = spent (_, refl)
+  abort_ok _ _ (suc (suc _)) _ _ _ _ _ = stops (aborts (root-node _)) (_, refl)
+
+  -- ---- Operands and expressions
+
+  -- A value on the stack stands for one of MIR's.
+  abbrev Puts : (Option Value) → State → Instr → Type 0
+  Puts read_value s i = (v : Value)
+      → read_value ≡ some v
+      → (n : ℕ) × Shows v n × (is_straight i ≡ true)
+        × ((vs : Stack) → compute i s vs ≡ finished s (i64_of n ∷ vs))
+
+  constant_ok : (n : ℕ) (known v : Value) (s : State) (b : Bool)
+      → Shows known n
+      → only_if b known ≡ some v
+      → (k : ℕ) × Shows v k × (is_straight (W.const (i64_of n)) ≡ true)
+        × ((vs : Stack) → compute (W.const (i64_of n)) s vs ≡ finished s (i64_of k ∷ vs))
+  unfolding compute
+  constant_ok n known v s b shows is =
+      (n, subst (λ w. Shows w n) (only_if-some b is) shows, refl, λ _. refl)
+
+  abbrev OperandFollows : Operand → Instr → Type 0
+  OperandFollows source i = (memory : Memory) (locals : Locals) (s : State)
+      → Fits memory locals s
+      → Puts (read context locals source) s i
+
+  word_ok : (bits : ℕ) (is_small : Bool)
+      → ltb bits (2 ^ 64) ≡ is_small
+      → IfSome (only_if is_small (W.const (i64_of bits))) (OperandFollows (Mir.constant (Mir.int u64) bits))
+  word_ok bits true is = λ _ locals s _ v reads.
+      let small = (ltb-eq-true_iff bits (2 ^ 64)).0 is in
+      constant_ok bits (int u64 (pos bits)) v s (has_type context (int u64 (pos bits)) (Mir.int u64))
+        (number bits small)
+        (sym (
+          (λ i. bind (only_if (is i) (int u64 (word_bits bits small i)))
+            λ value. only_if (has_type context value (Mir.int u64)) value))
+        ∙ reads)
+  word_ok _ false _ = tt
+
+  bool_ok : (bits : ℕ) (is_small : Bool)
+      → ltb bits 2 ≡ is_small
+      → IfSome (only_if is_small (W.const (i64_of bits))) (OperandFollows (Mir.constant Mir.bool bits))
+  bool_ok zero true _ = λ _ _ s _ v is. constant_ok 0 (bool false) v s true (truth false) is
+  bool_ok (suc zero) true _ = λ _ _ s _ v is. constant_ok 1 (bool true) v s true (truth true) is
+  bool_ok (suc (suc n)) true is =
+      absurd (true≢false (sym is ∙ (ltb-eq-false_iff (suc (suc n)) 2).1 omega))
+  bool_ok _ false _ = tt
+
+  copy_ok : (x : Local) → OperandFollows (Mir.copy x) (W.local_get x)
+  unfolding compute
+  copy_ok x _ locals s fits v is =
+      let (n, shows, at) = fits.shown x v is in
+      (n, shows, refl, λ vs. ap (λ o. elim o [ some w ↦ finished s (w ∷ vs) | none ↦ Outcome.stuck ]) at)
+
+  operand_ok : (source : Operand) → IfSome (operand_code source) (OperandFollows source)
+  operand_ok (Mir.copy x) = copy_ok x
+  operand_ok (Mir.constant (Mir.int u64) bits) = word_ok bits (ltb bits (2 ^ 64)) refl
+  operand_ok (Mir.constant Mir.bool bits) = bool_ok bits (ltb bits 2) refl
+  operand_ok _ = tt
+
+  step_in : (i : Instr) (code : Code) (s s' : State) (vs vs' : Stack)
+      → is_straight i ≡ true
+      → compute i s vs ≡ finished s' vs'
+      → execute (i ⨾ code) s vs ≡ execute code s' vs'
+  step_in _ code _ _ _ _ is_so does i = goes (is_so i) (does i) (execute code)
+
+  -- An expression faults, or leaves its value on top.
+  data Evaluates (memory : Memory) (s : State) (t : Tree (Op ⊕ Call) Value) (code : Code)
+      (from : Stack → Stack) : Type 0 where
+    undefined : Reaches wasm memory t memory faulted → Evaluates memory s t code from
+    puts : {v : Value} {n : ℕ}
+        → Reaches wasm memory t memory (returned v)
+        → Shows v n
+        → ((vs : Stack) → execute code s (from vs) ≡ some (s, i64_of n ∷ vs))
+        → Evaluates memory s t code from
+
+  after_code : {memory : Memory} {s : State} {t : Tree (Op ⊕ Call) Value} {code before : Code}
+      {from start : Stack → Stack}
+      → ((vs : Stack) → execute before s (start vs) ≡ execute code s (from vs))
+      → Evaluates memory s t code from
+      → Evaluates memory s t before start
+  after_code _ (undefined it) = undefined it
+  after_code same (puts it shows does) = puts it shows (λ vs. same vs ∙ does vs)
+
+  abbrev combined : Mir.BinaryOp → Value → Value → Tree (Op ⊕ Call) Value
+  combined op a b = run_action (
+      bind (only_if (has_type context a (Mir.int u64)) a) λ a'.
+        bind (binary_value op a' b) (gives_in (binary_mode op)))
+
+  abbrev OperatorFollows : Mir.BinaryOp → Code → Type 0
+  OperatorFollows op code = (memory : Memory) (s : State) (a b : Value) (left right : ℕ)
+      → Shows a left
+      → Shows b right
+      → Evaluates memory s (combined op a b) code (λ vs. i64_of right ∷ i64_of left ∷ vs)
+
+  no_good : {memory : Memory} {s : State} {code : Code} {from : Stack → Stack}
+      → Evaluates memory s (node fault) code from
+  no_good = undefined (faults (root-node _))
+
+  gives_bits : (v : Value) (n : ℕ) {memory : Memory} {s : State} {code : Code} {from : Stack → Stack}
+      → Shows v n
+      → ((vs : Stack) → execute code s (from vs) ≡ some (s, i64_of n ∷ vs))
+      → Evaluates memory s (node (ret v)) code from
+  gives_bits v n shows does = puts {v = v} {n = n} (ends (root-node _)) shows does
+
+  if_typed : {memory : Memory} {s : State} {code : Code} {from : Stack → Stack} (is : Bool) (v : Value)
+      (f : Value → Option Action)
+      → Evaluates memory s (run_action (f v)) code from
+      → Evaluates memory s (run_action (bind (only_if is v) f)) code from
+  if_typed true _ _ it = it
+  if_typed false _ _ _ = no_good
+
+  -- The type rules out all but numbers on the left, and then the operator does on the right.
+  on_numbers : (op : Mir.BinaryOp) (code : Code)
+      → ((a : ℕ) (b : Bool) → binary_value op (int u64 (pos a)) (bool b) ≡ none)
+      → ((a : ℕ) (b : Pointer) → binary_value op (int u64 (pos a)) (ptr b) ≡ none)
+      → ((memory : Memory) (s : State) (a b : ℕ)
+        → a < 2 ^ 64
+        → b < 2 ^ 64
+        → Evaluates memory s
+            (run_action (bind (binary_value op (int u64 (pos a)) (int u64 (pos b))) (gives_in (binary_mode op))))
+            code (λ vs. i64_of b ∷ i64_of a ∷ vs))
+      → OperatorFollows op code
+  on_numbers op code no_bool no_pointer follows memory s _ _ _ _ (number a a_small) right =
+      if_typed (has_type context (int u64 (pos a)) (Mir.int u64)) (int u64 (pos a)) _ (by_right right)
+    where
+      by_right : {b : Value} {k : ℕ}
+          → Shows b k
+          → Evaluates memory s
+              (run_action (bind (binary_value op (int u64 (pos a)) b) (gives_in (binary_mode op))))
+              code (λ vs. i64_of k ∷ i64_of a ∷ vs)
+      by_right (number b b_small) = follows memory s a b a_small b_small
+      by_right (truth b) =
+          subst (λ o. Evaluates memory s (run_action (bind o (gives_in (binary_mode op)))) code
+              λ vs. i64_of (cond b 1 0) ∷ i64_of a ∷ vs)
+            (sym (no_bool a b)) no_good
+      by_right (address p _) =
+          subst (λ o. Evaluates memory s (run_action (bind o (gives_in (binary_mode op)))) code
+              λ vs. i64_of p.address ∷ i64_of a ∷ vs)
+            (sym (no_pointer a p)) no_good
+  on_numbers _ _ _ _ _ _ _ _ _ _ _ (truth _) _ = no_good
+  on_numbers _ _ _ _ _ _ _ _ _ _ _ (address _ _) _ = no_good
+
+  plus_none : (n : ℕ) → n ≡ n + 0
+  plus_none n = omega
+
+  operator_ok : (op : Mir.BinaryOp) → IfSome (operator_code op) (OperatorFollows op)
+  unfolding compute
+  operator_ok (Mir.add Mir.wrapping) = on_numbers (Mir.add Mir.wrapping) _ (λ _ _. refl) (λ _ _. refl) λ memory s a b _ _.
+      gives_bits _ ((a + b) % 2 ^ 64)
+        (subst (λ z. Shows (int u64 z) ((a + b) % 2 ^ 64)) (sym (sum_bits a b)) (number _ omega))
+        λ _. refl
+  operator_ok (Mir.sub Mir.wrapping) = on_numbers (Mir.sub Mir.wrapping) _ (λ _ _. refl) (λ _ _. refl) λ memory s a b a_small b_small.
+      gives_bits _ ((a + (2 ^ 64 - b)) % 2 ^ 64)
+        (subst (λ z. Shows (int u64 z) ((a + (2 ^ 64 - b)) % 2 ^ 64))
+          (sym (difference_bits a b a_small b_small)) (number _ omega))
+        λ _. refl
+  operator_ok (Mir.mul Mir.wrapping) = on_numbers (Mir.mul Mir.wrapping) _ (λ _ _. refl) (λ _ _. refl) λ memory s a b _ _.
+      gives_bits _ (a * b % 2 ^ 64)
+        (subst (λ z. Shows (int u64 z) (a * b % 2 ^ 64)) (sym (product_bits a b)) (number _ omega))
+        λ _. refl
+  operator_ok Mir.eq = on_numbers Mir.eq _ (λ _ _. refl) (λ _ _. refl) λ memory s a b _ _.
+      gives_bits (bool (eqb (a + 0) (b + 0))) (cond (eqb (a + 0) (b + 0)) 1 0) (truth _)
+        λ vs i. some (s, i64_of (cond (eqb (plus_none a i) (plus_none b i)) 1 0) ∷ vs)
+  operator_ok Mir.lt = on_numbers Mir.lt _ (λ _ _. refl) (λ _ _. refl) λ memory s a b _ _.
+      gives_bits (bool (ltb (a + 0) (b + 0))) (cond (ltb (a + 0) (b + 0)) 1 0) (truth _)
+        λ vs i. some (s, i64_of (cond (ltb (plus_none a i) (plus_none b i)) 1 0) ∷ vs)
+  operator_ok _ = tt
+
+  abbrev RvalueFollows : Rvalue → Code → Type 0
+  RvalueFollows r code =
+      ((x : Local) → late_method (Mir.assign x r) ≡ none)
+      × ((memory : Memory) (locals : Locals) (s : State)
+        → Fits memory locals s
+        → Evaluates memory s (run_rvalue wasm r (evaluate context locals r)) code (λ vs. vs))
+
+  -- ---- Memory
+
+  -- Dropping the top half of an address that exists changes nothing.
+  narrowed : (at pages : ℕ) → pages ≤ 65536 → at + 8 ≤ pages * page_size → at % 2 ^ 32 + 0 ≡ at
+  narrowed at pages few inside = omega (few, inside)
+
+  abbrev loaded : Option Value → Option Action
+  loaded found = bind (bind found as_pointer) λ p.
+      performs (on_memory (load p 8 8)) λ bytes.
+        bind (read_digits 8 bytes) λ bits. some (int u64 (from_bits u64 bits))
+
+  abbrev load_code : Instr → Code
+  load_code i = i ⨾ W.change W.wrap_i64 ⨾ W.load W.i64 W.bits64 W.unsigned 0 ⨾ done
+
+  load_ok : (pointer : Operand) (i : Instr)
+      → OperandFollows pointer i
+      → RvalueFollows (Mir.load (Mir.deref pointer (Mir.int u64))) (load_code i)
+  unfolding compute
+  load_ok pointer i i_ok = (
+      λ _. refl,
+      λ memory locals s fits.
+        by_read memory s fits.holds (read context locals pointer) (i_ok memory locals s fits))
+    where
+      by_address : (memory : Memory) (s : State) (p : Pointer)
+          → Holds memory s.store.memory
+          → is_straight i ≡ true
+          → ((vs : Stack) → compute i s vs ≡ finished s (i64_of p.address ∷ vs))
+          → Evaluates memory s (run_action (loaded (some (ptr p)))) (load_code i) (λ vs. vs)
+      by_address memory s p holds is_so does = elim (loads memory s.store.memory p holds) [
+        | inl bad ↦ undefined (misuses {o = load p 8 8} {choice = tt} (root-node _) bad)
+        | inr (bytes, answers, inside, reads) ↦
+            by_digits bytes answers inside reads (read_digits 8 bytes) refl
+      ]
+        where
+          by_digits : (bytes : Bytes)
+              → perform_memory wasm (load p 8 8) tt memory ≡ R.done (bytes, memory)
+              → p.address + 8 ≤ s.store.memory.pages * page_size
+              → ((n : ℕ)
+                → read_digits 8 bytes ≡ some n
+                → (read_number s.store.memory.bytes p.address 8 ≡ n) × n < 2 ^ 64)
+              → (found : Option ℕ)
+              → read_digits 8 bytes ≡ found
+              → Evaluates memory s (run_action (loaded (some (ptr p)))) (load_code i) (λ vs. vs)
+          by_digits bytes answers inside reads none is =
+              undefined (remembers {o = load p 8 8} {choice = tt} {answer = bytes} (root-node _) answers (
+                subst (λ found. Reaches wasm memory
+                    (or_fault (bind found λ bits. some (int u64 (from_bits u64 bits)))) memory faulted)
+                  (sym is) (faults (root-node _))))
+          by_digits bytes answers inside reads (some n) is =
+              let (same, small) = reads n is in
+              puts {v = int u64 (from_bits u64 n)} {n = n}
+                (remembers {o = load p 8 8} {choice = tt} {answer = bytes} (root-node _) answers (
+                  subst (λ found. Reaches wasm memory
+                      (or_fault (bind found λ bits. some (int u64 (from_bits u64 bits)))) memory
+                      (returned (int u64 (from_bits u64 n))))
+                    (sym is) (ends (root-node _))))
+                (subst (λ z. Shows (int u64 z) n) (sym (word_bits n small)) (number n small))
+                λ vs.
+                  step_in i (W.change W.wrap_i64 ⨾ W.load W.i64 W.bits64 W.unsigned 0 ⨾ done) s s vs (i64_of p.address ∷ vs)
+                    is_so (does vs)
+                  ∙ step_in (W.load W.i64 W.bits64 W.unsigned 0) done s s (W.i32_of (p.address % 2 ^ 32) ∷ vs)
+                    (i64_of n ∷ vs) refl
+                    ((λ j.
+                      let at = narrowed p.address s.store.memory.pages holds.few inside j in
+                      cond (leb (at + 8) (s.store.memory.pages * page_size))
+                        (finished s (i64_of (read_number s.store.memory.bytes at 8) ∷ vs)) (trapping s.store))
+                    ∙ λ j.
+                      cond ((leb-eq-true_iff (p.address + 8) (s.store.memory.pages * page_size)).1 inside j)
+                        (finished s (i64_of (same j) ∷ vs)) (trapping s.store))
+
+      by_read : (memory : Memory) (s : State)
+          → Holds memory s.store.memory
+          → (found : Option Value)
+          → Puts found s i
+          → Evaluates memory s (run_action (loaded found)) (load_code i) (λ vs. vs)
+      by_read _ _ _ none _ = no_good
+      by_read memory s holds (some v) i_puts =
+          let (n, shows, is_so, does) = i_puts v refl in by_shows shows is_so does
+        where
+          by_shows : {v : Value} {n : ℕ}
+              → Shows v n
+              → is_straight i ≡ true
+              → ((vs : Stack) → compute i s vs ≡ finished s (i64_of n ∷ vs))
+              → Evaluates memory s (run_action (loaded (some v))) (load_code i) (λ vs. vs)
+          by_shows (number _ _) _ _ = no_good
+          by_shows (truth _) _ _ = no_good
+          by_shows (address p _) is_so does = by_address memory s p holds is_so does
+
+  rvalue_ok : (r : Rvalue) → IfSome (rvalue_code r) (RvalueFollows r)
+  rvalue_ok (Mir.operand source) = both (operand_code source) (operand_ok source) λ i i_ok. (
+      λ _. refl,
+      λ memory locals s fits. by_read i memory s (read context locals source) (i_ok memory locals s fits))
+    where
+      by_read : (i : Instr) (memory : Memory) (s : State) (found : Option Value)
+          → Puts found s i
+          → Evaluates memory s (run_action (bind found gives)) (i ⨾ done) (λ vs. vs)
+      by_read i memory s none _ = no_good
+      by_read i memory s (some v) i_puts =
+          let (n, shows, is_so, does) = i_puts v refl in
+          gives_bits v n shows λ vs. step_in i done s s vs (i64_of n ∷ vs) is_so (does vs)
+  rvalue_ok (Mir.binary op (Mir.int u64) left right) =
+      both (operand_code left) (operand_ok left) λ i i_ok.
+        both (operand_code right) (operand_ok right) λ j j_ok.
+          both (operator_code op) (operator_ok op) λ code code_ok. (
+            λ _. refl,
+            λ memory locals s fits.
+              by_reads i j code code_ok memory s (read context locals left) (read context locals right)
+                (i_ok memory locals s fits) (j_ok memory locals s fits))
+    where
+      by_reads : (i j : Instr) (code : Code) → OperatorFollows op code
+          → (memory : Memory) (s : State) (found other : Option Value)
+          → Puts found s i
+          → Puts other s j
+          → Evaluates memory s
+              (run_action (
+                bind (bind found λ v. only_if (has_type context v (Mir.int u64)) v) λ a.
+                  bind other λ b. bind (binary_value op a b) (gives_in (binary_mode op))))
+              (i ⨾ j ⨾ code) (λ vs. vs)
+      by_reads _ _ _ _ _ _ none _ _ _ = no_good
+      by_reads _ _ _ _ _ _ (some a) none _ _ =
+          if_typed (has_type context a (Mir.int u64)) a (λ _. none) no_good
+      by_reads i j code code_ok memory s (some a) (some b) i_puts j_puts =
+          let (k, shows, i_so, i_does) = i_puts a refl in
+          let (l, other, j_so, j_does) = j_puts b refl in
+          after_code
+            (λ vs.
+              step_in i (j ⨾ code) s s vs (i64_of k ∷ vs) i_so (i_does vs)
+              ∙ step_in j code s s (i64_of k ∷ vs) (i64_of l ∷ i64_of k ∷ vs) j_so (j_does _))
+            (code_ok memory s a b k l shows other)
+  rvalue_ok (Mir.load (Mir.deref pointer (Mir.int u64))) =
+      both (operand_code pointer) (operand_ok pointer) (load_ok pointer)
+  rvalue_ok _ = tt
+
+  -- ---- Statements
+
+  through : {labels : ℕ → ℕ} {before : Memory} {tree : Tree (Op ⊕ Call) Flow} {vs' : Stack} {rest : Code}
+      (code more : Code) (fuel : ℕ) (s after : State) (vs left : Stack)
+      → execute code s vs ≡ some (after, left)
+      → ((fuel' : ℕ) → After labels before tree vs' rest (run h m fuel' after left more))
+      → After labels before tree vs' rest (run h m fuel s vs (code then more))
+  through {labels} {before} {tree} {vs'} {rest} code more fuel s after vs left is next =
+      elim (straight h m more after left code fuel s vs is) [
+        | inl ended ↦ spent ended
+        | inr (fuel', _, same) ↦ subst (After labels before tree vs' rest) (sym same) (next fuel')
+      ]
+
+  execute-then : (a b : Code) (s s' : State) (vs vs' : Stack)
+      → execute a s vs ≡ some (s', vs')
+      → execute (a then b) s vs ≡ execute b s' vs'
+  execute-then done b s s' vs vs' is =
+      ap (λ end. elim end [ some (s'', vs'') ↦ execute b s'' vs'' | none ↦ none ]) is
+  execute-then (i ⨾ a) b s s' vs vs' is =
+      by_outcome (λ s'' vs''. execute-then a b s'' s' vs'' vs') (is_straight i) (compute i s vs) is
+    where
+      by_outcome : ((s'' : State) (vs'' : Stack)
+            → execute a s'' vs'' ≡ some (s', vs')
+            → execute (a then b) s'' vs'' ≡ execute b s' vs')
+          → (is_so : Bool) (o : Outcome)
+          → goes is_so o (execute a) ≡ some (s', vs')
+          → goes is_so o (execute (a then b)) ≡ execute b s' vs'
+      by_outcome later true (finished s'' vs'') is = later s'' vs'' is
+      by_outcome _ true (branching _ _ _) is = absurd (none-ne-some _ is)
+      by_outcome _ true (Outcome.returning _ _) is = absurd (none-ne-some _ is)
+      by_outcome _ true (trapping _) is = absurd (none-ne-some _ is)
+      by_outcome _ true Outcome.stuck is = absurd (none-ne-some _ is)
+      by_outcome _ true (out_of_fuel _) is = absurd (none-ne-some _ is)
+      by_outcome _ false _ is = absurd (none-ne-some _ is)
+
+  -- What a statement is to do, and that it needs no table that is built at run time.
+  abbrev StatementFollows : (labels : ℕ → ℕ) → Statement → Code → Type 0
+  StatementFollows labels statement code =
+      (late_method statement ≡ none) × Follows labels (run_statement context types statement) code
+
+  assigned : (memory : Memory) (locals : Locals) (s : State) (x : Local) (v : Value) (n : ℕ)
+      → Fits memory locals s
+      → Shows v n
+      → x < length s.locals
+      → Fits memory (update locals x v) (record s { locals = set s.locals x (i64_of n) })
+  assigned memory locals s x v n fits shows small = record {
+    shown = λ y w is. by_name y w (eqb y x) refl is;
+    room = length-set s.locals x (i64_of n) ∙ fits.room;
+    holds = fits.holds;
+  }
+    where
+      by_name : (y : Local) (w : Value) (same : Bool)
+          → eqb y x ≡ same
+          → cond same (some v) (locals y) ≡ some w
+          → (k : ℕ) × Shows w k × (get_elem? (set s.locals x (i64_of n)) y ≡ some (i64_of k))
+      by_name y w true same is = (
+        n,
+        subst (λ u. Shows u n) (only_if-some true is) shows,
+        ap (get_elem? (set s.locals x (i64_of n))) ((eqb-eq-true_iff y x).0 same)
+        ∙ set_same s.locals x (i64_of n) small)
+      by_name y w false other is =
+          let (k, k_shows, at) = fits.shown y w is in
+          (k, k_shows, set_other s.locals x y (i64_of n) ((eqb-eq-false_iff y x).0 other) ∙ at)
+
+  finish_ok : {labels : ℕ → ℕ} (x : Local) (v : Value) (n : ℕ) (code rest : Code) (fuel : ℕ) (memory : Memory)
+      (locals : Locals) (s : State) (vs : Stack)
+      → Fits memory locals s
+      → Shows v n
+      → execute code s vs ≡ some (s, i64_of n ∷ vs)
+      → After labels memory (finish_with context types locals x v) vs rest
+          (run h m fuel s vs ((code then W.local_set x ⨾ done) then rest))
+  unfolding compute
+  finish_ok {labels} x v n code rest fuel memory locals s vs fits shows does = by_type (get_elem? types x) refl
+    where
+      sets : ltb x (length s.locals) ≡ true
+          → execute (code then W.local_set x ⨾ done) s vs
+            ≡ some (record s { locals = set s.locals x (i64_of n) }, vs)
+      sets is_there =
+          let after = record s { locals = set s.locals x (i64_of n) } in
+          execute-then code (W.local_set x ⨾ done) s s vs (i64_of n ∷ vs) does
+          ∙ step_in (W.local_set x) done s after (i64_of n ∷ vs) vs refl
+              (ap (λ b. cond b (finished after vs) Outcome.stuck) is_there)
+
+      by_type : (found : Option Mir.Ty)
+          → get_elem? types x ≡ found
+          → After labels memory
+              (or_fault (
+                bind (bind found λ ty. only_if (has_type context v ty) (update locals x v))
+                  λ changed. some (normally changed)))
+              vs rest (run h m fuel s vs ((code then W.local_set x ⨾ done) then rest))
+      by_type none _ = may_fault (faults (root-node _))
+      by_type (some ty) is = typed (has_type context v ty)
+        where
+          typed : (b : Bool)
+              → After labels memory
+                  (or_fault (
+                    bind (only_if b (update locals x v)) λ changed. some (normally changed)))
+                  vs rest (run h m fuel s vs ((code then W.local_set x ⨾ done) then rest))
+          typed false = may_fault (faults (root-node _))
+          typed true =
+              let small = subst (λ count. x < count) (sym fits.room) (in_list types x is) in
+              through (code then W.local_set x ⨾ done) rest fuel s
+                (record s { locals = set s.locals x (i64_of n) }) vs vs
+                (sets ((ltb-eq-true_iff x (length s.locals)).1 small))
+                λ fuel'. goes_on {fuel = fuel'} (returns _) (assigned memory locals s x v n fits shows small) refl
+
+  assign_ok : (labels : ℕ → ℕ) (x : Local) (r : Rvalue) (code : Code)
+      → RvalueFollows r code
+      → StatementFollows labels (Mir.assign x r) (code then W.local_set x ⨾ done)
+  assign_ok labels x r code (late, follows) = (late x, λ rest fuel memory locals s vs fits.
+      by_value rest fuel memory locals s vs fits (follows memory locals s fits))
+    where
+      by_value : (rest : Code) (fuel : ℕ) (memory : Memory) (locals : Locals) (s : State) (vs : Stack)
+          → Fits memory locals s
+          → Evaluates memory s (run_rvalue wasm r (evaluate context locals r)) code (λ vs. vs)
+          → After labels memory (run_statement context types (Mir.assign x r) locals) vs rest
+              (run h m fuel s vs ((code then W.local_set x ⨾ done) then rest))
+      by_value rest fuel memory locals s vs fits (undefined it) = may_fault (faults-bind _ it)
+      by_value rest fuel memory locals s vs fits (puts {v} {n} it shows does) =
+          prefixed it (finish_ok x v n code rest fuel memory locals s vs fits shows (does vs))
+
+  return_ok : {labels : ℕ → ℕ} (source : Operand) (i : Instr)
+      → OperandFollows source i
+      → Follows labels (run_statement context types (Mir.return source)) (i ⨾ W.return ⨾ done)
+  unfolding run perform compute
+  return_ok {labels} source i i_ok rest fuel memory locals s vs fits =
+      by_read (read context locals source) (i_ok memory locals s fits)
+    where
+      hands : (v : Value) (n : ℕ) (fuel : ℕ)
+          → Shows v n
+          → After labels memory (pure (Flow.returning v)) vs rest
+              (run h m fuel s (i64_of n ∷ vs) (W.return ⨾ rest))
+      hands _ _ zero _ = spent (_, refl)
+      hands _ _ (suc zero) _ = spent (_, refl)
+      hands v n (suc (suc _)) shows = hands_back (returns _) shows fits.holds refl
+
+      by_read : (found : Option Value)
+          → Puts found s i
+          → After labels memory (or_fault (bind found λ v. some (Flow.returning v))) vs rest
+              (run h m fuel s vs ((i ⨾ W.return ⨾ done) then rest))
+      by_read none _ = may_fault (faults (root-node _))
+      by_read (some v) i_puts =
+          let (n, shows, is_so, does) = i_puts v refl in
+          through (i ⨾ done) (W.return ⨾ rest) fuel s s vs (i64_of n ∷ vs)
+            (step_in i done s s vs (i64_of n ∷ vs) is_so (does vs)) λ fuel'. hands v n fuel' shows
+
+  -- An `if` is a block with the chosen code.
+  choice_ok : {labels : ℕ → ℕ} {tree : Locals → Tree (Op ⊕ Call) Flow} (yes_code no_code code : Code) (c : ℕ)
+      → cond (eqb c 0) no_code yes_code ≡ code
+      → Follows (λ depth. suc (labels depth)) tree code
+      → (rest : Code) (fuel : ℕ) (memory : Memory) (locals : Locals) (s : State) (vs : Stack)
+      → Fits memory locals s
+      → After labels memory (tree locals) vs rest
+          (run h m fuel s (W.i32_of c ∷ vs) (W.if W.plain yes_code no_code ⨾ rest))
+  unfolding run perform
+  choice_ok _ _ _ _ _ _ _ zero _ _ _ _ _ = spent (_, refl)
+  choice_ok _ _ _ _ _ _ _ (suc zero) _ _ _ _ _ = spent (_, refl)
+  choice_ok _ _ _ _ _ _ _ (suc (suc zero)) _ _ _ _ _ = spent (_, refl)
+  choice_ok {labels} {tree} yes_code no_code code c is code_ok rest (suc (suc (suc fuel))) memory locals s vs fits =
+      subst (After labels memory (tree locals) vs rest)
+        (sym (
+          starts (suc (suc fuel)) s (W.i32_of c ∷ vs) (W.if W.plain yes_code no_code) rest
+          ∙ ap (λ chosen. after_it (suc (suc fuel)) vs rest (perform h m (suc fuel) s vs (W.block W.plain chosen))) is
+          ∙ ap (after_it (suc (suc fuel)) vs rest) (blocks_perform fuel s vs code)))
+        (leaves_if labels vs rest (suc (suc fuel))
+          (only_then code (tree locals) (λ depth. suc (labels depth)) memory fuel s
+            (code_ok done fuel memory locals s [] fits)))
+
+  cond_ok : {labels : ℕ → ℕ} (condition : Operand) (on_true on_false : Body) (i : Instr) (yes_code no_code : Code)
+      → OperandFollows condition i
+      → Follows (λ depth. suc (labels depth)) (run_body context types on_true) yes_code
+      → Follows (λ depth. suc (labels depth)) (run_body context types on_false) no_code
+      → Follows labels (run_statement context types (Mir.cond condition on_true on_false))
+          (i ⨾ W.change W.wrap_i64 ⨾ W.if W.plain yes_code no_code ⨾ done)
+  unfolding compute
+  cond_ok {labels} condition on_true on_false i yes_code no_code i_ok yes_ok no_ok rest fuel memory locals s vs fits =
+      by_read (read context locals condition) (i_ok memory locals s fits)
+    where
+      chooses_by : (b : Bool) (fuel' : ℕ)
+          → After labels memory
+              (or_fault (some b) >>= λ holds.
+                cond holds (run_body context types on_true locals) (run_body context types on_false locals))
+              vs rest (run h m fuel' s (W.i32_of (cond b 1 0 % 2 ^ 32) ∷ vs) (W.if W.plain yes_code no_code ⨾ rest))
+      chooses_by true fuel' =
+          prefixed (returns true)
+            (choice_ok {tree = run_body context types on_true} yes_code no_code yes_code 1 refl yes_ok rest fuel'
+              memory locals s vs fits)
+      chooses_by false fuel' =
+          prefixed (returns false)
+            (choice_ok {tree = run_body context types on_false} yes_code no_code no_code 0 refl no_ok rest fuel'
+              memory locals s vs fits)
+
+      by_read : (found : Option Value)
+          → Puts found s i
+          → After labels memory
+              (or_fault (bind found as_bool) >>= λ holds.
+                cond holds (run_body context types on_true locals) (run_body context types on_false locals))
+              vs rest (run h m fuel s vs ((i ⨾ W.change W.wrap_i64 ⨾ W.if W.plain yes_code no_code ⨾ done) then rest))
+      by_read none _ = may_fault (faults-bind _ (faults (root-node _)))
+      by_read (some v) i_puts = let (n, shows, is_so, does) = i_puts v refl in by_shows shows is_so does
+        where
+          by_shows : {v : Value} {n : ℕ}
+              → Shows v n
+              → is_straight i ≡ true
+              → ((vs : Stack) → compute i s vs ≡ finished s (i64_of n ∷ vs))
+              → After labels memory
+                  (or_fault (as_bool v) >>= λ holds.
+                    cond holds (run_body context types on_true locals) (run_body context types on_false locals))
+                  vs rest (run h m fuel s vs ((i ⨾ W.change W.wrap_i64 ⨾ W.if W.plain yes_code no_code ⨾ done) then rest))
+          by_shows (number _ _) _ _ = may_fault (faults-bind _ (faults (root-node _)))
+          by_shows (address _ _) _ _ = may_fault (faults-bind _ (faults (root-node _)))
+          by_shows (truth b) is_so does =
+              through (i ⨾ W.change W.wrap_i64 ⨾ done) (W.if W.plain yes_code no_code ⨾ rest) fuel s s vs (W.i32_of (cond b 1 0 % 2 ^ 32) ∷ vs)
+                (step_in i (W.change W.wrap_i64 ⨾ done) s s vs (i64_of (cond b 1 0) ∷ vs) is_so (does vs))
+                (chooses_by b)
+
+  abbrev store_code : Instr → Instr → Code
+  store_code i j = i ⨾ W.change W.wrap_i64 ⨾ j ⨾ W.store W.i64 W.bits64 0 ⨾ done
+
+  -- What a store does, once its operands are read.
+  abbrev storing : (found other : Option Value) (nans : ℕ) → Option Action
+  storing found other nans = bind (bind found as_pointer) λ p.
+      bind (bind other ((int_layout wasm u64).encode nans)) λ bytes.
+        performs (on_memory (store p 8 8 bytes)) λ _. some V.unit
+
+  abbrev store_tree : Locals → (found other : Option Value) → Tree (Op ⊕ Call) Flow
+  store_tree locals found other =
+      choose_nans other >>= λ nans. run_action (storing found other nans) >>= λ _. pure (normally locals)
+
+  store_ok : {labels : ℕ → ℕ} (pointer source : Operand) (i j : Instr)
+      → OperandFollows pointer i
+      → OperandFollows source j
+      → Follows labels (run_statement context types (Mir.store (Mir.deref pointer (Mir.int u64)) source))
+          (i ⨾ W.change W.wrap_i64 ⨾ j ⨾ W.store W.i64 W.bits64 0 ⨾ done)
+  unfolding compute
+  store_ok {labels} pointer source i j i_ok j_ok rest fuel memory locals s vs fits =
+      by_reads (read context locals pointer) (read context locals source) (i_ok memory locals s fits)
+        (j_ok memory locals s fits)
+    where
+      -- Nothing to store, or nowhere to: that is a fault.
+      bad : (found other : Option Value)
+          → choose_nans other ≡ pure 0
+          → storing found other 0 ≡ none
+          → After labels memory (store_tree locals found other) vs rest
+              (run h m fuel s vs (store_code i j then rest))
+      bad found other is_pure is_none =
+          may_fault (reaches-bind (λ nans. run_action (storing found other nans) >>= λ _. pure (normally locals))
+            (subst (λ u. Reaches wasm memory u memory (returned 0)) (sym is_pure) (returns 0))
+            (faults-bind (λ _. pure (normally locals))
+              (subst (λ o. Reaches wasm memory (run_action o) memory faulted) (sym is_none)
+                (faults (root-node _)))))
+
+      by_number : (p : Pointer) (n : ℕ) (is_word : Bool)
+          → n < 2 ^ 64
+          → is_straight i ≡ true
+          → ((vs : Stack) → compute i s vs ≡ finished s (i64_of p.address ∷ vs))
+          → is_straight j ≡ true
+          → ((vs : Stack) → compute j s vs ≡ finished s (i64_of n ∷ vs))
+          → After labels memory
+              (pure {E = Op ⊕ Call} {A = ℕ} 0 >>= λ nans.
+                run_action (
+                  bind (only_if is_word (number_bytes little_endian 8 (n % 2 ^ 64) V.no_provenance)) λ bytes.
+                    performs (on_memory (store p 8 8 bytes)) λ _. some V.unit)
+                >>= λ _. pure (normally locals))
+              vs rest (run h m fuel s vs (store_code i j then rest))
+      by_number _ _ false _ _ _ _ _ =
+          may_fault (reaches-bind _ (returns 0) (faults-bind _ (faults (root-node _))))
+      by_number p n true small i_so i_does j_so j_does = elim (stores memory s.store.memory p n small fits.holds) [
+        | inl refused ↦
+            may_fault (reaches-bind _ (returns 0) (faults-bind _ (
+              misuses {o = store p 8 8 (number_bytes little_endian 8 (n % 2 ^ 64) V.no_provenance)} {choice = tt}
+                (root-node _) refused)))
+        | inr (after, answers, inside, holds) ↦
+            let s' = record s { store.memory = stored s.store.memory p.address n } in
+            through (store_code i j) rest fuel s s' vs vs
+              (step_in i (W.change W.wrap_i64 ⨾ j ⨾ W.store W.i64 W.bits64 0 ⨾ done) s s vs (i64_of p.address ∷ vs) i_so (i_does vs)
+              ∙ step_in j (W.store W.i64 W.bits64 0 ⨾ done) s s (W.i32_of (p.address % 2 ^ 32) ∷ vs)
+                (i64_of n ∷ W.i32_of (p.address % 2 ^ 32) ∷ vs) j_so (j_does _)
+              ∙ step_in (W.store W.i64 W.bits64 0) done s s' (i64_of n ∷ W.i32_of (p.address % 2 ^ 32) ∷ vs) vs refl
+                ((λ k.
+                  let at = narrowed p.address s.store.memory.pages fits.holds.few inside k in
+                  cond (leb (at + 8) (s.store.memory.pages * page_size))
+                    (finished (record s { store.memory = stored s.store.memory at n }) vs) (trapping s.store))
+                ∙ λ k.
+                  cond ((leb-eq-true_iff (p.address + 8) (s.store.memory.pages * page_size)).1 inside k)
+                    (finished s' vs) (trapping s.store)))
+              λ fuel'.
+                goes_on {fuel = fuel'}
+                  (reaches-bind _ (returns 0) (reaches-bind _
+                    (remembers {o = store p 8 8 (number_bytes little_endian 8 (n % 2 ^ 64) V.no_provenance)}
+                      {choice = tt} {answer = tt} (root-node _) answers (returns V.unit))
+                    (returns _)))
+                  (record { shown = fits.shown; room = fits.room; holds = holds }) refl
+      ]
+
+      by_shows : {v w : Value} {k n : ℕ}
+          → Shows v k
+          → Shows w n
+          → is_straight i ≡ true
+          → ((vs : Stack) → compute i s vs ≡ finished s (i64_of k ∷ vs))
+          → is_straight j ≡ true
+          → ((vs : Stack) → compute j s vs ≡ finished s (i64_of n ∷ vs))
+          → After labels memory (store_tree locals (some v) (some w)) vs rest
+              (run h m fuel s vs (store_code i j then rest))
+      by_shows (address p _) (number n small) = by_number p n (V.fits u64 (pos n)) small
+      by_shows (address a _) (truth b) = λ _ _ _ _. bad (some (ptr a)) (some (bool b)) refl refl
+      by_shows (address a _) (address b _) = λ _ _ _ _. bad (some (ptr a)) (some (ptr b)) refl refl
+      by_shows (number a _) (number b _) = λ _ _ _ _. bad (some (int u64 (pos a))) (some (int u64 (pos b))) refl refl
+      by_shows (number a _) (truth b) = λ _ _ _ _. bad (some (int u64 (pos a))) (some (bool b)) refl refl
+      by_shows (number a _) (address b _) = λ _ _ _ _. bad (some (int u64 (pos a))) (some (ptr b)) refl refl
+      by_shows (truth a) (number b _) = λ _ _ _ _. bad (some (bool a)) (some (int u64 (pos b))) refl refl
+      by_shows (truth a) (truth b) = λ _ _ _ _. bad (some (bool a)) (some (bool b)) refl refl
+      by_shows (truth a) (address b _) = λ _ _ _ _. bad (some (bool a)) (some (ptr b)) refl refl
+
+      by_reads : (found other : Option Value)
+          → Puts found s i
+          → Puts other s j
+          → After labels memory (store_tree locals found other) vs rest
+              (run h m fuel s vs (store_code i j then rest))
+      by_reads (some v) (some w) i_puts j_puts =
+          let (_, shows, i_so, i_does) = i_puts v refl in
+          let (_, other, j_so, j_does) = j_puts w refl in
+          by_shows shows other i_so i_does j_so j_does
+      by_reads none (some w) _ j_puts = let (_, other, _, _) = j_puts w refl in no_place other
+        where
+          no_place : {w : Value} {n : ℕ}
+              → Shows w n
+              → After labels memory (store_tree locals none (some w)) vs rest
+                  (run h m fuel s vs (store_code i j then rest))
+          no_place (number b _) = bad none (some (int u64 (pos b))) refl refl
+          no_place (truth b) = bad none (some (bool b)) refl refl
+          no_place (address b _) = bad none (some (ptr b)) refl refl
+      by_reads none none _ _ = bad none none refl refl
+      by_reads (some v) none i_puts _ = let (_, shows, _, _) = i_puts v refl in no_value shows
+        where
+          no_value : {v : Value} {n : ℕ}
+              → Shows v n
+              → After labels memory (store_tree locals (some v) none) vs rest
+                  (run h m fuel s vs (store_code i j then rest))
+          no_value (number b _) = bad (some (int u64 (pos b))) none refl refl
+          no_value (truth b) = bad (some (bool b)) none refl refl
+          no_value (address b _) = bad (some (ptr b)) none refl refl
+
+  mutual
+    pub statement_ok : (labels : ℕ → ℕ) (statement : Statement)
+        → IfSome (statement_code labels statement) (StatementFollows labels statement)
+    statement_ok labels (Mir.assign x r) = both (rvalue_code r) (rvalue_ok r) (assign_ok labels x r)
+    statement_ok labels (Mir.store (Mir.deref pointer (Mir.int u64)) source) =
+        both (operand_code pointer) (operand_ok pointer) λ i i_ok.
+          both (operand_code source) (operand_ok source) λ j j_ok.
+            (refl, store_ok pointer source i j i_ok j_ok)
+    statement_ok labels (Mir.cond condition on_true on_false) =
+        both (operand_code condition) (operand_ok condition) λ i i_ok.
+          both (body_code (λ depth. suc (labels depth)) on_true) (body_ok (λ depth. suc (labels depth)) on_true) λ yes_code yes_ok.
+            both (body_code (λ depth. suc (labels depth)) on_false) (body_ok (λ depth. suc (labels depth)) on_false) λ no_code no_ok.
+              (refl, cond_ok condition on_true on_false i yes_code no_code i_ok yes_ok no_ok)
+    statement_ok labels (Mir.block body) =
+        both (body_code (under labels) body) (body_ok (under labels) body) λ code code_ok.
+          (refl, block_ok code_ok)
+    statement_ok labels (Mir.loop body) =
+        both (body_code (under labels) body) (body_ok (under labels) body) λ code code_ok.
+          (refl, loop_ok code_ok)
+    statement_ok labels (Mir.exit depth) = (refl, exit_ok depth)
+    statement_ok labels (Mir.return source) =
+        both (operand_code source) (operand_ok source) λ i i_ok. (refl, return_ok source i i_ok)
+    statement_ok labels (Mir.abort kind) = (refl, abort_ok kind)
+    statement_ok labels Mir.unreachable = (refl, λ _ _ _ _ _ _ _. may_fault (faults (root-node _)))
+    statement_ok _ _ = tt
+
+    pub body_ok : (labels : ℕ → ℕ) (body : Body)
+        → IfSome (body_code labels body) (Follows labels (run_body context types body))
+    body_ok labels Mir.skip = λ rest fuel memory locals s vs fits. goes_on {fuel = fuel} (returns _) fits refl
+    body_ok labels (Mir.seq first others) =
+        both (statement_code labels first) (statement_ok labels first) λ a (no_table, a_ok).
+          both (body_code labels others) (body_ok labels others) λ b b_ok.
+            subst (λ late. Follows labels
+                (λ locals.
+                  reserving (is_some late) for_tables (run_statement context types first locals)
+                  >>= and_then (run_body context types others))
+                (a then b))
+              (sym no_table)
+              (sequence {first = run_statement context types first} {second = run_body context types others} a_ok b_ok)
+
+  -- The theorem. However much fuel the interpreter gets, a compiled body's outcome is one that its
+  -- MIR can reach from the same start with Rattle's own memory, or the fuel ends, or the MIR can
+  -- fault. So it is never `stuck`, and it traps only where the MIR aborts.
+  pub body_follows : (labels : ℕ → ℕ) (body : Body) (code : Code)
+      → body_code labels body ≡ some code
+      → (fuel : ℕ) (memory : Memory) (locals : Locals) (s : State)
+      → Fits memory locals s
+      → After labels memory (run_body context types body locals) [] done (run h m fuel s [] code)
+  body_follows labels body code is fuel memory locals s fits =
+      only_then code (run_body context types body locals) labels memory fuel s
+        (subst (λ o. IfSome o (Follows labels (run_body context types body))) is (body_ok labels body)
+          done fuel memory locals s [] fits)

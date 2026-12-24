@@ -1,0 +1,2041 @@
+-- Atomic loads, stores, swaps, compare-exchanges and fetches, with one thread.
+--
+-- After the bootstrap's `Control/Atomics.antt` and `Control/Atomics/Spelling.antt` (Copyright 2026
+-- Anthropic PBC, Apache-2.0), which prove the same intrinsics for x86-64's locked instructions, and
+-- whose `IsPlain`, `Spells` and `fetched_holds` this uses. Here there is one thread, so MIR's
+-- request is answered as `Alone.atomic_alone` has it: a load, and maybe a store. The backend's
+-- command does the same, as a `set` of the target's home and then a store: the load is as
+-- `Steps.loads_into` proves MIR's loads, and the store as `Stores.caught_up` its stores.
+-- `is_plain`, `width_size`, `decodes_int` and `are_read` are copied from the bootstrap's
+-- `proof/src/Control/Atomics/Spelling.antt` and `proof/src/Control/Atomics.antt`.
+--
+-- `atomic_done` is each atomic that `B.atomic` compiles. Its accesses at the pointer miss the promoted
+-- homes (`Promoting.Placed`), since MIR loads there, whichever atomic it is (`address_clear`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic, on_world
+from RattleDenotation.Context use performs
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, Provenance, Value
+from RattleMachine.World use atomic_answer, may_write, needs_a_number, written
+from RattleMemory.Memory use Memory, block_id, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, impossible, require, required, undefined
+use RattleMemory.Result as Results
+from RattleTrees.Tree use ◌>>=◌
+from RattleFunction.Proofs.Blocks use when_done
+from RattleFunction.Proofs.Moves use from_done
+from RattleLanguage.Bytes use read_digits, read_number
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
+from WasmBackend.Proof.Alone use atomic_alone
+from WasmBackend.Proof.Moves use At, Computation, along, faulting, stepping
+from WasmBackend.Proof.Reaches use atomic_step
+from WasmBackend.Proof.Moves use Faults
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Machine use bit, bit_count
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Internal.Value.Words use IsWordSized, Represents
+from Rattle.x64_refinement.specs.Lemmas.Values use represents_of_holds, holds_moves, holds_of_represents, word_bytes-load, word_bytes-stored
+from RattleIntegers.Integer use modulo, pos
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleMini.Numbers use Number, of_word
+use RattleMini.Words as Words
+from RattleMiniProof.Machine.Meaning use CanApply, CanCompute, apply, value
+from RattleMiniProof.Control.Atomics.Spelling use IsTotal, fetched_holds
+from RattleDenotation.Intrinsics use fetched
+from RattleDenotation.Context use as_usize, usize_value
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use BinaryOp, add, can_fetch, sub, wrapping
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Value use eqb_IntTy
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleMini.Objects use store_integer
+from RattleMini.Statements.Calls use is_word
+from RattleMini.Words use store
+from RattleMiniProof.Machine.Meaning use CanRun, after
+from RattleMiniProof.Machine.Scene use CanComputeIn, Is, Scene, after_in, value_in
+from RattleMiniProof.Objects.Claims use Changes
+from WasmBackend.Proof.Returned use stored_has_bytes
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from RattleMini.Words use branch, skip, ◌⨾◌
+from RattleMini.Operands use is_local, unless_among
+from RattleMiniProof.Operands.Reading use among_found
+from RattleLanguage.Options use any
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use Flow, finish_with, write
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use
+    IntTy, Intrinsic, Local, Operand, Ty, atomic_load, atomic_store, compare_exchange, fetch, swap, i128, i16, i32, i64, i8, local_types, u128,
+    u16, u32, u64, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use bool, int, ptr, width
+from RattleMini.Frames use Home
+from RattleMini.Objects use as_integer, get, load_integer, object, set, width_for
+from RattleMini.Operands use local, read_word
+from RattleMini.Words use Command, Word
+from RattleMiniProof.Control.Atomics.Spelling use IsPlain, IsSmall
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_bool, an_int
+from Rattle.x64_refinement.specs.Internal.Value.Words use scalar_of
+from Rattle.x64_refinement.specs.Internal.Codegen use has_sign, int_width, is_narrow, scalar_width
+from Rattle.x64_refinement.specs.Lemmas.Values use extend
+from Rattle.assembler.specs.Loaded use sign_extend
+from RattleLanguage.Target use word_bytes as word_size
+from native.Bool use eqb, leb, ltb
+from RattleMiniProof.Encodings.Digits use digits_of_load
+from RattleMiniProof.Encodings.Encodings use decoded_encodes
+from RattleMiniProof.Encodings.Laws use holds_of_decode
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Scene use Denotes
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Layouts use has_size
+from RattleMiniProof.Objects.Scalars use
+    HasPublicProvenance, IsUsable, get_denotes, gives_of_denotes, held_is_usable, number_of,
+    scalar_has_size
+from RattleMiniProof.Objects.Typing use is_of_encoded
+from RattleMiniProof.Scalars use scalar_size
+from WasmBackend.Proof.Accesses use by_size, stored_rights
+from WasmBackend.Proof.Stores use caught_up
+from RattleMiniProof.Control.Atomics.Spelling use encodes, some_found, spelled_number
+from RattleMiniProof.Objects.Scalars use low_is
+from WasmBackend.Proof.Reading use reads
+from WasmBackend.Proof.Homes use with_value
+from WasmBackend.Proof.Frame use IsFrame
+from RattleFunction.Agreement use IsWellFormed
+from RattleLanguage.Options use only_if
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_unit
+from RattleDenotation.Context use has_type
+from RattleDenotation.Expressions use update
+from RattleLanguage.Value use byte, no_provenance, uninit, unit
+from native.List use get_elem?
+use RattleMini.Operands as Operands
+from RattleMiniProof.Control.Atomics.Spelling use Spells
+from WasmBackend.Proof.Accesses use has_loaded, is_hidden, mirs_are_low, mirs_are_readable
+from WasmBackend.Proof.Placing use mirs_clear
+from WasmBackend.Proof.Claims use set_placed
+from WasmBackend.Proof.Framed use operand_framed, word_framed
+from WasmBackend.Proof.Promoting use Placed
+from WasmBackend.Proof.Statements use IsDonePlaced, done_when_placed
+from WasmBackend.Proof.WordCode use Clear, PlacedWord, framed_placed
+from WasmBackend.Words use Promoted, framed
+from RattleMiniProof.Machine.Meaning use Frame as MeaningFrame
+from RattleLanguage.Value use is_signed
+from RattleMini.Objects use load_narrow
+from WasmBackend.Proof.Assigning use
+    IsOwed, Poised, SameRights, finishes, is_owed, object_of, same_rights, scene_at,
+    view_of
+from WasmBackend.Proof.Frame use
+    Activation, Described, PublicIn, Scope, encoding_in, frame_pointer, rights_in, the_frame
+from WasmBackend.Proof.Homes use home_facts
+from WasmBackend.Proof.Located use on_x86, pointer_is
+from WasmBackend.Proof.Moves use if_found, no_action, regrouped, unless_fault
+from WasmBackend.Proof.Reading use local_found
+from WasmBackend.Proof.Steps use sets_home
+from WasmBackend.Proof.Atomics use fence_done
+from WasmBackend.Proof.WordCode use code_frame
+use WasmBackend.Bodies as B
+
+-- ## MIR's request, with one thread
+
+result_bind : {A B : Type 0} (r : Result A) (f : A → Result B) (b : B)
+    → Results.◌>>=◌ r f ≡ done b → (a : A) × (r ≡ done a) × (f a ≡ done b)
+result_bind (done a) _ _ is = (a, refl, is)
+result_bind undefined _ _ never = absurd (when_done (λ _. ⊥) undefined never tt)
+result_bind impossible _ _ never = absurd (when_done (λ _. ⊥) impossible never tt)
+
+required_done : (b : Bool) {u : Unit {0}} → require b ≡ done u → b ≡ true
+required_done true _ = refl
+required_done false never = absurd (when_done (λ _. ⊥) undefined never tt)
+
+-- What a done atomic read, and what it left in memory.
+pub record Alone (tg : Target) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (m : Memory)
+    (answer : AtomicAnswer o) (m' : Memory) : Type 0 where
+  pub old : Bytes
+  pub loads : load_bytes m pointer size size ≡ done old
+  pub answers : answer ≡ atomic_answer o old
+  pub number : not (needs_a_number o) || is_some (read_number tg.endianness size old) ≡ true
+  pub writes : elim (written tg.endianness o size old) as (λ _. Type 0) [
+    | none ↦ m' ≡ m
+    | some new ↦ store_bytes m pointer size size new ≡ done m'
+  ]
+
+by_written : (tg : Target) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (m : Memory)
+    (answer : AtomicAnswer o) (m' : Memory) (old : Bytes) (w : Option Bytes)
+    → elim w as (λ _. Result (AtomicAnswer o × Memory)) [
+        | none ↦ done (atomic_answer o old, m)
+        | some new ↦
+            Results.◌>>=◌ (store_bytes m pointer size size new) λ after. done (atomic_answer o old, after)
+      ]
+      ≡ done (answer, m')
+    → (answer ≡ atomic_answer o old) × elim w as (λ _. Type 0) [
+        | none ↦ m' ≡ m
+        | some new ↦ store_bytes m pointer size size new ≡ done m'
+      ]
+by_written _ o _ _ m answer m' old none is =
+    let same = from_done _ _ is in
+    (sym (ap (λ (pair : AtomicAnswer o × Memory). pair.0) same),
+      sym (ap (λ (pair : AtomicAnswer o × Memory). pair.1) same))
+by_written _ o pointer size m answer m' old (some new) is =
+    let (after, stores, same) = result_bind (store_bytes m pointer size size new) _ _ is in
+    let pair = from_done _ _ same in
+    (sym (ap (λ (p : AtomicAnswer o × Memory). p.0) pair),
+      stores ∙ ap done (ap (λ (p : AtomicAnswer o × Memory). p.1) pair))
+
+pub alone_done : (tg : Target) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (m : Memory)
+    (answer : AtomicAnswer o) (m' : Memory)
+    → atomic_alone tg o pointer size m ≡ done (answer, m')
+    → Alone tg o pointer size m answer m'
+alone_done tg o pointer size m answer m' is =
+    let (old, loads, first) = result_bind (load_bytes m pointer size size) _ _ is in
+    let (_, _, second) = result_bind (required (block_id pointer)) _ _ first in
+    let (_, number, third) = result_bind (require _) _ _ second in
+    let (_, _, fourth) = result_bind (cond (may_write o) _ _) _ _ third in
+    let (answers, writes) =
+      by_written tg o pointer size m answer m' old (written tg.endianness o size old) fourth in
+    record {
+      old = old;
+      loads = loads;
+      answers = answers;
+      number = required_done _ number;
+      writes = writes;
+    }
+
+mod _ (tg : Target) {Goal : Memory → Computation → Type 0} where
+  -- MIR's atomic request: it faults, or it is done as `Alone` says.
+  pub atomically_at : (m : Memory) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+      (result : AtomicAnswer o → Option Value) (next : Value → Computation)
+      → ((answer : AtomicAnswer o) (m' : Memory) → Alone tg o pointer size m answer m'
+          → At tg Goal m' (or_fault (result answer) >>= next))
+      → At tg Goal m
+          (run_action (performs (on_world (atomic order o pointer size)) result) >>= next)
+  atomically_at m order o pointer size result next rest =
+      by_result (atomic_alone tg o pointer size m) refl
+    where
+      by_result : (r : Result (AtomicAnswer o × Memory))
+          → atomic_alone tg o pointer size m ≡ r
+          → At tg Goal m
+              (run_action (performs (on_world (atomic order o pointer size)) result) >>= next)
+      by_result (done (answer, m')) is =
+          along tg (node-bind _ next)
+            (stepping (atomic_step (root-node _) is)
+              (rest answer m' (alone_done tg o pointer size m answer m' is)))
+      by_result undefined is = along tg (node-bind _ next) (faulting (Faults.atomic_misuses (root-node _) is))
+      by_result impossible never = absurd (grind_qf only never)
+
+-- ## The operands
+
+abbrev AreRead : (Operand → Option Value) → List Operand → List Value → Type 0
+AreRead _ [] [] = Unit
+AreRead read_one (a ∷ operands) (value ∷ values) =
+    (read_one a ≡ some value) × AreRead read_one operands values
+AreRead _ _ _ = ⊥
+
+-- As the bootstrap's `are_read`.
+are_read : (read_one : Operand → Option Value) (operands : List Operand) (values : List Value)
+    → traverse read_one operands ≡ some values
+    → AreRead read_one operands values
+are_read read_one [] values found = subst (AreRead read_one []) (some-injective _ _ found) tt
+are_read read_one (a ∷ operands) values found =
+    let (value, is_read, more) = bind_found (read_one a) _ found in
+    let (others, are, same) = bind_found (traverse read_one operands) _ more in
+    subst (AreRead read_one (a ∷ operands)) (some-injective _ _ same)
+      (is_read, are_read read_one operands others are)
+
+-- ## The types that atomics work on
+
+positive : (w : Width) → 0 < byte_count w
+positive Bits8 = omega
+positive Bits16 = omega
+positive Bits32 = omega
+positive Bits64 = omega
+
+-- What the machine's words say about the values of a layout.
+pub record Kinded (layout : Layout) (w : Width) : Type 0 where
+  pub kind : Scalar
+  pub kind_width : scalar_width kind ≡ w
+  pub decoded_kind : (bytes : Bytes) (v : Value) → layout.decode bytes ≡ some v
+      → scalar_of v ≡ some kind
+  pub encoded_kind : (v : Value) (bytes : Bytes) → layout.encode 0 v ≡ some bytes
+      → scalar_of v ≡ some kind
+
+int_kind : (ty : IntTy) (w : Width) → width_for (width ty / 8) ≡ some w
+    → ((n : ℤ) → scalar_of (int ty n) ≡ some (an_int ty)) × (int_width ty ≡ w)
+int_kind u128 _ never = absurd (cc only never)
+int_kind i128 _ never = absurd (cc only never)
+int_kind u8 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind u16 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind u32 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind u64 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind i8 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind i16 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind i32 _ is_width = (λ _. refl, some-injective _ _ is_width)
+int_kind i64 _ is_width = (λ _. refl, some-injective _ _ is_width)
+
+int_encoded : (target : Target) (ty : IntTy) (w : Width) (v : Value) (bytes : Bytes)
+    → width_for (width ty / 8) ≡ some w
+    → (int_layout target ty).encode 0 v ≡ some bytes
+    → scalar_of v ≡ some (an_int ty)
+int_encoded _ ty w (int own n) _ is_width encodes =
+    let same : own ≡ ty =
+      eq_of_eqb_IntTy own ty (grind_qf only (only_if_found _ _ encodes).0) in
+    subst⁻¹ (λ o. scalar_of (int o n) ≡ some (an_int ty)) same ((int_kind ty w is_width).0 n)
+int_encoded _ _ _ _ _ _ never = absurd (cc only never)
+
+bool_encoded : (target : Target) (v : Value) (bytes : Bytes)
+    → (bool_layout target).encode 0 v ≡ some bytes → scalar_of v ≡ some a_bool
+bool_encoded _ (bool _) _ _ = refl
+bool_encoded _ _ _ never = absurd (cc only never)
+
+pointer_encoded : (target : Target) (lowest : ℕ) (v : Value) (bytes : Bytes)
+    → (pointer_layout target lowest).encode 0 v ≡ some bytes → scalar_of v ≡ some (an_int u64)
+pointer_encoded _ _ (ptr _) _ _ = refl
+pointer_encoded _ _ _ _ never = absurd (cc only never)
+
+-- A type that an atomic works on, as an integer of a width.
+pub record Plain (context : Context) (ty : Ty) (own : IntTy) (layout : Layout) : Type 0 where
+  pub has_layout : atomic_layout context ty ≡ some layout
+  pub type : Concrete
+  pub is_type : concrete context ty ≡ some type
+  pub is_own : as_integer type ≡ some own
+  pub w : Width
+  pub is_width : width_for (width own / 8) ≡ some w
+  pub encodes_small : (v : Value) (bytes : Bytes) → layout.encode 0 v ≡ some bytes → IsSmall v
+  pub kinds : Kinded layout w
+  pub facts : IsPlain context.declarations type layout w
+
+-- As the bootstrap's `Spelling.has_width` and `decodes_int`.
+width_size : (size : ℕ) (w : Width) → width_for size ≡ some w → size ≡ byte_count w
+width_size size w found =
+    by_test (eqb size 8) (λ is. rw (← some-injective _ _ (rw is at found)) (grind_qf only is))
+      λ not_8.
+        by_test (eqb size 1)
+          (λ is. rw (← some-injective _ _ (rw (not_8, is) at found)) (grind_qf only is))
+          λ not_1.
+            by_test (eqb size 4)
+              (λ is. rw (← some-injective _ _ (rw (not_8, not_1, is) at found)) (grind_qf only is))
+              λ not_4.
+                let (is, same) = only_if_found (eqb size 2) _ (rw (not_8, not_1, not_4) at found) in
+                rw (← same) (grind_qf only is)
+
+decodes_int : (target : Target) (ty : IntTy) (w : Width) (bytes : Bytes) (value : Value)
+    → width_for (width ty / 8) ≡ some w
+    → (int_layout target ty).decode bytes ≡ some value
+    → IsSmall value
+decodes_int _ u128 _ _ _ never _ = absurd (cc only never)
+decodes_int _ i128 _ _ _ never _ = absurd (cc only never)
+decodes_int target ty _ bytes _ _ found =
+    subst IsSmall
+      (some-injective _ _
+        (bind_found (read_number target.endianness (width ty / 8) bytes) _ found).2)
+      refl
+
+word_type : (ty : IntTy) (w : Width) → width_for (width ty / 8) ≡ some w
+    → is_word (scalar (Syn.int ty)) ≡ true
+word_type u128 _ never = absurd (cc only never)
+word_type i128 _ never = absurd (cc only never)
+word_type u8 _ _ = refl
+word_type u16 _ _ = refl
+word_type u32 _ _ = refl
+word_type u64 _ _ = refl
+word_type i8 _ _ = refl
+word_type i16 _ _ = refl
+word_type i32 _ _ = refl
+word_type i64 _ _ = refl
+
+-- What a layout of these types encodes is small.
+int_small : (target : Target) (ty : IntTy) (w : Width) (v : Value) (bytes : Bytes)
+    → width_for (width ty / 8) ≡ some w
+    → (int_layout target ty).encode 0 v ≡ some bytes
+    → IsSmall v
+int_small _ ty w (int own n) _ is_width encodes =
+    let same : own ≡ ty =
+      eq_of_eqb_IntTy own ty (grind_qf only (only_if_found _ _ encodes).0) in
+    subst⁻¹ (λ o. is_word (scalar (Syn.int o)) ≡ true) same (word_type ty w is_width)
+int_small _ _ _ _ _ _ never = absurd (cc only never)
+
+bool_small : (target : Target) (v : Value) (bytes : Bytes)
+    → (bool_layout target).encode 0 v ≡ some bytes → IsSmall v
+bool_small _ (bool _) _ _ = tt
+bool_small _ _ _ never = absurd (cc only never)
+
+pointer_small : (target : Target) (lowest : ℕ) (v : Value) (bytes : Bytes)
+    → (pointer_layout target lowest).encode 0 v ≡ some bytes → IsSmall v
+pointer_small _ _ (ptr _) _ _ = tt
+pointer_small _ _ _ _ never = absurd (cc only never)
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) where
+  -- No atomic works on more than 8 bytes, so each has a width.
+  has_width : (ty : Ty) (layout : Layout) (type : Concrete) (own : IntTy)
+      → concrete context ty ≡ some type
+      → atomic_layout context ty ≡ some layout
+      → as_integer type ≡ some own
+      → (w : Width) × (width_for (width own / 8) ≡ some w)
+  has_width _ _ (scalar Syn.bool) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int u8)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int u16)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int u32)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int u64)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int i8)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int i16)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int i32)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int i64)) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar Syn.raw_pointer) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar Syn.non_null) _ _ _ is_own = rw (← some-injective _ _ is_own) (_, refl)
+  has_width _ _ (scalar (Syn.int u128)) _ is_type has_layout _ =
+      absurd (cc only (rw (is_type, is_for_x86) at has_layout))
+  has_width _ _ (scalar (Syn.int i128)) _ is_type has_layout _ =
+      absurd (cc only (rw (is_type, is_for_x86) at has_layout))
+  has_width _ _ (scalar (Syn.float _)) _ is_type has_layout _ =
+      absurd (cc only (rw is_type at has_layout))
+  has_width _ _ (scalar (Syn.maybe_nan _)) _ is_type has_layout _ =
+      absurd (cc only (rw is_type at has_layout))
+  has_width _ _ _ _ _ _ is_own = absurd (cc only is_own)
+
+  -- As the bootstrap's `Spelling.is_plain`, whose type it names.
+  is_plain : (ty : Concrete) (layout : Layout) (w : Width)
+      → atomic_layout (record context { environment = [ some ty ] }) (Syn.generic 0) ≡ some layout
+      → bind (as_integer ty) (λ own. width_for (width own / 8)) ≡ some w
+      → IsPlain context.declarations ty layout w
+  is_plain (scalar Syn.bool) layout w found is_width =
+      subst (λ it. IsPlain context.declarations _ it w) (only_if_found _ _ found).1
+        (record {
+          has_layout = refl;
+          has_size = width_size 1 w is_width;
+          ignores_nans = λ _. refl;
+          is_small = λ bytes _ decodes.
+              let (n, _, more) =
+                bind_found (read_number context.declarations.target.endianness 1 bytes) _ decodes in
+              subst IsSmall (only_if_found (ltb n 2) _ more).1 tt;
+        })
+  is_plain (scalar (Syn.int ty)) layout w found is_width =
+      subst (λ it. IsPlain context.declarations _ it w) (only_if_found _ _ found).1
+        (record {
+          has_layout = refl;
+          has_size = width_size _ w is_width;
+          ignores_nans = λ _. refl;
+          is_small =
+              λ bytes value. decodes_int context.declarations.target ty w bytes value is_width;
+        })
+  is_plain (scalar Syn.raw_pointer) layout w found is_width =
+      subst (λ it. IsPlain context.declarations _ it w) (only_if_found _ _ found).1
+        (record {
+          has_layout = refl;
+          has_size = rw is_for_x86 (width_size 8 w is_width);
+          ignores_nans = λ _. refl;
+          is_small = λ bytes _ decodes.
+              let (n, _, more) =
+                bind_found
+                  (read_number context.declarations.target.endianness
+                    (word_size context.declarations.target) bytes)
+                  _ decodes in
+              subst IsSmall (only_if_found (leb 0 n) _ more).1 tt;
+        })
+  is_plain (scalar Syn.non_null) layout w found is_width =
+      subst (λ it. IsPlain context.declarations _ it w) (only_if_found _ _ found).1
+        (record {
+          has_layout = refl;
+          has_size = rw is_for_x86 (width_size 8 w is_width);
+          ignores_nans = λ _. refl;
+          is_small = λ bytes _ decodes.
+              let (n, _, more) =
+                bind_found
+                  (read_number context.declarations.target.endianness
+                    (word_size context.declarations.target) bytes)
+                  _ decodes in
+              subst IsSmall (only_if_found (leb 1 n) _ more).1 tt;
+        })
+  is_plain _ _ _ found _ = absurd (cc only found)
+
+  encodes_small : (ty : Concrete) (layout : Layout) (w : Width)
+      → atomic_layout (record context { environment = [ some ty ] }) (Syn.generic 0) ≡ some layout
+      → bind (as_integer ty) (λ own. width_for (width own / 8)) ≡ some w
+      → (v : Value) (bytes : Bytes) → layout.encode 0 v ≡ some bytes → IsSmall v
+  encodes_small (scalar Syn.bool) layout w found _ v bytes encodes =
+      bool_small context.declarations.target v bytes
+        (subst (λ (l : Layout). l.encode 0 v ≡ some bytes) (sym (only_if_found _ _ found).1)
+          encodes)
+  encodes_small (scalar (Syn.int ty)) layout w found is_width v bytes encodes =
+      int_small context.declarations.target ty w v bytes is_width
+        (subst (λ (l : Layout). l.encode 0 v ≡ some bytes) (sym (only_if_found _ _ found).1)
+          encodes)
+  encodes_small (scalar Syn.raw_pointer) layout w found _ v bytes encodes =
+      pointer_small context.declarations.target 0 v bytes
+        (subst (λ (l : Layout). l.encode 0 v ≡ some bytes) (sym (only_if_found _ _ found).1)
+          encodes)
+  encodes_small (scalar Syn.non_null) layout w found _ v bytes encodes =
+      pointer_small context.declarations.target 1 v bytes
+        (subst (λ (l : Layout). l.encode 0 v ≡ some bytes) (sym (only_if_found _ _ found).1)
+          encodes)
+  encodes_small _ _ _ found _ _ _ _ = absurd (cc only found)
+
+  kinded : (ty : Concrete) (layout : Layout) (w : Width)
+      → atomic_layout (record context { environment = [ some ty ] }) (Syn.generic 0) ≡ some layout
+      → bind (as_integer ty) (λ own. width_for (width own / 8)) ≡ some w
+      → Kinded layout w
+  kinded (scalar Syn.bool) layout w found is_width =
+      let tg = context.declarations.target in
+      subst (λ it. Kinded it w) (only_if_found _ _ found).1
+        (record {
+          kind = a_bool;
+          kind_width = some-injective _ _ is_width;
+          decoded_kind = λ bytes v decodes.
+              let (n, _, more) = bind_found (read_number tg.endianness 1 bytes) _ decodes in
+              subst (λ x. scalar_of x ≡ some a_bool) (only_if_found (ltb n 2) _ more).1 refl;
+          encoded_kind = λ v bytes encodes. bool_encoded tg v bytes encodes;
+        })
+  kinded (scalar (Syn.int ty)) layout w found is_width =
+      let tg = context.declarations.target in
+      subst (λ it. Kinded it w) (only_if_found _ _ found).1
+        (record {
+          kind = an_int ty;
+          kind_width = (int_kind ty w is_width).1;
+          decoded_kind = λ bytes v decodes.
+              let (bits, _, more) =
+                bind_found (read_number tg.endianness (width ty / 8) bytes) _ decodes in
+              subst (λ x. scalar_of x ≡ some (an_int ty)) (some-injective _ _ more)
+                ((int_kind ty w is_width).0 _);
+          encoded_kind = λ v bytes encodes. int_encoded tg ty w v bytes is_width encodes;
+        })
+  kinded (scalar Syn.raw_pointer) layout w found is_width =
+      let tg = context.declarations.target in
+      subst (λ it. Kinded it w) (only_if_found _ _ found).1
+        (record {
+          kind = an_int u64;
+          kind_width = some-injective _ _ is_width;
+          decoded_kind = λ bytes v decodes.
+              let (n, _, more) = bind_found (read_number tg.endianness (word_size tg) bytes) _ decodes in
+              subst (λ x. scalar_of x ≡ some (an_int u64)) (only_if_found (leb 0 n) _ more).1 refl;
+          encoded_kind = λ v bytes encodes. pointer_encoded tg 0 v bytes encodes;
+        })
+  kinded (scalar Syn.non_null) layout w found is_width =
+      let tg = context.declarations.target in
+      subst (λ it. Kinded it w) (only_if_found _ _ found).1
+        (record {
+          kind = an_int u64;
+          kind_width = some-injective _ _ is_width;
+          decoded_kind = λ bytes v decodes.
+              let (n, _, more) = bind_found (read_number tg.endianness (word_size tg) bytes) _ decodes in
+              subst (λ x. scalar_of x ≡ some (an_int u64)) (only_if_found (leb 1 n) _ more).1 refl;
+          encoded_kind = λ v bytes encodes. pointer_encoded tg 1 v bytes encodes;
+        })
+  kinded _ _ _ found _ = absurd (cc only found)
+
+  pub plain_found : (ty : Ty) (layout : Layout) (own : IntTy)
+      → atomic_layout context ty ≡ some layout
+      → bind (concrete context ty) as_integer ≡ some own
+      → Plain context ty own layout
+  plain_found ty layout own has_layout found =
+      let (type, is_type, is_own) = bind_found (concrete context ty) _ found in
+      let (w, is_w) = has_width ty layout type own is_type has_layout is_own in
+      record {
+        has_layout = has_layout;
+        type = type;
+        is_type = is_type;
+        is_own = is_own;
+        w = w;
+        is_width = is_w;
+        facts =
+            is_plain type layout w (rw is_type at has_layout)
+              (ap (λ it. bind it λ (o : IntTy). width_for (width o / 8)) is_own ∙ is_w);
+        encodes_small =
+            encodes_small type layout w (rw is_type at has_layout)
+              (ap (λ it. bind it λ (o : IntTy). width_for (width o / 8)) is_own ∙ is_w);
+        kinds =
+            kinded type layout w (rw is_type at has_layout)
+              (ap (λ it. bind it λ (o : IntTy). width_for (width o / 8)) is_own ∙ is_w);
+      }
+
+small_number : (v : Value) → IsSmall v → (n : ℤ) × (number_of v ≡ some n)
+small_number (int _ n) _ = (n, refl)
+small_number (bool _) _ = (_, refl)
+small_number (ptr _) _ = (_, refl)
+small_number _ never = absurd never
+
+public_of : {Public : Provenance → Type 0} (v : Value) → IsUsable Public v → HasPublicProvenance Public v
+public_of (ptr _) usable = usable.0
+public_of (int _ _) _ = tt
+public_of (bool _) _ = tt
+public_of _ _ = tt
+
+get_is : (address : Word) (type : Concrete) (own : IntTy)
+    → as_integer type ≡ some own
+    → get (object address type) ≡ some (load_integer own address)
+unfolding get
+get_is address _ _ is_own = ap (λ it. bind it λ (o : IntTy). some (load_integer o address)) is_own
+
+-- ## What the atomic finds
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) where
+  -- The value that MIR reads at the pointer, which the command loads too.
+  pub record Found (address : Word) (own : IntTy) (v : Value) : Type 0 where
+    pub n : ℤ
+    pub is_number : number_of v ≡ some n
+    pub small : IsSmall v
+    pub usable : IsUsable (PublicIn this h.memory) v
+    pub denotes : Denotes (scene_at now) (load_integer own address) n
+
+  pub found_old : (ty : Ty) (own : IntTy) (layout : Layout) (plain : Plain this.context ty own layout)
+      (p : Operand) (address : Word) (pointer : Pointer) (old : Bytes) (v : Value)
+      → read_word this.context this.plan this.places p ≡ some address
+      → Meaning.read this.context locals p ≡ some (ptr pointer)
+      → load_bytes h.memory pointer layout.size layout.size ≡ done old
+      → layout.decode old ≡ some v
+      → Found address own v
+  found_old ty own layout plain p address pointer old v is_word is_value loads decodes =
+      let declarations = this.context.declarations in
+      let x86 = on_x86 this in
+      let facts = plain.facts in
+      let (is_at, is_public, _) =
+        pointer_is (view_of now) p address (ptr pointer) is_word is_value pointer refl in
+      let has =
+        has_loaded h bytes now.frame now.well_formed pointer is_public layout.size layout.size old
+          loads in
+      let is_positive : 0 < layout.size = omega only (facts.has_size, positive plain.w) in
+      let unwrapped : wrap pointer.address ≡ pointer.address = has.is_low is_positive in
+      let actual : ℕ → ℕ = λ i. bytes (pointer.address + i) in
+      let stand : (i : ℕ) → i < layout.size
+            → encoding_in this h.memory (old i) (actual i) × actual i < 256 = λ i inside.
+        (subst (λ a. encoding_in this h.memory (old i) (bytes (a + i))) unwrapped
+            (has.stands i inside),
+          now.well_formed.has_bytes (pointer.address + i)) in
+      let (holds, _) =
+        holds_of_decode declarations x86 (Described this) h.memory plain.type layout old v actual
+          facts.has_layout decodes stand in
+      let nans = load layout.size 0 actual in
+      let (encoded, encodes, _) =
+        decoded_encodes declarations x86 (Described this) h.memory v plain.type layout old actual
+          facts.has_layout decodes stand nans
+          (digits_of_load layout.size actual λ i inside. (stand i inside).1) in
+      let is_of : IsOf declarations v plain.type =
+        is_of_encoded declarations v plain.type layout encoded facts.has_layout
+          (ap (λ (f : Value → Option Bytes). f v) (sym (facts.ignores_nans nans)) ∙ encodes) in
+      let small = facts.is_small old v decodes in
+      let (n, is_number) = small_number v small in
+      let sized : scalar_size v ≡ layout.size = some-injective _ _ (
+        sym (scalar_has_size declarations x86 (Described this) h.memory v plain.type n is_number
+          is_of)
+        ∙ has_size declarations plain.type layout facts.has_layout) in
+      let readable : AllIn (rights_in this h).may_read pointer.address (scalar_size v) =
+        subst (λ s. AllIn (rights_in this h).may_read pointer.address s) (sym sized)
+          (subst (λ a. AllIn (rights_in this h).may_read a layout.size) unwrapped
+            (mirs_are_readable (is_hidden now.frame.is_laid_out now.well_formed) has.are_mirs
+              h.touched)) in
+      let is_low : pointer.address < 2 ^ 63 =
+        omega only (mirs_are_low now.well_formed has.are_mirs is_positive, unwrapped) in
+      record {
+        n = n;
+        is_number = is_number;
+        small = small;
+        usable = held_is_usable declarations x86 (Described this) h.memory v actual holds;
+        denotes =
+            get_denotes declarations x86 (Described this) h.memory (scene_at now)
+              (object address plain.type) (load_integer own address) pointer.address v n
+              (get_is address plain.type own plain.is_own) is_of is_number is_at readable is_low
+              holds;
+      }
+
+  -- What MIR loads at the pointer is clear of the promoted homes.
+  pub address_clear : (p : Operand) (address : Word) (pointer : Pointer) (size : ℕ) (old : Bytes)
+      → 0 < size
+      → read_word this.context this.plan this.places p ≡ some address
+      → Meaning.read this.context locals p ≡ some (ptr pointer)
+      → load_bytes h.memory pointer size size ≡ done old
+      → Clear this.promoted (frame_pointer this) (value_in (scene_at now) address) size
+  address_clear p address pointer size old is_positive is_word is_value loads x low high =
+      let (is_at, is_public, _) =
+        pointer_is (view_of now) p address (ptr pointer) is_word is_value pointer refl in
+      let has = has_loaded h bytes now.frame now.well_formed pointer is_public size size old loads in
+      let unwrapped : wrap pointer.address ≡ pointer.address = has.is_low is_positive in
+      mirs_clear (is_hidden now.frame.is_laid_out now.well_formed) has.are_mirs x
+        (omega only (low, is_at.has_value, unwrapped)) (omega only (high, is_at.has_value, unwrapped))
+
+  -- The bytes MIR loads spell the word that the machine has there.
+  pub record OldWord (layout : Layout) (old : Bytes) (v : Value) : Type 0 where
+    pub word : ℕ
+    pub small : word < 256 ^ layout.size
+    pub spells : Spells (encoding_in this h.memory) layout.size old word
+    pub holds : Holds this.context.declarations (encoding_in this h.memory) v (word_bytes word)
+
+  pub old_word : (ty : Ty) (own : IntTy) (layout : Layout) (plain : Plain this.context ty own layout)
+      (p : Operand) (address : Word) (pointer : Pointer) (old : Bytes) (v : Value)
+      → read_word this.context this.plan this.places p ≡ some address
+      → Meaning.read this.context locals p ≡ some (ptr pointer)
+      → load_bytes h.memory pointer layout.size layout.size ≡ done old
+      → layout.decode old ≡ some v
+      → OldWord layout old v
+  old_word ty own layout plain p address pointer old v is_word is_value loads decodes =
+      let facts = plain.facts in
+      let (_, is_public, _) =
+        pointer_is (view_of now) p address (ptr pointer) is_word is_value pointer refl in
+      let has =
+        has_loaded h bytes now.frame now.well_formed pointer is_public layout.size layout.size old
+          loads in
+      let is_positive : 0 < layout.size = omega only (facts.has_size, positive plain.w) in
+      let unwrapped : wrap pointer.address ≡ pointer.address = has.is_low is_positive in
+      let actual : ℕ → ℕ = λ i. bytes (pointer.address + i) in
+      let word = load layout.size pointer.address bytes in
+      let same : (i : ℕ) → i < layout.size → word_bytes word i ≡ actual i = λ i inside.
+        word_bytes-load layout.size pointer.address i bytes inside
+        ∙ omega only (now.well_formed.has_bytes (pointer.address + i)) in
+      let stand : (i : ℕ) → i < layout.size
+            → encoding_in this h.memory (old i) (actual i) × actual i < 256 = λ i inside.
+        (subst (λ a. encoding_in this h.memory (old i) (bytes (a + i))) unwrapped
+            (has.stands i inside),
+          now.well_formed.has_bytes (pointer.address + i)) in
+      let (holds, sized) =
+        holds_of_decode this.context.declarations (on_x86 this) (Described this) h.memory
+          plain.type layout old v actual facts.has_layout decodes stand in
+      record {
+        word = word;
+        small = load-lt layout.size pointer.address bytes;
+        spells = λ i inside.
+            subst⁻¹ (encoding_in this h.memory (old i)) (same i inside) (stand i inside).0;
+        holds =
+            holds_moves (word_bytes word) holds λ i inside. same i (omega only (inside, sized));
+      }
+
+-- ## The word that stands for a small value
+
+word_sized : (ty : IntTy) → is_word (scalar (Syn.int ty)) ≡ true → IsWordSized ty
+word_sized u128 never = absurd (cc only never)
+word_sized i128 never = absurd (cc only never)
+word_sized u8 _ = tt
+word_sized u16 _ = tt
+word_sized u32 _ = tt
+word_sized u64 _ = tt
+word_sized i8 _ = tt
+word_sized i16 _ = tt
+word_sized i32 _ = tt
+word_sized i64 _ = tt
+
+bit_is : (b : Bool) → modulo (pos (cond b 1 0)) (2 ^ 64) ≡ bit b
+bit_is true = omega
+bit_is false = omega
+
+pub represents_number : {Public : Provenance → Type 0} (v : Value) (n : ℤ)
+    → number_of v ≡ some n → IsUsable Public v → IsSmall v
+    → Represents Public (modulo n (2 ^ 64)) v
+represents_number {Public} (int ty m) n is_number usable small =
+    let same : m ≡ n = some-injective _ _ is_number in
+    subst (λ k. Represents Public (modulo k (2 ^ 64)) (int ty m)) same
+      (usable, refl, word_sized ty small)
+represents_number {Public} (bool b) n is_number _ _ =
+    let same : pos (cond b 1 0) ≡ n = some-injective _ _ is_number in
+    subst (λ k. Represents Public (modulo k (2 ^ 64)) (bool b)) same (bit_is b)
+represents_number {Public} (ptr pointer) n is_number usable _ =
+    let same : pos pointer.address ≡ n = some-injective _ _ is_number in
+    subst (λ k. Represents Public (modulo k (2 ^ 64)) (ptr pointer)) same
+      (omega only usable.1, omega only usable.1, usable.0)
+represents_number _ _ _ _ never = absurd never
+
+-- ## A store of a word
+
+-- As the bootstrap's `Objects.Scalars.stores_word`, for the word's value.
+mod _ (scene : Scene) (address : Word) (at : ℕ) (is_at : Is scene address at) where
+  pub store_changes : (w : Width) (word : Word)
+      → AllIn scene.rights.may_write at (byte_count w)
+      → CanComputeIn scene word
+      → Changes scene (store w address word) at (byte_count w)
+        × ((i : ℕ) → i < byte_count w
+            → after_in scene (store w address word) (at + i) ≡ word_bytes (value_in scene word) i)
+  unfolding CanRun after
+  store_changes w word may can =
+      (record {
+        can_run = (is_at.can_compute, can,
+            subst⁻¹ (λ a. AllIn scene.rights.may_write a (byte_count w)) is_at.has_value may);
+        only = rw is_at.has_value (stored_writes (byte_count w) at _ scene.bytes).keeps;
+        are_bytes = stored_has_bytes (byte_count w) _ _ scene.bytes scene.are_bytes;
+      },
+        λ i inside. rw is_at.has_value (word_bytes-stored (byte_count w) at _ i scene.bytes inside))
+
+store_is : (own : IntTy) (w : Width) (address : Word) (it : Number)
+    → width_for (width own / 8) ≡ some w
+    → store_integer own address it ≡ store w address it.low
+unfolding store_integer
+store_is _ _ _ _ is_width = rw is_width
+
+-- An integer's load and its store at an address that is clear of the promoted homes.
+mod _ (promoted : List Promoted) (frame : MeaningFrame) (bytes : ℕ → ℕ) (own : IntTy) (w : Width) (address : Word)
+    (is_width : width_for (width own / 8) ≡ some w) (is_framed : framed address ≡ true)
+    (clear : Clear promoted frame.pointer (value frame bytes address) (byte_count w)) where
+  pub loads_placed : (home : Home) (command : Command)
+      → set (object_of home) (load_integer own address) ≡ some command
+      → Placed promoted frame bytes command
+  unfolding load_integer
+  loads_placed home command sets =
+      let loaded : PlacedWord promoted frame bytes (Words.load w address) =
+        (framed_placed promoted frame bytes address is_framed, λ _. clear) in
+      let words : PlacedWord promoted frame bytes (load_integer own address).low
+            × PlacedWord promoted frame bytes (load_integer own address).high =
+        rw is_width (by_sign (is_signed own) w loaded) in
+      set_placed promoted frame bytes (object_of home) (load_integer own address) command sets refl words.0 words.1
+    where
+      by_sign : (has_sign : Bool) (v : Width) → PlacedWord promoted frame bytes (Words.load v address)
+          → PlacedWord promoted frame bytes (load_narrow has_sign v address).low
+            × PlacedWord promoted frame bytes (load_narrow has_sign v address).high
+      by_sign false _ loaded = (loaded, tt)
+      by_sign true Bits64 loaded = (loaded, (loaded, tt))
+      by_sign true Bits8 loaded = (loaded, (loaded, tt))
+      by_sign true Bits16 loaded = (loaded, (loaded, tt))
+      by_sign true Bits32 loaded = (loaded, (loaded, tt))
+
+  pub stores_placed : (number : Number) → PlacedWord promoted frame bytes number.low
+      → Placed promoted frame bytes (store_integer own address number)
+  stores_placed number placed =
+      subst⁻¹ (Placed promoted frame bytes) (store_is own w address number is_width)
+        (framed_placed promoted frame bytes address is_framed, placed, λ _. clear)
+
+-- What a command may do depends on MIR's blocks, which a store keeps.
+pub rights_path : (this : Activation) (h later : Heap)
+    → SameRights this h later
+    → rights_in this later ≡ rights_in this h
+rights_path this h later same = λ i. record {
+  may_read = fun_ext same.0 i;
+  may_write = fun_ext same.1 i;
+}
+
+-- ## What the atomic stores
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) where
+  -- MIR stores the bytes that the word spells, and the command stores the word.
+  pub stores_owed : (ty : Ty) (own : IntTy) (layout : Layout) (plain : Plain this.context ty own layout)
+      (p : Operand) (address : Word) (pointer : Pointer) (number : Number) (encoded : Bytes)
+      (m' : Memory)
+      → read_word this.context this.plan this.places p ≡ some address
+      → Meaning.read this.context locals p ≡ some (ptr pointer)
+      → CanComputeIn (scene_at now) number.low
+      → Spells (encoding_in this h.memory) (byte_count plain.w) encoded
+          (value_in (scene_at now) number.low)
+      → store_bytes h.memory pointer layout.size layout.size encoded ≡ done m'
+      → SameRights this h (record { memory = m'; touched = h.touched })
+        × IsOwed this scope (store_integer own address number) locals
+            (record { memory = m'; touched = h.touched }) bytes
+  stores_owed ty own layout plain p address pointer number encoded m' is_word is_value can spells
+        stores =
+      let later : Heap = record { memory = m'; touched = h.touched } in
+      let facts = plain.facts in
+      let w = plain.w in
+      let (is_at, is_public, small) =
+        pointer_is (view_of now) p address (ptr pointer) is_word is_value pointer refl in
+      let stored =
+        by_size h bytes now.frame now.well_formed pointer is_public layout.size layout.size encoded m'
+          stores in
+      let same =
+        stored_rights h bytes now.frame now.well_formed pointer is_public layout.size layout.size
+          stored h.touched in
+      let unwrapped : wrap pointer.address ≡ pointer.address = omega only small in
+      let whole : pointer.address % 2 ^ 64 ≡ pointer.address = omega only small in
+      let sized : byte_count w ≡ layout.size = sym facts.has_size in
+      let may : AllIn (rights_in this h).may_write pointer.address (byte_count w) =
+        λ a low high.
+          sym (same.1 a)
+          ∙ stored.can_write h.touched a (omega only (low, unwrapped))
+              (omega only (high, unwrapped, sized)) in
+      let (changes, each) =
+        store_changes (scene_at now) address pointer.address is_at w number.low may can in
+      let new = after (the_frame this) (store w address number.low) bytes in
+      let caught =
+        caught_up now pointer is_public layout.size layout.size encoded m' new stored
+          (λ a outside. changes.only a (omega only (outside, whole, sized)))
+          changes.are_bytes
+          (λ i inside.
+            let early : i < byte_count w = omega only (inside, sized) in
+            subst (λ x. encoding_in this h.memory (encoded i) x)
+              (sym (ap (λ a. new (a + i)) whole ∙ each i early))
+              (spells i early)) in
+      (same,
+        subst⁻¹ (λ c. IsOwed this scope c locals later bytes) (store_is own w address number plain.is_width)
+          (record {
+            can_run =
+                subst (λ r. CanRun (the_frame this) r bytes (store w address number.low))
+                  (sym (rights_path this h later same)) changes.can_run;
+            gives = caught.0;
+            well_formed = caught.1;
+          }))
+
+-- ## The value an operand gives
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) where
+  pub record Given (number : Number) (v : Value) : Type 0 where
+    pub n : ℤ
+    pub is_number : number_of v ≡ some n
+    pub small : IsSmall v
+    pub can : CanComputeIn (scene_at now) number.low
+    pub is_low : value_in (scene_at now) number.low ≡ modulo n (2 ^ 64)
+    pub usable : IsUsable (PublicIn this h.memory) v
+    pub holds :
+        Holds this.context.declarations (encoding_in this h.memory) v
+          (word_bytes (value_in (scene_at now) number.low))
+
+  pub given : (operand : Operand) (number : Number) (v : Value)
+      → Operands.read this.context this.plan this.places operand ≡ some number
+      → Meaning.read this.context locals operand ≡ some v
+      → IsSmall v
+      → Given number v
+  given operand number v is_read is_value small =
+      let (n, is_number) = small_number v small in
+      let (denotes, usable) =
+        (reads (view_of now)).number operand number v n is_read is_value is_number in
+      let is_at = low_is (scene_at now) number n denotes in
+      record {
+        n = n;
+        is_number = is_number;
+        small = small;
+        can = is_at.can_compute;
+        is_low = is_at.has_value;
+        usable = usable;
+        holds =
+            subst⁻¹
+              (λ word. Holds this.context.declarations (encoding_in this h.memory) v (word_bytes word))
+              is_at.has_value
+              (holds_of_represents this.context.declarations (on_x86 this) (Described this) h.memory
+                (modulo n (2 ^ 64)) v (represents_number v n is_number usable small));
+      }
+
+  -- What MIR stores, from the operand that the command stores.
+  pub spells_given : (ty : Ty) (own : IntTy) (layout : Layout) (plain : Plain this.context ty own layout)
+      (number : Number) (v : Value) (encoded : Bytes)
+      → Given number v
+      → layout.encode 0 v ≡ some encoded
+      → Spells (encoding_in this h.memory) (byte_count plain.w) encoded
+          (value_in (scene_at now) number.low)
+  spells_given ty own layout plain number v encoded it is_encoded =
+      encodes (on_x86 this) (Described this) h.memory plain.facts
+        (value_in (scene_at now) number.low) v encoded it.holds is_encoded
+
+-- The target gets `()`, and its home keeps its bytes.
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {memory : Memory}
+    {new : ℕ → ℕ} where
+  pub with_unit : (to : Local) (ty : Ty) (home : Home) (changed : Locals)
+      → IsFrame this scope locals memory new
+      → IsWellFormed this.setting memory new
+      → get_elem? (local_types this.f) to ≡ some ty
+      → this.plan.home to ≡ some home
+      → only_if (has_type this.context unit ty) (update locals to unit) ≡ some changed
+      → IsFrame this scope changed memory new
+  with_unit to ty home changed frame well_formed listed is_home kept =
+      let (is_typed, is_update) =
+        only_if_found (has_type this.context unit ty) (update locals to unit) kept in
+      subst (λ it. IsFrame this scope it memory new) is_update
+        (with_value frame well_formed to unit new
+          (record {
+            type = ty;
+            home = home;
+            has_type_listed = listed;
+            is_home = is_home;
+            is_typed = is_typed;
+            holds = holds_unit this.context.declarations (on_x86 this) (Described this) memory _;
+          })
+          λ _. inl refl)
+
+-- ## The old value goes to the target first
+
+reads_updated : (context : Context) (locals : Locals) (target : Local) (v : Value) (it : Operand)
+    → is_local target it ≡ false
+    → Meaning.read context (update locals target v) it ≡ Meaning.read context locals it
+reads_updated _ locals _ v (Syn.copy index) differs =
+    ap (λ test. cond test (some v) (locals index)) differs
+reads_updated _ _ _ _ (Syn.constant _ _) _ = refl
+
+two_apart : (target : Local) (a b : Operand)
+    → any (is_local target) [ a, b ] ≡ false
+    → (is_local target a ≡ false) × (is_local target b ≡ false)
+two_apart target a b apart = (grind_qf only apart, grind_qf only apart)
+
+three_apart : (target : Local) (a b c : Operand)
+    → any (is_local target) [ a, b, c ] ≡ false
+    → (is_local target a ≡ false) × (is_local target b ≡ false) × (is_local target c ≡ false)
+three_apart target a b c apart = (grind_qf only apart, grind_qf only apart, grind_qf only apart)
+
+written_is : (context : Context) (types : List Ty) (locals changed : Locals) (target : Local) (v : Value)
+    → write context types locals target v ≡ some changed
+    → update locals target v ≡ changed
+written_is context types locals changed target v written =
+    let (ty, _, kept) = bind_found (get_elem? types target) _ written in
+    (only_if_found (has_type context v ty) (update locals target v) kept).1
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) where
+  -- The command loads the old value into the target's home, and then does the rest.
+  pub old_then : (to : Local) (home : Home) (own : IntTy) (address : Word) (first second : Command)
+      (v : Value) (changed : Locals) (later : Heap)
+      → this.plan.home to ≡ some home
+      → set (object_of home) (load_integer own address) ≡ some first
+      → Found now address own v
+      → write this.context (local_types this.f) locals to v ≡ some changed
+      → Placed this.promoted (the_frame this) bytes first
+      → ((after_first : Poised this scope changed h (after (the_frame this) first bytes))
+          → SameRights this h later
+            × IsOwed this scope second changed later (after (the_frame this) first bytes)
+            × Placed this.promoted (the_frame this) (after (the_frame this) first bytes) second)
+      → SameRights this h later × IsOwed this scope (first ⨾ second) changed later bytes
+        × Placed this.promoted (the_frame this) bytes (first ⨾ second)
+  unfolding CanRun after
+  old_then to home own address first second v changed later is_home sets it written placed rest =
+      let writes =
+        sets_home now home (load_integer own address) first v it.n (home_facts this to home is_home)
+          sets it.is_number (public_of v it.usable)
+          (gives_of_denotes (scene_at now) _ v it.n it.is_number it.denotes) in
+      let owed = is_owed now to home first v changed is_home written writes in
+      let (same, then, placed_then) = rest (record { frame = owed.gives; well_formed = owed.well_formed }) in
+      (same, record {
+        can_run =
+            (subst (λ r. CanRun (the_frame this) r bytes first) (sym (rights_path this h later same))
+                owed.can_run,
+              then.can_run);
+        gives = then.gives;
+        well_formed = then.well_formed;
+      }, (placed, placed_then))
+
+-- ## Adding and subtracting
+
+-- The two operators that the backend fetches with, and the word operator for each.
+abbrev Fetches : BinaryOp → Words.Binary → Type 0
+Fetches (add wrapping) Words.add = Unit
+Fetches (sub wrapping) Words.subtract = Unit
+Fetches _ _ = ⊥
+
+fetch_can : (op : BinaryOp) (bop : Words.Binary) → Fetches op bop → can_fetch op ≡ true
+fetch_can (add wrapping) Words.add _ = refl
+fetch_can (sub wrapping) Words.subtract _ = refl
+fetch_can _ _ never = absurd never
+
+fetch_applies : (op : BinaryOp) (bop : Words.Binary) (b : ℕ) → Fetches op bop → CanApply bop b
+fetch_applies (add wrapping) Words.add _ _ = tt
+fetch_applies (sub wrapping) Words.subtract _ _ = tt
+fetch_applies _ _ _ never = absurd never
+
+fetch_totals : (op : BinaryOp) (bop : Words.Binary) (x y : ℕ) → Fetches op bop → y < 2 ^ 64
+    → IsTotal op x y (apply bop x y)
+fetch_totals (add wrapping) Words.add x y _ _ = omega
+fetch_totals (sub wrapping) Words.subtract x y _ is_small = omega only is_small
+fetch_totals _ _ _ _ never _ = absurd never
+
+-- An operand that MIR adds to a small value is small.
+fetched_int : (ty other : IntTy) (b : ℤ) → is_word (scalar (Syn.int ty)) ≡ true
+    → eqb_IntTy ty other ≡ true → IsSmall (int other b)
+fetched_int ty other _ small same =
+    subst (λ o. is_word (scalar (Syn.int o)) ≡ true) (eq_of_eqb_IntTy ty other same) small
+
+fetched_small : (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64)
+    (op : BinaryOp) (bop : Words.Binary) (old v new : Value)
+    → Fetches op bop → IsSmall old → fetched context op old v ≡ some new → IsSmall v
+fetched_small _ _ _ _ _ (bool _) _ _ _ _ = tt
+fetched_small _ _ _ _ _ (ptr _) _ _ _ _ = tt
+fetched_small _ _ (add wrapping) Words.add (int ty _) (int other b) _ _ small found =
+    fetched_int ty other b small (cond_found (eqb_IntTy ty other) _ found).0
+fetched_small _ _ (sub wrapping) Words.subtract (int ty _) (int other b) _ _ small found =
+    fetched_int ty other b small (cond_found (eqb_IntTy ty other) _ found).0
+fetched_small context is_for_x86 (add wrapping) Words.add (ptr pointer) (int other b) _ _ _ found =
+    let (_, has, _) = bind_found (bind (binary_value (add wrapping)
+        (usize_value context pointer.address) (int other b)) (as_usize context)) _ found in
+    let (_, has_n, _) = bind_found (binary_value (add wrapping)
+        (usize_value context pointer.address) (int other b)) _ has in
+    fetched_int u64 other b refl
+      (rw is_for_x86 at (cond_found (eqb_IntTy (unsigned_word context.declarations.target) other) _
+        has_n).0)
+fetched_small context is_for_x86 (sub wrapping) Words.subtract (ptr pointer) (int other b) _ _ _ found =
+    let (_, has, _) = bind_found (bind (binary_value (sub wrapping)
+        (usize_value context pointer.address) (int other b)) (as_usize context)) _ found in
+    let (_, has_n, _) = bind_found (binary_value (sub wrapping)
+        (usize_value context pointer.address) (int other b)) _ has in
+    fetched_int u64 other b refl
+      (rw is_for_x86 at (cond_found (eqb_IntTy (unsigned_word context.declarations.target) other) _
+        has_n).0)
+fetched_small _ _ (add wrapping) Words.add (int _ _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (sub wrapping) Words.subtract (int _ _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (add wrapping) Words.add (ptr _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (sub wrapping) Words.subtract (ptr _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (add wrapping) Words.add (bool _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (sub wrapping) Words.subtract (bool _) _ _ _ _ found = absurd (cc only found)
+fetched_small _ _ (add wrapping) Words.add _ _ _ _ never _ = absurd never
+fetched_small _ _ (sub wrapping) Words.subtract _ _ _ _ never _ = absurd never
+fetched_small _ _ _ _ _ _ _ never _ _ = absurd never
+
+-- What `fetch` stores: the sum, or nothing if the old bytes are no value.
+abbrev change_of : Context → Layout → BinaryOp → Value → Bytes → Option Bytes
+change_of context layout op v old =
+    bind (bind (layout.decode old) λ it. fetched context op it v) (layout.encode 0)
+
+abbrev or_uninit : Option Bytes → Bytes
+or_uninit r = elim r [ some new ↦ new | none ↦ λ _. uninit ]
+
+mod _ {this : Activation} {h : Heap} (ty : Ty) (own : IntTy) (layout : Layout)
+    (plain : Plain this.context ty own layout) (op : BinaryOp) (v old_v : Value) (old : Bytes)
+    (x y total : ℕ)
+    (is_total : IsTotal op x y total) (is_low : x < 2 ^ 64) (small : IsSmall old_v)
+    (decodes : layout.decode old ≡ some old_v)
+    (has_old : Holds this.context.declarations (encoding_in this h.memory) old_v (word_bytes x))
+    (has_v : Holds this.context.declarations (encoding_in this h.memory) v (word_bytes y)) where
+  pub spells_change : (r : Option Bytes)
+      → change_of this.context layout op v old ≡ r
+      → Spells (encoding_in this h.memory) (byte_count plain.w) (or_uninit r) total
+  spells_change none _ = λ _ _. tt
+  spells_change (some new) found =
+      let (new_v, has_new, encodes_new) =
+        bind_found (bind (layout.decode old) λ it. fetched this.context op it v) _ found in
+      let (old_v', decodes', fetches) =
+        bind_found (layout.decode old) _ has_new in
+      let same : old_v' ≡ old_v = some-injective _ _ (sym decodes' ∙ decodes) in
+      encodes (on_x86 this) (Described this) h.memory plain.facts total new_v new
+        (fetched_holds this.context (on_x86 this) (Described this) h.memory x y total op old_v v
+          new_v is_total is_low small has_old has_v
+          (subst (λ o. fetched this.context op o v ≡ some new_v) same fetches))
+        encodes_new
+
+-- ## Comparing words
+
+width_pow : (w : Width) → 2 ^ bit_count w ≡ 256 ^ byte_count w
+width_pow Bits8 = refl
+width_pow Bits16 = refl
+width_pow Bits32 = refl
+width_pow Bits64 = refl
+
+width_small : (w : Width) → 256 ^ byte_count w ≤ 2 ^ 64
+width_small Bits8 = omega
+width_small Bits16 = omega
+width_small Bits32 = omega
+width_small Bits64 = omega
+
+-- Extending a word keeps its low bits.
+signed_8 : (a : ℕ) → a < 256 → sign_extend 8 a % 2 ^ 8 ≡ a
+unfolding sign_extend
+signed_8 a small =
+    by_test (ltb (a % 256) 128)
+      (λ yes.
+        let done : a % 256 % 256 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 256) (a % 256 + (2 ^ 64 - 256)) % 256 ≡ a) yes done)
+      (λ no.
+        let done : (a % 256 + (2 ^ 64 - 256)) % 256 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 256) (a % 256 + (2 ^ 64 - 256)) % 256 ≡ a) no done)
+
+signed_16 : (a : ℕ) → a < 65536 → sign_extend 16 a % 2 ^ 16 ≡ a
+unfolding sign_extend
+signed_16 a small =
+    by_test (ltb (a % 65536) 32768)
+      (λ yes.
+        let done : a % 65536 % 65536 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 65536) (a % 65536 + (2 ^ 64 - 65536)) % 65536 ≡ a) yes done)
+      (λ no.
+        let done : (a % 65536 + (2 ^ 64 - 65536)) % 65536 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 65536) (a % 65536 + (2 ^ 64 - 65536)) % 65536 ≡ a) no done)
+
+signed_32 : (a : ℕ) → a < 4294967296 → sign_extend 32 a % 2 ^ 32 ≡ a
+unfolding sign_extend
+signed_32 a small =
+    by_test (ltb (a % 4294967296) 2147483648)
+      (λ yes.
+        let done : a % 4294967296 % 4294967296 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 4294967296) (a % 4294967296 + (2 ^ 64 - 4294967296)) % 4294967296 ≡ a) yes done)
+      (λ no.
+        let done : (a % 4294967296 + (2 ^ 64 - 4294967296)) % 4294967296 ≡ a = omega only small in
+        subst⁻¹ (λ b. cond b (a % 4294967296) (a % 4294967296 + (2 ^ 64 - 4294967296)) % 4294967296 ≡ a) no done)
+
+extend_low : (kind : Scalar) (a : ℕ) → a < 2 ^ bit_count (scalar_width kind)
+    → extend kind a % 2 ^ bit_count (scalar_width kind) ≡ a
+extend_low kind a small =
+    elim (scalar_width kind) as (λ w. a < 2 ^ bit_count w
+        → cond (is_narrow w)
+            (cond (has_sign kind) (sign_extend (bit_count w) a) (a % 2 ^ bit_count w)) a
+          % 2 ^ bit_count w ≡ a) [
+      | Bits64 ↦ λ is_small. omega only is_small
+      | Bits8 ↦ λ is_small. elim (has_sign kind) as (λ b.
+            cond b (sign_extend 8 a) (a % 2 ^ 8) % 2 ^ 8 ≡ a) [
+          | true ↦ signed_8 a is_small
+          | false ↦ omega only is_small
+        ]
+      | Bits16 ↦ λ is_small. elim (has_sign kind) as (λ b.
+            cond b (sign_extend 16 a) (a % 2 ^ 16) % 2 ^ 16 ≡ a) [
+          | true ↦ signed_16 a is_small
+          | false ↦ omega only is_small
+        ]
+      | Bits32 ↦ λ is_small. elim (has_sign kind) as (λ b.
+            cond b (sign_extend 32 a) (a % 2 ^ 32) % 2 ^ 32 ≡ a) [
+          | true ↦ signed_32 a is_small
+          | false ↦ omega only is_small
+        ]
+    ] small
+
+pub eqb_extend : (kind : Scalar) (a b : ℕ)
+    → a < 2 ^ bit_count (scalar_width kind) → b < 2 ^ bit_count (scalar_width kind)
+    → eqb a b ≡ eqb (extend kind a) (extend kind b)
+eqb_extend kind a b small_a small_b =
+    let low_a = extend_low kind a small_a in
+    let low_b = extend_low kind b small_b in
+    by_test (eqb a b)
+      (λ yes. let same : a ≡ b = grind_qf only yes in
+        rw (yes, same) (grind_qf))
+      (λ no. rw no (grind_qf only (no, low_a, low_b)))
+
+mod_small : (w : Width) (a : ℕ) → a < 256 ^ byte_count w → a % 256 ^ byte_count w ≡ a
+mod_small Bits8 _ small = omega only small
+mod_small Bits16 _ small = omega only small
+mod_small Bits32 _ small = omega only small
+mod_small Bits64 _ small = omega only small
+
+mod_below : (w : Width) (a : ℕ) → a % 256 ^ byte_count w < 256 ^ byte_count w
+mod_below Bits8 _ = omega
+mod_below Bits16 _ = omega
+mod_below Bits32 _ = omega
+mod_below Bits64 _ = omega
+
+-- Extending looks only at the low bits.
+ext_mod : (kind : Scalar) (word : ℕ) → word < 2 ^ 64
+    → extend kind (word % 2 ^ bit_count (scalar_width kind)) ≡ extend kind word
+unfolding sign_extend
+ext_mod kind word small =
+    elim (scalar_width kind) as (λ w.
+        cond (is_narrow w)
+            (cond (has_sign kind) (sign_extend (bit_count w) (word % 2 ^ bit_count w))
+              (word % 2 ^ bit_count w % 2 ^ bit_count w))
+            (word % 2 ^ bit_count w)
+          ≡ cond (is_narrow w)
+            (cond (has_sign kind) (sign_extend (bit_count w) word) (word % 2 ^ bit_count w)) word) [
+      | Bits64 ↦ omega only small
+      | Bits8 ↦
+          let low : word % 2 ^ 8 % 2 ^ 8 ≡ word % 2 ^ 8 = omega in
+          ap (λ x. cond (has_sign kind) (cond (ltb x (2 ^ (8 - 1))) x (x + (2 ^ 64 - 2 ^ 8))) x)
+            low
+      | Bits16 ↦
+          let low : word % 2 ^ 16 % 2 ^ 16 ≡ word % 2 ^ 16 = omega in
+          ap (λ x. cond (has_sign kind) (cond (ltb x (2 ^ (16 - 1))) x (x + (2 ^ 64 - 2 ^ 16))) x)
+            low
+      | Bits32 ↦
+          let low : word % 2 ^ 32 % 2 ^ 32 ≡ word % 2 ^ 32 = omega in
+          ap (λ x. cond (has_sign kind) (cond (ltb x (2 ^ (32 - 1))) x (x + (2 ^ 64 - 2 ^ 32))) x)
+            low
+    ]
+
+-- What the `cmpxchg` of the bytes compares, and what the command compares.
+pub compare_words : (kind : Scalar) (w : Width) → scalar_width kind ≡ w
+    → (a b k e : ℕ) → a < 256 ^ byte_count w → b < 2 ^ 64
+    → a % 256 ^ byte_count w ≡ k → b % 256 ^ byte_count w ≡ e
+    → eqb k e ≡ eqb (extend kind a) (extend kind b)
+compare_words kind w kind_width a b k e small_a small_b is_k is_e =
+    let bits_is : 2 ^ bit_count (scalar_width kind) ≡ 256 ^ byte_count w =
+      ap (λ x. 2 ^ bit_count x) kind_width ∙ width_pow w in
+    let k_is : k ≡ a = sym is_k ∙ mod_small w a small_a in
+    let e_small : e < 256 ^ byte_count w = subst (λ x. x < 256 ^ byte_count w) is_e (mod_below w b) in
+    let e_is : e ≡ b % 2 ^ bit_count (scalar_width kind) =
+      sym is_e ∙ ap (λ m. b % m) (sym bits_is) in
+    ap (λ x. eqb x e) k_is
+    ∙ eqb_extend kind a e (subst⁻¹ (λ m. a < m) bits_is small_a)
+        (subst⁻¹ (λ m. e < m) bits_is e_small)
+    ∙ ap (λ x. eqb (extend kind a) x) (ap (extend kind) e_is ∙ ext_mod kind b small_b)
+
+-- Two words that stand for one value are one word.
+pub represents_unique : {Public : Provenance → Type 0} (x y : ℕ) (v : Value) → IsSmall v
+    → Represents Public x v → Represents Public y v → x ≡ y
+represents_unique _ _ (bool _) _ first second = first ∙ sym second
+represents_unique _ _ (int _ _) _ first second = first.1 ∙ sym second.1
+represents_unique _ _ (ptr _) _ first second = first.1 ∙ sym second.1
+represents_unique _ _ _ never _ _ = absurd never
+
+-- ## A branch on a word
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+    (now : Poised this scope locals h bytes) where
+  pub branch_taken : (test : Word) (taken other_way : Command) (later : Heap)
+      → CanComputeIn (scene_at now) test
+      → (value_in (scene_at now) test ≡ 0 → ⊥)
+      → SameRights this h later
+      → IsOwed this scope taken locals later bytes
+      → IsOwed this scope (branch test taken other_way) locals later bytes
+  unfolding CanRun after
+  branch_taken test taken other_way later can nonzero same owed =
+      let is_false : eqb (value_in (scene_at now) test) 0 ≡ false =
+        by_test (eqb (value_in (scene_at now) test) 0)
+          (λ is_zero. absurd (nonzero (grind_qf only is_zero)))
+          (λ other. other) in
+      record {
+        can_run =
+            (subst (λ r. CanCompute (the_frame this) r bytes test) (sym (rights_path this h later same))
+                can,
+              λ _. owed.can_run,
+              λ at_zero. absurd (nonzero at_zero));
+        gives =
+            subst⁻¹
+              (λ c. IsFrame this scope locals later.memory
+                (cond c (after (the_frame this) other_way bytes) (after (the_frame this) taken bytes)))
+              is_false owed.gives;
+        well_formed =
+            subst⁻¹
+              (λ c. IsWellFormed this.setting later.memory
+                (cond c (after (the_frame this) other_way bytes) (after (the_frame this) taken bytes)))
+              is_false owed.well_formed;
+      }
+
+  pub branch_skipped : (test : Word) (taken : Command)
+      → CanComputeIn (scene_at now) test
+      → value_in (scene_at now) test ≡ 0
+      → IsOwed this scope (branch test taken skip) locals h bytes
+  unfolding CanRun after
+  branch_skipped test taken can at_zero =
+      let is_true : eqb (value_in (scene_at now) test) 0 ≡ true = ap (λ x. eqb x 0) at_zero in
+      record {
+        can_run = (can, λ nonzero. absurd (nonzero at_zero), λ _. tt);
+        gives =
+            subst⁻¹
+              (λ c. IsFrame this scope locals h.memory
+                (cond c bytes (after (the_frame this) taken bytes)))
+              is_true now.frame;
+        well_formed =
+            subst⁻¹
+              (λ c. IsWellFormed this.setting h.memory (cond c bytes (after (the_frame this) taken bytes)))
+              is_true now.well_formed;
+      }
+
+-- ## Each atomic
+
+-- An atomic's type has the size of its width, which is not 0.
+sized_positive : {context : Context} {ty : Ty} {own : IntTy} {layout : Layout} (plain : Plain context ty own layout)
+    → 0 < layout.size
+sized_positive plain = omega only (plain.facts.has_size, positive plain.w)
+
+at_width : {context : Context} {ty : Ty} {own : IntTy} {layout : Layout} (plain : Plain context ty own layout)
+    {promoted : List Promoted} {pointer start : ℕ}
+    → Clear promoted pointer start layout.size → Clear promoted pointer start (byte_count plain.w)
+at_width plain clear x low high = clear x low (omega only (high, plain.facts.has_size))
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) (stack_limit t : ℕ) where
+  abbrev cf : WasmBackend.Words.Frame
+  cf = code_frame (the_frame this)
+
+  abbrev pub Statement : Local → Intrinsic → List Operand → Locals → Computation
+  Statement to name operands locals =
+      Den.run_statement this.context (local_types this.f) (Syn.assign to (Syn.intrinsic name operands))
+        locals
+
+  abbrev Next : Locals → Local → (Flow → Computation) → Value → Computation
+  Next locals to rest v = finish_with this.context (local_types this.f) locals to v >>= rest
+
+  abbrev Then : (Goal : Memory → Computation → Type 0) → Heap → (ℕ → ℕ) → Command
+      → (Flow → Computation) → Type 0
+  Then Goal h bytes command rest =
+      (changed : Locals) (later : Heap) → SameRights this h later
+      → IsOwed this scope command changed later bytes
+      → Placed this.promoted (the_frame this) bytes command
+      → At target Goal later.memory (rest (Flow.normally changed))
+
+  load_values : (to : Local) (order : Ordering) (ty : Ty) (p : Operand) (own : IntTy)
+      (address : Word) (home : Home) (command : Command)
+      → bind (concrete this.context ty) as_integer ≡ some own
+      → read_word this.context this.plan this.places p ≡ some address
+      → this.plan.home to ≡ some home
+      → set (object_of home) (load_integer own address) ≡ some command
+      → (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+        (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → Then Goal h bytes command rest
+      → (values : List Value)
+      → AreRead (Meaning.read this.context locals) [ p ] values
+      → At target Goal h.memory
+          (run_action (intrinsic_action this.context (atomic_load order ty) values)
+            >>= Next locals to rest)
+  load_values to order ty p own address home command is_own is_word is_home sets Goal locals h bytes
+        rest now next [ ptr pointer ] are =
+      if_found target (Next locals to rest) (atomic_layout this.context ty) _ λ layout has_layout.
+        let plain = plain_found this.context (on_x86 this) ty layout own has_layout is_own in
+        atomically_at target h.memory order AtomicOp.atomic_load pointer layout.size layout.decode
+          (Next locals to rest)
+          λ answer m' alone.
+            subst (λ m. At target Goal m (or_fault (layout.decode answer) >>= Next locals to rest))
+              (sym alone.writes)
+              (unless_fault target (layout.decode answer) λ v decodes.
+                let it =
+                  found_old now ty own layout plain p address pointer alone.old v is_word are.0
+                    alone.loads (subst (λ a. layout.decode a ≡ some v) alone.answers decodes) in
+                finishes {target = target} now to home command v rest is_home
+                  (sets_home now home (load_integer own address) command v it.n
+                    (home_facts this to home is_home) sets it.is_number (public_of v it.usable)
+                    (gives_of_denotes (scene_at now) _ v it.n it.is_number it.denotes))
+                  λ changed owed. next changed h (same_rights this h) owed
+                    (loads_placed this.promoted (the_frame this) bytes own plain.w address plain.is_width
+                      (word_framed this.context this.plan this.places p address is_word)
+                      (at_width plain (address_clear now p address pointer layout.size alone.old (sized_positive plain)
+                        is_word are.0 alone.loads))
+                      home command sets))
+  load_values to _ _ _ _ _ _ _ _ _ _ _ _ locals _ _ rest _ _ _ _ = no_action target (Next locals to rest)
+
+  pub loads_done : (to : Local) (order : Ordering) (ty : Ty) (p : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (atomic_load order ty) [ p ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (atomic_load order ty) [ p ]) command
+  unfolding WasmBackend.Bodies.atomic
+  loads_done to order ty p command found Goal locals h bytes rest now next =
+      let (own, is_own, more) = bind_found (bind (concrete this.context ty) as_integer) _ found in
+      let (address, is_word, more2) =
+        bind_found (read_word this.context this.plan this.places p) _ more in
+      let (obj, is_local, sets) = bind_found (local this.context this.plan this.places to) _ more2 in
+      let (home, is_home, is_object) = local_found {this = this} to obj is_local in
+      regrouped target _ _ rest (
+        if_found target (Next locals to rest) (traverse (Meaning.read this.context locals) [ p ]) _
+          λ values found_values.
+            load_values to order ty p own address home command is_own is_word is_home
+              (subst (λ o. set o (load_integer own address) ≡ some command) is_object sets)
+              Goal locals h bytes rest now next values
+              (are_read (Meaning.read this.context locals) [ p ] values found_values))
+
+  store_values : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (own : IntTy)
+      (address : Word) (number : Number)
+      → bind (concrete this.context ty) as_integer ≡ some own
+      → read_word this.context this.plan this.places p ≡ some address
+      → Operands.read this.context this.plan this.places n ≡ some number
+      → (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+        (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → Then Goal h bytes (store_integer own address number) rest
+      → (values : List Value)
+      → AreRead (Meaning.read this.context locals) [ p, n ] values
+      → At target Goal h.memory
+          (run_action (intrinsic_action this.context (atomic_store order ty) values)
+            >>= Next locals to rest)
+  store_values to order ty p n own address number is_own is_word is_number Goal locals h bytes rest
+        now next [ ptr pointer, v ] are =
+      if_found target (Next locals to rest) (atomic_layout this.context ty) _ λ layout has_layout.
+        let plain = plain_found this.context (on_x86 this) ty layout own has_layout is_own in
+        if_found target (Next locals to rest) (layout.encode 0 v) _ λ encoded is_encoded.
+          atomically_at target h.memory order (AtomicOp.atomic_store encoded) pointer layout.size
+            (λ _. some unit) (Next locals to rest)
+            λ answer m' alone.
+              let it =
+                given now n number v is_number are.1.0 (plain.encodes_small v encoded is_encoded) in
+              let (same, owed) =
+                stores_owed now ty own layout plain p address pointer number encoded m' is_word are.0
+                  it.can (spells_given now ty own layout plain number v encoded it is_encoded)
+                  alone.writes in
+              let later : Heap = record { memory = m'; touched = h.touched } in
+              along target (pure-bind unit (Next locals to rest)) (
+                unless_fault target _ λ flow found.
+                  let (changed, written, same_flow) =
+                    bind_found (write this.context (local_types this.f) locals to unit) _ found in
+                  let (listed_ty, listed, kept) =
+                    bind_found (get_elem? (local_types this.f) to) _ written in
+                  let (home, is_home) = this.is_planned.has_home to listed_ty listed in
+                  along target (ap rest (sym (some-injective _ _ same_flow)))
+                    (next changed later same (record {
+                      can_run = owed.can_run;
+                      gives =
+                          with_unit to listed_ty home changed owed.gives owed.well_formed listed
+                            is_home kept;
+                      well_formed = owed.well_formed;
+                    })
+                    (stores_placed this.promoted (the_frame this) bytes own plain.w address plain.is_width
+                      (word_framed this.context this.plan this.places p address is_word)
+                      (at_width plain (address_clear now p address pointer layout.size alone.old (sized_positive plain)
+                        is_word are.0 alone.loads))
+                      number
+                      (framed_placed this.promoted (the_frame this) bytes number.low
+                        (operand_framed this.context this.plan this.places n number is_number)))))
+  store_values to _ _ _ _ _ _ _ _ _ _ _ locals _ _ rest _ _ _ _ = no_action target (Next locals to rest)
+
+  pub stores_done : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (atomic_store order ty) [ p, n ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (atomic_store order ty) [ p, n ]) command
+  unfolding WasmBackend.Bodies.atomic
+  stores_done to order ty p n command found Goal locals h bytes rest now next =
+      let (own, is_own, more) = bind_found (bind (concrete this.context ty) as_integer) _ found in
+      let (address, is_word, more2) =
+        bind_found (read_word this.context this.plan this.places p) _ more in
+      let (number, is_number, is_command) =
+        bind_found (Operands.read this.context this.plan this.places n) _ more2 in
+      regrouped target _ _ rest (
+        if_found target (Next locals to rest)
+          (traverse (Meaning.read this.context locals) [ p, n ]) _
+          λ values found_values.
+            store_values to order ty p n own address number is_own is_word is_number Goal locals h
+              bytes rest now
+              (subst (λ c. Then Goal h bytes c rest) (sym (some-injective _ _ is_command)) next)
+              values (are_read (Meaning.read this.context locals) [ p, n ] values found_values))
+
+  swap_values : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (own : IntTy)
+      (address : Word) (number : Number) (home : Home) (first : Command)
+      → bind (concrete this.context ty) as_integer ≡ some own
+      → read_word this.context this.plan this.places p ≡ some address
+      → Operands.read this.context this.plan this.places n ≡ some number
+      → this.plan.home to ≡ some home
+      → set (object_of home) (load_integer own address) ≡ some first
+      → is_local to p ≡ false
+      → is_local to n ≡ false
+      → (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+        (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → Then Goal h bytes (first ⨾ store_integer own address number) rest
+      → (values : List Value)
+      → AreRead (Meaning.read this.context locals) [ p, n ] values
+      → At target Goal h.memory
+          (run_action (intrinsic_action this.context (swap order ty) values)
+            >>= Next locals to rest)
+  swap_values to order ty p n own address number home first is_own is_word is_number is_home sets
+        apart_p apart_n Goal locals h bytes rest now next [ ptr pointer, v ] are =
+      if_found target (Next locals to rest) (atomic_layout this.context ty) _ λ layout has_layout.
+        let plain = plain_found this.context (on_x86 this) ty layout own has_layout is_own in
+        if_found target (Next locals to rest) (layout.encode 0 v) _ λ encoded is_encoded.
+          atomically_at target h.memory order (AtomicOp.swap encoded) pointer layout.size
+            layout.decode (Next locals to rest)
+            λ answer m' alone.
+              unless_fault target (layout.decode answer) λ old_v decodes.
+                let it =
+                  found_old now ty own layout plain p address pointer alone.old old_v is_word are.0
+                    alone.loads (subst (λ a. layout.decode a ≡ some old_v) alone.answers decodes) in
+                let later : Heap = record { memory = m'; touched = h.touched } in
+                unless_fault target _ λ flow found.
+                  let (changed, written, same_flow) =
+                    bind_found (write this.context (local_types this.f) locals to old_v) _ found in
+                  let is_changed =
+                    written_is this.context (local_types this.f) locals changed to old_v written in
+                  let reads_p : Meaning.read this.context changed p ≡ some (ptr pointer) =
+                    subst (λ ls. Meaning.read this.context ls p ≡ some (ptr pointer)) is_changed
+                      (reads_updated this.context locals to old_v p apart_p ∙ are.0) in
+                  let reads_n : Meaning.read this.context changed n ≡ some v =
+                    subst (λ ls. Meaning.read this.context ls n ≡ some v) is_changed
+                      (reads_updated this.context locals to old_v n apart_n ∙ are.1.0) in
+                  let address_framed = word_framed this.context this.plan this.places p address is_word in
+                  let (same, owed, placed) =
+                    old_then now to home own address first (store_integer own address number) old_v
+                      changed later is_home sets it written
+                      (loads_placed this.promoted (the_frame this) bytes own plain.w address plain.is_width address_framed
+                        (at_width plain (address_clear now p address pointer layout.size alone.old (sized_positive plain)
+                          is_word are.0 alone.loads))
+                        home first sets)
+                      λ now1.
+                        let given1 =
+                          given now1 n number v is_number reads_n
+                            (plain.encodes_small v encoded is_encoded) in
+                        let did =
+                          stores_owed now1 ty own layout plain p address pointer number encoded m'
+                            is_word reads_p given1.can
+                            (spells_given now1 ty own layout plain number v encoded given1
+                              is_encoded)
+                            alone.writes in
+                        (did.0, did.1,
+                          stores_placed this.promoted (the_frame this) (after (the_frame this) first bytes) own plain.w
+                            address plain.is_width address_framed
+                            (at_width plain (address_clear now1 p address pointer layout.size alone.old
+                              (sized_positive plain) is_word reads_p alone.loads))
+                            number
+                            (framed_placed this.promoted (the_frame this) (after (the_frame this) first bytes) number.low
+                              (operand_framed this.context this.plan this.places n number is_number))) in
+                  along target (ap rest (sym (some-injective _ _ same_flow)))
+                    (next changed later same owed placed)
+  swap_values to _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ locals _ _ rest _ _ _ _ =
+      no_action target (Next locals to rest)
+
+  pub swaps_done : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (swap order ty) [ p, n ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (swap order ty) [ p, n ]) command
+  unfolding WasmBackend.Bodies.atomic
+  swaps_done to order ty p n command found Goal locals h bytes rest now next =
+      let (apart, inner) = among_found to [ p, n ] _ found in
+      let (apart_p, apart_n) = two_apart to p n apart in
+      let (own, is_own, more) = bind_found (bind (concrete this.context ty) as_integer) _ inner in
+      let (address, is_word, more2) =
+        bind_found (read_word this.context this.plan this.places p) _ more in
+      let (number, is_number, more3) =
+        bind_found (Operands.read this.context this.plan this.places n) _ more2 in
+      let (obj, is_local, more4) = bind_found (local this.context this.plan this.places to) _ more3 in
+      let (home, is_home, is_object) = local_found {this = this} to obj is_local in
+      let (first, sets, is_command) = bind_found (set obj (load_integer own address)) _ more4 in
+      regrouped target _ _ rest (
+        if_found target (Next locals to rest)
+          (traverse (Meaning.read this.context locals) [ p, n ]) _
+          λ values found_values.
+            swap_values to order ty p n own address number home first is_own is_word is_number
+              is_home (subst (λ o. set o (load_integer own address) ≡ some first) is_object sets)
+              apart_p apart_n Goal locals h bytes rest now
+              (subst (λ c. Then Goal h bytes c rest) (sym (some-injective _ _ is_command)) next)
+              values (are_read (Meaning.read this.context locals) [ p, n ] values found_values))
+
+  -- The word the command stores, from the old value in the target's home.
+  abbrev Sum : Words.Binary → Number → Number → Number
+  Sum bop cur number = of_word (Words.binary bop cur.low number.low)
+
+  fetch_values : (to : Local) (op : BinaryOp) (bop : Words.Binary) (order : Ordering) (ty : Ty)
+      (p n : Operand) (own : IntTy) (address : Word) (number cur : Number) (home : Home)
+      (first : Command)
+      → Fetches op bop
+      → bind (concrete this.context ty) as_integer ≡ some own
+      → read_word this.context this.plan this.places p ≡ some address
+      → Operands.read this.context this.plan this.places n ≡ some number
+      → Operands.read this.context this.plan this.places (Syn.copy to) ≡ some cur
+      → this.plan.home to ≡ some home
+      → set (object_of home) (load_integer own address) ≡ some first
+      → is_local to p ≡ false
+      → is_local to n ≡ false
+      → (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+        (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → Then Goal h bytes (first ⨾ store_integer own address (Sum bop cur number)) rest
+      → (values : List Value)
+      → AreRead (Meaning.read this.context locals) [ p, n ] values
+      → At target Goal h.memory
+          (run_action (intrinsic_action this.context (fetch op order ty) values)
+            >>= Next locals to rest)
+  unfolding CanCompute value
+  fetch_values to op bop order ty p n own address number cur home first fetches is_own is_word
+        is_number is_cur is_home sets apart_p apart_n Goal locals h bytes rest now next
+        [ ptr pointer, v ] are =
+      if_found target (Next locals to rest) (atomic_layout this.context ty) _ λ layout has_layout.
+        let plain = plain_found this.context (on_x86 this) ty layout own has_layout is_own in
+        if_found target (Next locals to rest)
+          (cond (can_fetch op)
+            (change_of this.context layout op v λ _. byte 0 no_provenance) none) _
+          λ zero_bytes zero_found.
+            let (_, zero_change, _) =
+              bind_found (bind (layout.decode λ _. byte 0 no_provenance)
+                  λ it. fetched this.context op it v) _
+                (subst (λ b. cond b (change_of this.context layout op v λ _. byte 0 no_provenance)
+                    none ≡ some zero_bytes)
+                  (fetch_can op bop fetches) zero_found) in
+            let (zero_v, zero_decodes, zero_fetches) =
+              bind_found (layout.decode λ _. byte 0 no_provenance) _ zero_change in
+            let small_v =
+              fetched_small this.context (on_x86 this) op bop zero_v v _ fetches
+                (plain.facts.is_small _ zero_v zero_decodes) zero_fetches in
+            atomically_at target h.memory order _ pointer layout.size layout.decode
+              (Next locals to rest)
+              λ answer m' alone.
+                unless_fault target (layout.decode answer) λ old_v decodes.
+                  let decodes_old : layout.decode alone.old ≡ some old_v =
+                    subst (λ a. layout.decode a ≡ some old_v) alone.answers decodes in
+                  let it =
+                    found_old now ty own layout plain p address pointer alone.old old_v is_word
+                      are.0 alone.loads decodes_old in
+                  let later : Heap = record { memory = m'; touched = h.touched } in
+                  unless_fault target _ λ flow found.
+                    let (changed, written, same_flow) =
+                      bind_found (write this.context (local_types this.f) locals to old_v) _ found in
+                    let is_changed =
+                      written_is this.context (local_types this.f) locals changed to old_v written in
+                    let reads_p : Meaning.read this.context changed p ≡ some (ptr pointer) =
+                      subst (λ ls. Meaning.read this.context ls p ≡ some (ptr pointer)) is_changed
+                        (reads_updated this.context locals to old_v p apart_p ∙ are.0) in
+                    let reads_n : Meaning.read this.context changed n ≡ some v =
+                      subst (λ ls. Meaning.read this.context ls n ≡ some v) is_changed
+                        (reads_updated this.context locals to old_v n apart_n ∙ are.1.0) in
+                    let reads_to : Meaning.read this.context changed (Syn.copy to) ≡ some old_v =
+                      subst (λ ls. ls to ≡ some old_v) is_changed grind_qf in
+                    let address_framed = word_framed this.context this.plan this.places p address is_word in
+                    let (same, owed, placed) =
+                      old_then now to home own address first
+                        (store_integer own address (Sum bop cur number)) old_v changed later is_home
+                        sets it written
+                        (loads_placed this.promoted (the_frame this) bytes own plain.w address plain.is_width address_framed
+                          (at_width plain (address_clear now p address pointer layout.size alone.old (sized_positive plain)
+                            is_word are.0 alone.loads))
+                          home first sets)
+                        λ now1.
+                          let given1 = given now1 n number v is_number reads_n small_v in
+                          let (denotes_cur, _) =
+                            (reads (view_of now1)).number (Syn.copy to) cur old_v it.n is_cur
+                              reads_to it.is_number in
+                          let at_cur = low_is (scene_at now1) cur it.n denotes_cur in
+                          let x = value_in (scene_at now1) cur.low in
+                          let y = value_in (scene_at now1) number.low in
+                          let y_low : y < 2 ^ 64 = omega only (given1.is_low, modulo-lt (2 ^ 64) omega given1.n) in
+                          let x_low : x < 2 ^ 64 = omega only (at_cur.has_value, modulo-lt (2 ^ 64) omega it.n) in
+                          let has_old :
+                              Holds this.context.declarations (encoding_in this h.memory) old_v
+                                (word_bytes x) =
+                            subst⁻¹
+                              (λ w. Holds this.context.declarations (encoding_in this h.memory) old_v
+                                (word_bytes w))
+                              at_cur.has_value
+                              (holds_of_represents this.context.declarations (on_x86 this)
+                                (Described this) h.memory (modulo it.n (2 ^ 64)) old_v
+                                (represents_number old_v it.n it.is_number it.usable it.small)) in
+                          let did =
+                            stores_owed now1 ty own layout plain p address pointer (Sum bop cur number)
+                              (or_uninit (change_of this.context layout op v alone.old)) m' is_word
+                              reads_p
+                              (at_cur.can_compute, given1.can, fetch_applies op bop y fetches)
+                              (spells_change {this = this} {h = h} ty own layout plain op v old_v
+                                alone.old x y (apply bop x y) (fetch_totals op bop x y fetches y_low)
+                                x_low it.small decodes_old has_old given1.holds
+                                (change_of this.context layout op v alone.old) refl)
+                              alone.writes in
+                          (did.0, did.1,
+                            stores_placed this.promoted (the_frame this) (after (the_frame this) first bytes) own plain.w
+                              address plain.is_width address_framed
+                              (at_width plain (address_clear now1 p address pointer layout.size alone.old
+                                (sized_positive plain) is_word reads_p alone.loads))
+                              (Sum bop cur number)
+                              (framed_placed this.promoted (the_frame this) (after (the_frame this) first bytes) cur.low
+                                  (operand_framed this.context this.plan this.places (Syn.copy to) cur is_cur),
+                                framed_placed this.promoted (the_frame this) (after (the_frame this) first bytes) number.low
+                                  (operand_framed this.context this.plan this.places n number is_number))) in
+                    along target (ap rest (sym (some-injective _ _ same_flow)))
+                      (next changed later same owed placed)
+  fetch_values to _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ locals _ _ rest _ _ _ _ =
+      no_action target (Next locals to rest)
+
+  fetches_from : (to : Local) (op : BinaryOp) (bop : Words.Binary) (order : Ordering) (ty : Ty)
+      (p n : Operand) (command : Command)
+      → Fetches op bop
+      → unless_among to [ p, n ]
+          (B.fetch_with cf stack_limit this.context this.plan t bop ty p n to) ≡ some command
+      → IsDonePlaced this.promoted target this scope
+          (λ locals.
+            run_action
+              (Meaning.evaluate this.context locals (Syn.intrinsic (fetch op order ty) [ p, n ]))
+            >>= finish_with this.context (local_types this.f) locals to)
+          command
+  unfolding WasmBackend.Bodies.fetch_with RattleMini.Operands.read
+  fetches_from to op bop order ty p n command fetches found Goal locals h bytes rest now next =
+      let (apart, inner) = among_found to [ p, n ] _ found in
+      let (apart_p, apart_n) = two_apart to p n apart in
+      let (own, is_own, more) = bind_found (bind (concrete this.context ty) as_integer) _ inner in
+      let (address, is_word, more2) =
+        bind_found (read_word this.context this.plan this.places p) _ more in
+      let (number, is_number, more3) =
+        bind_found (Operands.read this.context this.plan this.places n) _ more2 in
+      let (obj, is_local, more4) = bind_found (local this.context this.plan this.places to) _ more3 in
+      let (home, is_home, is_object) = local_found {this = this} to obj is_local in
+      let (first, sets, more5) = bind_found (set obj (load_integer own address)) _ more4 in
+      let (cur, has_cur, is_command) = bind_found (get obj) _ more5 in
+      let is_cur : Operands.read this.context this.plan this.places (Syn.copy to) ≡ some cur =
+        ap (λ o. bind o get) is_local ∙ has_cur in
+      regrouped target _ _ rest (
+        if_found target (Next locals to rest)
+          (traverse (Meaning.read this.context locals) [ p, n ]) _
+          λ values found_values.
+            fetch_values to op bop order ty p n own address number cur home first fetches is_own
+              is_word is_number is_cur is_home
+              (subst (λ o. set o (load_integer own address) ≡ some first) is_object sets)
+              apart_p apart_n Goal locals h bytes rest now
+              (subst (λ c. Then Goal h bytes c rest) (sym (some-injective _ _ is_command)) next)
+              values (are_read (Meaning.read this.context locals) [ p, n ] values found_values))
+
+  pub adds_done : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (fetch (add wrapping) order ty) [ p, n ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (fetch (add wrapping) order ty) [ p, n ]) command
+  unfolding WasmBackend.Bodies.atomic
+  adds_done to order ty p n command found =
+      fetches_from to (add wrapping) Words.add order ty p n command tt found
+
+  pub subtracts_done : (to : Local) (order : Ordering) (ty : Ty) (p n : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (fetch (sub wrapping) order ty) [ p, n ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (fetch (sub wrapping) order ty) [ p, n ]) command
+  unfolding WasmBackend.Bodies.atomic
+  subtracts_done to order ty p n command found =
+      fetches_from to (sub wrapping) Words.subtract order ty p n command tt found
+
+  -- The command compares the old value, now in the target's home, with the expected one.
+  abbrev Exchange : Number → Number → Number → IntTy → Word → Command
+  Exchange cur wanted number own address =
+      branch (Words.binary Words.is_equal cur.low wanted.low) (store_integer own address number) skip
+
+  exchange_values : (target_is : target ≡ x86_64) (to : Local) (order : Ordering) (ty : Ty)
+      (p e n : Operand) (own : IntTy) (address : Word) (wanted number cur : Number) (home : Home)
+      (first : Command)
+      → bind (concrete this.context ty) as_integer ≡ some own
+      → read_word this.context this.plan this.places p ≡ some address
+      → Operands.read this.context this.plan this.places e ≡ some wanted
+      → Operands.read this.context this.plan this.places n ≡ some number
+      → Operands.read this.context this.plan this.places (Syn.copy to) ≡ some cur
+      → this.plan.home to ≡ some home
+      → set (object_of home) (load_integer own address) ≡ some first
+      → is_local to p ≡ false
+      → is_local to e ≡ false
+      → is_local to n ≡ false
+      → (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+        (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → Then Goal h bytes (first ⨾ Exchange cur wanted number own address) rest
+      → (values : List Value)
+      → AreRead (Meaning.read this.context locals) [ p, e, n ] values
+      → At target Goal h.memory
+          (run_action (intrinsic_action this.context (compare_exchange order ty) values)
+            >>= Next locals to rest)
+  unfolding CanCompute value
+  exchange_values target_is to order ty p e n own address wanted number cur home first is_own
+        is_word is_wanted is_number is_cur is_home sets apart_p apart_e apart_n Goal locals h bytes
+        rest now next [ ptr pointer, e_val, n_val ] are =
+      let x86 = on_x86 this in
+      if_found target (Next locals to rest) (atomic_layout this.context ty) _ λ layout has_layout.
+        let plain = plain_found this.context x86 ty layout own has_layout is_own in
+        let sized : layout.size ≡ byte_count plain.w = plain.facts.has_size in
+        if_found target (Next locals to rest)
+          (bind (layout.encode 0 e_val)
+            (read_number this.context.declarations.target.endianness layout.size)) _
+          λ expected has_expected.
+            let (e_bytes, encodes_e, reads_e) =
+              bind_found (layout.encode 0 e_val) _ has_expected in
+            if_found target (Next locals to rest) (layout.encode 0 n_val) _ λ n_bytes encodes_n.
+              atomically_at target h.memory order (AtomicOp.compare_exchange expected n_bytes)
+                pointer layout.size layout.decode (Next locals to rest)
+                λ answer m' alone.
+                  unless_fault target (layout.decode answer) λ old_v decodes.
+                    let decodes_old : layout.decode alone.old ≡ some old_v =
+                      subst (λ a. layout.decode a ≡ some old_v) alone.answers decodes in
+                    let it =
+                      found_old now ty own layout plain p address pointer alone.old old_v is_word
+                        are.0 alone.loads decodes_old in
+                    let ow =
+                      old_word now ty own layout plain p address pointer alone.old old_v is_word
+                        are.0 alone.loads decodes_old in
+                    let (k, reads_k) =
+                      some_found (read_number target.endianness layout.size alone.old) alone.number in
+                    let digits_k : read_digits (byte_count plain.w) alone.old ≡ some k =
+                      subst (λ s. read_digits s alone.old ≡ some k) sized
+                        (subst (λ tg. read_number tg.endianness layout.size alone.old ≡ some k)
+                          target_is reads_k) in
+                    let digits_e : read_digits (byte_count plain.w) e_bytes ≡ some expected =
+                      subst (λ s. read_digits s e_bytes ≡ some expected) sized
+                        (subst
+                          (λ tg. read_number tg.endianness layout.size e_bytes ≡ some expected)
+                          x86 reads_e) in
+                    let a_small : ow.word < 256 ^ byte_count plain.w =
+                      subst (λ s. ow.word < 256 ^ s) sized ow.small in
+                    let k_is : ow.word % 256 ^ byte_count plain.w ≡ k =
+                      spelled_number (Described this) h.memory (byte_count plain.w) alone.old
+                        ow.word k (subst (λ s. Spells (encoding_in this h.memory) s alone.old ow.word)
+                          sized ow.spells)
+                        digits_k in
+                    let later : Heap = record { memory = m'; touched = h.touched } in
+                    unless_fault target _ λ flow found.
+                      let (changed, written, same_flow) =
+                        bind_found (write this.context (local_types this.f) locals to old_v) _
+                          found in
+                      let is_changed =
+                        written_is this.context (local_types this.f) locals changed to old_v
+                          written in
+                      let reads_p : Meaning.read this.context changed p ≡ some (ptr pointer) =
+                        subst (λ ls. Meaning.read this.context ls p ≡ some (ptr pointer)) is_changed
+                          (reads_updated this.context locals to old_v p apart_p ∙ are.0) in
+                      let reads_e : Meaning.read this.context changed e ≡ some e_val =
+                        subst (λ ls. Meaning.read this.context ls e ≡ some e_val) is_changed
+                          (reads_updated this.context locals to old_v e apart_e ∙ are.1.0) in
+                      let reads_n : Meaning.read this.context changed n ≡ some n_val =
+                        subst (λ ls. Meaning.read this.context ls n ≡ some n_val) is_changed
+                          (reads_updated this.context locals to old_v n apart_n ∙ are.1.1.0) in
+                      let reads_to : Meaning.read this.context changed (Syn.copy to) ≡ some old_v =
+                        subst (λ ls. ls to ≡ some old_v) is_changed grind_qf in
+                      let address_framed = word_framed this.context this.plan this.places p address is_word in
+                      let (same, owed, placed) =
+                        old_then now to home own address first
+                          (Exchange cur wanted number own address) old_v changed later is_home
+                          sets it written
+                          (loads_placed this.promoted (the_frame this) bytes own plain.w address plain.is_width
+                            address_framed
+                            (at_width plain (address_clear now p address pointer layout.size alone.old
+                              (sized_positive plain) is_word are.0 alone.loads))
+                            home first sets)
+                          λ now1.
+                            let later_bytes = after (the_frame this) first bytes in
+                            let exchange_placed :
+                                Placed this.promoted (the_frame this) later_bytes (Exchange cur wanted number own address) =
+                              ((framed_placed this.promoted (the_frame this) later_bytes cur.low
+                                    (operand_framed this.context this.plan this.places (Syn.copy to) cur is_cur),
+                                  framed_placed this.promoted (the_frame this) later_bytes wanted.low
+                                    (operand_framed this.context this.plan this.places e wanted is_wanted)),
+                                stores_placed this.promoted (the_frame this) later_bytes own plain.w address plain.is_width
+                                  address_framed
+                                  (at_width plain (address_clear now1 p address pointer layout.size alone.old
+                                    (sized_positive plain) is_word reads_p alone.loads))
+                                  number
+                                  (framed_placed this.promoted (the_frame this) later_bytes number.low
+                                    (operand_framed this.context this.plan this.places n number is_number)),
+                                tt) in
+                            let given_e =
+                              given now1 e wanted e_val is_wanted reads_e
+                                (plain.encodes_small e_val e_bytes encodes_e) in
+                            let given_n =
+                              given now1 n number n_val is_number reads_n
+                                (plain.encodes_small n_val n_bytes encodes_n) in
+                            let (denotes_cur, _) =
+                              (reads (view_of now1)).number (Syn.copy to) cur old_v it.n is_cur
+                                reads_to it.is_number in
+                            let at_cur = low_is (scene_at now1) cur it.n denotes_cur in
+                            let x = value_in (scene_at now1) cur.low in
+                            let y = value_in (scene_at now1) wanted.low in
+                            let y_low : y < 2 ^ 64 =
+                              omega only (given_e.is_low, modulo-lt (2 ^ 64) omega given_e.n) in
+                            let a_low : ow.word < 2 ^ 64 =
+                              omega only (a_small, width_small plain.w) in
+                            let e_is : y % 256 ^ byte_count plain.w ≡ expected =
+                              spelled_number (Described this) h.memory (byte_count plain.w) e_bytes y
+                                expected
+                                (spells_given now1 ty own layout plain wanted e_val e_bytes given_e
+                                  encodes_e)
+                                digits_e in
+                            let kinds = plain.kinds in
+                            let rep_old =
+                              represents_of_holds this.context.declarations x86 (Described this)
+                                h.memory ow.word old_v kinds.kind
+                                (kinds.decoded_kind alone.old old_v decodes_old) a_low ow.holds in
+                            let x_is : x ≡ extend kinds.kind ow.word =
+                              represents_unique x (extend kinds.kind ow.word) old_v it.small
+                                (subst⁻¹ (λ w. Represents (PublicIn this h.memory) w old_v)
+                                  at_cur.has_value
+                                  (represents_number old_v it.n it.is_number it.usable it.small))
+                                rep_old in
+                            let rep_e =
+                              represents_of_holds this.context.declarations x86 (Described this)
+                                h.memory y e_val kinds.kind
+                                (kinds.encoded_kind e_val e_bytes encodes_e) y_low given_e.holds in
+                            let y_is : y ≡ extend kinds.kind y =
+                              represents_unique y (extend kinds.kind y) e_val given_e.small
+                                (subst⁻¹ (λ w. Represents (PublicIn this h.memory) w e_val)
+                                  given_e.is_low
+                                  (represents_number e_val given_e.n given_e.is_number
+                                    given_e.usable given_e.small))
+                                rep_e in
+                            let compares : eqb k expected ≡ eqb x y =
+                              compare_words kinds.kind plain.w kinds.kind_width ow.word y k expected
+                                a_small y_low k_is e_is
+                              ∙ ap (λ c. eqb c (extend kinds.kind y)) (sym x_is)
+                              ∙ ap (λ c. eqb x c) (sym y_is) in
+                            let can_test :
+                                CanComputeIn (scene_at now1) (Words.binary Words.is_equal cur.low wanted.low) =
+                              (at_cur.can_compute, given_e.can, tt) in
+                            let writes =
+                              subst
+                                (λ r. elim (bind r λ kk. only_if (eqb kk expected) n_bytes)
+                                  as (λ _. Type 0) [
+                                    | none ↦ m' ≡ h.memory
+                                    | some nb ↦
+                                        store_bytes h.memory pointer layout.size layout.size nb
+                                        ≡ done m'
+                                  ])
+                                reads_k alone.writes in
+                            by_test (eqb k expected)
+                              (λ equal.
+                                let stored =
+                                  subst
+                                    (λ b. elim (only_if b n_bytes) as (λ _. Type 0) [
+                                        | none ↦ m' ≡ h.memory
+                                        | some nb ↦
+                                            store_bytes h.memory pointer layout.size layout.size nb
+                                            ≡ done m'
+                                      ])
+                                    equal writes in
+                                let (same_rights_later, store_owed) =
+                                  stores_owed now1 ty own layout plain p address pointer number
+                                    n_bytes m' is_word reads_p given_n.can
+                                    (spells_given now1 ty own layout plain number n_val n_bytes
+                                      given_n encodes_n)
+                                    stored in
+                                let one : value_in (scene_at now1)
+                                      (Words.binary Words.is_equal cur.low wanted.low) ≡ 1 =
+                                  ap bit (sym compares ∙ equal) in
+                                (same_rights_later,
+                                  branch_taken now1 (Words.binary Words.is_equal cur.low wanted.low)
+                                    (store_integer own address number) skip later can_test
+                                    (λ at_zero. absurd (omega only (at_zero, one)))
+                                    same_rights_later store_owed,
+                                  exchange_placed))
+                              (λ unequal.
+                                let kept =
+                                  subst
+                                    (λ b. elim (only_if b n_bytes) as (λ _. Type 0) [
+                                        | none ↦ m' ≡ h.memory
+                                        | some nb ↦
+                                            store_bytes h.memory pointer layout.size layout.size nb
+                                            ≡ done m'
+                                      ])
+                                    unequal writes in
+                                let nothing : value_in (scene_at now1)
+                                      (Words.binary Words.is_equal cur.low wanted.low) ≡ 0 =
+                                  ap bit (sym compares ∙ unequal) in
+                                let kept_all =
+                                  subst⁻¹
+                                    (λ m. SameRights this h (record { memory = m; touched = h.touched })
+                                      × IsOwed this scope (Exchange cur wanted number own address)
+                                          changed (record { memory = m; touched = h.touched })
+                                          (after (the_frame this) first bytes))
+                                    kept
+                                    (same_rights this h,
+                                      branch_skipped now1
+                                        (Words.binary Words.is_equal cur.low wanted.low)
+                                        (store_integer own address number) can_test nothing) in
+                                (kept_all.0, kept_all.1, exchange_placed)) in
+                      along target (ap rest (sym (some-injective _ _ same_flow)))
+                        (next changed later same owed placed)
+  exchange_values _ to _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ locals _ _ rest _ _ _ _ =
+      no_action target (Next locals to rest)
+
+  pub exchanges_done : (target_is : target ≡ x86_64) (to : Local) (order : Ordering) (ty : Ty)
+      (p e n : Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t (compare_exchange order ty) [ p, e, n ] to
+        ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to (compare_exchange order ty) [ p, e, n ]) command
+  unfolding WasmBackend.Bodies.atomic RattleMini.Operands.read
+  exchanges_done target_is to order ty p e n command found Goal locals h bytes rest now next =
+      let (apart, inner) = among_found to [ p, e, n ] _ found in
+      let (apart_p, apart_e, apart_n) = three_apart to p e n apart in
+      let (own, is_own, more) = bind_found (bind (concrete this.context ty) as_integer) _ inner in
+      let (address, is_word, more2) =
+        bind_found (read_word this.context this.plan this.places p) _ more in
+      let (wanted, is_wanted, more3) =
+        bind_found (Operands.read this.context this.plan this.places e) _ more2 in
+      let (number, is_number, more4) =
+        bind_found (Operands.read this.context this.plan this.places n) _ more3 in
+      let (obj, is_local, more5) = bind_found (local this.context this.plan this.places to) _ more4 in
+      let (home, is_home, is_object) = local_found {this = this} to obj is_local in
+      let (first, sets, more6) = bind_found (set obj (load_integer own address)) _ more5 in
+      let (cur, has_cur, is_command) = bind_found (get obj) _ more6 in
+      let is_cur : Operands.read this.context this.plan this.places (Syn.copy to) ≡ some cur =
+        ap (λ o. bind o get) is_local ∙ has_cur in
+      regrouped target _ _ rest (
+        if_found target (Next locals to rest)
+          (traverse (Meaning.read this.context locals) [ p, e, n ]) _
+          λ values found_values.
+            exchange_values target_is to order ty p e n own address wanted number cur home first
+              is_own is_word is_wanted is_number is_cur is_home
+              (subst (λ o. set o (load_integer own address) ≡ some first) is_object sets)
+              apart_p apart_e apart_n Goal locals h bytes rest now
+              (subst (λ c. Then Goal h bytes c rest) (sym (some-injective _ _ is_command)) next)
+              values (are_read (Meaning.read this.context locals) [ p, e, n ] values found_values))
+
+  -- Every atomic that `B.atomic` compiles, as one thread does it.
+  pub atomic_done : (target_is : target ≡ x86_64) (to : Local) (name : Intrinsic)
+      (operands : List Operand) (command : Command)
+      → B.atomic cf stack_limit this.context this.plan t name operands to ≡ some command
+      → IsDonePlaced this.promoted target this scope (Statement to name operands) command
+  unfolding WasmBackend.Bodies.atomic
+  atomic_done _ to (atomic_load order ty) [ p ] command found =
+      loads_done to order ty p command found
+  atomic_done _ to (atomic_store order ty) [ p, n ] command found =
+      stores_done to order ty p n command found
+  atomic_done _ to (swap order ty) [ p, n ] command found =
+      swaps_done to order ty p n command found
+  atomic_done target_is to (compare_exchange order ty) [ p, e, n ] command found =
+      exchanges_done target_is to order ty p e n command found
+  atomic_done _ to (fetch (add wrapping) order ty) [ p, n ] command found =
+      adds_done to order ty p n command found
+  atomic_done _ to (fetch (sub wrapping) order ty) [ p, n ] command found =
+      subtracts_done to order ty p n command found
+  atomic_done _ to Intrinsic.fence [] command found =
+      subst (IsDonePlaced this.promoted target this scope (Statement to Intrinsic.fence []))
+        (some-injective _ _ found) (done_when_placed {promoted = this.promoted} (λ _. tt) (fence_done target this scope to))
+  atomic_done _ _ _ _ _ found = absurd (cc only found)

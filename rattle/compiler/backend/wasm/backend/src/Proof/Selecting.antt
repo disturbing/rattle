@@ -1,0 +1,754 @@
+-- An `if` whose arms only compute does the same with selects (`WasmBackend.Selecting`).
+--
+-- From a state whose locals have the types that the code knows, an arm's code runs to its end, and
+-- what `effects` found for each local pushes what the local then holds (`effects_run`). So the values
+-- of both arms can be pushed, also of the one that MIR doesn't take, of whose run nothing is known;
+-- and the selects leave the state that the taken arm's code leaves (`selects_run`), so that what is
+-- proved of that code holds of theirs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Options use any, bind, only_if
+from RattleDenotation.Denotation use Flow, run_body, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use Body, Operand, Statement, local_types
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMini.Numbers use Number
+from RattleMini.Operands use read
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Machine.Scene use Scene
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree
+from Wasm.Interpreter use Host, Outcome, branching, compute, finished, out_of_fuel, perform, returning, run, stuck, trapping
+from Wasm.Numbers use binary_bits
+from Wasm.Step use Stack, State, same_ty, ty_of
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Instr, Module, ValueTy, done, float, float_of, i32_of, i64_of, int, ◌then◌, ◌⨾◌
+from WasmBackend.Proof.Commands use get_set_other, get_set_same
+from WasmBackend.Proof.Control use
+    After, Follows, Here, goes_on, halts, hands_back, leaves, may_fault, spent, spent_here, stops, strays
+from WasmBackend.Proof.Frame use Activation, Scope, StandsP, the_frame
+from WasmBackend.Proof.HostHistory use Heard
+from WasmBackend.Proof.Kept use Goes, Spends, execute_same, performs
+from WasmBackend.Proof.Reaches use Answers, Now, Platform
+from WasmBackend.Proof.Runs use Leads, after_it, begins
+from WasmBackend.Proof.Statements use cond_by, cond_ok, from_some
+from WasmBackend.Proof.WordCode use Held, Helps, code_frame_in, held_in, if_some_map, view_in
+from WasmBackend.Selecting use
+    Pushed, Setting, all_set, branch_code, effect, effects, held_type, is_divisor, is_local, is_set, is_short, local_type, longest_arm,
+    never_traps, select_code, selects, steps, value_in
+from WasmBackend.Words use Promoted, frame_pointer, held_value, one, valid, word_code
+from WasmCompiler.Correct use IfSome
+from WasmCompiler.Straight use execute, goes, is_straight
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Straight code
+
+-- What the first instruction of straight code does.
+record First (i : Instr) (code : Code) (s : State) (vs : Stack) (s' : State) (vs' : Stack) : Type 0 where
+  state : State
+  stack : Stack
+  is_so : is_straight i ≡ true
+  does : compute i s vs ≡ finished state stack
+  later : execute code state stack ≡ some (s', vs')
+
+first_of : (i : Instr) (code : Code) (s : State) (vs : Stack) (s' : State) (vs' : Stack)
+    → execute (i ⨾ code) s vs ≡ some (s', vs') → First i code s vs s' vs'
+first_of i code s vs s' vs' = by_outcome (is_straight i) (compute i s vs) refl refl
+  where
+    by_outcome : (b : Bool) (o : Outcome) → is_straight i ≡ b → compute i s vs ≡ o
+        → goes b o (execute code) ≡ some (s', vs') → First i code s vs s' vs'
+    by_outcome true (finished s₁ vs₁) is_so does later =
+        record { state = s₁; stack = vs₁; is_so = is_so; does = does; later = later }
+    by_outcome true (branching _ _ _) _ _ is = absurd (none-ne-some _ is)
+    by_outcome true (returning _ _) _ _ is = absurd (none-ne-some _ is)
+    by_outcome true (trapping _) _ _ is = absurd (none-ne-some _ is)
+    by_outcome true stuck _ _ is = absurd (none-ne-some _ is)
+    by_outcome true (out_of_fuel _) _ _ is = absurd (none-ne-some _ is)
+    by_outcome false _ _ _ is = absurd (none-ne-some _ is)
+
+step_in : (i : Instr) (code : Code) (s s' : State) (vs vs' : Stack)
+    → is_straight i ≡ true → compute i s vs ≡ finished s' vs'
+    → execute (i ⨾ code) s vs ≡ execute code s' vs'
+step_in _ code _ _ _ _ is_so does = λ j. goes (is_so j) (does j) (execute code)
+
+execute_then : (a b : Code) (s s' : State) (vs vs' : Stack)
+    → execute a s vs ≡ some (s', vs') → execute (a then b) s vs ≡ execute b s' vs'
+execute_then done b s s' vs vs' is =
+    ap (λ (end : Option (State × Stack)). elim end [ some (t, us) ↦ execute b t us | none ↦ none ]) is
+execute_then (i ⨾ a) b s s' vs vs' is =
+    let it = first_of i a s vs s' vs' is in
+    step_in i (a then b) s it.state vs it.stack it.is_so it.does ∙ execute_then a b it.state s' it.stack vs' it.later
+
+mod _ (h : Host) (m : Module) (rest : Code) (s' : State) (vs' : Stack) where
+  -- One instruction takes one unit of fuel.
+  one_goes : (i : Instr) (code : Code) (fuel : ℕ) (s : State) (vs : Stack)
+      → (it : First i code s vs s' vs')
+      → run h m (suc (suc fuel)) s vs ((i ⨾ code) then rest) ≡ run h m (suc fuel) it.state it.stack (code then rest)
+  one_goes i code fuel s vs it =
+      begins h m (suc fuel) s vs i (code then rest)
+      ∙ ap (after_it h m (suc fuel) (code then rest)) (performs h m fuel s vs i it.is_so ∙ it.does)
+
+  -- With more fuel than it has instructions, straight code ends, and `rest` has what is left.
+  pub ends_with : (code : Code) (fuel : ℕ) (s : State) (vs : Stack)
+      → execute code s vs ≡ some (s', vs')
+      → steps code < fuel
+      → run h m fuel s vs (code then rest) ≡ run h m (fuel - steps code) s' vs' rest
+  unfolding steps
+  ends_with done fuel s vs is _ =
+      ap (λ (end : Option (State × Stack)). elim end [ some (t, us) ↦ run h m fuel t us rest | none ↦ stuck ]) is
+      ∙ ap (λ n. run h m n s' vs' rest) (omega only)
+  ends_with (_ ⨾ _) zero _ _ _ enough = absurd (omega only enough)
+  ends_with (_ ⨾ _) (suc zero) _ _ _ enough = absurd (omega only enough)
+  ends_with (i ⨾ code) (suc (suc fuel)) s vs is enough =
+      let it = first_of i code s vs s' vs' is in
+      one_goes i code fuel s vs it
+      ∙ (ends_with code (suc fuel) it.state it.stack it.later (omega only enough)
+        ∙ ap (λ n. run h m n s' vs' rest) (omega only))
+
+  one_same : (i : Instr) (code : Code) (s : State) (vs : Stack)
+      → execute (i ⨾ code) s vs ≡ some (s', vs') → s'.store.history ≡ s.store.history
+  one_same i code s vs is = execute_same (i ⨾ code) s s' vs vs' is
+
+  -- With less, it runs out of it on the way.
+  pub runs_short : (code : Code) (fuel : ℕ) (s : State) (vs : Stack)
+      → execute code s vs ≡ some (s', vs')
+      → fuel ≤ steps code
+      → Spends s' (run h m fuel s vs (code then rest))
+  unfolding steps run perform
+  runs_short done zero s vs is _ =
+      (_, refl, sym (execute_same done s s' vs vs' is))
+  runs_short done (suc _) _ _ _ less = absurd (omega only less)
+  runs_short (i ⨾ code) zero s vs is _ = (_, refl, sym (one_same i code s vs is))
+  runs_short (i ⨾ code) (suc zero) s vs is _ = (_, refl, sym (one_same i code s vs is))
+  runs_short (i ⨾ code) (suc (suc fuel)) s vs is less =
+      let it = first_of i code s vs s' vs' is in
+      let later = runs_short code (suc fuel) it.state it.stack it.later (omega only less) in
+      (later.0, one_goes i code fuel s vs it ∙ later.1, later.2)
+
+-- ---- Values
+
+is_i64 : (v : W.Value) → ty_of v ≡ int W.i64 → (n : ℕ) × (v ≡ i64_of n)
+is_i64 (i64_of n) _ = (n, refl)
+is_i64 (i32_of _) never = absurd (cc only never)
+is_i64 (float_of _ _) never = absurd (cc only never)
+
+is_i32 : (v : W.Value) → ty_of v ≡ int W.i32 → (n : ℕ) × (v ≡ i32_of n)
+is_i32 (i32_of n) _ = (n, refl)
+is_i32 (i64_of _) never = absurd (cc only never)
+is_i32 (float_of _ _) never = absurd (cc only never)
+
+is_f64 : (v : W.Value) → ty_of v ≡ float W.f64 → (n : ℕ) × (v ≡ float_of W.f64 n)
+is_f64 (float_of W.f64 n) _ = (n, refl)
+is_f64 (float_of W.f32 _) never = absurd (cc only never)
+is_f64 (i64_of _) never = absurd (cc only never)
+is_f64 (i32_of _) never = absurd (cc only never)
+
+same_ty_is : (a b : ValueTy) → same_ty a b ≡ true → a ≡ b
+same_ty_is (int W.i32) (int W.i32) _ = refl
+same_ty_is (int W.i64) (int W.i64) _ = refl
+same_ty_is (float W.f32) (float W.f32) _ = refl
+same_ty_is (float W.f64) (float W.f64) _ = refl
+same_ty_is (int W.i32) (int W.i64) never = absurd (cc only never)
+same_ty_is (int W.i64) (int W.i32) never = absurd (cc only never)
+same_ty_is (float W.f32) (float W.f64) never = absurd (cc only never)
+same_ty_is (float W.f64) (float W.f32) never = absurd (cc only never)
+same_ty_is (int W.i32) (float _) never = absurd (cc only never)
+same_ty_is (int W.i64) (float _) never = absurd (cc only never)
+same_ty_is (float W.f32) (int _) never = absurd (cc only never)
+same_ty_is (float W.f64) (int _) never = absurd (cc only never)
+
+divisor_is : (b : Code) → is_divisor b ≡ true → (n : ℕ) × (b ≡ (W.const (i64_of n) ⨾ done)) × (eqb n 0 ≡ false)
+divisor_is (W.const (i64_of n) ⨾ done) is = (n, refl, grind_qf only is)
+divisor_is _ never = absurd (cc only never)
+
+if_only : {A : Type 0} {P : A → Type 0} (b : Bool) (a : A) → (b ≡ true → P a) → IfSome (only_if b a) P
+if_only true _ holds = holds refl
+if_only false _ _ = tt
+
+same_lists : {A : Type 0} (l r : List A) → ((i : ℕ) → get_elem? l i ≡ get_elem? r i) → l ≡ r
+same_lists [] [] _ = refl
+same_lists [] (b ∷ _) same = absurd (none-ne-some b (same 0))
+same_lists (a ∷ _) [] same = absurd (none-ne-some a (sym (same 0)))
+same_lists (a ∷ l) (b ∷ r) same = λ j. some-injective a b (same 0) j ∷ same_lists l r (λ i. same (suc i)) j
+
+-- `all_set` has every local that is set, and those it had seen.
+all_set_has : (x : ℕ) (now : Setting) (seen : List ℕ)
+    → any (eqb x) (all_set now seen) ≡ (is_set x now || any (eqb x) seen)
+unfolding all_set is_set
+all_set_has x [] seen = refl
+all_set_has x ((y, code) ∷ rest) seen = by_test (any (eqb y) seen)
+    (λ had. rw had (all_set_has x rest seen ∙ by_equality x y
+      (λ same.
+        let there : any (eqb x) seen ≡ true = ap (λ z. any (eqb z) seen) same ∙ had in
+        grind_qf only there)
+      λ differs. grind_qf only differs))
+    λ new. rw new (all_set_has x rest (y ∷ seen) ∙ by_equality x y (λ same. grind_qf only same) λ differs. grind_qf only differs)
+
+-- ---- What `effects` finds
+
+mod _ (types : ℕ → Option ValueTy) (s : State) where
+  -- The state, with other locals.
+  abbrev pub at : List W.Value → State
+  at locals = record s { locals = locals }
+
+  abbrev pub Pushes : Code → W.Value → Type 0
+  Pushes code v = (vs : Stack) → execute code s vs ≡ some (s, v ∷ vs)
+
+  abbrev pub Means : Pushed → W.Value → Type 0
+  Means a v = (ty_of v ≡ a.0) × Pushes a.1 v
+
+  abbrev pub Stacked : List Pushed → Stack → Type 0
+  Stacked [] [] = Unit
+  Stacked (a ∷ rest) (v ∷ vs) = Means a v × Stacked rest vs
+  Stacked [] (_ ∷ _) = ⊥
+  Stacked (_ ∷ _) [] = ⊥
+
+  -- These locals are those of `s`, but for the ones set `now`.
+  pub record Holds (now : Setting) (locals : List W.Value) : Type 0 where
+    pub known : (x : ℕ) (ty : ValueTy) → types x ≡ some ty
+        → (v : W.Value) × (get_elem? locals x ≡ some v) × Means (ty, value_in now x) v
+    pub typed : (x : ℕ) → is_set x now ≡ true → (ty : ValueTy) × (types x ≡ some ty)
+    pub others : (x : ℕ) → is_set x now ≡ false → get_elem? locals x ≡ get_elem? s.locals x
+
+  -- At first, when each local that has a type holds a value of it.
+  pub holds_first : ((x : ℕ) (ty : ValueTy) → types x ≡ some ty
+        → (v : W.Value) × (get_elem? s.locals x ≡ some v) × (ty_of v ≡ ty))
+      → Holds [] s.locals
+  unfolding value_in is_set compute
+  holds_first has = record {
+    known = λ x ty is.
+      let (v, there, typed) = has x ty is in
+      (v, there, (typed, λ vs. ap (λ (o : Option W.Value). goes true (elim o [ some w ↦ finished s (w ∷ vs) | none ↦ stuck ]) (execute done)) there));
+    typed = λ _ never. absurd (cc only never);
+    others = λ _ _. refl;
+  }
+
+  -- After one more operation on what the code pushes.
+  pushes_one : (a : Code) (i : Instr) (v w : W.Value)
+      → Pushes a v → is_straight i ≡ true → ((vs : Stack) → compute i s (v ∷ vs) ≡ finished s (w ∷ vs))
+      → Pushes (a then one i) w
+  pushes_one a i v w pushes is_so does vs =
+      execute_then a (one i) s s vs (v ∷ vs) (pushes vs) ∙ step_in i done s s (v ∷ vs) (w ∷ vs) is_so (does vs)
+
+  pushes_two : (a b : Code) (i : Instr) (u v w : W.Value)
+      → Pushes a u → Pushes b v → is_straight i ≡ true
+      → ((vs : Stack) → compute i s (v ∷ u ∷ vs) ≡ finished s (w ∷ vs))
+      → Pushes (a then (b then one i)) w
+  pushes_two a b i u v w first second is_so does vs =
+      execute_then a (b then one i) s s vs (u ∷ vs) (first vs)
+      ∙ (execute_then b (one i) s s (u ∷ vs) (v ∷ u ∷ vs) (second (u ∷ vs))
+        ∙ step_in i done s s (v ∷ u ∷ vs) (w ∷ vs) is_so (does vs))
+
+  nonzero : (b : Code) (n : ℕ) → is_divisor b ≡ true → Pushes b (i64_of n) → eqb n 0 ≡ false
+  unfolding compute
+  nonzero b n is pushes =
+      let (k, is_code, differs) = divisor_is b is in
+      let same : k ≡ n = ap bits_in (sym (ap (λ c. execute c s []) is_code) ∙ pushes []) in
+      rw (← same) differs
+    where
+      bits_in : Option (State × Stack) → ℕ
+      bits_in (some (_, i64_of m ∷ _)) = m
+      bits_in _ = 0
+
+  -- The operation has an answer on what `b` pushes.
+  answers : (op : W.BinaryOp) (b : Code) (m n : ℕ) → never_traps op b ≡ true → Pushes b (i64_of n)
+      → (c : ℕ) × (binary_bits op 64 m n ≡ some c)
+  answers W.add _ _ _ _ _ = (_, refl)
+  answers W.sub _ _ _ _ _ = (_, refl)
+  answers W.mul _ _ _ _ _ = (_, refl)
+  answers W.and _ _ _ _ _ = (_, refl)
+  answers W.or _ _ _ _ _ = (_, refl)
+  answers W.xor _ _ _ _ _ = (_, refl)
+  answers W.shl _ _ _ _ _ = (_, refl)
+  answers W.rotl _ _ _ _ _ = (_, refl)
+  answers W.rotr _ _ _ _ _ = (_, refl)
+  answers (W.shr _) _ _ _ _ _ = (_, refl)
+  answers (W.div W.unsigned) b m n safe pushes = (m / n, rw (nonzero b n safe pushes) refl)
+  answers (W.rem W.unsigned) b m n safe pushes = (m % n, rw (nonzero b n safe pushes) refl)
+  answers (W.div W.signed) _ _ _ never _ = absurd (cc only never)
+  answers (W.rem W.signed) _ _ _ never _ = absurd (cc only never)
+
+  -- An instruction went as `effect` has it: on, with these locals and this stack.
+  record Went (next : List Pushed × Setting) (i : Instr) (locals : List W.Value) (vs : Stack) : Type 0 where
+    now : List W.Value
+    left : Stack
+    is_so : is_straight i ≡ true
+    does : compute i (at locals) vs ≡ finished (at now) left
+    stacked : Stacked next.0 left
+    holds : Holds next.1 now
+
+  gets : (x : ℕ) (stack : List Pushed) (now : Setting) (locals : List W.Value) (vs : Stack)
+      → Stacked stack vs → Holds now locals → (o : Option ValueTy) → types x ≡ o
+      → IfSome (bind o λ ty. some ((ty, value_in now x) ∷ stack, now)) λ next. Went next (W.local_get x) locals vs
+  unfolding compute
+  gets x stack now locals vs stacked holds none _ = tt
+  gets x stack now locals vs stacked holds (some ty) is =
+      let (v, there, means) = holds.known x ty is in
+      record { now = locals; left = v ∷ vs; is_so = refl; does = rw there refl; stacked = (means, stacked); holds = holds }
+
+  -- Setting a local to what the code pushes.
+  holds_set : (x : ℕ) (own : ValueTy) (a : Code) (v : W.Value) (now : Setting) (locals : List W.Value)
+      → types x ≡ some own → Means (own, a) v → x < length locals
+      → Holds now locals → Holds ((x, a) ∷ now) (set locals x v)
+  unfolding value_in is_set
+  holds_set x own a v now locals has means inside holds = record {
+    known = λ y ty is. by_equality y x
+      (λ same.
+        let at_own : own ≡ ty = some-injective own ty (sym has ∙ ap types (sym same) ∙ is) in
+        let hit : eqb y x ≡ true = grind_qf only same in
+        (v, ap (get_elem? (set locals x v)) same ∙ get_set_same locals x v inside,
+          (means.0 ∙ at_own, rw hit means.1)))
+      λ differs.
+        let miss : eqb y x ≡ false = grind_qf only differs in
+        let (w, there, w_means) = holds.known y ty is in
+        (w, get_set_other locals x y v (λ same. differs (sym same)) ∙ there, (w_means.0, rw miss w_means.1));
+    typed = λ y is. by_equality y x (λ same. (own, ap types same ∙ has))
+      λ differs.
+        let miss : eqb y x ≡ false = grind_qf only differs in
+        holds.typed y (rw miss at is);
+    others = λ y is.
+      let differs : eqb y x ≡ false = grind_qf only is in
+      get_set_other locals x y v (λ same. absurd (cc only (differs, eqb_same y, ap (eqb y) same)))
+        ∙ holds.others y (rw differs at is);
+  }
+    where
+      eqb_same : (n : ℕ) → eqb n n ≡ true
+      eqb_same n = grind_qf
+
+  puts : (x : ℕ) (ty : ValueTy) (a : Code) (v : W.Value) (stack : List Pushed) (now : Setting) (locals : List W.Value)
+      (vs : Stack) → Means (ty, a) v → Stacked stack vs → Holds now locals → (o : Option ValueTy) → types x ≡ o
+      → IfSome (bind o λ own. only_if (same_ty own ty) (stack, (x, a) ∷ now)) λ next. Went next (W.local_set x) locals (v ∷ vs)
+  unfolding compute
+  puts x ty a v stack now locals vs means stacked holds none _ = tt
+  puts x ty a v stack now locals vs means stacked holds (some own) is =
+      if_only {P = λ next. Went next (W.local_set x) locals (v ∷ vs)} (same_ty own ty) (stack, (x, a) ∷ now) λ same.
+        let has = holds.known x own is in
+        let inside : x < length locals = index_in_bounds locals x has.0 has.1 in
+        let fits : ltb x (length locals) ≡ true = (ltb-eq-true_iff x (length locals)).1 inside in
+        record {
+          now = set locals x v;
+          left = vs;
+          is_so = refl;
+          does = rw fits refl;
+          stacked = stacked;
+          holds = holds_set x own a v now locals is (means.0 ∙ sym (same_ty_is own ty same), means.1) inside holds;
+        }
+
+  -- One value goes, and what the instruction gives for it comes.
+  gives_one : (i : Instr) (a : Code) (ty : ValueTy) (v w : W.Value) (stack : List Pushed) (now : Setting)
+      (locals : List W.Value) (vs : Stack)
+      → Pushes a v → Stacked stack vs → Holds now locals → is_straight i ≡ true → ty_of w ≡ ty
+      → ((t : State) (us : Stack) → compute i t (v ∷ us) ≡ finished t (w ∷ us))
+      → Went ((ty, a then one i) ∷ stack, now) i locals (v ∷ vs)
+  gives_one i a ty v w stack now locals vs pushes stacked holds is_so typed does = record {
+    now = locals;
+    left = w ∷ vs;
+    is_so = is_so;
+    does = does (at locals) vs;
+    stacked = ((typed, pushes_one a i v w pushes is_so (does s)), stacked);
+    holds = holds;
+  }
+
+  gives_two : (i : Instr) (a b : Code) (ty : ValueTy) (u v w : W.Value) (stack : List Pushed) (now : Setting)
+      (locals : List W.Value) (vs : Stack)
+      → Pushes a u → Pushes b v → Stacked stack vs → Holds now locals → is_straight i ≡ true → ty_of w ≡ ty
+      → ((t : State) (us : Stack) → compute i t (v ∷ u ∷ us) ≡ finished t (w ∷ us))
+      → Went ((ty, a then (b then one i)) ∷ stack, now) i locals (v ∷ u ∷ vs)
+  gives_two i a b ty u v w stack now locals vs first second stacked holds is_so typed does = record {
+    now = locals;
+    left = w ∷ vs;
+    is_so = is_so;
+    does = does (at locals) vs;
+    stacked = ((typed, pushes_two a b i u v w first second is_so (does s)), stacked);
+    holds = holds;
+  }
+
+  -- The value on top is a number of the type that the code knows.
+  pop_i64 : (P : Stack → Type 0) (a : Code) (rest : List Pushed) (vs : Stack) → Stacked ((int W.i64, a) ∷ rest) vs
+      → ((n : ℕ) (us : Stack) → Pushes a (i64_of n) → Stacked rest us → P (i64_of n ∷ us)) → P vs
+  pop_i64 _ _ _ [] never _ = absurd never
+  pop_i64 P a _ (v ∷ us) (means, more) next =
+      let (n, is) = is_i64 v means.0 in
+      subst (λ w. P (w ∷ us)) (sym is) (next n us (subst (Pushes a) is means.1) more)
+
+  pop_i32 : (P : Stack → Type 0) (a : Code) (rest : List Pushed) (vs : Stack) → Stacked ((int W.i32, a) ∷ rest) vs
+      → ((n : ℕ) (us : Stack) → Pushes a (i32_of n) → Stacked rest us → P (i32_of n ∷ us)) → P vs
+  pop_i32 _ _ _ [] never _ = absurd never
+  pop_i32 P a _ (v ∷ us) (means, more) next =
+      let (n, is) = is_i32 v means.0 in
+      subst (λ w. P (w ∷ us)) (sym is) (next n us (subst (Pushes a) is means.1) more)
+
+  pop_f64 : (P : Stack → Type 0) (a : Code) (rest : List Pushed) (vs : Stack) → Stacked ((float W.f64, a) ∷ rest) vs
+      → ((n : ℕ) (us : Stack) → Pushes a (float_of W.f64 n) → Stacked rest us → P (float_of W.f64 n ∷ us)) → P vs
+  pop_f64 _ _ _ [] never _ = absurd never
+  pop_f64 P a _ (v ∷ us) (means, more) next =
+      let (n, is) = is_f64 v means.0 in
+      subst (λ w. P (w ∷ us)) (sym is) (next n us (subst (Pushes a) is means.1) more)
+
+  effect_runs : (i : Instr) (stack : List Pushed) (now : Setting) (locals : List W.Value) (vs : Stack)
+      → Stacked stack vs → Holds now locals
+      → IfSome (effect types i stack now) λ next. Went next i locals vs
+  unfolding compute
+  effect_runs (W.const v) stack now locals vs stacked holds =
+      record { now = locals; left = v ∷ vs; is_so = refl; does = refl; stacked = ((refl, λ _. refl), stacked); holds = holds }
+  effect_runs (W.local_get x) stack now locals vs stacked holds = gets x stack now locals vs stacked holds (types x) refl
+  effect_runs (W.local_set x) ((ty, a) ∷ stack) now locals (v ∷ vs) (means, stacked) holds =
+      puts x ty a v stack now locals vs means stacked holds (types x) refl
+  effect_runs (W.local_set _) (_ ∷ _) _ _ [] never _ = absurd never
+  effect_runs (W.unary W.i64 op) ((int W.i64, a) ∷ stack) now locals vs stacked holds =
+      pop_i64 (Went _ (W.unary W.i64 op) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.unary W.i64 op) a (int W.i64) (i64_of n) _ stack now locals us pushes more holds refl refl λ _ _. refl
+  effect_runs (W.eqz W.i64) ((int W.i64, a) ∷ stack) now locals vs stacked holds =
+      pop_i64 (Went _ (W.eqz W.i64) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.eqz W.i64) a (int W.i32) (i64_of n) _ stack now locals us pushes more holds refl refl λ _ _. refl
+  effect_runs (W.change (W.extend_i32 sign)) ((int W.i32, a) ∷ stack) now locals vs stacked holds =
+      pop_i32 (Went _ (W.change (W.extend_i32 sign)) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.change (W.extend_i32 sign)) a (int W.i64) (i32_of n) _ stack now locals us pushes more holds refl refl
+          λ _ _. refl
+  effect_runs (W.change (W.extend_low W.i64 w)) ((int W.i64, a) ∷ stack) now locals vs stacked holds =
+      pop_i64 (Went _ (W.change (W.extend_low W.i64 w)) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.change (W.extend_low W.i64 w)) a (int W.i64) (i64_of n) _ stack now locals us pushes more holds refl
+          refl λ _ _. refl
+  effect_runs (W.change (W.to_int W.f64)) ((float W.f64, a) ∷ stack) now locals vs stacked holds =
+      pop_f64 (Went _ (W.change (W.to_int W.f64)) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.change (W.to_int W.f64)) a (int W.i64) (float_of W.f64 n) _ stack now locals us pushes more holds refl
+          refl λ _ _. refl
+  effect_runs (W.change (W.to_float W.f64)) ((int W.i64, a) ∷ stack) now locals vs stacked holds =
+      pop_i64 (Went _ (W.change (W.to_float W.f64)) locals) a stack vs stacked λ n us pushes more.
+        gives_one (W.change (W.to_float W.f64)) a (float W.f64) (i64_of n) _ stack now locals us pushes more holds refl
+          refl λ _ _. refl
+  effect_runs (W.compare W.i64 op) ((int W.i64, b) ∷ (int W.i64, a) ∷ stack) now locals vs stacked holds =
+      pop_i64 (Went _ (W.compare W.i64 op) locals) b ((int W.i64, a) ∷ stack) vs stacked λ n us second more.
+        pop_i64 (λ us. Went _ (W.compare W.i64 op) locals (i64_of n ∷ us)) a stack us more λ k us first more.
+          gives_two (W.compare W.i64 op) a b (int W.i32) (i64_of k) (i64_of n) _ stack now locals us first second more holds
+            refl refl λ _ _. refl
+  effect_runs (W.binary W.i64 op) ((int W.i64, b) ∷ (int W.i64, a) ∷ stack) now locals vs stacked holds =
+      if_only (never_traps op b) _ λ safe.
+        pop_i64 (Went _ (W.binary W.i64 op) locals) b ((int W.i64, a) ∷ stack) vs stacked λ n us second more.
+          pop_i64 (λ us. Went _ (W.binary W.i64 op) locals (i64_of n ∷ us)) a stack us more λ k us first more.
+            let (c, is) = answers op b k n safe second in
+            gives_two (W.binary W.i64 op) a b (int W.i64) (i64_of k) (i64_of n) (i64_of c) stack now locals us first second
+              more holds refl refl λ _ _. rw is refl
+  effect_runs _ _ _ _ _ _ _ = tt
+
+  -- The code runs to its end, with nothing on the stack and the locals that were found.
+  abbrev Ends : Code → List W.Value → Stack → Setting → Type 0
+  Ends code locals vs final =
+      (after : List W.Value) × (execute code (at locals) vs ≡ some (at after, [])) × Holds final after
+
+  goes_first : (i : Instr) (rest : Code) (locals : List W.Value) (vs : Stack)
+      → ((stack : List Pushed) (now : Setting) (locals : List W.Value) (vs : Stack)
+          → Stacked stack vs → Holds now locals → IfSome (effects types rest stack now) (Ends rest locals vs))
+      → (o : Option (List Pushed × Setting)) → IfSome o (λ next. Went next i locals vs)
+      → IfSome (bind o λ next. effects types rest next.0 next.1) (Ends (i ⨾ rest) locals vs)
+  goes_first _ _ _ _ _ none _ = tt
+  goes_first i rest locals vs later (some next) went =
+      if_some_map (effects types rest next.0 next.1) (later next.0 next.1 went.now went.left went.stacked went.holds)
+        λ final it.
+          (it.0, step_in i rest (at locals) (at went.now) vs went.left went.is_so went.does ∙ it.1, it.2)
+
+  pub effects_run : (code : Code) (stack : List Pushed) (now : Setting) (locals : List W.Value) (vs : Stack)
+      → Stacked stack vs → Holds now locals → IfSome (effects types code stack now) (Ends code locals vs)
+  unfolding effects
+  effects_run done [] now locals [] _ holds = (locals, refl, holds)
+  effects_run done [] _ _ (_ ∷ _) never _ = absurd never
+  effects_run done (_ ∷ _) _ _ _ _ _ = tt
+  effects_run (i ⨾ rest) stack now locals vs stacked holds =
+      goes_first i rest locals vs (effects_run rest) (effect types i stack now) (effect_runs i stack now locals vs stacked holds)
+
+  -- ---- The selects
+
+  mod _ (has : (x : ℕ) (ty : ValueTy) → types x ≡ some ty
+        → (v : W.Value) × (get_elem? s.locals x ≡ some v) × (ty_of v ≡ ty))
+      (test : Code) (b : Bool) (tests : (vs : Stack) → execute test s vs ≡ some (s, i64_of (bit b) ∷ vs))
+      (on_true on_false : Setting) (after_true after_false : List W.Value)
+      (true_holds : Holds on_true after_true) (false_holds : Holds on_false after_false) where
+    -- What the arm that the test picks leaves in a local.
+    abbrev after_arm : ℕ → Option W.Value
+    after_arm x = cond b (get_elem? after_true x) (get_elem? after_false x)
+
+    picks : (b : Bool) (u v : W.Value)
+        → cond (eqb (cond (eqb (bit b) 0) 1 0) 0) u v ≡ cond b u v
+    picks true _ _ = refl
+    picks false _ _ = refl
+
+    -- Both of a local's values on the stack, then the one of the arm that the test picks.
+    pick_runs : (x : ℕ) (ty : ValueTy) → types x ≡ some ty → (rest : Code) (vs : Stack)
+        → (v : W.Value) × (after_arm x ≡ some v)
+          × (execute (value_in on_false x then (value_in on_true x then (test then W.eqz W.i64 ⨾ W.select ⨾ rest))) s vs
+            ≡ execute rest s (v ∷ vs))
+    unfolding compute
+    pick_runs x ty is rest vs =
+        let (u, u_there, u_means) = true_holds.known x ty is in
+        let (w, w_there, w_means) = false_holds.known x ty is in
+        let picking = W.eqz W.i64 ⨾ W.select ⨾ rest in
+        (cond b u w, by_test' b u_there w_there,
+          execute_then (value_in on_false x) _ s s vs (w ∷ vs) (w_means.1 vs)
+          ∙ (execute_then (value_in on_true x) (test then picking) s s (w ∷ vs) (u ∷ w ∷ vs) (u_means.1 (w ∷ vs))
+            ∙ (execute_then test picking s s (u ∷ w ∷ vs) (i64_of (bit b) ∷ u ∷ w ∷ vs) (tests (u ∷ w ∷ vs))
+              ∙ ap (λ v. execute rest s (v ∷ vs)) (picks b u w))))
+      where
+        by_test' : (b : Bool) {u w : W.Value} {l r : Option W.Value} → l ≡ some u → r ≡ some w
+            → cond b l r ≡ some (cond b u w)
+        by_test' true is _ = is
+        by_test' false _ is = is
+
+    -- The locals once those of `xs` are set.
+    record Selected (xs : List ℕ) (vs : Stack) : Type 0 where
+      after : List W.Value
+      runs : execute (selects test on_true on_false xs) s vs ≡ some (at after, vs)
+      same_length : length after ≡ length s.locals
+      holds : (y : ℕ) → get_elem? after y ≡ cond (any (eqb y) xs) (after_arm y) (get_elem? s.locals y)
+
+    selects_run : (xs : List ℕ) → ((x : ℕ) → any (eqb x) xs ≡ true → (ty : ValueTy) × (types x ≡ some ty))
+        → (vs : Stack) → Selected xs vs
+    unfolding selects compute
+    selects_run [] _ vs = record { after = s.locals; runs = refl; same_length = refl; holds = λ _. refl }
+    selects_run (x ∷ rest) typed vs =
+        let (ty, is) = typed x grind_qf in
+        let (v, is_v, picked) = pick_runs x ty is (selects test on_true on_false rest then one (W.local_set x)) vs in
+        let it = selects_run rest (λ y later. typed y (grind_qf only later)) (v ∷ vs) in
+        let (_, there, _) = has x ty is in
+        let inside : x < length it.after = rw it.same_length (index_in_bounds s.locals x _ there) in
+        let fits : ltb x (length it.after) ≡ true = (ltb-eq-true_iff x (length it.after)).1 inside in
+        record {
+          after = set it.after x v;
+          runs =
+            picked
+            ∙ (execute_then (selects test on_true on_false rest) (one (W.local_set x)) s (at it.after) (v ∷ vs) (v ∷ vs) it.runs
+              ∙ step_in (W.local_set x) done (at it.after) (at (set it.after x v)) (v ∷ vs) vs refl (rw fits refl));
+          same_length = length-set it.after x v ∙ it.same_length;
+          holds = λ y. by_equality y x
+            (λ same.
+              let hit : any (eqb y) (x ∷ rest) ≡ true = grind_qf only same in
+              rw hit (ap (get_elem? (set it.after x v)) same ∙ get_set_same it.after x v inside ∙ sym is_v ∙ ap after_arm (sym same)))
+            λ differs.
+              let miss : eqb y x ≡ false = grind_qf only differs in
+              rw miss (get_set_other it.after x y v (λ same. differs (sym same)) ∙ it.holds y);
+        }
+
+    -- Where every local that an arm sets is among `xs`, that is all of what the arm leaves.
+    selects_end : (xs : List ℕ)
+        → ((x : ℕ) → any (eqb x) xs ≡ (is_set x on_true || is_set x on_false))
+        → (vs : Stack)
+        → execute (selects test on_true on_false xs) s vs ≡ some (at (cond b after_true after_false), vs)
+    selects_end xs has_all vs =
+        let it = selects_run xs typed vs in
+        it.runs ∙ ap (λ l. some (at l, vs)) (same_lists it.after _ λ y. it.holds y ∙ by_test (any (eqb y) xs)
+          (λ among. rw among (arm_at b y))
+          λ missing. rw missing (unset b y (grind_qf only (has_all y, missing)) (grind_qf only (has_all y, missing))))
+      where
+        typed : (x : ℕ) → any (eqb x) xs ≡ true → (ty : ValueTy) × (types x ≡ some ty)
+        typed x among = by_test (is_set x on_true) (true_holds.typed x)
+            λ other. false_holds.typed x (grind_qf only (has_all x, among, other))
+
+        arm_at : (b : Bool) (y : ℕ)
+            → cond b (get_elem? after_true y) (get_elem? after_false y) ≡ get_elem? (cond b after_true after_false) y
+        arm_at true _ = refl
+        arm_at false _ = refl
+
+        unset : (b : Bool) (y : ℕ) → is_set y on_true ≡ false → is_set y on_false ≡ false
+            → get_elem? s.locals y ≡ get_elem? (cond b after_true after_false) y
+        unset true y missing _ = sym (true_holds.others y missing)
+        unset false y _ missing = sym (false_holds.others y missing)
+
+-- ---- The types that the code knows are the locals'
+
+held_typed : (f : Bool) (n : ℕ) → ty_of (held_value f n) ≡ held_type f
+held_typed false _ = refl
+held_typed true _ = refl
+
+pub locals_typed : (promoted : List Promoted) (scene : Scene) (s : State)
+    → get_elem? s.locals frame_pointer ≡ some (i64_of scene.frame.pointer) → Held promoted scene s
+    → (x : ℕ) (ty : ValueTy) → local_type promoted x ≡ some ty
+    → (v : W.Value) × (get_elem? s.locals x ≡ some v) × (ty_of v ≡ ty)
+unfolding local_type
+locals_typed [] scene s pointer _ x ty is =
+    let (at_zero, same) = only_if_found (eqb x frame_pointer) (int W.i64) is in
+    let x_is : x ≡ frame_pointer = grind_qf only at_zero in
+    (i64_of scene.frame.pointer, ap (get_elem? s.locals) x_is ∙ pointer, same)
+locals_typed (p ∷ rest) scene s pointer held x ty is = by_test (eqb x p.index)
+    (λ here.
+      let x_is : x ≡ p.index = grind_qf only here in
+      let same : held_type p.float ≡ ty = some-injective _ _ (rw here at is) in
+      (held_value p.float _, ap (get_elem? s.locals) x_is ∙ held.1, held_typed p.float _ ∙ same))
+    λ elsewhere. locals_typed rest scene s pointer held.2 x ty (rw elsewhere at is)
+
+-- ---- What is proved of an arm holds of the selects
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (Fits : Memory → Locals → State → Type 0)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ) where
+  -- An arm that ended in a state followed MIR to it, so code that goes on from that state does; or
+  -- its MIR may fault or strays, and then any code follows it.
+  carried : {labels : ℕ → ℕ} {before : Now} {t : Tree (Op ⊕ Call) Flow} {s : State} {vs : Stack} {rest : Code} {fuel : ℕ}
+      → After h wasm platform answers Fits Gives limit (λ depth. suc (labels depth)) before t [] done (finished s [])
+      → fuel ≤ limit
+      → After h wasm platform answers Fits Gives limit labels before t vs rest (run h wasm fuel s vs rest)
+  unfolding run
+  carried (spent _ _ never) _ = absurd (cc only never)
+  carried (may_fault it) _ = may_fault it
+  carried (stops _ _ _ never) _ = absurd (cc only never)
+  carried (halts _ _ never) _ = absurd (cc only never)
+  carried (goes_on {fuel = zero} _ _ _ _ never) _ = absurd (cc only never)
+  carried {s = s} {vs = vs} {rest = rest} {fuel = fuel} (goes_on {after = after} {locals = locals} {s = s'} {fuel = suc _} it fits heard _ is) within =
+      let same : s' ≡ s = ap (λ (o : Outcome). elim o [ finished t _ ↦ t | _ ↦ s ]) (sym is) in
+      goes_on {fuel = fuel} it (subst (Fits after.memory locals) same fits) (subst (Heard platform after) same heard) within refl
+  carried (leaves _ _ _ never) _ = absurd (cc only never)
+  carried (hands_back _ _ _ never) _ = absurd (cc only never)
+  carried (strays it gives) _ = strays it gives
+
+  -- So straight code that ends as an arm does follows what the arm follows. It has at least as many
+  -- instructions, so where the fuel is enough for it, it is enough for the arm.
+  same_end : {labels : ℕ → ℕ} {before : Now} {t : Tree (Op ⊕ Call) Flow} {s s' : State} {vs : Stack}
+      (arm code rest : Code) (fuel : ℕ)
+      → execute arm s [] ≡ some (s', []) → execute code s vs ≡ some (s', vs) → steps arm ≤ steps code
+      → Heard platform before s → fuel ≤ limit
+      → Here h wasm platform answers Fits Gives limit labels before t s arm
+      → After h wasm platform answers Fits Gives limit labels before t vs rest (run h wasm fuel s vs (code then rest))
+  unfolding run
+  same_end {labels} {before} {t} {s} {s'} {vs} arm code rest fuel arm_runs runs longer heard within here =
+      by_test (leb fuel (steps code))
+        (λ less.
+          let (store, ran_out, kept) =
+            runs_short h wasm rest s' vs code fuel s vs runs ((leb-eq-true_iff fuel (steps code)).0 less) in
+          spent_here h wasm platform answers Fits Gives limit s heard
+            (store, ran_out, kept ∙ execute_same code s s' vs vs runs))
+        λ more.
+          let enough : steps code < fuel = (leb-eq-false_iff fuel (steps code)).0 more in
+          let left : fuel - steps arm ≡ suc (fuel - steps arm - 1) = omega only (enough, longer) in
+          let ends : run h wasm fuel s [] (arm then done) ≡ finished s' [] =
+            ends_with h wasm done s' [] arm fuel s [] arm_runs (omega only (enough, longer))
+            ∙ ap (λ n. run h wasm n s' [] done) left in
+          subst (After h wasm platform answers Fits Gives limit labels before t vs rest)
+            (sym (ends_with h wasm rest s' vs code fuel s vs runs enough))
+            (carried {labels = labels}
+              (subst (After h wasm platform answers Fits Gives limit (λ depth. suc (labels depth)) before t [] done) ends
+                (here fuel within))
+              (omega only within))
+
+  -- A test that is a local reads what its code is known to push.
+  local_reads : (test : Code) (s : State) (n : ℕ) → is_local test ≡ true
+      → ((vs : Stack) → Leads h wasm s vs test s (i64_of n ∷ vs))
+      → (vs : Stack) → execute test s vs ≡ some (s, i64_of n ∷ vs)
+  unfolding run perform compute
+  local_reads (W.local_get x ⨾ done) s n _ leads vs =
+      ap (λ (o : Option W.Value). goes true (elim o [ some w ↦ finished s (w ∷ vs) | none ↦ stuck ]) (execute done))
+        (by_value (get_elem? s.locals x) refl ((leads []).goes done 3))
+    where
+      top : Outcome → W.Value
+      top (finished _ (v ∷ _)) = v
+      top _ = i64_of 0
+
+      by_value : (o : Option W.Value) → get_elem? s.locals x ≡ o
+          → Goes h wasm 3
+              (elim (elim o as (λ _. Outcome) [ some w ↦ finished s (w ∷ []) | none ↦ stuck ]) as (λ _. Outcome) [
+                | finished s' vs' ↦ finished s' vs'
+                | other ↦ other
+              ])
+              s (i64_of n ∷ []) done
+          → get_elem? s.locals x ≡ some (i64_of n)
+      by_value (some v) is (inl (_, never, _)) = absurd (cc only never)
+      by_value (some v) is (inr (zero, _, never)) = absurd (cc only never)
+      by_value (some v) is (inr (suc _, _, same)) = is ∙ ap (λ o. some (top o)) same
+      by_value none _ (inl (_, never, _)) = absurd (cc only never)
+      by_value none _ (inr (zero, _, never)) = absurd (cc only never)
+      by_value none _ (inr (suc _, _, never)) = absurd (cc only never)
+  local_reads _ _ _ never _ _ = absurd (cc only never)
+
+  -- The selects follow what the arm that the test picks follows.
+  selects_here : {labels : ℕ → ℕ} {before : Now} {on_true on_false : Tree (Op ⊕ Call) Flow} {test yes no code : Code}
+      {s : State} {vs : Stack} (types : ℕ → Option ValueTy) (rest : Code) (fuel : ℕ) (b : Bool)
+      → select_code types test yes no ≡ some code
+      → ((x : ℕ) (ty : ValueTy) → types x ≡ some ty
+          → (v : W.Value) × (get_elem? s.locals x ≡ some v) × (ty_of v ≡ ty))
+      → Heard platform before s → fuel ≤ limit
+      → ((vs : Stack) → Leads h wasm s vs test s (i64_of (bit b) ∷ vs))
+      → Here h wasm platform answers Fits Gives limit labels before on_true s yes
+      → Here h wasm platform answers Fits Gives limit labels before on_false s no
+      → After h wasm platform answers Fits Gives limit labels before (cond b on_true on_false) vs rest
+          (run h wasm fuel s vs (code then rest))
+  selects_here {labels} {before} {on_true} {on_false} {test} {yes} {no} {code} {s} {vs} types rest fuel b found has heard
+        within leads yes_here no_here =
+      let (_, first, r1) = bind_found (only_if (is_local test && (is_short longest_arm yes && is_short longest_arm no)) tt) _ found in
+      let (yes_sets, is_yes, r2) = bind_found (effects types yes [] []) _ r1 in
+      let (no_sets, is_no, r3) = bind_found (effects types no [] []) _ r2 in
+      let xs = all_set yes_sets (all_set no_sets []) in
+      let (fair, is_code) = only_if_found _ (selects test yes_sets no_sets xs) r3 in
+      let start = holds_first types s has in
+      let (after_yes, yes_runs, yes_holds) =
+        from_some (effects types yes [] []) is_yes (effects_run types s yes [] [] s.locals [] tt start) in
+      let (after_no, no_runs, no_holds) =
+        from_some (effects types no [] []) is_no (effects_run types s no [] [] s.locals [] tt start) in
+      let tests = local_reads test s (bit b) (grind_qf only ((only_if_found _ tt first).0)) leads in
+      let runs =
+        selects_end types s has test b tests yes_sets no_sets after_yes after_no yes_holds no_holds xs
+          (λ x. all_set_has x yes_sets (all_set no_sets []) ∙ rw (all_set_has x no_sets []) grind_qf) vs in
+      let ends : execute code s vs ≡ some (at types s (cond b after_yes after_no), vs) =
+        subst (λ c. execute c s vs ≡ some (at types s (cond b after_yes after_no), vs)) is_code runs in
+      let yes_fits : steps yes ≤ steps code =
+        subst (λ c. steps yes ≤ steps c) is_code ((leb-eq-true_iff _ _).0 (grind_qf only fair)) in
+      let no_fits : steps no ≤ steps code =
+        subst (λ c. steps no ≤ steps c) is_code ((leb-eq-true_iff _ _).0 (grind_qf only fair)) in
+      by_arm b ends
+        (λ ends. same_end {labels = labels} yes code rest fuel yes_runs ends yes_fits heard within yes_here)
+        λ ends. same_end {labels = labels} no code rest fuel no_runs ends no_fits heard within no_here
+    where
+      by_arm : (b : Bool) {l r : List W.Value} → execute code s vs ≡ some (at types s (cond b l r), vs)
+          → (execute code s vs ≡ some (at types s l, vs)
+            → After h wasm platform answers Fits Gives limit labels before on_true vs rest (run h wasm fuel s vs (code then rest)))
+          → (execute code s vs ≡ some (at types s r, vs)
+            → After h wasm platform answers Fits Gives limit labels before on_false vs rest (run h wasm fuel s vs (code then rest)))
+          → After h wasm platform answers Fits Gives limit labels before (cond b on_true on_false) vs rest
+              (run h wasm fuel s vs (code then rest))
+      by_arm true ends picked _ = picked ends
+      by_arm false ends _ picked = picked ends
+
+-- ---- The code of an `if`
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ)
+    (promoted : List Promoted) (promoted_valid : valid promoted ≡ true) where
+  -- As `Statements.cond_ok`, with selects where `branch_code` picks them.
+  pub branch_ok : {labels : ℕ → ℕ} (condition : Operand) (on_true on_false : Body) {test : Number}
+      {test' yes no : Code}
+      → read this.context this.plan this.places condition ≡ some test
+      → word_code (code_frame_in promoted (the_frame this)) test.low ≡ some test'
+      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit (λ depth. suc (labels depth))
+          (run_body this.context (local_types this.f) on_true) yes
+      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit (λ depth. suc (labels depth))
+          (run_body this.context (local_types this.f) on_false) no
+      → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+          (λ locals. run_statement this.context (local_types this.f) (Statement.cond condition on_true on_false) locals)
+          (branch_code promoted test' yes no)
+  branch_ok {labels} condition on_true on_false {test} {test'} {yes} {no} is_test is_code yes_ok no_ok =
+      by_select (select_code (local_type promoted) test' yes no) refl
+    where
+      by_select : (o : Option Code) → select_code (local_type promoted) test' yes no ≡ o
+          → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+              (λ locals. run_statement this.context (local_types this.f) (Statement.cond condition on_true on_false) locals)
+              (elim o [ some code ↦ code | none ↦ test' then W.eqz W.i64 ⨾ W.if W.plain no yes ⨾ done ])
+      by_select none _ =
+          cond_ok h wasm platform answers this scope touched t helps Gives limit promoted promoted_valid {labels = labels}
+            condition on_true on_false is_test is_code yes_ok no_ok
+      by_select (some code) found =
+          cond_by h wasm platform answers this scope touched t helps Gives limit promoted promoted_valid {labels = labels}
+            condition on_true on_false is_test is_code
+            λ rest fuel before locals s vs b st heard within leads.
+              selects_here h wasm platform answers (StandsP this promoted scope touched t) Gives limit {labels = labels}
+                (local_type promoted) rest fuel b found
+                (locals_typed promoted _ s (view_in promoted st.shows).pointer (held_in promoted st.shows))
+                heard within leads
+                (λ fuel' within'. yes_ok done fuel' before locals s [] st heard within')
+                (λ fuel' within'. no_ok done fuel' before locals s [] st heard within')

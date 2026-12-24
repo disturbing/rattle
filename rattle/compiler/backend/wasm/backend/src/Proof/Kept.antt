@@ -1,0 +1,291 @@
+-- Code that calls no import keeps the host's history: it is the host's record of what it was asked.
+--
+-- `compute_same` follows `compute_keeps` in `model/src/Fuel.antt`, with equal histories in place of
+-- a suffix.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌≤◌
+from Wasm.Floats use Changed, changed, float_width, ill_typed, is_float, is_int, is_value
+from Wasm.Interpreter use
+    Host, Outcome, branching, compute, finish_change, finished, out_of_fuel, perform, returning, run, stuck,
+    trapping
+from Wasm.Memory use is_inside, size_of
+from Wasm.Numbers use binary_bits, value
+from Wasm.Step use Event, Stack, State, Store
+from Wasm.Syntax use
+    Code, Instr, Ty, Value, binary, br, br_if, br_table, change, compare, const, drop, eqz, f32, f64,
+    float_binary, float_compare, float_of, float_unary, global_get, global_set, i32, i32_of, i64, i64_of,
+    load, load_float, local_get, local_set, local_tee, memory_copy, memory_fill, memory_size, nop, return,
+    select, store, store_float, unary, unreachable, done, Module, ◌then◌, ◌⨾◌
+use Wasm.Syntax as W
+from WasmCompiler.Straight use execute, goes, is_straight
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The outcome's store, where it has one, has the history `earlier`.
+abbrev pub Same : List Event → Outcome → Type 0
+Same earlier (finished s _) = s.store.history ≡ earlier
+Same earlier (branching _ s _) = s.store.history ≡ earlier
+Same earlier (returning s _) = s.store.history ≡ earlier
+Same earlier (trapping t) = t.history ≡ earlier
+Same _ stuck = Unit
+Same earlier (out_of_fuel t) = t.history ≡ earlier
+
+same : (s : State) → s.store.history ≡ s.store.history
+same s = refl
+
+either_same : {earlier : List Event} {yes other : Outcome}
+    → (b : Bool) → Same earlier yes → Same earlier other → Same earlier (cond b yes other)
+either_same true it _ = it
+either_same false _ other = other
+
+change_same : (s : State) (vs : Stack) (x : Changed) → Same s.store.history (finish_change s vs x)
+change_same s _ (is_int _ (some _)) = same s
+change_same s _ (is_int _ none) = same s
+change_same s _ (is_float _ _ _) = same s
+change_same s _ (is_value _) = same s
+change_same _ _ ill_typed = tt
+
+binary_same : (s : State) (vs : Stack) (ty : Ty) (c : Option ℕ)
+    → Same s.store.history
+        (elim c [ some c ↦ finished s (value ty c ∷ vs) | none ↦ trapping s.store ])
+binary_same s _ _ (some _) = same s
+binary_same s _ _ none = same s
+
+found_same : (s : State) (vs : Stack) (found : Option Value)
+    → Same s.store.history (elim found [ some v ↦ finished s (v ∷ vs) | none ↦ stuck ])
+found_same s _ (some _) = same s
+found_same _ _ none = tt
+
+pub compute_same : (i : Instr) (s : State) (vs : Stack) → Same s.store.history (compute i s vs)
+unfolding compute
+compute_same nop s _ = same s
+compute_same unreachable s _ = same s
+compute_same drop s (_ ∷ _) = same s
+compute_same select s (i32_of _ ∷ _ ∷ _ ∷ _) = same s
+compute_same (const _) s _ = same s
+compute_same (unary i32 _) s (i32_of _ ∷ _) = same s
+compute_same (unary i64 _) s (i64_of _ ∷ _) = same s
+compute_same (binary i32 op) s (i32_of b ∷ i32_of a ∷ vs) = binary_same s vs i32 (binary_bits op 32 a b)
+compute_same (binary i64 op) s (i64_of b ∷ i64_of a ∷ vs) = binary_same s vs i64 (binary_bits op 64 a b)
+compute_same (compare i32 _) s (i32_of _ ∷ i32_of _ ∷ _) = same s
+compute_same (compare i64 _) s (i64_of _ ∷ i64_of _ ∷ _) = same s
+compute_same (eqz i32) s (i32_of _ ∷ _) = same s
+compute_same (eqz i64) s (i64_of _ ∷ _) = same s
+compute_same (float_unary f32 _) s (float_of f32 _ ∷ _) = same s
+compute_same (float_binary f32 _) s (float_of f32 _ ∷ float_of f32 _ ∷ _) = same s
+compute_same (float_compare f32 _) s (float_of f32 _ ∷ float_of f32 _ ∷ _) = same s
+compute_same (float_unary f64 _) s (float_of f64 _ ∷ _) = same s
+compute_same (float_binary f64 _) s (float_of f64 _ ∷ float_of f64 _ ∷ _) = same s
+compute_same (float_compare f64 _) s (float_of f64 _ ∷ float_of f64 _ ∷ _) = same s
+compute_same (change c) s (v ∷ vs) = change_same s vs (changed c v)
+compute_same (local_get x) s vs = found_same s vs (get_elem? s.locals x)
+compute_same (local_set x) s (_ ∷ _) = either_same (ltb x (length s.locals)) (same s) tt
+compute_same (local_tee x) s (_ ∷ _) = either_same (ltb x (length s.locals)) (same s) tt
+compute_same (global_get x) s vs = found_same s vs (get_elem? s.store.globals x)
+compute_same (global_set x) s (_ ∷ _) = either_same (ltb x (length s.store.globals)) (same s) tt
+compute_same (load _ w _ offset) s (i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (size_of w)) (same s) (same s)
+compute_same (store i32 w offset) s (i32_of _ ∷ i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (size_of w)) (same s) (same s)
+compute_same (store i64 w offset) s (i64_of _ ∷ i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (size_of w)) (same s) (same s)
+compute_same (load_float ty offset) s (i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (float_width ty / 8)) (same s) (same s)
+compute_same (store_float f32 offset) s (float_of f32 _ ∷ i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (float_width f32 / 8)) (same s) (same s)
+compute_same (store_float f64 offset) s (float_of f64 _ ∷ i32_of address ∷ _) =
+    either_same (is_inside s.store.memory (address + offset) (float_width f64 / 8)) (same s) (same s)
+compute_same memory_copy s (i32_of size ∷ i32_of from ∷ i32_of to ∷ _) =
+    either_same (is_inside s.store.memory from size && is_inside s.store.memory to size) (same s) (same s)
+compute_same memory_fill s (i32_of size ∷ i32_of _ ∷ i32_of to ∷ _) =
+    either_same (is_inside s.store.memory to size) (same s) (same s)
+compute_same memory_size s _ = same s
+compute_same (br _) s _ = same s
+compute_same (br_table _ _) s (i32_of _ ∷ _) = same s
+compute_same return s _ = same s
+compute_same (br_if _) s (i32_of c ∷ _) = either_same (eqb c 0) (same s) (same s)
+-- Whatever is left is ill typed.
+compute_same (binary i32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (binary i64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (compare i32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (compare i64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (store i32 _ _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_same (store i64 _ _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_unary f32 _) _ (float_of f64 _ ∷ _) = tt
+compute_same (float_binary f32 _) _ (float_of f64 _ ∷ _ ∷ _) = tt
+compute_same (float_binary f32 _) _ (float_of f32 _ ∷ float_of f64 _ ∷ _) = tt
+compute_same (float_compare f32 _) _ (float_of f64 _ ∷ _ ∷ _) = tt
+compute_same (float_compare f32 _) _ (float_of f32 _ ∷ float_of f64 _ ∷ _) = tt
+compute_same (store_float f32 _) _ (float_of f64 _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_unary f64 _) _ (float_of f32 _ ∷ _) = tt
+compute_same (float_binary f64 _) _ (float_of f32 _ ∷ _ ∷ _) = tt
+compute_same (float_binary f64 _) _ (float_of f64 _ ∷ float_of f32 _ ∷ _) = tt
+compute_same (float_compare f64 _) _ (float_of f32 _ ∷ _ ∷ _) = tt
+compute_same (float_compare f64 _) _ (float_of f64 _ ∷ float_of f32 _ ∷ _) = tt
+compute_same (store_float f64 _) _ (float_of f32 _ ∷ i32_of _ ∷ _) = tt
+compute_same (binary i32 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_same (binary i64 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_same (compare i32 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_same (compare i64 _) _ (float_of _ _ ∷ _ ∷ _) = tt
+compute_same (store i32 _ _) _ (float_of _ _ ∷ i32_of _ ∷ _) = tt
+compute_same (store i64 _ _) _ (float_of _ _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_binary f32 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (float_compare f32 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (store_float f32 _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_binary f32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (float_compare f32 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (store_float f32 _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_binary f64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (float_compare f64 _) _ (i32_of _ ∷ _ ∷ _) = tt
+compute_same (store_float f64 _) _ (i32_of _ ∷ i32_of _ ∷ _) = tt
+compute_same (float_binary f64 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (float_compare f64 _) _ (i64_of _ ∷ _ ∷ _) = tt
+compute_same (store_float f64 _) _ (i64_of _ ∷ i32_of _ ∷ _) = tt
+compute_same _ _ _ = tt
+
+
+goes_same : {earlier : List Event} {s' : State} {vs' : Stack} (b : Bool) (o : Outcome)
+    (next : State → Stack → Option (State × Stack))
+    → Same earlier o
+    → ((s₁ : State) (vs₁ : Stack) → next s₁ vs₁ ≡ some (s', vs') → s'.store.history ≡ s₁.store.history)
+    → goes b o next ≡ some (s', vs') → s'.store.history ≡ earlier
+goes_same true (finished s₁ vs₁) _ same_o later is = later s₁ vs₁ is ∙ same_o
+goes_same true (branching _ _ _) _ _ _ is = absurd (none-ne-some _ is)
+goes_same true (returning _ _) _ _ _ is = absurd (none-ne-some _ is)
+goes_same true (trapping _) _ _ _ is = absurd (none-ne-some _ is)
+goes_same true stuck _ _ _ is = absurd (none-ne-some _ is)
+goes_same true (out_of_fuel _) _ _ _ is = absurd (none-ne-some _ is)
+goes_same false _ _ _ _ is = absurd (none-ne-some _ is)
+
+-- Straight code keeps the history.
+pub execute_same : (code : Code) (s s' : State) (vs vs' : Stack)
+    → execute code s vs ≡ some (s', vs') → s'.store.history ≡ s.store.history
+execute_same done s s' vs vs' is = sym (ap (λ (o : Option (State × Stack)). elim o [ some (a, _) ↦ a.store.history | none ↦ s.store.history ]) is)
+execute_same (i ⨾ code) s s' vs vs' is =
+    goes_same (is_straight i) (compute i s vs) (execute code) (compute_same i s vs)
+      (λ s₁ vs₁ later. execute_same code s₁ s' vs₁ vs' later) is
+
+-- ---- Straight code, with the history where the fuel runs out
+--
+-- Adapted from `compiler/src/Straight.antt` (`Goes`, `performs`, `begins`, `straight`): where the
+-- fuel runs out, the store keeps the history of the state the code leads to.
+
+-- The fuel ran out at a store with the history of `s`.
+abbrev pub Spends : State → Outcome → Type 0
+Spends s o = (t : Store) × (o ≡ out_of_fuel t) × (t.history ≡ s.store.history)
+
+-- Run with `fuel`, the code runs out of it, or goes on to `rest` with no more fuel than it had.
+abbrev pub Goes : Host → Module → (fuel : ℕ) → Outcome → State → Stack → Code → Type 0
+Goes h m fuel outcome s vs rest =
+    Spends s outcome ⊎ ((more : ℕ) × (more ≤ fuel) × (outcome ≡ run h m more s vs rest))
+
+pub goes_within : {h : Host} {m : Module} {fuel fuel' : ℕ} {o : Outcome} {s : State} {vs : Stack}
+    {rest : Code}
+    → fuel ≤ fuel' → Goes h m fuel o s vs rest → Goes h m fuel' o s vs rest
+goes_within _ (inl ran_out) = inl ran_out
+goes_within less (inr (more, within, is)) = inr (more, omega only (less, within), is)
+
+pub performs : (h : Host) (m : Module) (fuel : ℕ) (s : State) (vs : Stack) (i : Instr)
+    → is_straight i ≡ true
+    → perform h m (suc fuel) s vs i ≡ compute i s vs
+unfolding perform
+performs _ _ _ _ _ (W.const _) _ = refl
+performs _ _ _ _ _ (W.binary _ _) _ = refl
+performs _ _ _ _ _ (W.compare _ _) _ = refl
+performs _ _ _ _ _ (W.change _) _ = refl
+performs _ _ _ _ _ (W.local_get _) _ = refl
+performs _ _ _ _ _ (W.local_set _) _ = refl
+performs _ _ _ _ _ (W.load _ _ _ _) _ = refl
+performs _ _ _ _ _ (W.store _ _ _) _ = refl
+performs _ _ _ _ _ (W.unary _ _) _ = refl
+performs _ _ _ _ _ (W.eqz _) _ = refl
+performs _ _ _ _ _ W.nop _ = refl
+performs _ _ _ _ _ W.drop _ = refl
+performs _ _ _ _ _ W.select _ = refl
+performs _ _ _ _ _ (W.local_tee _) _ = refl
+performs _ _ _ _ _ W.memory_copy _ = refl
+performs _ _ _ _ _ W.memory_fill _ = refl
+performs _ _ _ _ _ W.unreachable is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.return is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.global_get _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.global_set _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.memory_size is = absurd (true≢false (sym is))
+performs _ _ _ _ _ W.memory_grow is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_unary _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_binary _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.float_compare _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.load_float _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.store_float _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.block _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.loop _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.if _ _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br_if _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.br_table _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.call _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.call_indirect _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.label _ _ _ _) is = absurd (true≢false (sym is))
+performs _ _ _ _ _ (W.frame _ _ _ _) is = absurd (true≢false (sym is))
+
+abbrev go_on : Host → Module → (fuel : ℕ) → Code → Outcome → Outcome
+go_on h m fuel code (finished s vs) = run h m fuel s vs code
+go_on _ _ _ _ other = other
+
+begins : (h : Host) (m : Module) (fuel : ℕ) (s : State) (vs : Stack) (i : Instr) (code : Code)
+    → run h m (suc fuel) s vs (i ⨾ code) ≡ go_on h m fuel code (perform h m fuel s vs i)
+unfolding run
+begins h m fuel s vs i code = by_outcome (perform h m fuel s vs i)
+  where
+    by_outcome : (o : Outcome)
+        → elim o [ finished s' vs' ↦ run h m fuel s' vs' code | other ↦ other ] ≡ go_on h m fuel code o
+    by_outcome (finished _ _) = refl
+    by_outcome (branching _ _ _) = refl
+    by_outcome (returning _ _) = refl
+    by_outcome (trapping _) = refl
+    by_outcome stuck = refl
+    by_outcome (out_of_fuel _) = refl
+
+mod _ (h : Host) (m : Module) (rest : Code) (s' : State) (vs' : Stack) where
+  abbrev Runs : Code → Type 0
+  Runs code = (fuel : ℕ) (s : State) (vs : Stack)
+      → execute code s vs ≡ some (s', vs')
+      → Goes h m fuel (run h m fuel s vs (code then rest)) s' vs' rest
+
+  one_more : (fuel : ℕ) (i : Instr) (code : Code)
+      → Runs code
+      → (straight : Bool) (o : Outcome)
+      → goes straight o (execute code) ≡ some (s', vs')
+      → (straight ≡ true → Goes h m fuel (go_on h m fuel (code then rest) o) s' vs' rest)
+  one_more fuel _ _ code_runs true (finished s vs) is _ = code_runs fuel s vs is
+  one_more _ _ _ _ true (branching _ _ _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (returning _ _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (trapping _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true stuck is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ true (out_of_fuel _) is _ = absurd (none-ne-some _ is)
+  one_more _ _ _ _ false _ _ is = absurd (true≢false (sym is))
+
+  is_true : (b : Bool) (o : Outcome) (next : State → Stack → Option (State × Stack))
+      → goes b o next ≡ some (s', vs')
+      → b ≡ true
+  is_true true _ _ _ = refl
+  is_true false _ _ is = absurd (none-ne-some _ is)
+
+  pub straight : (code : Code) → Runs code
+  unfolding run perform
+  straight done fuel s vs is =
+      inr (fuel, omega, ap (λ end. elim end [ some (a, b) ↦ run h m fuel a b rest | none ↦ stuck ]) is)
+  straight (i ⨾ code) zero s vs is = inl (_, refl, sym (execute_same (i ⨾ code) s s' vs vs' is))
+  straight (i ⨾ code) (suc zero) s vs is = inl (_, refl, sym (execute_same (i ⨾ code) s s' vs vs' is))
+  straight (i ⨾ code) (suc (suc fuel)) s vs is =
+      let is_so = is_true (is_straight i) (compute i s vs) (execute code) is in
+      subst (λ o. Goes h m (suc (suc fuel)) o s' vs' rest)
+        (sym (
+          begins h m (suc fuel) s vs i (code then rest)
+          ∙ ap (go_on h m (suc fuel) (code then rest)) (performs h m fuel s vs i is_so)))
+        (goes_within (omega only)
+          (one_more (suc fuel) i code (straight code) (is_straight i) (compute i s vs) is is_so))

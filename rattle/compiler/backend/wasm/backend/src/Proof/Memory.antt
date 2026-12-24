@@ -1,0 +1,278 @@
+-- Ported from Rattle's bootstrap proof, `Simple/Memory.antt` (Copyright 2026 Anthropic PBC,
+-- Apache-2.0), for the WebAssembly frame.
+
+-- Loads, stores and addresses.
+
+from RattleLanguage.Target use Target
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌^◌
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use concrete, gives, performs, type_layout, usize_value, with_layout
+from RattleDenotation.Denotation use load_constant, or_fault, run_action
+use RattleDenotation.Expressions as Meaning
+from RattleDenotation.Expressions use needed_align
+from RattleDenotation.Operations use on_memory
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout, shape_of
+from RattleLanguage.Layout.Shapes use Shape, read_variant
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use GenericArg, Local, Operand, Place, StaticId, TraitId, u32, u64
+from RattleLanguage.Target use int_align, unsigned_word
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use Pointer, int, ptr
+from RattleMini.Frames use Home
+from RattleMini.Item use static_item
+from RattleMini.Numbers use literal
+from RattleMini.Objects use get_variant, move, object, set
+from RattleMini.Operands use item_address, local, place
+from RattleMini.Simple use evaluate, simple
+from RattleMini.Words use Command
+from WasmBackend.Proof.Accesses use after_loading, is_hidden, mirs_are_readable
+from WasmBackend.Proof.Assigning use object_of, same_rights, scene_at, view_of
+from WasmBackend.Proof.Homes use IsHome, home_facts
+from WasmBackend.Proof.Moves use along, giving, if_found, no_action, regrouped, unless_fault
+from RattleMiniProof.Arithmetic use literal_denotes
+from WasmBackend.Proof.Frame use Activation, Described, Scope
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Objects.Addresses use points_of_is
+from RattleMiniProof.Objects.Scalars use gives_of_denotes
+from RattleMiniProof.Objects.Variants use variant_has_layout, variant_of_tag
+from WasmBackend.Proof.Located use located, on_x86, still_points
+from WasmBackend.Proof.Reading use item_found, local_found
+from WasmBackend.Proof.Claims use Evaluates, IsSimple
+from WasmBackend.Proof.Steps use after_static, as_action, gives_word, layout_found, sets_home
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, trigger-bind
+from RattleTrees.Tree use ◌>>=◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from RattleMiniProof.Objects.Addresses use plus_points
+use WasmBackend.Proof.Placing as Placing
+from WasmBackend.Proof.Placing use loads_into, mirs_clear, store_is_placed, variant_placed
+from WasmBackend.Proof.Claims use EvaluatesPlaced, YieldsPlaced, assigns_placed, evaluates_unplaced, set_placed
+from WasmBackend.Proof.Statements use IsDonePlaced, done_unplaced
+use RattleDenotation.Denotation as Den
+from RattleLanguage.Syntax use local_types
+from RattleMini.Numbers use of_word
+from WasmBackend.Proof.Framed use place_framed
+from WasmBackend.Proof.Frame use the_frame
+mod Memory (tg : Target) (this : Activation) (scope : Scope this) where
+
+pub evaluates_load : (from : Place) → Evaluates tg this scope (Mir.load from)
+evaluates_load from = evaluates_unplaced tg this scope (Mir.load from) (Placing.evaluates_load tg this scope from)
+
+pub evaluates_address_of : (it : Place) → Evaluates tg this scope (Mir.address_of it)
+unfolding evaluate
+evaluates_address_of name target home command is_home found goal locals h bytes next now rest =
+    let (it, is_place, sets) =
+      bind_found (place this.context this.plan this.places name) _ found in
+    let action = λ (pointer : Pointer) (_ : Concrete). gives (ptr pointer) in
+    elim (located (view_of now) name it is_place) [
+      | inl faults ↦ as_action now tg next (faults action) (no_action tg next)
+      | inr (pointer, finds, points, is_public) ↦ as_action now tg next (finds action) (
+          giving tg next (ptr pointer) (
+            rest (ptr pointer) h (same_rights this h) now (
+              sets_home now home _ command (ptr pointer) _ (home_facts this target home is_home)
+                sets refl is_public
+                (gives_word (scene_at now) 8 it.address pointer.address points.can_compute
+                  (omega only points.has_value)))))
+    ]
+
+-- What the command reads of the place is its tag, which MIR reads too.
+pub places_variant_at : (it : Place) → EvaluatesPlaced tg this scope (Mir.variant_at it)
+unfolding evaluate
+places_variant_at name target home command is_home found goal locals h bytes next now rest =
+    let (word, is_word, sets) =
+      bind_found
+        (bind (place this.context this.plan this.places name)
+          (get_variant this.context.declarations))
+        _ found in
+    let (it, is_place, is_variant) =
+      bind_found (place this.context this.plan this.places name) _ is_word in
+    let described = Described this in
+    let (layout, has_layout) =
+      variant_has_layout this.context.declarations (on_x86 this) described h.memory it word
+        is_variant in
+    let chip = this.context.declarations.target in
+    let result = λ (shape : Shape) (bytes : _).
+      bind (read_variant shape chip bytes) λ variant. some (int u32 (pos variant)) in
+    let align = λ (shape : Shape).
+      needed_align name (max 1 (min (int_align chip shape.tag.size) chip.pointer_align)) in
+    let with_shape = λ (pointer : Pointer) (shape : Shape).
+      performs
+        (on_memory (load (Meaning.offset_by pointer shape.tag.start) shape.tag.size (align shape)))
+        (result shape) in
+    let then = λ (pointer : Pointer) (ty : Concrete) (_ : Layout).
+      bind (shape_of this.context.declarations ty) (with_shape pointer) in
+    let action =
+      λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer ty) in
+    elim (located (view_of now) name it is_place) [
+      | inl faults ↦ as_action now tg next (faults action) (no_action tg next)
+      | inr (pointer, finds, _, is_public) ↦
+          as_action now tg next
+            (finds action
+              ∙ layout_found this.context it.type layout (then pointer it.type) has_layout)
+            (if_found tg next (shape_of this.context.declarations it.type) (with_shape pointer)
+              λ shape has_shape. along tg (node-bind _ next) (
+                after_loading h bytes now.frame now.well_formed
+                  (Meaning.offset_by pointer shape.tag.start) is_public shape.tag.size (align shape) tg
+                  (λ loaded. or_fault (result shape loaded) >>= next)
+                  λ loaded has. unless_fault tg (result shape loaded) λ value is_value.
+                    let (variant, reads_it, same) =
+                      bind_found (read_variant shape chip loaded) _ is_value in
+                    let later = now in
+                    let can_read =
+                      mirs_are_readable (is_hidden now.frame.is_laid_out now.well_formed)
+                        has.are_mirs h.touched in
+                    let is =
+                      variant_of_tag this.context.declarations (on_x86 this) described h.memory
+                        (scene_at later) it word pointer.address variant shape loaded is_variant
+                        has_shape reads_it
+                        (still_points (view_of later) name it pointer is_place finds)
+                        (λ positive. omega only (has.is_low positive))
+                        (λ a low high.
+                          let is_low = has.is_low (omega only (low, high)) in
+                          can_read a (omega only (is_low, low)) (omega only (is_low, high)))
+                        λ i inside. rw (has.is_low (omega only inside)) at (has.stands i inside) in
+                    along tg (ap next (sym (some-injective _ value same))) (
+                      rest (int u32 (pos variant)) h (same_rights this h) later (
+                        sets_home later home _ command (int u32 (pos variant)) _
+                          (home_facts this target home is_home) sets refl tt
+                          (gives_word (scene_at later) 4 word _ is.can_compute
+                            (omega only is.has_value)))
+                        λ _.
+                          let points = still_points (view_of later) name it pointer is_place finds in
+                          let at =
+                            plus_points (scene_at later) it.address pointer.address shape.tag.start points in
+                          let clear =
+                            mirs_clear (is_hidden now.frame.is_laid_out now.well_formed) has.are_mirs in
+                          set_placed this.promoted (the_frame this) bytes (object_of home) (of_word word) command sets
+                            refl
+                            (variant_placed this.promoted (the_frame this) bytes this.context.declarations it word shape
+                              is_variant has_shape (place_framed this.context this.plan this.places name it is_place)
+                              λ x low high.
+                                clear x (omega only (low, at.has_value)) (omega only (high, at.has_value)))
+                            tt)))
+    ]
+
+pub evaluates_variant_at : (it : Place) → Evaluates tg this scope (Mir.variant_at it)
+evaluates_variant_at it = evaluates_unplaced tg this scope (Mir.variant_at it) (places_variant_at it)
+
+pub evaluates_static_pointer : (id : StaticId) → Evaluates tg this scope (Mir.static_pointer id)
+unfolding evaluate
+evaluates_static_pointer id target home command is_home found goal locals h bytes next now rest =
+    let (word, is_item, sets) =
+      bind_found (item_address this.context this.plan this.places (static_item id)) _ found in
+    let (address, is_at, _, is) = item_found {this = this} (static_item id) word is_item in
+    let here = is (scene_at now) refl in
+    along tg (node-bind _ next) (
+      after_static now tg id (λ pointer. or_fault (some (ptr pointer)) >>= next)
+        λ pointer is_placed is_public. along tg (pure-bind (ptr pointer) next) (
+          rest (ptr pointer) h (same_rights this h) now (
+            sets_home now home _ command (ptr pointer) _ (home_facts this target home is_home) sets
+              refl is_public
+              (gives_word (scene_at now) 8 word pointer.address here.can_compute (
+                ap (λ n. n % 256 ^ 8)
+                  (here.has_value
+                    ∙ sym (is_placed ∙ this.static_address id address is_at)))))))
+
+as_u64 : (n : ℕ) → usize_value this.context n ≡ int u64 (pos n)
+as_u64 n = ap (λ chip. int (unsigned_word chip) (pos n)) (on_x86 this)
+
+pub store_is_simple : (to : Place) (a : Operand) → IsSimple tg this scope (Mir.store to a)
+store_is_simple to a command found = done_unplaced (store_is_placed tg this scope to a command found)
+
+abbrev held_code : Home → Held → Option Command
+held_code home (by_static id) =
+    bind (item_address this.context this.plan this.places (static_item id))
+      λ address. move this.context.declarations (object_of home) (object address home.type)
+held_code home (by_table n) = set (object_of home) (literal n)
+
+loads_constant : (ty : Mir.Ty) (held : Held) (home : Home) (command : Command)
+    → IsHome this home
+    → held_code home held ≡ some command
+    → YieldsPlaced tg this scope (λ _. load_constant this.context ty held) command home
+loads_constant _ (by_table n) home command facts sets _ _ h bytes next now rest =
+    along tg (pure-bind _ next ∙ ap next (as_u64 n)) (
+      rest (int u64 (pos n)) h (same_rights this h) now (
+        sets_home now home (literal n) command (int u64 (pos n)) _ facts sets refl tt (
+          gives_of_denotes (scene_at now) (literal n) (int u64 (pos n)) _ refl
+            (literal_denotes n)))
+        λ _. set_placed this.promoted (the_frame this) bytes (object_of home) (literal n) command sets refl tt tt)
+loads_constant ty (by_static id) home command facts found _ _ h _ next now rest =
+    let (word, is_item, moves) =
+      bind_found (item_address this.context this.plan this.places (static_item id)) _ found in
+    let (address, is_at, is_item_word, is) = item_found {this = this} (static_item id) word is_item in
+    let then = λ (pointer : Pointer). run_action (Meaning.load_from this.context ty pointer) in
+    regrouped tg _ then next (
+      along tg (trigger-bind _ λ pointer. then pointer >>= next) (
+        after_static now tg id (λ pointer. then pointer >>= next)
+          λ pointer is_placed is_public.
+            if_found tg next (type_layout this.context ty) _ λ layout has_layout.
+              let (own, _, is_layout) = bind_found (concrete this.context ty) _ has_layout in
+              let same = is_placed ∙ this.static_address id address is_at in
+              loads_into now tg home (object word home.type) command pointer own layout layout.align
+                next facts moves (rw is_item_word refl) is_layout is_public
+                (let scene = scene_at now in
+                  points_of_is scene word pointer.address
+                    (omega only
+                      (same, is_at.2, this.places_low (static_item id) is_at.0 is_at.1))
+                    (subst⁻¹ (Is scene word) same (is scene refl)))
+                rest))
+
+pub read_constant_is_placed : (target : Local) (witness : GenericArg) (trait : TraitId) (index : ℕ) (command : Command)
+    → simple this.context this.plan this.places (Mir.read_constant target witness trait index) ≡ some command
+    → IsDonePlaced this.promoted tg this scope
+        (λ locals. Den.run_statement this.context (local_types this.f)
+          (Mir.read_constant target witness trait index) locals) command
+unfolding simple
+read_constant_is_placed target (Mir.known term) trait index command found goal locals h bytes rest
+      now next =
+    let (to, is_local, more) =
+      bind_found (local this.context this.plan this.places target) _ found in
+    let (home, is_home, is_object) = local_found {this = this} target to is_local in
+    let (held, is_held, code) =
+      bind_found
+        (bind (lookup this.context.environment term)
+          λ it. constant_of this.context.declarations it trait index)
+        _ more in
+    let (witness, is_witness, is_constant) =
+      bind_found (lookup this.context.environment term) _ is_held in
+    let has_code : held_code home held ≡ some command =
+      elim held
+          as (λ it.
+            elim it as (λ _. Option Command) [
+              | by_static id ↦
+                  bind (item_address this.context this.plan this.places (static_item id))
+                    λ address. move this.context.declarations to (object address to.type)
+              | by_table n ↦ set to (literal n)
+            ]
+              ≡ some command
+            → held_code home it ≡ some command) [
+              | by_static _ ↦ λ it. rw is_object at it
+              | by_table _ ↦ λ it. rw is_object at it
+            ]
+        code in
+    regrouped tg _ _ rest (
+      unless_fault tg _ λ own is_own. regrouped tg _ _ rest (
+        unless_fault tg _ λ other is_other. regrouped tg _ _ rest (
+          unless_fault tg _ λ ty _.
+            let same : held ≡ other = some-injective _ _ (
+              sym is_constant
+              ∙ ap (λ it. constant_of this.context.declarations it trait index)
+                  (some-injective _ _ (sym is_witness ∙ is_own))
+              ∙ is_other) in
+            assigns_placed tg this scope (λ _. load_constant this.context ty other) command target home
+              is_home
+              (loads_constant ty other home command (home_facts this target home is_home)
+                (rw (← same) has_code))
+              goal locals h bytes rest now next)))
+read_constant_is_placed _ (Mir.from_table _) _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+read_constant_is_placed _ (Mir.table_part _ _) _ _ _ found _ _ _ _ _ _ _ = absurd (cc only found)
+
+pub read_constant_is_simple : (target : Local) (witness : GenericArg) (trait : TraitId) (index : ℕ)
+    → IsSimple tg this scope (Mir.read_constant target witness trait index)
+read_constant_is_simple target witness trait index command found =
+    done_unplaced (read_constant_is_placed target witness trait index command found)

@@ -1,0 +1,222 @@
+-- The whole program, as one WebAssembly module, which takes its memory from the host.
+--
+-- Memory has, from the bottom: 64 KiB that nothing uses, the stack, and the image: every datum that
+-- the program names, laid out in the order given. The heap is what the host adds above. A function
+-- is named by its number, which is also its entry in the table. So a pointer to a function, which
+-- points just past one word that names the function, finds that number there.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.object.types use contents-Contents as Kinds
+from RattleLanguage.Options use all, bind, is_some, only_if, ◌>>=◌
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use Callee
+from RattleMini.Chunks use Chunk, Datum, literal, pointer, total, zeros
+from RattleMini.Control use round_up
+from RattleMini.Data use local_contents, static_datum, table_datum
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, static_item, table_item
+from RattleMini.Linker.Directory use hash, same_item
+from RattleMini.Program use anywhere, are_distinct, is_among, is_like_main
+from RattleMini.Source use Source
+from Wasm.Encoder use encoded_as
+use Wasm.Syntax as W
+from Wasm.Syntax use Module, done, ◌then◌, ◌⨾◌
+from WasmBackend.Helpers use helpers
+from WasmBackend.Bodies use calls_system, first_own, function_code, host_index, host_types, exit_number
+from WasmBackend.Words use Frame, number_code
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Memory
+
+abbrev pub stack_bottom : ℕ
+stack_bottom = 65536
+
+abbrev pub stack_size : ℕ
+stack_size = 1024 * 1024
+
+abbrev pub image : ℕ
+image = stack_bottom + stack_size
+
+-- The frame pointer that `main` starts with.
+abbrev pub first_frame : ℕ
+first_frame = image - 16
+
+abbrev pub page : ℕ
+page = 65536
+
+-- Each is a byte.
+unfoldable pub are_bytes : List ℕ → Bool
+are_bytes [] = true
+are_bytes (first ∷ rest) = ltb first 256 && are_bytes rest
+
+-- ---- Where items are
+
+pub data Tree : Type 0 where
+  leaf : Tree
+  node : (lower : Tree) (key : ℕ) (item : Item) (place : ℕ) (higher : Tree) → Tree
+
+unfoldable pub insert : (key : ℕ) → Item → (place : ℕ) → Tree → Tree
+insert key item place leaf = node leaf key item place leaf
+insert key item place (node lower own it at higher) = elim (ltb key own) [
+  | true ↦ node (insert key item place lower) own it at higher
+  | false ↦ node lower own it at (insert key item place higher)
+]
+
+unfoldable pub find : Tree → (key : ℕ) → Item → Option ℕ
+find leaf _ _ = none
+find (node lower own it at higher) key item = elim (eqb key own && same_item it item) [
+  | true ↦ some at
+  | false ↦ elim (ltb key own) [ true ↦ find lower key item | false ↦ find higher key item ]
+]
+
+abbrev pub places_in : Tree → Places
+places_in tree item = find tree (hash item) item
+
+-- Functions are numbered from `start`.
+unfoldable pub numbered : (start : ℕ) → List Callee → Tree → Tree
+numbered _ [] tree = tree
+numbered start (first ∷ rest) tree =
+    numbered (suc start) rest (insert (hash (function_item first)) (function_item first) start tree)
+
+-- ---- Data
+
+-- Eight bytes, the low first.
+unfoldable pub word_bytes : (count n : ℕ) → List ℕ
+word_bytes zero _ = []
+word_bytes (suc count) n = n % 256 ∷ word_bytes count (n / 256)
+
+mod _ (source : Source) (statics : List StaticId) where
+  unfoldable pub datum_of : Places → Item → Option Datum
+  -- A descriptor holds its function's number, which is the function's entry in the table.
+  datum_of places (descriptor_item callee) = bind (places (function_item callee)) λ index.
+      some (record { chunks = [ literal (word_bytes 8 index) ]; align = 8; is_writable = false })
+  datum_of _ (table_item it) = table_datum source.declarations it
+  datum_of places (static_item id) =
+      source.statics id >>= static_datum source.declarations (is_among statics) places
+  datum_of _ (local_item id) = elim (local_contents source.declarations id) [
+    | some (Kinds.ThreadLocal size align) ↦
+        some (record { chunks = [ zeros size ]; align = align; is_writable = true })
+    | _ ↦ none
+  ]
+  datum_of _ _ = none
+
+  -- Every datum after the last, from `offset` in the image, and where the last ends.
+  unfoldable pub laid : (offset : ℕ) → List Item → Tree → Option (Tree × ℕ)
+  laid offset [] tree = some (tree, offset)
+  laid offset (item ∷ rest) tree = bind (datum_of anywhere item) λ it.
+      let at = round_up offset (max it.align 1) in
+      laid (at + total it.chunks) rest (insert (hash item) item at tree)
+
+  mod _ (places : Places) where
+    -- An item's address. Only a descriptor points to a function, and it holds the number itself.
+    abbrev pub value_of : Item → Option ℕ
+    value_of item = bind (places item) λ offset. some (image + offset)
+
+    unfoldable pub chunk_bytes : List Chunk → Option (List ℕ)
+    chunk_bytes [] = some []
+    chunk_bytes (literal bytes ∷ rest) = bind (only_if (are_bytes bytes) tt) λ _.
+        bind (chunk_bytes rest) λ later. some (bytes ++ later)
+    chunk_bytes (zeros size ∷ rest) =
+        bind (chunk_bytes rest) λ later. some (replicate size 0 ++ later)
+    chunk_bytes (pointer item addend ∷ rest) = bind (value_of item) λ n.
+        bind (chunk_bytes rest) λ later. some (word_bytes 8 (n + addend) ++ later)
+
+    -- The image's bytes from `from`.
+    unfoldable pub data_bytes : (from : ℕ) → List Item → Option (List ℕ)
+    data_bytes _ [] = some []
+    data_bytes from (item ∷ rest) = do
+      it ← datum_of places item
+      at ← places item
+      -- Each datum after the one before, and aligned, which the proof checks nowhere else.
+      _ ← only_if (leb from at && eqb ((image + at) % it.align) 0) tt
+      bytes ← chunk_bytes it.chunks
+      later ← data_bytes (at + total it.chunks) rest
+      some (replicate (at - from) 0 ++ (bytes ++ later))
+
+-- ---- The module
+
+-- The first callee is the source's `main`, as Rattle's runtime calls it: no generic arguments, no
+-- parameters, and a `u8` for the exit status.
+abbrev pub main_is_first : Source → List Callee → Bool
+main_is_first _ [] = false
+main_is_first source (first ∷ _) =
+    eqb first.id source.main && (eqb (length first.generic_args) 0
+      && elim (source.functions source.main) [ some f ↦ is_like_main f | none ↦ false ])
+
+-- A listed static exists under its own id and has a place.
+abbrev pub has_static : Source → Places → StaticId → Bool
+has_static source places id = elim (source.statics id) [
+  | some it ↦ eqb it.id id && is_some (places (static_item id))
+  | none ↦ false
+]
+
+-- What the survey found: the functions, `main` first, and the data, in the order to lay them out.
+pub record Layout : Type 0 where
+  pub callees : List Callee
+  pub datums : List Item
+  pub statics : List StaticId
+
+-- Calls `main`, and exits with what it returns, as Rattle's runtime does: a byte, in the first of its
+-- two words. It is the module's last function. `main`'s frame ends at the image.
+abbrev pub entry : W.Function
+entry = record {
+  type = W.plain;
+  locals = [];
+  body =
+    number_code exit_number then number_code first_frame then number_code image
+    then number_code 0 then number_code 0 then number_code 0
+    then number_code 0 then W.call first_own ⨾ W.drop ⨾ number_code 0 then number_code 0 then number_code 0
+    then number_code 0
+    then number_code 0 then W.call (host_index calls_system) ⨾ W.drop ⨾ done
+}
+
+unfoldable pub table_of : (start count : ℕ) → List (Option ℕ)
+table_of _ zero = []
+table_of start (suc count) = some (first_own + start) ∷ table_of (suc start) count
+
+mod _ (source : Source) where
+  abbrev pub frame_for : Tree → Frame
+  frame_for tree = record { places = places_in tree; image = image; thread = 0; promoted = [] }
+
+  unfoldable pub functions_of : Frame → List Callee → List W.Function
+  functions_of _ [] = [ entry ]
+  functions_of frame (first ∷ rest) =
+      function_code frame stack_bottom source.declarations source.functions first
+      ∷ functions_of frame rest
+
+  unfoldable pub module_of : Layout → Option Module
+  module_of layout = do
+    found ← laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf)
+    -- Every address and function number fits in 31 bits, as the word code takes them.
+    _ ← only_if (ltb (image + found.1 + length layout.callees + 8) (2 ^ 31)) tt
+    _ ← only_if (main_is_first source layout.callees) tt
+    -- MIR makes a block for each listed static, so each needs a place, and none is listed twice.
+    _ ← only_if (all (has_static source (places_in found.0)) layout.statics && are_distinct layout.statics) tt
+    let frame = frame_for found.0
+    bytes ← data_bytes source layout.statics frame.places 0 layout.datums
+    _ ← only_if (ltb (image + length bytes + 8) (2 ^ 31)) tt
+    some (record {
+      imports = host_types;
+      functions = helpers ++ functions_of frame layout.callees;
+      table = table_of 0 (length layout.callees);
+      globals = [];
+      pages = (image + length bytes) / page + 2;
+      max_pages = page;
+      data_segments = [ record { start = image; contents = bytes } ];
+    })
+
+  abbrev pub bytes_of : Layout → List ℕ
+  bytes_of layout = elim (module_of layout) [ some m ↦ encoded_as true m | none ↦ [] ]
+
+-- The bytes in pieces of 4096: a printer would nest a whole list of them too deep.
+unfoldable pub pieces : (fuel : ℕ) → List ℕ → List (List ℕ)
+pieces zero _ = []
+pieces (suc _) [] = []
+pieces (suc fuel) (b ∷ bs) = take 4096 (b ∷ bs) ∷ pieces fuel (drop 4096 (b ∷ bs))
+
+abbrev pub bytes_in_pieces : Source → Layout → List (List ℕ)
+bytes_in_pieces source layout = let bytes = bytes_of source layout in pieces (length bytes / 4096 + 1) bytes

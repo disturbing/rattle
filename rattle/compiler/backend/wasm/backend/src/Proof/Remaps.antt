@@ -1,0 +1,1263 @@
+-- A remapping: the host's `remaps` import does what MIR's `remap_pages` request does.
+--
+-- MIR's request, with one thread (`Alone.remap_alone`, after `RattleMachine.World.perform`,
+-- Apache-2.0, Anthropic PBC), loads the old bytes, unmaps them, maps a new block where the machine
+-- chooses and stores the bytes there; or refuses. The host's contract (`Host.HostContract.remaps`)
+-- moves the bytes to a fresh mapping past the memory it had given, or refuses. When the host moves
+-- them, MIR chooses the host's address; when it refuses, MIR refuses too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, to_block, uninit
+from RattleMemory.Memory use
+    Block, Memory, access, allocate, block_id, has_address, is_clear_of, is_pages, load_bytes, new_block,
+    pages, perform_memory, pointer_into, store_bytes, unmap
+from RattleMemory.Result use Result, assumed, done, impossible, undefined, ◌>>=◌
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleFunction.Proofs.Blocks use PointsInto, by_test, load_is_possible, load_reads
+from WasmBackend.Proof.Alone use remap_alone
+from native.Bool use all_below, all_below_of_forall, eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from WasmBackend.Proof.HostCalls use HostExit, host_returns_sized, leads_host
+from WasmBackend.Proof.Runs use Leads, Passes, leads_passes, leads_then, passes, passes_leads
+from WasmBackend.Proof.HostHistory use Seen, heard_after, heard_map, seen_after
+from Wasm.Interpreter use Reply
+from Wasm.Syntax use i64_of
+from RattleDenotation.Context use as_number, as_usize, has_type, performs
+from RattleDenotation.Intrinsics use intrinsic_action, null
+from RattleDenotation.Denotation use finish_with, normally, or_fault, run_action, write
+use RattleDenotation.Denotation as Den
+from RattleDenotation.Expressions use update
+use RattleDenotation.Expressions as Meaning
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Syntax use IntTy, Operand, local_types
+from RattleLanguage.Target use Target, unsigned_word
+from RattleLanguage.Value use int
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleIntegers.Integer use pos
+from Rattle.x64_refinement.specs.Internal.Frame use an_int
+from Rattle.x64_refinement.specs.Lemmas.Values use represents_of_holds, scalar_size, value_size
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use Passed, as_word
+use RattleMachine.History
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleTrees.Proofs.Tree use bind-pure, node-bind, pure-bind, root-node
+from RattleTrees.Tree use pure
+from RattleTrees.Tree use ◌>>=◌ as ◌>>=ᵗ◌
+use WasmBackend.Bodies as B
+from WasmBackend.Bodies use all_passed, host_type, host_types, keep, remaps
+from WasmBackend.Proof.CallSite use pushes_all
+from WasmBackend.Proof.Host use HostContract
+from WasmBackend.Proof.Frame use Scope, Stands, the_frame
+from WasmBackend.Proof.Homes use home_facts
+from WasmBackend.Proof.Moves use arrives, along, if_found, if_passes, no_action, reached, regrouped, unless_fault, faulting
+from WasmBackend.Proof.Passing use IsInside, IsInWord, context_is_for_x86, word_for, word_found
+from WasmBackend.Proof.Returning use passed_is_small, shown_of
+from WasmBackend.Proof.Located use number_value, on_x86
+from WasmBackend.Proof.WordCode use Helps, code_frame
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleDenotation.Expressions use Locals
+use RattleDenotation.Operations as Ops
+from RattleDenotation.Operations use on_world
+from RattleDenotation.Platform use Event, calls_in
+from RattleLanguage.Value use Value
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Tree use root
+from WasmBackend.Proof.Control use After, Follows, goes_on, halts, hands_back, leaves, may_fault, returns, spent, stops, strays
+from WasmBackend.Proof.Moves use At, Computation
+from WasmBackend.Proof.Reaches use Answers, Now, Platform, now_of, pauses
+use WasmBackend.Proof.Reaches as R
+from Wasm.Interpreter use Host, Outcome, after_host, finished, out_of_fuel, perform, run
+from Wasm.Step use Stack, State, answered, is_reply, split
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, FunctionType, Module, done, function_in, host, i64_of, ◌then◌, ◌⨾◌
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use ptr
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_of_represents
+from WasmBackend.Proof.Convention use HoldsIn
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleLanguage.Value use Provenance, to_c_function, to_function, to_table
+from RattleMemory.Memory use is_stack
+from RattleFunction.Processor use in_cache
+from RattleFunction.Proofs.Frame use block_found
+from WasmBackend.Proof.Areas use InArea, Ready, ready_added, ready_bytes, ready_set
+from WasmBackend.Proof.Exposed use changes_keep_real, fresh_keeps_real, set_keeps_real
+from RattleFunction.Proofs.Blocks use Changes, append_changes, by_equality
+from WasmBackend.Proof.Stack use append_nil
+from RattleFunction.Agreement use Agree, IsWellFormed, MayBecome, block_is, has_byte, is_own, is_private, is_real, own_part
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found
+from WasmBackend.Proof.Convention use Shown
+from WasmBackend.Proof.Exposed use ExposedAreReal, IsPlaced
+from WasmBackend.Proof.Frame use Activation, Described, is_readable_in
+from WasmBackend.Proof.Host use Fresh
+from Wasm.Memory use page_size
+use Wasm.Memory as WM
+from Wasm.Step use Store
+
+-- ---- Results that are not `impossible`
+
+-- A result that is undefined, or done with what `P` says.
+abbrev pub Lands : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Lands {A} P r = (r ≡ undefined) ⊎ ((a : A) × (r ≡ done a) × P a)
+
+pub lands_of : {A : Type 0} {P : A → Type 0} (r : Result A)
+    → ¬ (r ≡ impossible) → IfDone r P → Lands P r
+lands_of (done a) _ holds = inr (a, refl, holds)
+lands_of undefined _ _ = inl refl
+lands_of impossible never _ = absurd (never refl)
+
+pub lands_bind : {A B : Type 0} {Q : A → Type 0} {P : B → Type 0}
+    (first : Result A) (next : A → Result B)
+    → Lands Q first
+    → ((a : A) → first ≡ done a → Q a → Lands P (next a))
+    → Lands P (first >>= next)
+lands_bind {P = P} first next (inl is) _ = subst (λ r. Lands P (r >>= next)) (sym is) (inl refl)
+lands_bind {P = P} first next (inr (a, is, holds)) rest =
+    subst (λ r. Lands P (r >>= next)) (sym is) (rest a is holds)
+
+-- ---- Lists
+
+pub length_set : {A : Type 0} (list : List A) (index : ℕ) (x : A) → length (set list index x) ≡ length list
+length_set [] _ _ = refl
+length_set (_ ∷ _) zero _ = refl
+length_set (_ ∷ rest) (suc index) x = ap suc (length_set rest index x)
+
+pub set_last : {A : Type 0} (list : List A) (old new : A)
+    → set (list ++ [ old ]) (length list) new ≡ list ++ [ new ]
+set_last [] _ _ = refl
+set_last (first ∷ rest) old new = ap (first ∷◌) (set_last rest old new)
+
+-- ---- The steps of MIR's remapping
+
+-- The old block once its bytes are unmapped.
+abbrev pub freed_block : Block → Pointer → (size : ℕ) → Block
+freed_block old pointer size = record old {
+  holes = range pointer.address size ∷ old.holes;
+  live = old.live && ltb size old.addresses.size;
+}
+
+abbrev pub zeros : ℕ → Byte
+zeros _ = byte 0 no_provenance
+
+-- The bytes that a load gives.
+abbrev pub Loaded : Memory → Pointer → (size : ℕ) → Bytes → Type 0
+Loaded memory pointer size bytes =
+    ((size ≡ 0) × ((i : ℕ) → bytes i ≡ uninit))
+    ⊎ ((id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+      × (overwrite (range 0 size) (from_offset pointer.address block.contents) (λ _. uninit) ≡ bytes))
+
+mod _ (memory : Memory) (pointer : Pointer) where
+  pub loads : (size : ℕ)
+      → Lands (λ (l : Bytes × Memory). (l.1 ≡ memory) × Loaded memory pointer size l.0)
+          (perform_memory x86_64 (load pointer size 1) tt memory)
+  loads size =
+      lands_of _ (load_is_possible memory pointer size 1)
+        (if_done-bind _ (load_bytes memory pointer size 1) _ λ bytes went. (refl, by_size size went))
+    where
+      by_size : (n : ℕ) {bytes : Bytes} → load_bytes memory pointer n 1 ≡ done bytes
+          → Loaded memory pointer n bytes
+      by_size zero {bytes} went =
+          let whole : eqb (pointer.address % 1) 0 ≡ true = grind_qf in
+          let same : done (λ (_ : ℕ). uninit) ≡ done bytes = grind_qf only (went, whole) in
+          inl (refl, λ i. ap (λ (r : Result Bytes). elim r [ done b ↦ b i | _ ↦ uninit ]) (sym same))
+      by_size (suc n) {bytes} went =
+          let (id, block, points, same) = load_reads memory pointer (suc n) 1 bytes omega went in
+          inr (id, block, points, same)
+
+  -- Unmapping: the pointer's block, a mapping, gets a hole.
+  abbrev pub Unmapped : (size : ℕ) → Unit {0} × Memory → Type 0
+  Unmapped size f =
+      (id : BlockId) × (old : Block) × PointsInto memory pointer size (id, old)
+      × (is_pages old.kind ≡ true) × (f.1 ≡ set memory id (freed_block old pointer size))
+
+  pub unmaps : (size : ℕ)
+      → Lands (Unmapped size) (perform_memory x86_64 (unmap_pages pointer size) tt memory)
+  unmaps size = lands_of _ (λ never. grind_qf only never) grind_qf
+
+pub get_last : {A : Type 0} (list : List A) (new : A) → get_elem? (list ++ [ new ]) (length list) ≡ some new
+get_last [] _ = refl
+get_last (_ ∷ rest) new = get_last rest new
+
+-- Mapping at the host's address, which is clear of every block.
+pub maps_at : (f : Memory) (moved ns : ℕ)
+    → 0 < moved → moved % 4096 ≡ 0 → moved + ns < 2 ^ 64
+    → all (is_clear_of (range moved ns)) f ≡ true
+    → perform_memory x86_64 (map_pages ns) (some moved) f
+      ≡ done (some (pointer_into (length f) moved), f ++ [ new_block pages (range moved ns) zeros ])
+maps_at f moved ns positive at_page small clear =
+    let first : (ltb 0 moved && eqb (moved % 4096) 0) ≡ true = grind_qf only (positive, at_page) in
+    let second : ltb (moved + ns) (address_space x86_64) ≡ true = grind_qf only small in
+    rw (first, second, clear) refl
+
+-- Storing the old bytes in the new block.
+pub stores_new : (f : Memory) (moved ns : ℕ) (bytes : Bytes)
+    → (c : ℕ → Byte)
+      × (perform_memory x86_64 (store (pointer_into (length f) moved) ns 1 bytes) tt
+          (f ++ [ new_block pages (range moved ns) zeros ])
+        ≡ done (tt, f ++ [ new_block pages (range moved ns) c ]))
+      × ((i : ℕ) → i < ns → c (moved + i) ≡ bytes i)
+stores_new f moved zero bytes = (zeros, grind_qf, λ i never. absurd (omega only never))
+stores_new f moved (suc n) bytes =
+    let nb = new_block pages (range moved (suc n)) zeros in
+    let c = overwrite (range moved (suc n)) bytes zeros in
+    (c,
+      grind_qf only (get_last f nb, set_last f nb (new_block pages (range moved (suc n)) c)),
+      λ i inside. grind_qf only inside)
+
+all_of : {A : Type 0} (test : A → Bool) (xs : List A)
+    → ((k : ℕ) (x : A) → get_elem? xs k ≡ some x → test x ≡ true)
+    → all test xs ≡ true
+all_of _ [] _ = refl
+all_of test (x ∷ xs) each =
+    grind_qf only (each 0 x refl, all_of test xs (λ k y found. each (suc k) y found))
+
+clear_unless_shared : (new : Range) (old : Block)
+    → ((address : ℕ) → in_range new address ≡ true → has_address old address ≡ false)
+    → is_clear_of new old ≡ true
+clear_unless_shared new old apart =
+    by_test (old.live && overlap old.addresses new)
+      (λ overlaps. rw overlaps (
+        all_below_of_forall new.size (λ i. not (has_address old (new.start + i)))
+          λ i less. grind_qf only (apart (new.start + i) (grind_qf only less))))
+      λ is_apart. rw is_apart
+
+get_set_same : {A : Type 0} (list : List A) (index : ℕ) (old new : A)
+    → get_elem? list index ≡ some old
+    → get_elem? (set list index new) index ≡ some new
+get_set_same [] _ old _ found = absurd (cc only found)
+get_set_same (_ ∷ _) zero _ _ _ = refl
+get_set_same (_ ∷ rest) (suc index) old new found = get_set_same rest index old new found
+
+get_set_other : {A : Type 0} (list : List A) (index other : ℕ) (new : A)
+    → ¬ (other ≡ index)
+    → get_elem? (set list index new) other ≡ get_elem? list other
+get_set_other [] _ _ _ _ = refl
+get_set_other (_ ∷ _) zero zero _ differs = absurd (differs refl)
+get_set_other (_ ∷ _) zero (suc _) _ _ = refl
+get_set_other (_ ∷ _) (suc _) zero _ _ = refl
+get_set_other (_ ∷ rest) (suc index) (suc other) new differs =
+    get_set_other rest index other new λ same. differs (ap suc same)
+
+get_set_none : {A : Type 0} (list : List A) (index : ℕ) (new : A)
+    → get_elem? list index ≡ none
+    → get_elem? (set list index new) index ≡ none
+get_set_none [] _ _ _ = refl
+get_set_none (_ ∷ _) zero _ found = absurd (cc only found)
+get_set_none (_ ∷ rest) (suc index) new found = get_set_none rest index new found
+
+-- A block of the memory after a block is set: the new one, or one that was there.
+pub set_found : (memory : Memory) (id k : BlockId) (new b : Block)
+    → get_elem? (set memory id new) k ≡ some b
+    → ((k ≡ id) × (b ≡ new)) ⊎ (get_elem? memory k ≡ some b)
+set_found memory id k new b found =
+    by_test (eqb k id)
+      (λ same.
+        let is : k ≡ id = grind_qf only same in
+        let here : get_elem? (set memory id new) id ≡ some b = ap (get_elem? (set memory id new)) (sym is) ∙ found in
+        inl (is, by_old (get_elem? memory id) refl here))
+      λ differs. inr (sym (get_set_other memory id k new (grind_qf only differs)) ∙ found)
+  where
+    by_old : (o : Option Block) → get_elem? memory id ≡ o
+        → get_elem? (set memory id new) id ≡ some b → b ≡ new
+    by_old (some old) is here = some-injective _ _ (sym here ∙ get_set_same memory id old new is)
+    by_old none is here = absurd (cc only (sym here ∙ get_set_none memory id new is))
+
+-- ---- MIR's remapping at the host's address
+
+mod _ (m : Memory) (p : Pointer) (size ns moved : ℕ) where
+  -- What the remapping does when it is done.
+  abbrev pub Remapped : Option Pointer × Memory → Type 0
+  Remapped r =
+      (id : BlockId) × (old : Block) × PointsInto m p size (id, old) × (is_pages old.kind ≡ true)
+      × (c : ℕ → Byte) × (r.0 ≡ some (pointer_into (length m) moved))
+      × (r.1 ≡ set m id (freed_block old p size) ++ [ new_block pages (range moved ns) c ])
+      × ((i : ℕ) → i < ns → c (moved + i) ≡ cond (ltb i size) (old.contents (p.address + i)) uninit)
+
+  abbrev after_map : Bytes → Option Pointer × Memory → Result (Option Pointer × Memory)
+  after_map bytes mapped =
+      assumed mapped.0 >>= λ mv.
+      perform_memory x86_64 (store mv ns 1 bytes) tt mapped.1 >>= λ stored.
+      done (some mv, stored.1)
+
+  abbrev after_unmap : Bytes → Unit {0} × Memory → Result (Option Pointer × Memory)
+  after_unmap bytes freed =
+      perform_memory x86_64 (map_pages ns) (some moved) freed.1 >>= after_map bytes
+
+  abbrev after_load : Bytes × Memory → Result (Option Pointer × Memory)
+  after_load loaded = perform_memory x86_64 (unmap_pages p size) tt loaded.1 >>= after_unmap loaded.0
+
+  -- The bytes that the load gave, at each index.
+  loaded_at : (bytes : Bytes) (id : BlockId) (old : Block)
+      → PointsInto m p size (id, old)
+      → Loaded m p size bytes
+      → (i : ℕ) → bytes i ≡ cond (ltb i size) (old.contents (p.address + i)) uninit
+  loaded_at bytes id old points (inl (empty, all_uninit)) i = all_uninit i ∙ grind_qf only empty
+  loaded_at bytes id old points (inr (id', old', points', same)) i =
+      let same_id : id' ≡ id = some-injective _ _ (sym points'.0 ∙ points.0) in
+      let same_block : old' ≡ old =
+        some-injective _ _ (sym points'.1 ∙ ap (get_elem? m) same_id ∙ points.1) in
+      let at : bytes i ≡ overwrite (range 0 size) (from_offset p.address old'.contents) (λ _. uninit) i =
+        ap (λ (b : Bytes). b i) (sym same) in
+      at ∙ rw (same_block) (grind_qf)
+
+  pub remap_lands :
+      0 < moved → moved % 4096 ≡ 0 → moved + ns < 2 ^ 64
+      → ((k : BlockId) (b : Block) (a : ℕ) → get_elem? m k ≡ some b → moved ≤ a → a < moved + ns
+          → has_address b a ≡ false)
+      → Lands Remapped (remap_alone x86_64 p size ns (some moved) m)
+  remap_lands positive at_page small clear =
+      lands_bind (perform_memory x86_64 (load p size 1) tt m) after_load (loads m p size)
+        λ l _ (same_m, loaded).
+          lands_bind (perform_memory x86_64 (unmap_pages p size) tt l.1) (after_unmap l.0)
+            (unmaps l.1 p size)
+            λ f _ (id, old, points, is_pages, f_is).
+              let points_m : PointsInto m p size (id, old) =
+                subst (λ x. PointsInto x p size (id, old)) same_m points in
+              let f_m : f.1 ≡ set m id (freed_block old p size) =
+                f_is ∙ ap (λ x. set x id (freed_block old p size)) same_m in
+              let clear_f : all (is_clear_of (range moved ns)) f.1 ≡ true =
+                all_of (is_clear_of (range moved ns)) f.1 λ k b found.
+                  clear_unless_shared (range moved ns) b λ a inside.
+                    elim (set_found m id k (freed_block old p size) b (ap (λ x. get_elem? x k) (sym f_m) ∙ found)) [
+                      | inl (_, is_freed) ↦
+                          let was = clear id old a points_m.1 (grind_qf only inside) (grind_qf only inside) in
+                          rw (is_freed) (grind_qf only was)
+                      | inr was ↦ clear k b a was (grind_qf only inside) (grind_qf only inside)
+                    ] in
+              let nb = new_block pages (range moved ns) zeros in
+              let mapped_is = maps_at f.1 moved ns positive at_page small clear_f in
+              let (c, stored_is, c_is) = stores_new f.1 moved ns l.0 in
+              let length_is : length f.1 ≡ length m =
+                ap length f_m ∙ length_set m id (freed_block old p size) in
+              let spec : Remapped (some (pointer_into (length f.1) moved), f.1 ++ [ new_block pages (range moved ns) c ]) =
+                (id, old, points_m, is_pages, c,
+                  ap (λ n. some (pointer_into n moved)) length_is,
+                  ap (λ x. x ++ [ new_block pages (range moved ns) c ]) f_m,
+                  λ i inside. c_is i inside
+                    ∙ loaded_at l.0 id old points_m loaded i) in
+              rw (mapped_is) (rw (stored_is) (inr (_, refl, spec)))
+
+-- ---- MIR's memory and bytes after the host moves the pages
+
+get_before_last : {A : Type 0} (list : List A) (new : A) (other : ℕ)
+    → ¬ (other ≡ length list)
+    → get_elem? (list ++ [ new ]) other ≡ get_elem? list other
+get_before_last [] _ zero differs = absurd (differs refl)
+get_before_last [] _ (suc _) _ = refl
+get_before_last (_ ∷ _) _ zero _ = refl
+get_before_last (_ ∷ rest) new (suc other) differs =
+    get_before_last rest new other λ same. differs (ap suc same)
+
+get_past : {A : Type 0} (list : List A) (k : ℕ) → length list ≤ k → get_elem? list k ≡ none
+get_past [] _ _ = refl
+get_past (_ ∷ _) zero never = absurd (omega only never)
+get_past (_ ∷ rest) (suc k) le = get_past rest k (omega only le)
+
+get_inside : {A : Type 0} (list : List A) (k : ℕ) (x : A) → get_elem? list k ≡ some x → k < length list
+get_inside [] _ x found = absurd (cc only found)
+get_inside (_ ∷ _) zero _ _ = omega
+get_inside (_ ∷ rest) (suc k) x found = omega only (get_inside rest k x found)
+
+mod _ (this : Activation) {memory : Memory} {bytes : ℕ → ℕ} {store : Store}
+    (shown : Shown this.setting this.image this.places memory bytes store)
+    (real : ExposedAreReal memory)
+    (p : Pointer) (size ns moved : ℕ) (id : BlockId) (old : Block) (c : ℕ → Byte)
+    (points : PointsInto memory p size (id, old))
+    (received : WM.Memory) (fresh : Fresh store.memory received moved ns)
+    (formed : IsWellFormed this.setting memory bytes)
+    (agree : Agree (Described this) memory bytes)
+    (ready : Ready this.setting this.image this.places memory bytes)
+    (no_cache : (a : ℕ) → in_cache this.setting.image a ≡ false)
+    (old_pages : is_pages old.kind ≡ true)
+    (c_is : (i : ℕ) → i < ns → c (moved + i) ≡ cond (ltb i size) (old.contents (p.address + i)) uninit)
+    (copied : (i : ℕ) → i < size → i < ns
+        → received.bytes (moved + i) ≡ store.memory.bytes (p.address + i))
+    (zero_tail : (i : ℕ) → size ≤ i → i < ns → received.bytes (moved + i) ≡ 0) where
+  abbrev pub old_end : ℕ
+  old_end = store.memory.pages * page_size
+
+  abbrev pub freed : Block
+  freed = freed_block old p size
+
+  abbrev pub nb : Block
+  nb = new_block pages (range moved ns) c
+
+  abbrev pub later : Memory
+  later = set memory id freed ++ [ nb ]
+
+  pub byte_low : (k : BlockId) (b : Block) (a : ℕ) → get_elem? memory k ≡ some b → has_byte a b ≡ true
+      → a < old_end
+  byte_low k b a found has =
+      shown.readable a (grind_qf only (any_at (has_byte a) memory k b found has))
+
+  pub address_low : (k : BlockId) (b : Block) (a : ℕ) → get_elem? memory k ≡ some b
+      → has_address b a ≡ true → a < old_end
+  address_low k b a found has =
+      let placed = (real k b found).1 in
+      byte_low k b a found (grind_qf only (has, placed (grind_qf only has)))
+
+  pub new_high : (a : ℕ) → in_range (range moved ns) a ≡ true → old_end ≤ a
+  new_high a inside =
+      let low : moved ≤ a = grind_qf only inside in
+      omega only (fresh.past, low)
+
+  length_later : length (set memory id freed) ≡ length memory
+  length_later = length_set memory id freed
+
+  pub freed_later : get_elem? later id ≡ some freed
+  freed_later =
+      get_before_last (set memory id freed) nb id
+        (λ same. absurd (omega only (get_inside memory id old points.1, same, length_later)))
+      ∙ get_set_same memory id old freed points.1
+
+  pub nb_later : get_elem? later (length memory) ≡ some nb
+  nb_later = ap (get_elem? later) (sym length_later) ∙ get_last (set memory id freed) nb
+
+  pub kept_later : (k : BlockId) (b : Block) → get_elem? memory k ≡ some b → ¬ (k ≡ id)
+      → get_elem? later k ≡ some b
+  kept_later k b found differs =
+      get_before_last (set memory id freed) nb k
+        (λ same. absurd (omega only (get_inside memory k b found, same, length_later)))
+      ∙ get_set_other memory id k freed differs ∙ found
+
+  pub later_found : (k : BlockId) (b : Block) → get_elem? later k ≡ some b
+      → ((k ≡ length memory) × (b ≡ nb)) ⊎ (((k ≡ id) × (b ≡ freed)) ⊎ (get_elem? memory k ≡ some b))
+  later_found k b found =
+      by_test (eqb k (length memory))
+        (λ yes.
+          let is : k ≡ length memory = grind_qf only yes in
+          inl (is, some-injective _ _ (sym found ∙ ap (get_elem? later) is ∙ nb_later)))
+        λ no.
+          let before : get_elem? (set memory id freed) k ≡ some b =
+            sym (get_before_last (set memory id freed) nb k
+              (λ same. absurd (grind_qf only (no, same ∙ length_later)))) ∙ found in
+          inr (set_found memory id k freed b before)
+
+  -- A block of MIR's after, with an address: the new one, or one it had, with the same bytes.
+  pub later_address : (k : BlockId) (b : Block) (a : ℕ) → get_elem? later k ≡ some b
+      → has_address b a ≡ true
+      → ((k ≡ length memory) × (b ≡ nb) × (in_range (range moved ns) a ≡ true))
+        ⊎ ((b0 : Block) × (get_elem? memory k ≡ some b0) × (has_address b0 a ≡ true)
+          × (b.contents ≡ b0.contents) × (b.writable ≡ b0.writable) × (b.addresses ≡ b0.addresses)
+          × (b.kind ≡ b0.kind) × (b.exposed ≡ b0.exposed))
+  later_address k b a found has = elim (later_found k b found) [
+    | inl (is, is_nb) ↦ inl (is, is_nb, grind_qf only (rw is_nb at has))
+    | inr (inl (is, is_freed)) ↦
+        inr (old, ap (get_elem? memory) is ∙ points.1, grind_qf only (rw is_freed at has),
+          ap (λ (x : Block). x.contents) is_freed, ap (λ (x : Block). x.writable) is_freed,
+          ap (λ (x : Block). x.addresses) is_freed, ap (λ (x : Block). x.kind) is_freed,
+          ap (λ (x : Block). x.exposed) is_freed)
+    | inr (inr was) ↦ inr (b, was, has, refl, refl, refl, refl, refl)
+  ]
+
+  -- ---- The bytes after
+
+  abbrev pub bytes' : ℕ → ℕ
+  bytes' a = cond (in_range (range moved ns) a) (received.bytes a) (bytes a)
+
+  pub bytes_old : (a : ℕ) → a < old_end → bytes' a ≡ bytes a
+  bytes_old a low =
+      by_test (in_range (range moved ns) a)
+        (λ yes. absurd (omega only (new_high a yes, low)))
+        λ no. rw (no) refl
+
+  pub bytes_new : (i : ℕ) → i < ns → bytes' (moved + i) ≡ received.bytes (moved + i)
+  bytes_new i inside =
+      let yes : in_range (range moved ns) (moved + i) ≡ true = grind_qf only inside in
+      rw (yes) refl
+
+  -- The old block's bytes are bytes of MIR's.
+  no_hole : (r : Range) (x : ℕ) (holes : List Range)
+      → any (overlap r) holes ≡ false → in_range r x ≡ true
+      → any (λ (hole : Range). in_range hole x) holes ≡ false
+  no_hole _ _ [] _ _ = refl
+  no_hole r x (hole ∷ rest) apart inside =
+      let here : overlap r hole ≡ false = grind_qf only apart in
+      let others = no_hole r x rest (grind_qf only apart) inside in
+      grind_qf only (here, others, inside)
+
+  pub old_byte : (i : ℕ) → i < size → has_byte (p.address + i) old ≡ true
+  old_byte i inside =
+      let in_old : in_range (range p.address size) (p.address + i) ≡ true = grind_qf only inside in
+      let open_ : any (λ (hole : Range). in_range hole (p.address + i)) old.holes ≡ false =
+        no_hole (range p.address size) (p.address + i) old.holes points.3 in_old in
+      let placed = (real id old points.1).1 in
+      let live : old.live ≡ true = grind_qf only points.2 in
+      grind_qf only (points.2, open_, placed live, inside)
+
+  pub old_readable : (i : ℕ) → i < size → is_readable_in this.setting memory (p.address + i) ≡ true
+  old_readable i inside = grind_qf only (any_at (has_byte (p.address + i)) memory id old points.1 (old_byte i inside))
+
+  pub new_bytes : (i : ℕ) → i < ns
+      → received.bytes (moved + i) ≡ cond (ltb i size) (bytes (p.address + i)) 0
+  new_bytes i inside =
+      by_test (ltb i size)
+        (λ yes.
+          let less : i < size = grind_qf only yes in
+          rw (yes) (copied i less inside ∙ shown.has_bytes (p.address + i) (old_readable i less)))
+        λ no. rw (no) (zero_tail i (grind_qf only no) inside)
+
+  pub bytes'_small : (a : ℕ) → bytes' a < 256
+  bytes'_small a =
+      by_test (in_range (range moved ns) a)
+        (λ yes.
+          let i = a - moved in
+          let at : a ≡ moved + i = grind_qf only yes in
+          let inside : i < ns = grind_qf only yes in
+          let is : bytes' a ≡ cond (ltb i size) (bytes (p.address + i)) 0 = rw (yes) (ap received.bytes at ∙ new_bytes i inside) in
+          by_test (ltb i size)
+            (λ less. rw (is, less) (formed.has_bytes (p.address + i)))
+            λ more. rw (is, more) omega)
+        λ no. rw (no) (formed.has_bytes a)
+
+  -- ---- What changes, and what doesn't
+
+  pub has_byte_later : (a : ℕ) → any (has_byte a) later ≡ true
+      → (any (has_byte a) memory ≡ true) ⊎ (in_range (range moved ns) a ≡ true)
+  has_byte_later a hit =
+      let (k, b, found, has) = any_found (has_byte a) later hit in
+      elim (later_address k b a found (grind_qf only has)) [
+        | inl (_, _, inside) ↦ inr inside
+        | inr (b0, was, has0, _, _, same_addresses, _, _) ↦
+            let real0 : is_real b0 ≡ is_real b = ap (λ (r : Range). ltb 0 r.start && ltb r.start (2 ^ 63)) (sym same_addresses) in
+            inl (any_at (has_byte a) memory k b0 was (grind_qf only (has, has0, real0)))
+      ]
+
+  pub readable_later : (a : ℕ) → is_readable_in this.setting later a ≡ true
+      → (is_readable_in this.setting memory a ≡ true) ⊎ (in_range (range moved ns) a ≡ true)
+  readable_later a r =
+      by_test (any (has_byte a) later)
+        (λ yes. elim (has_byte_later a yes) [
+          | inl had ↦ inl (grind_qf only had)
+          | inr inside ↦ inr inside
+        ])
+        λ no. inl (grind_qf only (r, no))
+
+  pub later_same : (k : BlockId) → ¬ (k ≡ id) → ¬ (k ≡ length memory)
+      → get_elem? later k ≡ get_elem? memory k
+  later_same k not_id not_new =
+      get_before_last (set memory id freed) nb k (λ same. not_new (same ∙ length_later))
+      ∙ get_set_other memory id k freed not_id
+
+  own_none : (m : Memory) (k : BlockId) (b : Block) → get_elem? m k ≡ some b → is_stack b.kind ≡ false
+      → own_part this.setting m k ≡ none
+  own_none m k b found not_stack = rw (found) (grind_qf only not_stack)
+
+  own_past : (m : Memory) (k : BlockId) → get_elem? m k ≡ none → own_part this.setting m k ≡ none
+  own_past m k missing = rw (missing) refl
+
+  pub becomes : MayBecome this.setting (λ _. true) memory bytes later bytes'
+  becomes = record {
+    same_addresses = λ k b found _.
+        by_equality k id
+          (λ is.
+            let same : b ≡ old = some-injective _ _ (sym found ∙ ap (get_elem? memory) is ∙ points.1) in
+            (freed, ap (get_elem? later) is ∙ freed_later,
+              ap (λ (x : Block). x.kind) (sym same), ap (λ (x : Block). x.addresses) (sym same)))
+          λ differs. (b, kept_later k b found differs, refl, refl);
+    same_stack_blocks = λ k.
+        let not_stack : is_stack old.kind ≡ false = grind_qf only old_pages in
+        by_equality k (length memory)
+          (λ is.
+            own_none later k nb (ap (get_elem? later) is ∙ nb_later) refl
+            ∙ sym (own_past memory k (get_past memory k (omega only is))))
+          λ not_new. by_equality k id
+            (λ is.
+              own_none later k freed (ap (get_elem? later) is ∙ freed_later) not_stack
+              ∙ sym (own_none memory k old (ap (get_elem? memory) is ∙ points.1) not_stack))
+            λ not_id. rw (later_same k not_id not_new) refl;
+    same_private_bytes = λ a _ private.
+        bytes_old a (shown.readable a (grind_qf only private));
+  }
+
+  -- Whatever was public is public after.
+  pub public_later : (prov : Provenance) → IsPublic (Described this) memory prov
+      → IsPublic (Described this) later prov
+  public_later no_provenance it = it
+  public_later (to_function _ _) it = it
+  public_later (to_c_function _ _) it = it
+  public_later (to_table _ _) it = it
+  public_later (to_block k) it =
+      let (b, found, is) = block_found is_real memory k it in
+      by_equality k id
+        (λ same.
+          let is_old : b ≡ old = some-injective _ _ (sym found ∙ ap (get_elem? memory) same ∙ points.1) in
+          rw (ap (get_elem? later) same ∙ freed_later) (rw (← is_old) is))
+        λ differs. rw (kept_later k b found differs) is
+
+  pub encodes_later : (x : Byte) (n : ℕ) → Encodes (Described this) memory x n
+      → Encodes (Described this) later x n
+  encodes_later uninit _ it = it
+  encodes_later (byte m prov) n (same, public) = (same, public_later prov public)
+
+  pub agree_later : Agree (Described this) later bytes'
+  agree_later k b a found has =
+      elim (later_address k b a found (grind_qf only has)) [
+        | inl (_, is_nb, inside) ↦
+            let i = a - moved in
+            let at : a ≡ moved + i = grind_qf only inside in
+            let small : i < ns = grind_qf only inside in
+            let contents : b.contents a ≡ cond (ltb i size) (old.contents (p.address + i)) uninit =
+              ap (λ (x : Block). x.contents a) is_nb ∙ ap c at ∙ c_is i small in
+            let now : bytes' a ≡ cond (ltb i size) (bytes (p.address + i)) 0 =
+              ap bytes' at ∙ bytes_new i small ∙ new_bytes i small in
+            by_test (ltb i size)
+              (λ less.
+                rw (contents, now, less)
+                  (encodes_later _ _ (agree id old (p.address + i) points.1 (old_byte i (grind_qf only less)))))
+              λ more. rw (contents, more) tt
+        | inr (b0, was, has0, same_contents, _, same_addresses, _, _) ↦
+            let real0 : is_real b0 ≡ is_real b =
+              ap (λ (r : Range). ltb 0 r.start && ltb r.start (2 ^ 63)) (sym same_addresses) in
+            let has_byte0 : has_byte a b0 ≡ true = grind_qf only (has, has0, real0) in
+            rw (same_contents, bytes_old a (byte_low k b0 a was has_byte0))
+              (encodes_later _ _ (agree k b0 a was has_byte0))
+      ]
+
+  -- ---- The store after
+
+  received_end : old_end ≤ received.pages * page_size
+  received_end = omega only (fresh.past, fresh.inside)
+
+  pub shown_later : (store' : Store) → store'.memory ≡ received
+      → Shown this.setting this.image this.places later bytes' store'
+  shown_later store' is = rw (is) (record {
+    small = fresh.small;
+    readable = λ a r. elim (readable_later a r) [
+      | inl before ↦ omega only (shown.readable a before, received_end)
+      | inr inside ↦
+          let high : a < moved + ns = grind_qf only inside in
+          omega only (high, fresh.inside)
+    ];
+    has_bytes = λ a r. elim (readable_later a r) [
+      | inl before ↦
+          let low = shown.readable a before in
+          fresh.keeps a low ∙ shown.has_bytes a before ∙ sym (bytes_old a low)
+      | inr inside ↦ sym (rw (inside) refl)
+    ];
+    locals_shown = λ a it.
+        let (low, same) = shown.locals_shown a it in
+        (omega only (low, received_end), fresh.keeps a low ∙ same ∙ sym (bytes_old a low));
+  })
+
+  -- ---- Blocks that are exposed, placed, or copies of thread locals
+
+  nb_real : is_real nb ≡ true
+  nb_real = grind_qf only (fresh.not_null, fresh.inside, fresh.small)
+
+  appended : Changes (set memory id freed) (length (set memory id freed)) nb later
+  appended =
+      subst (λ x. Changes (set memory id freed) (length x) nb (x ++ [ nb ])) (append_nil (set memory id freed))
+        (append_changes (set memory id freed) 0 nb).1
+
+  pub real_later : ExposedAreReal later
+  real_later =
+      let (old_exposed, old_placed) = real id old points.1 in
+      let freed_real : ExposedAreReal (set memory id freed) =
+        set_keeps_real memory id old freed points.1 old_exposed
+          (λ live. old_placed (grind_qf only live)) real in
+      fresh_keeps_real appended refl (λ _. nb_real) freed_real
+
+  pub ready_later : Ready this.setting this.image this.places later bytes'
+  ready_later =
+      let set_ready : Ready this.setting this.image this.places (set memory id freed) bytes =
+        ready_set this.setting this.image this.places id old freed ready points.1 refl refl
+          (λ a has. grind_qf only has) (λ _. inl refl) in
+      let added : Ready this.setting this.image this.places later bytes =
+        ready_added this.setting this.image this.places set_ready appended
+          (get_past (set memory id freed) (length (set memory id freed)) omega)
+          (λ _ _ never. absurd (cc only never))
+          (λ a it. by_test (has_address nb a)
+            (λ has. absurd (omega only ((shown.locals_shown a it).0, new_high a (grind_qf only has))))
+            λ no. no) in
+      ready_bytes this.setting this.image this.places added
+        (λ a it. bytes_old a (shown.locals_shown a it).0)
+
+  -- ---- MIR's memory is still well formed
+
+  -- An address of the new block is past the old memory, so neither on the stack nor in the image.
+  new_apart : (a : ℕ) → in_range (range moved ns) a ≡ true
+      → (in_range this.setting.stack a ≡ false) × (is_some (this.setting.image.bytes a) ≡ false)
+  new_apart a inside =
+      let high = new_high a inside in
+      let not_stack : in_range this.setting.stack a ≡ false =
+        by_test (in_range this.setting.stack a)
+          (λ on_stack.
+            let r : is_readable_in this.setting memory a ≡ true =
+              by_test (any (has_byte a) memory) (λ had. grind_qf only had)
+                λ none_had. grind_qf only (on_stack, none_had) in
+            absurd (omega only (shown.readable a r, high)))
+          λ off. off in
+      let not_image : is_some (this.setting.image.bytes a) ≡ false =
+        by_test (is_some (this.setting.image.bytes a))
+          (λ some_byte. absurd (omega only (shown.readable a (grind_qf only some_byte), high)))
+          λ off. off in
+      (not_stack, not_image)
+
+  byte_later : (k : BlockId) (b : Block) (a : ℕ) → get_elem? later k ≡ some b → has_byte a b ≡ true
+      → ((k ≡ length memory) × (in_range (range moved ns) a ≡ true))
+        ⊎ ((b0 : Block) × (get_elem? memory k ≡ some b0) × (has_byte a b0 ≡ true)
+          × (b.writable ≡ b0.writable) × (b.kind ≡ b0.kind) × (b.addresses ≡ b0.addresses))
+  byte_later k b a found has =
+      elim (later_address k b a found (grind_qf only has)) [
+        | inl (is, _, inside) ↦ inl (is, inside)
+        | inr (b0, was, has0, _, same_writable, same_addresses, same_kind, _) ↦
+            let real0 : is_real b0 ≡ is_real b =
+              ap (λ (r : Range). ltb 0 r.start && ltb r.start (2 ^ 63)) (sym same_addresses) in
+            inr (b0, was, grind_qf only (has, has0, real0), same_writable, same_kind, same_addresses)
+      ]
+
+  pub formed_later : IsWellFormed this.setting later bytes'
+  formed_later = record {
+    has_bytes = bytes'_small;
+    has_image = λ a n img.
+        let low = shown.readable a (grind_qf only img) in
+        bytes_old a low ∙ formed.has_image a n img;
+    is_mapped = λ a holds.
+        by_test (any (has_byte a) later)
+          (λ hit.
+            let (k, b, found, has) = any_found (has_byte a) later hit in
+            elim (byte_later k b a found has) [
+              | inl (_, inside) ↦
+                  let low : moved ≤ a = grind_qf only inside in
+                  let high : a < moved + ns = grind_qf only inside in
+                  (omega only (fresh.not_null, fresh.at_page, low),
+                    omega only (high, fresh.inside, fresh.small))
+              | inr (b0, was, has0, _, _, _) ↦
+                  formed.is_mapped a (grind_qf only (any_at (has_byte a) memory k b0 was has0))
+            ])
+          λ no. formed.is_mapped a (grind_qf only (holds, no));
+    image_is_apart = λ a out.
+        let before = formed.image_is_apart a out in
+        by_test (any (λ (b : Block). has_byte a b && b.writable) later)
+          (λ hit.
+            let (k, b, found, passes) = any_found (λ (b : Block). has_byte a b && b.writable) later hit in
+            let has : has_byte a b ≡ true = grind_qf only passes in
+            elim (byte_later k b a found has) [
+              | inl (_, inside) ↦
+                  let (_, not_image) = new_apart a inside in
+                  absurd (grind_qf only (out, not_image, no_cache a))
+              | inr (b0, was, has0, same_writable, _, _) ↦
+                  absurd (grind_qf only (before, passes, same_writable,
+                    any_at (λ (x : Block). has_byte a x && x.writable) memory k b0 was
+                      (grind_qf only (has0, passes, same_writable))))
+            ])
+          λ no. grind_qf only (before, no);
+    cache_is_apart = λ a cached. absurd (grind_qf only (cached, no_cache a));
+    has_statics = λ k b item found holds.
+        elim (later_found k b found) [
+          | inl (_, is_nb) ↦ absurd (grind_qf only (rw is_nb at holds))
+          | inr (inl (is, is_freed)) ↦
+              let was : get_elem? memory k ≡ some old = ap (get_elem? memory) is ∙ points.1 in
+              rw (is_freed) (formed.has_statics k old item was (grind_qf only (rw is_freed at holds)))
+          | inr (inr was) ↦ formed.has_statics k b item was holds
+        ];
+    are_disjoint = λ x y a both.
+        let (bx, getx, hx) = block_found (has_byte a) later x (grind_qf only both) in
+        let (by, gety, hy) = block_found (has_byte a) later y (grind_qf only both) in
+        elim (byte_later x bx a getx hx) [
+          | inl (x_is, x_in) ↦ elim (byte_later y by a gety hy) [
+              | inl (y_is, _) ↦ x_is ∙ sym y_is
+              | inr (b0, was, has0, _, _, _) ↦ absurd (omega only (byte_low y b0 a was has0, new_high a x_in))
+            ]
+          | inr (bx0, x_was, hx0, _, _, _) ↦ elim (byte_later y by a gety hy) [
+              | inl (_, y_in) ↦ absurd (omega only (byte_low x bx0 a x_was hx0, new_high a y_in))
+              | inr (by0, y_was, hy0, _, _, _) ↦
+                  formed.are_disjoint x y a
+                    (grind_qf only (ap (λ o. elim o [ some b ↦ has_byte a b | none ↦ false ]) x_was ∙ hx0,
+                      ap (λ o. elim o [ some b ↦ has_byte a b | none ↦ false ]) y_was ∙ hy0))
+            ]
+        ];
+    owns_stack = λ k b a found has inside.
+        elim (later_address k b a found has) [
+          | inl (_, _, in_new) ↦
+              let (not_stack, _) = new_apart a in_new in
+              let high : a < moved + ns = grind_qf only in_new in
+              absurd (grind_qf only (inside, not_stack, high, fresh.inside, fresh.small))
+          | inr (b0, was, has0, _, _, same_addresses, same_kind, _) ↦
+              let own0 = formed.owns_stack k b0 a was has0 inside in
+              grind_qf only (own0, same_addresses, same_kind)
+        ];
+  }
+
+  -- The word that the code keeps holds MIR's pointer to the new block.
+  pub holds_later :
+      HoldsIn this.setting this.image this.places later (ptr (pointer_into (length memory) moved))
+        (word_bytes moved)
+  holds_later =
+      holds_of_represents this.setting.program.declarations this.is_for_x86 (Described this) later moved
+        (ptr (pointer_into (length memory) moved))
+        (omega only (fresh.inside, fresh.small), refl, rw (nb_later) nb_real)
+
+  -- What the host gives back, as `HostCalls` takes it.
+  pub exit_of : (store' : Store) → store'.memory ≡ received
+      → HostExit this memory bytes later store' moved (ptr (pointer_into (length memory) moved))
+  exit_of store' is = record {
+    bytes' = bytes';
+    becomes = becomes;
+    well_formed = formed_later;
+    agree = agree_later;
+    shown = shown_later store' is;
+    exposed_are_real = real_later;
+    locals_ready = ready_later;
+    small = omega only (fresh.inside, fresh.small);
+    holds = holds_later;
+  }
+
+-- ---- Pieces of the statement
+
+mod _ {A B : Type 0} (f : A → Option B) where
+  pub traverse_three : (a b c : A) (out : List B) → traverse f [ a, b, c ] ≡ some out
+      → (x y z : B) × (out ≡ [ x, y, z ]) × (f a ≡ some x) × (f b ≡ some y) × (f c ≡ some z)
+  traverse_three a b c out found =
+      let (x, is_x, m1) = bind_found (f a) _ found in
+      let (r1, is_r1, s1) = bind_found (traverse f [ b, c ]) _ m1 in
+      let (y, is_y, m2) = bind_found (f b) _ is_r1 in
+      let (r2, is_r2, s2) = bind_found (traverse f [ c ]) _ m2 in
+      let (z, is_z, m3) = bind_found (f c) _ is_r2 in
+      let out_is : out ≡ [ x, y, z ] = cc only (s1, s2, m3) in
+      (x, y, z, out_is, is_x, is_y, is_z)
+
+-- An address that a live block of MIR's has is in the WebAssembly memory.
+pub address_in_store : {setting : Setting} {image : ℕ} {places : RattleMini.Item.Places} {memory : Memory}
+    {bytes : ℕ → ℕ} {store : Store}
+    → Shown setting image places memory bytes store
+    → ExposedAreReal memory
+    → (k : BlockId) (b : Block) (a : ℕ) → get_elem? memory k ≡ some b → has_address b a ≡ true
+    → a < store.memory.pages * page_size
+address_in_store {memory = memory} shown real k b a found has =
+    let placed = (real k b found).1 in
+    let byte : has_byte a b ≡ true = grind_qf only (has, placed (grind_qf only has)) in
+    shown.readable a (grind_qf only (any_at (has_byte a) memory k b found byte))
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers)
+    (Fits : Memory → Locals → State → Type 0) (Gives : Memory → Value → State → Stack → Type 0)
+    (limit : ℕ) where
+  abbrev ThenR : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  ThenR = After h wasm platform answers Fits Gives limit
+
+  -- MIR's remapping, at the root of its tree.
+  pub remapped : {labels : ℕ → ℕ} {m middle : Memory} {trace : List Event} {t : Computation}
+      {pointer : Pointer} {size new_size : ℕ} {choice : Option ℕ}
+      {next : Option Pointer → Computation} {answer : Option Pointer} {vs : Stack} {rest : Code}
+      {out : Outcome}
+      → root t ≡ op (inl (on_world (Ops.remap_pages pointer size new_size))) next
+      → remap_alone platform.target pointer size new_size choice m ≡ done (answer, middle)
+      → ThenR labels (now_of middle trace) (next answer) vs rest out
+      → ThenR labels (now_of m trace) t vs rest out
+  remapped {choice = c} is does (spent it heard e) = spent (R.remaps {choice = c} is does it) heard e
+  remapped {choice = c} is does (may_fault it) = may_fault (R.remaps {choice = c} is does it)
+  remapped {choice = c} is does (stops it heard asked e) = stops (R.remaps {choice = c} is does it) heard asked e
+  remapped {choice = c} is does (halts it heard e) = halts (R.remaps {choice = c} is does it) heard e
+  remapped {choice = c} is does (goes_on {fuel = fuel} it fits heard w e) =
+      goes_on {fuel = fuel} (R.remaps {choice = c} is does it) fits heard w e
+  remapped {choice = c} is does (leaves {depth = depth} it fits heard e) =
+      leaves {depth = depth} (R.remaps {choice = c} is does it) fits heard e
+  remapped {choice = c} is does (hands_back it gives heard e) = hands_back (R.remaps {choice = c} is does it) gives heard e
+  remapped {choice = c} is does (strays it gives) = strays (R.remaps {choice = c} is does it) gives
+
+-- A test that is not true is false.
+by_bool : (x : Bool) → (x ≡ true → ⊥) → x ≡ false
+by_bool true never = absurd (never refl)
+by_bool false _ = refl
+
+mod _ (this : Activation) where
+  -- The word that holds a pointer is its address.
+  pointer_word : {memory : Memory} (pointer : Pointer) (word : ℕ) → word < 2 ^ 64
+      → IsInWord this memory (ptr pointer) word → word ≡ pointer.address
+  pointer_word {memory} pointer word small holds =
+      let (_, same, _) =
+        represents_of_holds this.context.declarations (context_is_for_x86 this) (Described this) memory
+          word (ptr pointer) (an_int IntTy.u64) refl small holds in
+      omega only (same, small)
+
+  -- The word that holds a `usize` is its number.
+  usize_word : {memory : Memory} (value : Value) (n word : ℕ) → word < 2 ^ 64
+      → as_usize this.context value ≡ some n
+      → IsInWord this memory value word → word ≡ n
+  usize_word {memory} value n word small found holds =
+      let same : value ≡ int IntTy.u64 (pos n) =
+        number_value IntTy.u64 value n (
+          subst (λ target. as_number (unsigned_word target) value ≡ some n) (on_x86 this) found) in
+      let (fits, is, _) =
+        represents_of_holds this.context.declarations (context_is_for_x86 this) (Described this) memory
+          word (int IntTy.u64 (pos n)) (an_int IntTy.u64) refl small
+          (subst (λ v. IsInWord this memory v word) same holds) in
+      let n_small : n < 2 ^ 64 = omega only ((fits_iff IntTy.u64 (pos n)).0 fits).1 in
+      grind_qf only (is, small, n_small)
+
+mod _ (this : Activation) where
+  -- A pointer takes a word.
+  pointer_small : (memory : Memory) (q : Pointer) → value_size this.context.declarations (ptr q) ≤ 8
+  pointer_small memory q =
+      let is = scalar_size this.context.declarations (context_is_for_x86 this) (Described this) memory (ptr q)
+        (an_int IntTy.u64) refl in
+      omega only is
+
+-- ---- The code
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation)
+    (scope : Scope this) (touched : List History.Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ) (stack_limit : ℕ)
+    (is_x86 : platform.target ≡ x86_64)
+    (contract : HostContract h this.setting)
+    (no_cache : (a : ℕ) → in_cache this.setting.image a ≡ false)
+    (imports : wasm.imports ≡ host_types)
+    (max_pages : wasm.max_pages ≡ 65536) where
+  abbrev target : Target
+  target = platform.target
+
+  abbrev cf : WasmBackend.Words.Frame
+  cf = code_frame (the_frame this)
+
+  abbrev Then : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then = After h wasm platform answers (Stands this scope touched t) Gives limit
+
+  abbrev Statement_of : Syn.Local → Syn.Rvalue → Locals → Computation
+  Statement_of to rvalue locals =
+      Den.run_statement this.context (local_types this.f) (Syn.assign to rvalue) locals
+
+  abbrev k_of : Locals → Syn.Local → Value → Computation
+  k_of locals to v = finish_with this.context (local_types this.f) locals to v >>=ᵗ λ flow. pure flow
+
+  -- Where MIR's moves end: its memory `later`, and `to` given `value`.
+  abbrev EndGoal : Memory → Locals → Syn.Local → Value → Memory → Computation → Type 0
+  EndGoal later locals to value m' t' =
+      (m' ≡ later) × (changed : Locals) × (t' ≡ pure (normally changed))
+      × (ty : Syn.Ty) × (get_elem? (local_types this.f) to ≡ some ty)
+      × (has_type this.context value ty ≡ true) × (update locals to value ≡ changed)
+
+  ending : (m : Memory) (locals : Locals) (to : Syn.Local) (value : Value)
+      → At target (EndGoal m locals to value) m (k_of locals to value)
+  ending m locals to value = unless_fault target _ λ flow found.
+      let (changed, written, same) =
+        bind_found (write this.context (local_types this.f) locals to value) _ found in
+      let (ty, listed, kept) = bind_found (get_elem? (local_types this.f) to) _ written in
+      let (typed, same2) = only_if_found (has_type this.context value ty) (update locals to value) kept in
+      arrives (refl, changed, ap pure (sym (some-injective _ _ same)), ty, listed, typed, same2)
+
+  is_remaps : function_in wasm 5 ≡ some (host (host_type remaps))
+  is_remaps = grind_qf only imports
+
+  -- MIR's request to remap, before the world answers it.
+  abbrev Request : (Pointer → ℕ → ℕ → Type 0) → Memory → Locals → Syn.Local → Memory → Computation → Type 0
+  Request P before locals to m' t' =
+      (pointer : Pointer) × (size : ℕ) × (ns : ℕ) × P pointer size ns × (m' ≡ before)
+      × (f : Option Pointer → Option Value)
+      × (t' ≡ run_action (performs (on_world (Ops.remap_pages pointer size ns)) f) >>=ᵗ k_of locals to)
+      × (f none ≡ some (ptr null)) × ((q : Pointer) → f (some q) ≡ some (ptr q))
+
+  requests : (before : Memory) (locals : Locals) (to : Syn.Local) (values : List Value)
+      {P : Pointer → ℕ → ℕ → Type 0}
+      → ((pointer : Pointer) (old new : Value) (size ns : ℕ) → values ≡ [ ptr pointer, old, new ]
+          → as_usize this.context old ≡ some size → as_usize this.context new ≡ some ns
+          → P pointer size ns)
+      → At target (Request P before locals to) before
+          (run_action (intrinsic_action this.context Syn.remap_pages values) >>=ᵗ k_of locals to)
+  requests before locals to [ ptr pointer, old, new ] gives =
+      if_found target (k_of locals to) (as_usize this.context old) _ λ size is_size.
+      if_found target (k_of locals to) (as_usize this.context new) _ λ ns is_ns.
+        arrives (pointer, size, ns, gives pointer old new size ns refl is_size is_ns, refl, _, refl,
+          refl, λ _. refl)
+  requests _ locals to _ _ = no_action target (k_of locals to)
+
+  request_root : (pointer : Pointer) (size ns : ℕ) (f : Option Pointer → Option Value)
+      (next : Value → Computation)
+      → root (run_action (performs (on_world (Ops.remap_pages pointer size ns)) f) >>=ᵗ next)
+        ≡ op (inl (on_world (Ops.remap_pages pointer size ns))) (λ answer. or_fault (f answer) >>=ᵗ next)
+  request_root pointer size ns f next = ap root (node-bind _ next) ∙ root-node _
+
+  -- From the host's answer on: the code keeps the word, and MIR gives `to` the value.
+  answering : {labels : ℕ → ℕ} {before later : Memory} {locals : Locals} {s : State} {vs : Stack}
+      {rest : Code} {fuel : ℕ} {trace : List Event}
+      (st : Stands this scope touched t before locals s)
+      (to : Syn.Local) (home : Home) (is_home : this.plan.home to ≡ some home)
+      (pushed : Code) {s0 : State} {vs0 : Stack} {store' : Store} {word : ℕ} {value : Value}
+      → HostExit this before st.bytes later store' word value
+      → value_size this.context.declarations value ≤ 8
+      → Leads h wasm s vs pushed s0 vs0
+      → Passes h wasm s0 vs0 (W.call 5 ⨾ done) (record s { store = store' }) (i64_of word ∷ vs)
+      → Seen platform store'.history (calls_in trace)
+      → Seen platform s.store.history (calls_in trace)
+      → fuel ≤ limit
+      → Then labels (now_of later trace) (k_of locals to value) vs rest
+          (run h wasm fuel s vs ((pushed then (W.call 5 ⨾ keep cf stack_limit t home)) then rest))
+  answering {labels} {before} {later} {locals} {s} {vs} {rest} {fuel} {trace} st to home is_home pushed
+      {s0} {vs0} {store'} {word} {value} exit sized_small pushes calls heard_s heard within =
+      reached h wasm platform answers (Stands this scope touched t) Gives limit (ending later locals to value)
+        λ m' t' goal trace' same_calls.
+          let (same_m, changed, same_t, ty, listed, typed, same_u) = goal in
+          let (_, _, is_own, is_concrete, _, _, _, _) = this.is_planned.is_home to home is_home in
+          let is_typed =
+            is_of_type this.context value ty home.type
+              (rw (some-injective _ _ (sym listed ∙ is_own)) is_concrete) typed in
+          let sized = size_of_value this.context.declarations value _ _ is_typed
+            (home_facts this to home is_home).has_size in
+          let small : home.size ≤ 8 = omega only (sized, sized_small) in
+          let (s', kept, st') =
+            host_returns_sized h wasm this scope touched t helps stack_limit st exit to home is_home small
+              ty listed typed vs in
+          let leads = leads_passes h wasm pushes (passes_leads h wasm calls kept) in
+          let st'' : Stands this scope touched t m' changed s' =
+            subst (λ it. Stands this scope touched t m' it s') same_u
+              (subst (λ m. Stands this scope touched t m (update locals to value) s') (sym same_m) st') in
+          subst (λ tr. Then labels (now_of m' trace') tr vs rest
+              (run h wasm fuel s vs ((pushed then (W.call 5 ⨾ keep cf stack_limit t home)) then rest)))
+            (sym same_t)
+            (elim (leads.goes rest fuel) [
+              | inl (t0, is0, inl same0) ↦
+                  spent pauses (seen_after {trace = trace} {trace' = trace'} {s = s} {t = t0} same0 same_calls heard) is0
+              | inl (t0, is0, inr same0) ↦
+                  spent pauses
+                    (seen_after {trace = trace'} {trace' = trace'} {s = s'} {t = t0} same0 refl
+                      (heard_after {trace = trace} {trace' = trace'} {s = record s { store = store' }} {s' = s'} kept.keeps
+                        same_calls heard_s))
+                    is0
+              | inr (more, more_le, is) ↦
+                  goes_on {fuel = more}
+                    (returns h wasm platform answers (Stands this scope touched t) Gives limit
+                      (normally changed))
+                    st''
+                    (heard_after {trace = trace} {trace' = trace'} {s = record s { store = store' }} {s' = s'} kept.keeps
+                      same_calls heard_s)
+                    (omega only (more_le, within)) is
+            ])
+
+  -- What MIR does once the world answers, as the code does once the host answers.
+  mod _ {labels : ℕ → ℕ} {before : Memory} {locals : Locals} {s : State} {vs : Stack} {rest : Code}
+      {fuel : ℕ} (st : Stands this scope touched t before locals s) (within : fuel ≤ limit)
+      (to : Syn.Local) (home : Home) (is_home : this.plan.home to ≡ some home)
+      (pa pb pc : Passed) (inside : IsInside this pa × IsInside this pb × IsInside this pc)
+      (pointer : Pointer) (size ns : ℕ)
+      (is_wa : word_for this st.bytes pa ≡ pointer.address)
+      (is_wb : word_for this st.bytes pb ≡ size)
+      (is_wc : word_for this st.bytes pc ≡ ns)
+      (f : Option Pointer → Option Value)
+      (f_none : f none ≡ some (ptr null)) (f_some : (q : Pointer) → f (some q) ≡ some (ptr q)) where
+    abbrev wa : ℕ
+    wa = word_for this st.bytes pa
+
+    abbrev wb : ℕ
+    wb = word_for this st.bytes pb
+
+    abbrev wc : ℕ
+    wc = word_for this st.bytes pc
+
+    abbrev arguments : Stack
+    arguments = i64_of wc ∷ i64_of wb ∷ i64_of wa ∷ []
+
+    abbrev pushed : Code
+    pushed = all_passed cf stack_limit [ pa, pb, pc ]
+
+    abbrev Out : Outcome
+    Out = run h wasm fuel s vs ((pushed then (W.call 5 ⨾ keep cf stack_limit t home)) then rest)
+
+    abbrev next : Option Pointer → Computation
+    next answer = or_fault (f answer) >>=ᵗ k_of locals to
+
+    pushes : Leads h wasm s vs pushed s (i64_of wc ∷ i64_of wb ∷ i64_of wa ∷ vs)
+    pushes = pushes_all h wasm this helps st stack_limit [ pa, pb, pc ] (inside.0, (inside.1, (inside.2, tt))) vs
+
+    -- The host changes nothing and gives 0; MIR's world refuses, and `to` is null.
+    refused : (trace : List Event)
+        → Seen platform s.store.history (calls_in trace)
+        → h s.store.history 5 arguments s.store.memory
+          ≡ some (record { results = [ i64_of 0 ]; received = s.store.memory })
+        → Then labels (now_of before trace)
+            (run_action (performs (on_world (Ops.remap_pages pointer size ns)) f) >>=ᵗ k_of locals to)
+            vs rest Out
+    unfolding native.List.replicate
+    refused trace heard replied =
+        let reply : Reply = record { results = [ i64_of 0 ]; received = s.store.memory } in
+        let accepts : is_reply wasm (host_type remaps) s.store.memory [ i64_of 0 ] s.store.memory ≡ true =
+          grind_qf only (max_pages, st.shows.small) in
+        let s1 = answered s 5 arguments [ i64_of 0 ] s.store.memory in
+        let calls = leads_host h wasm 5 (host_type remaps) arguments vs reply is_remaps refl replied accepts in
+        let shown = shown_of {this = this} {memory = before} {touched = st.seen} st.shows in
+        let exit : HostExit this before st.bytes before s1.store 0 (ptr null) = record {
+          bytes' = st.bytes;
+          becomes = record {
+            same_addresses = λ other block found _. (block, found, refl, refl);
+            same_stack_blocks = λ _. refl;
+            same_private_bytes = λ _ _ _. refl;
+          };
+          well_formed = st.well_formed;
+          agree = st.frame.is_laid_out.in_frame.agree;
+          shown = record {
+            small = shown.small;
+            readable = shown.readable;
+            has_bytes = shown.has_bytes;
+            locals_shown = shown.locals_shown;
+          };
+          exposed_are_real = st.frame.is_laid_out.exposed_are_real;
+          locals_ready = st.frame.is_laid_out.locals_ready;
+          small = omega;
+          holds = holds_of_represents this.setting.program.declarations this.is_for_x86 (Described this)
+            before 0 (ptr null) (omega, refl, tt);
+        } in
+        remapped h wasm platform answers (Stands this scope touched t) Gives limit
+          {middle = before} {choice = none} {next = next} {answer = none}
+          (request_root pointer size ns f (k_of locals to)) refl
+          (subst (λ v. Then labels (now_of before trace) (or_fault v >>=ᵗ k_of locals to) vs rest Out)
+            (sym f_none)
+            (subst (λ tr. Then labels (now_of before trace) tr vs rest Out)
+              (sym (pure-bind (ptr null) (k_of locals to)))
+              (answering st to home is_home pushed exit (pointer_small this before null) pushes calls
+                (heard_map {trace = trace} {s = s} 5 arguments [ i64_of 0 ] s.store.memory (λ same. absurd (omega only same)) heard)
+                heard within)))
+
+    -- The host moves the bytes; MIR's world gives the same address, or MIR faults.
+    moves : (trace : List Event) (moved : ℕ) (received : WM.Memory)
+        → Seen platform s.store.history (calls_in trace)
+        → h s.store.history 5 arguments s.store.memory
+          ≡ some (record { results = [ i64_of moved ]; received = received })
+        → Fresh s.store.memory received moved wc
+        → ((i : ℕ) → i < wb → i < wc → received.bytes (moved + i) ≡ s.store.memory.bytes (wa + i))
+        → ((i : ℕ) → wb ≤ i → i < wc → received.bytes (moved + i) ≡ 0)
+        → Then labels (now_of before trace)
+            (run_action (performs (on_world (Ops.remap_pages pointer size ns)) f) >>=ᵗ k_of locals to)
+            vs rest Out
+    unfolding native.List.replicate
+    moves trace moved received heard replied fresh_w copied_w zeros_w =
+        let fresh : Fresh s.store.memory received moved ns =
+          subst (λ n. Fresh s.store.memory received moved n) is_wc fresh_w in
+        let copied : (i : ℕ) → i < size → i < ns
+            → received.bytes (moved + i) ≡ s.store.memory.bytes (pointer.address + i) =
+          λ i l1 l2.
+            subst (λ x. received.bytes (moved + i) ≡ s.store.memory.bytes (x + i)) is_wa
+              (copied_w i (omega only (l1, is_wb)) (omega only (l2, is_wc))) in
+        let zeros : (i : ℕ) → size ≤ i → i < ns → received.bytes (moved + i) ≡ 0 =
+          λ i l1 l2. zeros_w i (omega only (l1, is_wb)) (omega only (l2, is_wc)) in
+        let shown = shown_of {this = this} {memory = before} {touched = st.seen} st.shows in
+        let real = st.frame.is_laid_out.exposed_are_real in
+        let clear : (k : BlockId) (b : Block) (a : ℕ) → get_elem? before k ≡ some b → moved ≤ a
+            → a < moved + ns → has_address b a ≡ false =
+          λ k b a found low _.
+            by_bool (has_address b a) λ has.
+              absurd (omega only (address_in_store shown real k b a found has, fresh.past, low)) in
+        let grows : s.store.memory.pages ≤ received.pages = omega only (fresh.past, fresh.inside) in
+        let fits : moved < 2 ^ 32 = omega only (fresh.inside, fresh.small) in
+        let capped : received.pages < 65536 = omega only (fresh.small) in
+        let accepts : is_reply wasm (host_type remaps) s.store.memory [ i64_of moved ] received ≡ true =
+          grind_qf only (max_pages, grows, fits, capped) in
+        let reply : Reply = record { results = [ i64_of moved ]; received = received } in
+        let s1 = answered s 5 arguments [ i64_of moved ] received in
+        let calls = leads_host h wasm 5 (host_type remaps) arguments vs reply is_remaps refl replied accepts in
+        let lands =
+          remap_lands before pointer size ns moved fresh.not_null (omega only (fresh.at_page))
+            (omega only (fresh.inside, fresh.small)) clear in
+        elim lands [
+          | inl bad ↦
+              may_fault (R.remap_misuses {choice = some moved} (request_root pointer size ns f (k_of locals to))
+                (rw (is_x86) bad))
+          | inr (r, does, (id, old, points, old_pages, c, r0, r1, c_is)) ↦
+              let q = pointer_into (length before) moved in
+              let L : Memory =
+                later this shown real pointer size ns moved id old c points received fresh st.well_formed
+                  st.frame.is_laid_out.in_frame.agree st.frame.is_laid_out.locals_ready no_cache old_pages
+                  c_is copied zeros in
+              let exit =
+                exit_of this shown real pointer size ns moved id old c points received fresh st.well_formed
+                  st.frame.is_laid_out.in_frame.agree st.frame.is_laid_out.locals_ready no_cache old_pages
+                  c_is copied zeros s1.store refl in
+              remapped h wasm platform answers (Stands this scope touched t) Gives limit
+                {middle = r.1} {choice = some moved} {next = next} {answer = r.0}
+                (request_root pointer size ns f (k_of locals to)) (rw (is_x86) does)
+                (subst (λ m. Then labels (now_of m trace) (next r.0) vs rest Out) (sym r1)
+                  (subst (λ answer. Then labels (now_of L trace)
+                      (next answer) vs rest Out)
+                    (sym r0)
+                    (subst (λ v. Then labels (now_of L trace) (or_fault v >>=ᵗ k_of locals to) vs rest Out)
+                      (sym (f_some q))
+                      (subst (λ tr. Then labels (now_of L trace) tr vs rest Out)
+                        (sym (pure-bind (ptr q) (k_of locals to)))
+                        (answering st to home is_home pushed exit (pointer_small this before q) pushes calls
+                          (heard_map {trace = trace} {s = s} 5 arguments [ i64_of moved ] received (λ same. absurd (omega only same)) heard)
+                          heard within)))))
+        ]
+
+  -- `to = remap_pages(a, b, c)`: the code passes the three words and calls the host, which
+  -- refuses or moves the pages; MIR's world gives the same answer, and `to` holds it.
+  pub follows_remap : (labels : ℕ → ℕ) (to : ℕ) (a b c : Operand) (code : Code)
+      → B.special cf stack_limit this.context this.plan t to (Syn.intrinsic Syn.remap_pages [ a, b, c ])
+        ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (Statement_of to (Syn.intrinsic Syn.remap_pages [ a, b, c ])) code
+  unfolding WasmBackend.Bodies.host_call all_passed as_word native.List.replicate
+  follows_remap labels to a b c code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (passed, is_passed, found2) =
+        bind_found (traverse (as_word this.context this.plan) [ a, b, c ]) _ found1 in
+      let (pa, pb, pc, same_passed, is_a, is_b, is_c) =
+        traverse_three (as_word this.context this.plan) a b c passed is_passed in
+      let main = all_passed cf stack_limit [ pa, pb, pc ] then (W.call 5 ⨾ keep cf stack_limit t home) in
+      let same_code : main ≡ code =
+        ap (λ (ps : List Passed). all_passed cf stack_limit ps then (W.call 5 ⨾ keep cf stack_limit t home))
+          (sym same_passed)
+        ∙ some-injective _ _ found2 in
+      let wa = word_for this st.bytes pa in
+      let wb = word_for this st.bytes pb in
+      let wc = word_for this st.bytes pc in
+      let Words : Pointer → ℕ → ℕ → Type 0 = λ pointer size ns.
+        (IsInside this pa × IsInside this pb × IsInside this pc)
+        × (wa ≡ pointer.address) × (wb ≡ size) × (wc ≡ ns) in
+      let at : At target (Request Words before locals to) before
+            (Statement_of to (Syn.intrinsic Syn.remap_pages [ a, b, c ]) locals >>=ᵗ λ flow. pure flow) =
+        regrouped target _ _ (λ flow. pure flow) (
+          if_passes target (k_of locals to) this.context.declarations.target.has_mapping _ λ _.
+          if_found target (k_of locals to) (traverse (Meaning.read this.context locals) [ a, b, c ]) _
+            λ values read.
+              requests before locals to values λ pointer old new size ns is_values is_size is_ns.
+                let (va, vb, vc, same_values, read_a, read_b, read_c) =
+                  traverse_three (Meaning.read this.context locals) a b c values read in
+                let eq_a : va ≡ ptr pointer = cc only (sym same_values ∙ is_values) in
+                let eq_b : vb ≡ old = cc only (sym same_values ∙ is_values) in
+                let eq_c : vc ≡ new = cc only (sym same_values ∙ is_values) in
+                let fa = word_found this a pa va is_a read_a st.frame st.well_formed.has_bytes in
+                let fb = word_found this b pb vb is_b read_b st.frame st.well_formed.has_bytes in
+                let fc = word_found this c pc vc is_c read_c st.frame st.well_formed.has_bytes in
+                ((fa.0, fb.0, fc.0),
+                  pointer_word this pointer wa (passed_is_small this st.bytes pa)
+                    (subst (λ v. IsInWord this before v wa) eq_a fa.1),
+                  usize_word this old size wb (passed_is_small this st.bytes pb) is_size
+                    (subst (λ v. IsInWord this before v wb) eq_b fb.1),
+                  usize_word this new ns wc (passed_is_small this st.bytes pc) is_ns
+                    (subst (λ v. IsInWord this before v wc) eq_c fc.1))) in
+      subst (λ cd. Then labels here (Statement_of to (Syn.intrinsic Syn.remap_pages [ a, b, c ]) locals) vs rest
+          (run h wasm fuel s vs (cd then rest)))
+        same_code
+        (subst (λ tr. Then labels here tr vs rest (run h wasm fuel s vs (main then rest)))
+          (bind-pure (Statement_of to (Syn.intrinsic Syn.remap_pages [ a, b, c ]) locals))
+          (reached h wasm platform answers (Stands this scope touched t) Gives limit at
+            λ m' t' goal trace' same_calls.
+              let (pointer, size, ns, ((ia, ib, ic), is_wa, is_wb, is_wc), same_m, f, same_t, f_none, f_some) =
+                goal in
+              subst (λ m. Then labels (now_of m trace') t' vs rest (run h wasm fuel s vs (main then rest)))
+                (sym same_m)
+                (subst (λ tr. Then labels (now_of before trace') tr vs rest (run h wasm fuel s vs (main then rest)))
+                  (sym same_t)
+                  (elim (contract.remaps s.store.history s.store.memory wa wb wc (passed_is_small this st.bytes pa)
+                      (passed_is_small this st.bytes pb) (passed_is_small this st.bytes pc)) [
+                    | inl replied ↦
+                        refused st within to home is_home pa pb pc (ia, ib, ic) pointer size ns is_wa is_wb is_wc
+                          f f_none f_some trace' (heard_after {trace = here.trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard)
+                          replied
+                    | inr (moved, received, replied, fresh, copied, zeros) ↦
+                        moves st within to home is_home pa pb pc (ia, ib, ic) pointer size ns is_wa is_wb is_wc
+                          f f_none f_some trace' moved received
+                          (heard_after {trace = here.trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard)
+                          replied fresh copied zeros
+                  ]))))

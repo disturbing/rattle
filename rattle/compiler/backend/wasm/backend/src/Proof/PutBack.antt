@@ -1,0 +1,221 @@
+-- Some promoted homes back in the frame, with their locals as they are (`Words.flush_code`): what a call does with
+-- those that an argument's address shows to the callee (`Bodies.passed_homes`).
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use byte_count, load as read
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+use RattleMachine.History
+from RattleMemory.Memory use Memory
+from RattleMiniProof.Control.Passing use stored_elsewhere
+from RattleMiniProof.Machine.Meaning use Frame, Rights
+from RattleMini.Frames use Plan
+from RattleLanguage.Syntax use Operand
+from RattleMiniProof.Machine.Scene use Fits, Scene
+from Wasm.Interpreter use Host, compute
+from Wasm.Memory use page_size
+from Wasm.Step use Stack, State
+use Wasm.Syntax as W
+from Wasm.Syntax use Module, done, i32_of, i64_of, ◌⨾◌
+from WasmBackend.Proof.Commands use inside_of, stored_state, stores, writes_stored
+from WasmBackend.Proof.Frame use Activation, Scope, StandsP, frame_pointer, rights_in, scene_of, the_frame
+from WasmBackend.Proof.Promoting use Writable, held_kept, read_small, scene_at, stored_read_inside
+from WasmBackend.Proof.Runs use Leads, leads_done, leads_straight, leads_then
+from WasmBackend.Proof.WordCode use
+    Held, Helps, counts, held_in, home_runs, outside, shows_in, small_in, to_word_runs, view_in
+from WasmBackend.Bodies use is_passed, passed_homes
+from WasmBackend.Words use Promoted, flush_code, held_value, home_address, inside_frame, misses, width_of
+from WasmBackend.Words use frame_pointer as fp_local
+from WasmCompiler.Straight use execute
+from native.Bool use leb, leb-eq-true_iff, ltb
+from native.List use get_elem?
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Rights) (helps : Helps h m) where
+  gets : (s : State) (i : ℕ) (v : W.Value) (vs : Stack) → get_elem? s.locals i ≡ some v
+      → execute (W.local_get i ⨾ done) s vs ≡ some (s, v ∷ vs)
+  unfolding compute
+  gets s i v vs found = rw found refl
+
+  -- The code has written the homes to the memory, which shows their bytes there, and is as it was elsewhere.
+  pub record PutBack (back : List Promoted) (bytes : ℕ → ℕ) (s : State) (vs : Stack) : Type 0 where
+    pub state : State
+    pub leads : Leads h m s vs (flush_code back) state vs
+    pub same_locals : state.locals ≡ s.locals
+    pub same_pages : state.store.memory.pages ≡ s.store.memory.pages
+    pub shows : (x : ℕ) → outside back frame.pointer x ≡ false → state.store.memory.bytes x ≡ bytes x
+    pub keeps : (x : ℕ) → outside back frame.pointer x ≡ true
+        → state.store.memory.bytes x ≡ s.store.memory.bytes x
+
+  pub puts_back : (back : List Promoted) (bytes : ℕ → ℕ) (are : (address : ℕ) → bytes address < 256) (s : State)
+      → get_elem? s.locals fp_local ≡ some (i64_of frame.pointer)
+      → s.store.memory.pages * page_size < 2 ^ 32
+      → ((a : ℕ) → rights.may_write a ≡ true → a < s.store.memory.pages * page_size)
+      → Held back (scene_at h m frame fits rights helps bytes are) s
+      → Writable h m frame fits rights helps back
+      → (vs : Stack) → PutBack back bytes s vs
+  unfolding flush_code
+  puts_back [] _ _ s _ _ _ _ _ vs = record {
+    state = s;
+    leads = leads_done h m;
+    same_locals = refl;
+    same_pages = refl;
+    shows = λ _ never. absurd (cc only never);
+    keeps = λ _ _. refl;
+  }
+  puts_back (p ∷ rest) bytes are s pointer small writable held may vs =
+      let fp : ℕ = frame.pointer in
+      let n : ℕ = byte_count p.width in
+      let a : ℕ = fp - p.depth in
+      let v : ℕ = read n a bytes in
+      let some_bytes : 0 < n = counts p.width in
+      let last : a + n - 1 < s.store.memory.pages * page_size =
+        writable _ (may.0 (a + n - 1) (omega only some_bytes) (omega only some_bytes)) in
+      let addr : Leads h m s vs (home_address p) s (i32_of a ∷ vs) =
+        home_runs h m s p fp vs pointer (omega only fits.pointer) held.0 (omega only (last, small, some_bytes)) in
+      let get = gets s p.index (held_value p.float v) (i32_of a ∷ vs) held.1 in
+      let s1 : State = stored_state h m frame fits rights helps s a n v in
+      let store : execute (W.store W.i64 (width_of p.width) 0 ⨾ done) s (i64_of v ∷ i32_of a ∷ vs) ≡ some (s1, vs) =
+        stores h m frame fits rights helps p.width s a v vs
+          (inside_of h m frame fits rights helps s a n some_bytes
+            λ x low high. (leb-eq-true_iff (x + 1) (s.store.memory.pages * page_size)).1
+              (omega only (writable x (may.0 x low high)))) in
+      let held1 : Held rest (scene_at h m frame fits rights helps bytes are) s1 =
+        held_kept rest (scene_at h m frame fits rights helps bytes are) (scene_at h m frame fits rights helps bytes are)
+          s s1 refl refl (λ _ _. refl) held.2 in
+      let later = puts_back rest bytes are s1 pointer small writable held1 may.1 vs in
+      record {
+        state = later.state;
+        leads = leads_then h m addr
+          (leads_then h m {a = W.local_get p.index ⨾ done} (leads_straight h m _ get)
+            (leads_then h m (to_word_runs h m s p.float v (read_small p.width a bytes) (i32_of a ∷ vs))
+              (leads_then h m {a = W.store W.i64 (width_of p.width) 0 ⨾ done} (leads_straight h m _ store) later.leads)));
+        same_locals = later.same_locals;
+        same_pages = later.same_pages;
+        shows = λ x home.
+            by_test (outside rest fp x)
+              (λ away.
+                let within : (ltb (x + p.depth) fp || leb (fp + n) (x + p.depth)) ≡ false = grind_qf only (home, away) in
+                let ge : fp ≤ x + p.depth = grind_qf only within in
+                let lt : x + p.depth < fp + n = grind_qf only within in
+                later.keeps x away
+                ∙ writes_stored n a v s.store.memory.bytes x
+                ∙ stored_read_inside n a x s.store.memory.bytes bytes are (omega only ge) (omega only (lt, held.0)))
+              λ within. later.shows x within;
+        keeps = λ x out.
+            let past : (ltb (x + p.depth) fp || leb (fp + n) (x + p.depth)) ≡ true = grind_qf only out in
+            let apart : (x < a) ⊎ (a + n ≤ x) =
+              by_test (ltb (x + p.depth) fp)
+                (λ before. let lt : x + p.depth < fp = grind_qf only before in inl (omega only lt))
+                λ no. let ge : fp + n ≤ x + p.depth = grind_qf only (past, no) in inr (omega only (ge, held.0)) in
+            later.keeps x (grind_qf only out)
+            ∙ writes_stored n a v s.store.memory.bytes x
+            ∙ stored_elsewhere n a v s.store.memory.bytes x apart;
+      }
+
+-- What was shown still is, when each of the homes is a promoted one: the locals hold them as before.
+mod _ (h : Host) (m : Module) (helps : Helps h m) (this : Activation) (promoted back : List Promoted)
+    (among : (x : ℕ) → outside back (frame_pointer this) x ≡ false → outside promoted (frame_pointer this) x ≡ false)
+    {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory} {locals : Locals} {s : State}
+    (st : StandsP this promoted scope touched t memory locals s) {vs : Stack}
+    (put : PutBack h m (the_frame this) this.fits (rights_in this (record { memory = memory; touched = st.seen })) helps back
+      st.bytes s vs) where
+  abbrev pub put_stands : StandsP this promoted scope touched t memory locals put.state
+  put_stands =
+      let view = view_in promoted st.shows in
+      let same : (x : ℕ) → outside promoted (frame_pointer this) x ≡ true → put.state.store.memory.bytes x ≡ s.store.memory.bytes x =
+        λ x out. put.keeps x
+          (by_test (outside back (frame_pointer this) x) (λ yes. yes) λ no. absurd (cc only (out, among x no))) in
+      record {
+        bytes = st.bytes;
+        well_formed = st.well_formed;
+        frame = st.frame;
+        seen = st.seen;
+        shows = shows_in promoted
+          (record {
+            pointer = rw put.same_locals view.pointer;
+            small = rw put.same_pages view.small;
+            readable = λ a r. rw put.same_pages (view.readable a r);
+            writable = λ a w. rw put.same_pages (view.writable a w);
+            has_bytes = λ a r. same a (grind_qf only r) ∙ view.has_bytes a r;
+          })
+          (held_kept promoted
+            (scene_of this (record { memory = memory; touched = st.seen }) st.bytes st.well_formed.has_bytes)
+            (scene_of this (record { memory = memory; touched = st.seen }) st.bytes st.well_formed.has_bytes)
+            s put.state refl put.same_locals (λ _ _. refl) (held_in promoted st.shows))
+          (λ x home.
+            let old = small_in promoted st.shows x home in
+            (by_test (outside back (frame_pointer this) x)
+                (λ away. rw (put.keeps x away) old.0)
+                λ within. rw (put.shows x within) (st.well_formed.has_bytes x),
+              rw put.same_pages old.1));
+        room = record { apart = st.room.apart; fits = rw put.same_locals st.room.fits };
+      }
+
+-- ---- The homes that a call puts back
+
+mod _ (plan : Plan) (arguments : List Operand) where
+  abbrev back : List Promoted → List Promoted
+  back = passed_homes plan arguments
+
+  -- They are some of the promoted ones.
+  pub passed_among : (promoted : List Promoted) (pointer x : ℕ)
+      → outside (back promoted) pointer x ≡ false → outside promoted pointer x ≡ false
+  unfolding passed_homes
+  passed_among [] _ _ never = never
+  passed_among (p ∷ rest) pointer x home =
+      by_test (is_passed plan arguments p)
+        (λ yes.
+          by_test (outside (back rest) pointer x)
+            (λ away.
+              let first : (ltb (x + p.depth) pointer || leb (pointer + byte_count p.width) (x + p.depth)) ≡ false =
+                grind_qf only (rw yes at home, away) in
+              rw first refl)
+            λ within. let later = passed_among rest pointer x within in grind_qf only later)
+        λ no. let later = passed_among rest pointer x (rw no at home) in grind_qf only later
+
+  pub passed_held : (promoted : List Promoted) {scene : Scene} {s : State} → Held promoted scene s
+      → Held (back promoted) scene s
+  unfolding passed_homes
+  passed_held [] _ = tt
+  passed_held (p ∷ rest) (inside, holds, later) =
+      by_test (is_passed plan arguments p)
+        (λ yes. rw yes (inside, holds, passed_held rest later))
+        λ no. rw no (passed_held rest later)
+
+  pub passed_inside : (homes_end : ℕ) (promoted : List Promoted) → inside_frame homes_end promoted ≡ true
+      → inside_frame homes_end (back promoted) ≡ true
+  unfolding passed_homes inside_frame
+  passed_inside _ [] _ = refl
+  passed_inside homes_end (p ∷ rest) ok =
+      let later = passed_inside homes_end rest (grind_qf only ok) in
+      by_test (is_passed plan arguments p) (λ yes. rw yes (grind_qf only (ok, later))) λ no. rw no later
+
+  -- A byte of an argument's home that is in a promoted one is in one of them.
+  pub passed_shown : (promoted : List Promoted) (pointer x depth size : ℕ)
+      → depth ≤ pointer → pointer - depth ≤ x → x < pointer - depth + size
+      → ((p : Promoted) → misses p depth size ≡ false → is_passed plan arguments p ≡ true)
+      → outside promoted pointer x ≡ false → outside (back promoted) pointer x ≡ false
+  unfolding passed_homes
+  passed_shown [] _ _ _ _ _ _ _ _ never = never
+  passed_shown (p ∷ rest) pointer x depth size deep low high passes home =
+      by_test (ltb (x + p.depth) pointer || leb (pointer + byte_count p.width) (x + p.depth))
+        (λ away.
+          let later = passed_shown rest pointer x depth size deep low high passes (grind_qf only (home, away)) in
+          by_test (is_passed plan arguments p) (λ yes. rw yes (grind_qf only later)) λ no. rw no later)
+        λ within.
+          let ge : pointer ≤ x + p.depth = grind_qf only within in
+          let lt : x + p.depth < pointer + byte_count p.width = grind_qf only within in
+          let touches : misses p depth size ≡ false =
+            by_test (misses p depth size)
+              (λ missed.
+                let apart : (p.depth + size ≤ depth) ⊎ (depth + byte_count p.width ≤ p.depth) =
+                  by_test (leb (p.depth + size) depth)
+                    (λ yes. inl (grind_qf only yes)) λ no. inr (grind_qf only (missed, no)) in
+                absurd (omega only (apart, ge, lt, deep, low, high)))
+              λ no. no in
+          rw (passes p touches, within) refl

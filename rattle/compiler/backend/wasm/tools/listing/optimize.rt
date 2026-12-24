@@ -1,0 +1,132 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The MIR optimizer over a whole program, as Rattle's O3 build runs it
+//! (`compiler/backend/build/src/rewrites.rt`, `whole_program`, `as_one` and `defined`, and
+//! `optimize.rt`, `apply`; Apache-2.0, Anthropic PBC), with no profile, no plain atomics and no
+//! instances for pointers, and with functions that have loops kept out of line (`out_of_line`, not
+//! Rattle's). One run of `mir_optimizer::rewrite_by` (`IsRewrite`), which
+//! `apply::apply` joins to the crates (`Applies`); then, as that build does, recursion turned into
+//! loops (`recur.rt`'s `crates`, copied here: `IsPassedOver`), loads of statics folded
+//! (`static_loads::fold_loads`: `AreFolded`) and what `main` can't reach pruned
+//! (`pruning::prune_from`: `PrunesFrom`). With no copies exposed, there is nothing to hollow.
+
+use apply::Misfit;
+use base::ItemId;
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir::{PackedDeclaration, PackedFunction};
+use mir_library::{Bodies, Declared, Defined, Hint, Library, Source};
+use mir_optimizer::{Budget, Outgrown};
+use pool::Pool;
+use profile::Profile;
+
+/// The new crates, and how many functions the run changed.
+#[unconfined]
+pub fn whole(
+    crates: &[Unit],
+    hints: &[Bodies],
+    limits: CompilationConfig,
+    main: ItemId,
+    pool: &Pool,
+) -> Result<(Vec<Unit>, usize), String> {
+    let hints = Library::of_functions(hints, limits);
+    let own = [as_one(crates, &hints, pool)];
+    let library = Library::new(&own, limits);
+    let budget = Budget {
+        specializes_pointers: false,
+        sees_all_calls: true,
+        ..Budget::large()
+    };
+    let (profile, outgrown) = (Profile::none(), Outgrown::none());
+    let lent = library.lend();
+    let id = ItemId::root("the whole program");
+    let run = mir_optimizer::rewrite_by(id, &own[0], lent, lent, budget, &profile, &outgrown, pool);
+    if !run.exposed().is_empty() {
+        return Err(String::from("error: the run exposed copies, which this build doesn't declare"));
+    }
+    let changed = run.changed().len();
+    let runs = [run];
+    let applied = match apply::apply(crates, &runs, limits) {
+        Ok(applied) => applied,
+        Err(Misfit::Stale(id)) => return Err(format!("error: a stale rewrite of {}", id.to_bits())),
+        Err(Misfit::SameId(id)) => return Err(format!("error: two items have the id {}", id.to_bits())),
+        Err(Misfit::OtherLimits) => return Err(String::from("error: the run had other limits")),
+    };
+    let recurred = recurred(&applied, pool);
+    let folded = static_loads::fold_loads(&recurred, pool);
+    match pruning::prune_from(&folded, main, Vec::new(), pool) {
+        Ok(kept) => Ok((kept, changed)),
+        Err(same) => Err(format!("error: two items have the id {}", same.0.to_bits())),
+    }
+}
+
+fn recurred(units: &[Unit], pool: &Pool) -> Vec<Unit> {
+    let mut all = Vec::with_capacity(units.len());
+    for it in units {
+        all.push(Unit::new(recurred_functions(it.functions(), pool), copies(it.declarations())));
+    }
+    all
+}
+
+fn recurred_functions(functions: &[Named<PackedFunction>], pool: &Pool) -> Vec<Named<PackedFunction>> {
+    pool.map(functions, |named: &Named<PackedFunction>| -> Named<PackedFunction> {
+        let (id, name) = (named.id(), named.name().clone());
+        match recursion::recur(id, &named.item().get()) {
+            Some(turned) => Named::new(id, name, turned),
+            None => Named::new(id, name, named.item().clone()),
+        }
+    })
+}
+
+fn copies(declarations: &[Named<PackedDeclaration>]) -> Vec<Named<PackedDeclaration>> {
+    let mut all = Vec::with_capacity(declarations.len());
+    for it in declarations {
+        all.push(Named::new(it.id(), it.name().clone(), it.item().clone()));
+    }
+    all
+}
+
+fn as_one(units: &[Unit], hints: &Library<'_>, pool: &Pool) -> Bodies {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    'units: for unit in units {
+        functions.append(&mut pool.map(unit.functions(), |named: &Named<PackedFunction>| {
+            defined(named, hints)
+        }));
+        'declarations: for named in unit.declarations() {
+            declarations.push(Declared {
+                id: named.id(),
+                name: named.name().clone(),
+                declaration: named.item().clone(),
+            });
+        }
+    }
+    Bodies::new(functions, declarations, Vec::new())
+}
+
+fn defined(named: &Named<PackedFunction>, hints: &Library<'_>) -> Defined {
+    let known = hints.function(named.id());
+    let hint = match hints.find(named.id()) {
+        Some(source) => source.summary.hint,
+        None => Hint::UNMARKED,
+    };
+    Defined {
+        id: named.id(),
+        name: named.name().clone(),
+        header: known.and_then(|it| it.header.clone()),
+        source: Some(out_of_line(named, hint)),
+    }
+}
+
+/// A function with a loop is not inlined, unless it says `inline(always)`. WebAssembly engines that start with a
+/// quick compiler, as V8 does, move a function to their optimizing one when it is called again, and can't replace
+/// one that is running: a hot loop inlined into `main`, which runs once, would stay slow. (Any choice of what to
+/// inline is a run of the optimizer, which the backend's theorem covers.)
+fn out_of_line(named: &Named<PackedFunction>, hint: Hint) -> Source {
+    let source = Source::new(named.item().clone(), hint);
+    if source.summary.loop_depth > 0 && !hint.is_always() {
+        Source::new(named.item().clone(), Hint::NEVER)
+    } else {
+        source
+    }
+}

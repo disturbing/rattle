@@ -1,0 +1,333 @@
+-- What making or freeing a block on the stack does to the facts about all of memory.
+--
+-- The x86-64 bootstrap assumed `IsWellFormed` of every state that it reached; this backend carries
+-- it from step to step, so a block made or freed on the stack has to keep it. Freeing kills a block
+-- and changes nothing else (`Shrinks`); making one adds it where no other block has a byte. What MIR
+-- may read (`Frame.is_readable_in`) only shrinks either way: a new block's bytes were the frame's
+-- own before, and a freed block's bytes are again.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use
+    IsWellFormed, block_is, has_byte, is_outside_mir, is_own, is_private, is_real, lies_on
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use Changes, any_at, any_found, by_equality, by_test, unknown_block
+from RattleFunction.Proofs.Frame use block_found
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block, BlockKind, Memory, has_address, holds_static, is_clear_of, is_stack
+from WasmBackend.Proof.Accesses use set_other, set_same
+from WasmBackend.Proof.Frame use is_readable_in
+from native.Bool use all_below, ltb, of_all_below
+from native.List use get_elem?, set
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+pub append_nil : {A : Type 0} (list : List A) → list ++ [] ≡ list
+append_nil [] = refl
+append_nil (first ∷ rest) = ap (λ it. first ∷ it) (append_nil rest)
+
+pub all_at : {A : Type 0} (test : A → Bool) (list : List A) (index : ℕ) (a : A)
+    → all test list ≡ true
+    → get_elem? list index ≡ some a
+    → test a ≡ true
+all_at _ [] _ a _ found = absurd (none-ne-some a found)
+all_at test (first ∷ _) zero a passes found =
+    subst (λ it. test it ≡ true) (some-injective first a found) (grind_qf only passes)
+all_at test (_ ∷ rest) (suc index) a passes found =
+    all_at test rest index a (grind_qf only passes) found
+
+pub is_found : (test : Block → Bool) (memory : Memory) (id : BlockId) (block : Block)
+    → get_elem? memory id ≡ some block
+    → test block ≡ true
+    → block_is test memory id ≡ true
+is_found test memory id block found passes =
+    subst⁻¹
+      (λ (it : Option Block). elim it as (λ _. Bool) [ | some b ↦ test b | none ↦ false ] ≡ true)
+      found passes
+
+-- A block that MIR's memory had clear of a range has no byte in it.
+pub clear_misses : (new : Range) (old : Block) (a : ℕ)
+    → is_clear_of new old ≡ true
+    → has_byte a old ≡ true
+    → in_range new a ≡ true
+    → ⊥
+clear_misses new old a clear has inside =
+    by_test (old.live && overlap old.addresses new)
+      (λ overlaps.
+        let each : all_below new.size (λ i. not (has_address old (new.start + i))) ≡ true =
+          subst (λ it. elim it as (λ _. Bool) [
+              | true ↦ all_below new.size λ i. not (has_address old (new.start + i))
+              | false ↦ true
+            ] ≡ true) overlaps clear in
+        let missing =
+          of_all_below new.size (λ i. not (has_address old (new.start + i))) each (a - new.start)
+            (grind_qf only inside) in
+        grind_qf only (missing, has, inside))
+      λ apart. grind_qf only (apart, has, inside)
+
+mod _ (setting : Setting) where
+  -- ## Freeing: no address gains a byte
+
+  -- What a block keeps of the one it was.
+  abbrev pub Kept : Block → Block → Type 0
+  Kept block old =
+      (block.kind ≡ old.kind) × (block.addresses ≡ old.addresses)
+      × ((a : ℕ) → has_address block a ≡ true → has_address old a ≡ true)
+      × ((item : StaticId) → holds_static item block ≡ holds_static item old)
+      × (block.writable ≡ old.writable)
+
+  pub record Shrinks (memory after : Memory) : Type 0 where
+    pub found : (id : BlockId) (block : Block)
+        → get_elem? after id ≡ some block
+        → (old : Block) × (get_elem? memory id ≡ some old) × Kept block old
+
+  kept_byte : {block old : Block} (a : ℕ) → Kept block old → has_byte a block ≡ true
+      → has_byte a old ≡ true
+  kept_byte {block} {old} a kept has =
+      let real : is_real block ≡ is_real old =
+        ap (λ (r : Range). ltb 0 r.start && ltb r.start (2 ^ 63)) kept.1 in
+      grind_qf only (has, real, kept.2 a (grind_qf only has))
+
+  mod _ {memory after : Memory} (shrinks : Shrinks memory after) where
+    pub byte_before : (a : ℕ) → any (has_byte a) after ≡ true → any (has_byte a) memory ≡ true
+    byte_before a has =
+        let (id, block, get, passes) = any_found (has_byte a) after has in
+        let (old, found, kept) = shrinks.found id block get in
+        any_at (has_byte a) memory id old found (kept_byte {block = block} {old = old} a kept passes)
+
+    writable_before : (a : ℕ)
+        → any (λ (b : Block). has_byte a b && b.writable) after ≡ true
+        → any (λ (b : Block). has_byte a b && b.writable) memory ≡ true
+    writable_before a has =
+        let (id, block, get, passes) =
+          any_found (λ (b : Block). has_byte a b && b.writable) after has in
+        let (old, found, kept) = shrinks.found id block get in
+        any_at (λ (b : Block). has_byte a b && b.writable) memory id old found
+          (grind_qf only (passes, kept_byte {block = block} {old = old} a kept (grind_qf only passes),
+            kept.4))
+
+    is_before : (a : ℕ) (id : BlockId)
+        → block_is (has_byte a) after id ≡ true
+        → block_is (has_byte a) memory id ≡ true
+    is_before a id has =
+        let (block, get, passes) = block_found (has_byte a) after id has in
+        let (old, found, kept) = shrinks.found id block get in
+        is_found (has_byte a) memory id old found (kept_byte {block = block} {old = old} a kept passes)
+
+    pub shrunk_formed : {bytes : ℕ → ℕ}
+        → IsWellFormed setting memory bytes
+        → IsWellFormed setting after bytes
+    shrunk_formed formed = record {
+      has_bytes = formed.has_bytes;
+      has_image = formed.has_image;
+      is_mapped = λ a holds.
+          formed.is_mapped a (
+            by_test (any (has_byte a) after)
+              (λ yes. grind_qf only (byte_before a yes))
+              λ no. grind_qf only (holds, no));
+      image_is_apart = λ a out.
+          let old = formed.image_is_apart a out in
+          by_test (any (λ (b : Block). has_byte a b && b.writable) after)
+            (λ yes. absurd (grind_qf only (old, writable_before a yes)))
+            λ no. grind_qf only (old, no);
+      cache_is_apart = λ a cached.
+          let old = formed.cache_is_apart a cached in
+          by_test (any (has_byte a) after)
+            (λ yes. absurd (grind_qf only (old, byte_before a yes)))
+            λ no. grind_qf only (old, no);
+      has_statics = λ id block item get holds.
+          let (old, found, kept) = shrinks.found id block get in
+          let (real, at) = formed.has_statics id old item found (sym (kept.3 item) ∙ holds) in
+          (ap (λ (r : Range). ltb 0 r.start && ltb r.start (2 ^ 63)) kept.1 ∙ real,
+            ap (λ (r : Range). r.start) kept.1 ∙ at);
+      are_disjoint = λ id other a both.
+          formed.are_disjoint id other a
+            (grind_qf only (is_before a id (grind_qf only both), is_before a other (grind_qf only both)));
+      owns_stack = λ id block a get has inside.
+          let (old, found, kept) = shrinks.found id block get in
+          (λ i. is_stack (kept.0 i) && lies_on setting.stack (kept.1 i))
+          ∙ formed.owns_stack id old a found (kept.2 a has) inside;
+    }
+
+    pub readable_before : (a : ℕ)
+        → is_readable_in setting after a ≡ true
+        → is_readable_in setting memory a ≡ true
+    readable_before a readable =
+        by_test (any (has_byte a) memory)
+          (λ yes. grind_qf only yes)
+          λ no.
+            by_test (any (has_byte a) after)
+              (λ yes. absurd (grind_qf only (no, byte_before a yes)))
+              λ none_after. grind_qf only (readable, no, none_after)
+
+  -- Freeing a block kills it and changes nothing else.
+  pub killed_shrinks : (memory : Memory) (id : BlockId) (old : Block)
+      → get_elem? memory id ≡ some old
+      → Shrinks memory (set memory id (record old { live = false }))
+  killed_shrinks memory id old found = record {
+    found = λ other block get.
+        by_equality other id
+          (λ same.
+            let is : block ≡ record old { live = false } =
+              some-injective _ _ (
+                sym get
+                ∙ ap (get_elem? (set memory id (record old { live = false }))) same
+                ∙ set_same memory id old _ found) in
+            (old, ap (get_elem? memory) same ∙ found,
+              subst⁻¹ (λ b. Kept b old) is
+                (refl, refl, λ a never. absurd (grind_qf only never), λ _. refl, refl)))
+          λ differs.
+            (block, sym (set_other memory id other _ differs) ∙ get,
+              (refl, refl, λ _ has. has, λ _. refl, refl));
+  }
+
+  -- ## Making a block where no other has a byte
+
+  -- What a block is, after one change that adds `new`.
+  pub added_or_old : {memory after : Memory} {id : BlockId} {new : Block}
+      → Changes memory id new after
+      → (other : BlockId) (block : Block)
+      → get_elem? after other ≡ some block
+      → ((other ≡ id) × (block ≡ new)) ⊎ (get_elem? memory other ≡ some block)
+        ⊎ (block ≡ unknown_block)
+  added_or_old {after = after} {id = id} changes other block get =
+      by_equality other id
+        (λ same. inl (same, some-injective _ _ (sym get ∙ ap (get_elem? after) same ∙ changes.here)))
+        λ differs. elim (changes.elsewhere other differs) [
+          | inl kept ↦ inr (inl (sym kept ∙ get))
+          | inr (_, unknown) ↦ inr (inr (some-injective _ _ (sym get ∙ unknown)))
+        ]
+
+  mod _ {memory after : Memory} {id : BlockId} {new : Block} (changes : Changes memory id new after)
+      (is_fresh : get_elem? memory id ≡ none)
+      (on_stack : (a : ℕ) → has_byte a new ≡ true → in_range setting.stack a ≡ true)
+      (is_clear : (other : BlockId) (block : Block) (a : ℕ)
+          → get_elem? memory other ≡ some block
+          → has_byte a block ≡ true
+          → has_byte a new ≡ true
+          → ⊥) where
+    -- The block that has a byte, after.
+    byte_found : (a : ℕ) (other : BlockId) (block : Block)
+        → get_elem? after other ≡ some block
+        → has_byte a block ≡ true
+        → ((other ≡ id) × (block ≡ new)) ⊎ (get_elem? memory other ≡ some block)
+    byte_found a other block get has = elim (added_or_old changes other block get) [
+      | inl it ↦ inl it
+      | inr (inl old) ↦ inr old
+      | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+    ]
+
+    -- Each block keeps its id.
+    pub still_there : (other : BlockId) (block : Block)
+        → get_elem? memory other ≡ some block
+        → get_elem? after other ≡ some block
+    still_there other block found =
+        by_equality other id
+          (λ same. absurd (none-ne-some block (sym is_fresh ∙ ap (get_elem? memory) (sym same) ∙ found)))
+          λ differs. elim (changes.elsewhere other differs) [
+            | inl kept ↦ kept ∙ found
+            | inr (never, _) ↦ absurd (none-ne-some block (sym never ∙ found))
+          ]
+
+    pub readable_was_private : (a : ℕ)
+        → is_readable_in setting after a ≡ true
+        → is_readable_in setting memory a ≡ true
+    readable_was_private a readable =
+        by_test (any (has_byte a) memory)
+          (λ yes. grind_qf only yes)
+          λ no.
+            by_test (any (has_byte a) after)
+              (λ yes.
+                let (other, block, get, has) = any_found (has_byte a) after yes in
+                elim (byte_found a other block get has) [
+                  | inl (_, is_new) ↦
+                      grind_qf only (no, on_stack a (rw is_new at has))
+                  | inr old ↦ absurd (grind_qf only (no, any_at (has_byte a) memory other block old has))
+                ])
+              λ none_after. grind_qf only (readable, no, none_after)
+
+    pub added_formed : {bytes : ℕ → ℕ}
+        → IsWellFormed setting memory bytes
+        → is_own setting new ≡ true
+        → ((item : StaticId) → holds_static item new ≡ false)
+        → IsWellFormed setting after bytes
+    added_formed formed own not_static =
+      let found_any = λ (a : ℕ) (yes : any (has_byte a) after ≡ true).
+        let (other, block, get, has) = any_found (has_byte a) after yes in
+        byte_found a other block get has in
+      record {
+        has_bytes = formed.has_bytes;
+        has_image = formed.has_image;
+        is_mapped = λ a holds.
+            formed.is_mapped a (
+              by_test (any (has_byte a) after)
+                (λ yes.
+                  let (other, block, get, has) = any_found (has_byte a) after yes in
+                  elim (byte_found a other block get has) [
+                    | inl (_, is_new) ↦ grind_qf only (on_stack a (rw is_new at has))
+                    | inr old ↦ grind_qf only (any_at (has_byte a) memory other block old has)
+                  ])
+                λ no. grind_qf only (holds, no));
+        image_is_apart = λ a out.
+            let old = formed.image_is_apart a out in
+            by_test (any (λ (b : Block). has_byte a b && b.writable) after)
+              (λ yes.
+                let (other, block, get, passes) =
+                  any_found (λ (b : Block). has_byte a b && b.writable) after yes in
+                let has : has_byte a block ≡ true = grind_qf only passes in
+                elim (byte_found a other block get has) [
+                  | inl (_, is_new) ↦ absurd (grind_qf only (old, on_stack a (rw is_new at has)))
+                  | inr was ↦
+                      absurd (grind_qf only (old,
+                        any_at (λ (b : Block). has_byte a b && b.writable) memory other block was
+                          passes))
+                ])
+              λ no. grind_qf only (old, no);
+        cache_is_apart = λ a cached.
+            let old = formed.cache_is_apart a cached in
+            let outside = formed.image_is_apart a (grind_qf only cached) in
+            by_test (any (has_byte a) after)
+              (λ yes.
+                let (other, block, get, has) = any_found (has_byte a) after yes in
+                elim (byte_found a other block get has) [
+                  | inl (_, is_new) ↦ absurd (grind_qf only (outside, on_stack a (rw is_new at has)))
+                  | inr was ↦
+                      absurd (grind_qf only (old, any_at (has_byte a) memory other block was has))
+                ])
+              λ no. grind_qf only (old, no);
+        has_statics = λ other block item get holds.
+            elim (added_or_old changes other block get) [
+              | inl (_, is_new) ↦ absurd (grind_qf only (rw is_new at holds, not_static item))
+              | inr (inl was) ↦ formed.has_statics other block item was holds
+              | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at holds))
+            ];
+        are_disjoint = λ x y a both.
+            let (bx, getx, hx) = block_found (has_byte a) after x (grind_qf only both) in
+            let (by, gety, hy) = block_found (has_byte a) after y (grind_qf only both) in
+            elim (byte_found a x bx getx hx) [
+              | inl (x_is, x_new) ↦ elim (byte_found a y by gety hy) [
+                  | inl (y_is, _) ↦ x_is ∙ sym y_is
+                  | inr y_was ↦ absurd (is_clear y by a y_was hy (rw x_new at hx))
+                ]
+              | inr x_was ↦ elim (byte_found a y by gety hy) [
+                  | inl (_, y_new) ↦ absurd (is_clear x bx a x_was hx (rw y_new at hy))
+                  | inr y_was ↦
+                      formed.are_disjoint x y a
+                        (grind_qf only (is_found (has_byte a) memory x bx x_was hx,
+                          is_found (has_byte a) memory y by y_was hy))
+                ]
+            ];
+        owns_stack = λ other block a get has inside.
+            elim (added_or_old changes other block get) [
+              | inl (_, is_new) ↦ rw is_new own
+              | inr (inl was) ↦ formed.owns_stack other block a was has inside
+              | inr (inr unknown) ↦ absurd (grind_qf only (rw unknown at has))
+            ];
+      }

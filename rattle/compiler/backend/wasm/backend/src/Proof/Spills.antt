@@ -1,0 +1,302 @@
+-- Words that a call stores in the frame (`Bodies.words_to`): those past the sixth at the bottom of the caller's frame,
+-- and the fifth and sixth in the callee's spare slots. Both are below the frame's scratch, and above the stack's
+-- start.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Machine use load, stored
+from RattleFunction.Agreement use IsWellFormed
+from RattleDenotation.Expressions use Locals
+use RattleMachine.History
+from RattleMemory.Memory use Memory
+from RattleMini.Words use Command, Word
+from RattleMiniProof.Activation.Changes use same_load
+from RattleMiniProof.Control.Passing use stored_elsewhere
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, after, value
+from RattleMiniProof.Machine.Words use after_has_bytes, value_is_word
+from Wasm.Interpreter use Host
+from Wasm.Step use Stack, State
+from Wasm.Syntax use Code, Module
+from WasmBackend.Bodies use other_words, spare_place, spill_place, words_to
+from WasmBackend.Proof.Assigning use stays_well_formed
+from WasmBackend.Proof.Frame use Activation, IsLaidOut, Scope, StandsP, frame_pointer, rights_in, the_frame
+from WasmBackend.Proof.Halves use IsSteady
+from WasmBackend.Proof.Homes use IsScratch, frame_is_writable, is_ordered, is_unreachable, with_scratch
+from WasmBackend.Proof.Laying use SameAbove
+from WasmBackend.Proof.Promoting use DoesIn, commands_run_in, found_inside
+from WasmBackend.Proof.Returning use reshown
+from WasmBackend.Proof.Runs use Leads
+from WasmBackend.Proof.Statements use from_some
+from WasmBackend.Proof.WordCode use Helps, code_frame_in, held_in, shows_in, small_in, view_in
+from WasmBackend.Words use Promoted, command_code, framed_command, valid
+from native.List use drop, get_elem?, length, length-drop, take
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (this : Activation) where
+  abbrev pub AllSteady : Memory → List Word → Type 0
+  AllSteady _ [] = Unit
+  AllSteady memory (word ∷ rest) = IsSteady this memory word × AllSteady memory rest
+
+  pub steady_at : {memory : Memory} (words : List Word) → AllSteady memory words
+      → (j : ℕ) (word : Word) → get_elem? words j ≡ some word → IsSteady this memory word
+  steady_at [] _ _ _ never = absurd (cc only never)
+  steady_at {memory} (_ ∷ _) (steady, _) zero _ is = subst (IsSteady this memory) (some-injective _ _ is) steady
+  steady_at (_ ∷ rest) (_, others) (suc j) word is = steady_at rest others j word is
+
+  pub steady_drop : {memory : Memory} (n : ℕ) (words : List Word) → AllSteady memory words → AllSteady memory (drop n words)
+  steady_drop zero _ all = all
+  steady_drop (suc _) [] _ = tt
+  steady_drop (suc n) (_ ∷ rest) (_, others) = steady_drop n rest others
+
+  pub steady_take : {memory : Memory} (n : ℕ) (words : List Word) → AllSteady memory words → AllSteady memory (take n words)
+  steady_take zero _ _ = tt
+  steady_take (suc _) [] _ = tt
+  steady_take (suc n) (_ ∷ rest) (steady, others) = (steady, steady_take n rest others)
+
+  -- Their code reads and writes only homes.
+  pub words_framed : {memory : Memory} (place : ℕ → ℕ) (index : ℕ) (words : List Word) → AllSteady memory words
+      → framed_command (words_to place index words) ≡ true
+  unfolding words_to
+  words_framed _ _ [] _ = refl
+  words_framed {memory} place index (_ ∷ rest) (steady, others) =
+      grind_qf only (steady.reads, words_framed {memory = memory} place (suc index) rest others)
+
+mod _ (this : Activation) (memory : Memory) (place : ℕ → ℕ) where
+  -- What storing the words does, from the bytes `now`.
+  pub record InPlaces (index : ℕ) (words : List Word) (now : ℕ → ℕ) : Type 0 where
+    pub can_run : CanRun (the_frame this) (rights_in this (record { memory = memory; touched = [] })) now (words_to place index words)
+    pub keeps : (a : ℕ)
+        → ((i : ℕ) → index ≤ i → i < index + length words
+            → (a + place i < frame_pointer this) ⊎ (frame_pointer this + 8 ≤ a + place i))
+        → after (the_frame this) (words_to place index words) now a ≡ now a
+    pub holds : (j : ℕ) (word : Word) → get_elem? words j ≡ some word
+        → load 8 (frame_pointer this - place (index + j)) (after (the_frame this) (words_to place index words) now)
+          ≡ value (the_frame this) now word
+
+mod _ (this : Activation) (scope : Scope this) (memory : Memory) {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope memory bytes) {some_bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed this.setting memory some_bytes)
+    -- The places, by index: below the frame's scratch, within the margin below the frame, and apart.
+    (place : ℕ → ℕ) (end : ℕ)
+    (inside : (i : ℕ) → i < end → (this.plan.limit + 8 ≤ place i) × (place i ≤ this.plan.size + 80))
+    (apart : (i j : ℕ) → i < j → j < end → (place i + 8 ≤ place j) ⊎ (place j + 8 ≤ place i)) where
+  abbrev hp : Heap
+  hp = record { memory = memory; touched = [] }
+
+  pub in_places : (index : ℕ) (words : List Word) (now : ℕ → ℕ) → AllSteady this memory words
+      → index + length words ≤ end → InPlaces this memory place index words now
+  unfolding words_to CanRun after CanCompute value
+  in_places _ [] _ _ _ = record {
+    can_run = tt;
+    keeps = λ _ _. refl;
+    holds = λ _ _ never. absurd (cc only never);
+  }
+  in_places index (first ∷ rest) now (steady, others) fits =
+      let order = is_ordered this in
+      let room = this.has_room in
+      let fp : ℕ = frame_pointer this in
+      let here = inside index (omega only fits) in
+      let address : ℕ = fp - place index in
+      let word : ℕ = value (the_frame this) now first in
+      let middle : ℕ → ℕ = stored 8 address word now in
+      let later = in_places (suc index) rest middle others (omega only fits) in
+      let final : ℕ → ℕ = after (the_frame this) (words_to place (suc index) rest) middle in
+      let small : word < 2 ^ 64 =
+        value_is_word {rights = rights_in this hp} {bytes = now} this.fits first (steady.can now) in
+      let above : SameAbove this middle now = λ a high.
+        stored_elsewhere 8 address word now a (omega only (high, here, room, order.has_frame, order.has_plan)) in
+      let first_holds : load 8 address final ≡ word =
+        same_load 8 address final middle
+          (λ a low high. later.keeps a λ i after_it before_end.
+            let away = apart index i (omega only after_it) (omega only (before_end, fits)) in
+            let there = inside i (omega only (before_end, fits)) in
+            omega only (away, there, here, low, high, room, order.has_frame, order.has_plan))
+        ∙ omega only (load-stored 8 address word now, small) in
+      record {
+        can_run = (
+            (omega only (here, room, order.has_frame, order.has_plan), steady.can now,
+              frame_is_writable frame well_formed hp refl address 8
+                (inl (omega only (here, room, order.has_frame, order.has_plan)))
+                λ a low high. inr (inl (omega only (low, high, here, room, order.has_reserve, order.has_frame,
+                  order.has_plan, scope.has_top)))),
+            later.can_run);
+        keeps = λ a away.
+            later.keeps a (λ i low high. away i (omega only low) (omega only high))
+            ∙ stored_elsewhere 8 address word now a
+                (omega only (away index (omega only) (omega only), here, room, order.has_frame, order.has_plan));
+        holds = λ j it found. by_index final later.holds first_holds above j it found;
+      }
+    where
+      -- The first word, and the others, which the first store left as they were.
+      by_index : (final : ℕ → ℕ)
+          → ((j : ℕ) (it : Word) → get_elem? rest j ≡ some it
+              → load 8 (frame_pointer this - place (suc index + j)) final
+                ≡ value (the_frame this)
+                    (stored 8 (frame_pointer this - place index) (value (the_frame this) now first) now) it)
+          → load 8 (frame_pointer this - place index) final ≡ value (the_frame this) now first
+          → SameAbove this (stored 8 (frame_pointer this - place index) (value (the_frame this) now first) now) now
+          → (j : ℕ) (it : Word) → get_elem? (first ∷ rest) j ≡ some it
+          → load 8 (frame_pointer this - place (index + j)) final ≡ value (the_frame this) now it
+      by_index final _ first_holds _ zero it found =
+          let at : index + 0 ≡ index = omega only in
+          subst (λ i. load 8 (frame_pointer this - place i) final ≡ value (the_frame this) now it) (sym at)
+            (first_holds ∙ ap (value (the_frame this) now) (some-injective _ _ found))
+      by_index final later _ above (suc j) it found =
+          let at : suc index + j ≡ index + suc j = omega only in
+          subst (λ i. load 8 (frame_pointer this - place i) final ≡ value (the_frame this) now it) at
+            (later j it found ∙ (steady_at this rest others j it found).same above)
+
+pub others_framed : (this : Activation) {memory : Memory} (given : List Word) → AllSteady this memory given
+    → framed_command (other_words this.plan given) ≡ true
+unfolding other_words
+others_framed this {memory} given steady =
+    grind_qf only
+      (words_framed this {memory = memory} (spill_place this.plan.size) 0 (drop 6 given) (steady_drop this 6 given steady),
+        words_framed this {memory = memory} (spare_place this.plan.size) 4 (take 2 (drop 4 given))
+          (steady_take this 2 (drop 4 given) (steady_drop this 4 given steady)))
+
+pub take_short : {A : Type 0} (n : ℕ) (l : List A) → length (take n l) ≤ n
+take_short zero _ = omega
+take_short (suc _) [] = omega
+take_short (suc n) (_ ∷ l) = omega only (take_short n l)
+
+mod _ (this : Activation) (scope : Scope this) (memory : Memory) {bytes : ℕ → ℕ}
+    (frame : IsLaidOut this scope memory bytes) {some_bytes : ℕ → ℕ}
+    (well_formed : IsWellFormed this.setting memory some_bytes)
+    (given : List Word) (steady : AllSteady this memory given)
+    (fits : this.plan.limit + 8 * (length given - 6) ≤ this.plan.size) (now : ℕ → ℕ) where
+  abbrev left : List Word
+  left = drop 6 given
+
+  abbrev middle : List Word
+  middle = take 2 (drop 4 given)
+
+  abbrev spill : ℕ → ℕ
+  spill = spill_place this.plan.size
+
+  abbrev spare : ℕ → ℕ
+  spare = spare_place this.plan.size
+
+  left_fits : this.plan.limit + 8 * length left ≤ this.plan.size
+  left_fits = omega only (fits, length-drop 6 given)
+
+  spills_done : InPlaces this memory spill 0 left now
+  spills_done =
+      in_places this scope memory frame well_formed spill (length left)
+        (λ i before_end. omega only (left_fits, before_end))
+        (λ i j before before_end. inr (omega only (left_fits, before, before_end)))
+        0 left now (steady_drop this 6 given steady) (omega only)
+
+  abbrev between : ℕ → ℕ
+  between = after (the_frame this) (words_to spill 0 left) now
+
+  spares_done : InPlaces this memory spare 4 middle between
+  spares_done =
+      in_places this scope memory frame well_formed spare 6
+        (λ i before_end. omega only (fits, before_end))
+        (λ i j before _. inl (omega only before))
+        4 middle between (steady_take this 2 (drop 4 given) (steady_drop this 4 given steady))
+        (omega only (take_short 2 (drop 4 given)))
+
+  -- What a call's words are once they are stored. It writes only the scope's scratch, below the frame's own.
+  pub record AreStored : Type 0 where
+    pub can_run :
+        CanRun (the_frame this) (rights_in this (record { memory = memory; touched = [] })) now (other_words this.plan given)
+    pub above : SameAbove this (after (the_frame this) (other_words this.plan given) now) now
+    pub changes : (a : ℕ)
+        → (after (the_frame this) (other_words this.plan given) now a ≡ now a) ⊎ IsScratch this scope a
+    pub spilled : (j : ℕ) (word : Word) → get_elem? left j ≡ some word
+        → load 8 (frame_pointer this - spill j) (after (the_frame this) (other_words this.plan given) now)
+          ≡ value (the_frame this) now word
+    pub spared : (j : ℕ) (word : Word) → get_elem? middle j ≡ some word
+        → load 8 (frame_pointer this - spare (4 + j)) (after (the_frame this) (other_words this.plan given) now)
+          ≡ value (the_frame this) now word
+
+  pub others_stored : AreStored
+  unfolding other_words CanRun after
+  others_stored =
+      let order = is_ordered this in
+      let room = this.has_room in
+      let fp : ℕ = frame_pointer this in
+      let short = take_short 2 (drop 4 given) in
+      let final : ℕ → ℕ = after (the_frame this) (words_to spare 4 middle) between in
+      let keeps : (a : ℕ) → (fp ≤ a + this.plan.limit) ⊎ (a + this.plan.size + 80 < fp) → final a ≡ now a = λ a far.
+        spares_done.keeps a (λ i _ before_end. omega only (far, fits, before_end, short, room, order.has_frame, order.has_plan))
+        ∙ spills_done.keeps a
+            (λ i _ before_end. omega only (far, left_fits, before_end, room, order.has_frame, order.has_plan)) in
+      let above_spills : SameAbove this between now = λ a high.
+        spills_done.keeps a λ i _ before_end. inr (omega only (high, left_fits, before_end, order.has_frame, order.has_plan)) in
+      record {
+        can_run = (spills_done.can_run, spares_done.can_run);
+        above = λ a high. keeps a (inl high);
+        changes = λ a.
+            let cases : ((fp ≤ a + this.plan.limit) ⊎ (a + this.plan.size + 80 < fp))
+                ⊎ ((a + this.plan.limit < fp) × (fp ≤ a + this.plan.size + 80)) = omega in
+            elim cases [
+              | inl far ↦ inl (keeps a far)
+              | inr near ↦
+                  inr (inl (omega only (near, room, scope.has_top, order.has_reserve, order.has_frame, order.has_plan)))
+            ];
+        spilled = λ j word found.
+            let inside : j < length left = found_inside left j word found in
+            same_load 8 (fp - spill j) final between
+              (λ a low _. spares_done.keeps a λ i from_four _.
+                inr (omega only (low, from_four, inside, left_fits, room, order.has_frame, order.has_plan)))
+            ∙ subst (λ k. load 8 (fp - spill k) between ≡ value (the_frame this) now word) {x = 0 + j} {y = j} (omega only)
+                (spills_done.holds j word found);
+        spared = λ j word found.
+            spares_done.holds j word found
+            ∙ (steady_at this middle (steady_take this 2 (drop 4 given) (steady_drop this 4 given steady)) j word found).same
+                above_spills;
+      }
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (this : Activation) (promoted : List Promoted)
+    (promoted_valid : valid promoted ≡ true) (scope : Scope this) (touched : List History.Access) (t : ℕ)
+    {memory : Memory} {locals : Locals} {s : State} (st : StandsP this promoted scope touched t memory locals s)
+    (c : Command) (code : Code) where
+  -- The frame stands after the code of a command that writes only the scope's scratch, with the bytes that the
+  -- command means.
+  pub record Wrote (vs : Stack) : Type 0 where
+    pub state : State
+    pub leads : Leads h wasm s vs code state vs
+    pub stands : StandsP this promoted scope touched t memory locals state
+    pub bytes_are : stands.bytes ≡ after (the_frame this) c st.bytes
+
+  pub writes_scratch : command_code (code_frame_in promoted (the_frame this)) t c ≡ some code
+      → framed_command c ≡ true
+      → CanRun (the_frame this) (rights_in this (record { memory = memory; touched = [] })) st.bytes c
+      → ((a : ℕ) → (after (the_frame this) c st.bytes a ≡ st.bytes a) ⊎ IsScratch this scope a)
+      → (vs : Stack) → Wrote vs
+  writes_scratch is_code is_framed can changes vs =
+      let hp : Heap = record { memory = memory; touched = st.seen } in
+      let rights = rights_in this hp in
+      let does =
+        from_some {P = DoesIn h wasm (the_frame this) this.fits rights helps promoted c t}
+          (command_code (code_frame_in promoted (the_frame this)) t c) is_code
+          (commands_run_in h wasm (the_frame this) this.fits rights helps promoted promoted_valid t c is_framed) in
+      let did =
+        does st.bytes st.well_formed.has_bytes can s (view_in promoted st.shows) (held_in promoted st.shows)
+          (small_in promoted st.shows) st.room vs in
+      let new : ℕ → ℕ = after (the_frame this) c st.bytes in
+      let are = after_has_bytes (the_frame this) c st.bytes st.well_formed.has_bytes in
+      record {
+        state = did.state;
+        leads = did.leads;
+        stands = record {
+          bytes = new;
+          well_formed = stays_well_formed new st.well_formed are λ a. elim (changes a) [
+              | inl same ↦ inl same
+              | inr scratch ↦ inr (is_unreachable st.frame.is_laid_out st.well_formed a (inr scratch))
+            ];
+          frame = with_scratch st.frame st.well_formed new changes;
+          seen = st.seen;
+          shows = reshown this promoted hp {are = are} (shows_in promoted did.view did.held did.small);
+          room = did.room;
+        };
+        bytes_are = refl;
+      }

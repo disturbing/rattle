@@ -1,0 +1,46 @@
+-- What operands and expressions leave on the stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negative, pos, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use from_bits, to_bits
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub only_if-some : {A : Type 0} (b : Bool) {a a' : A} → only_if b a ≡ some a' → a ≡ a'
+only_if-some true {a} is = ap (λ o. elim o [ some x ↦ x | none ↦ a ]) is
+only_if-some false is = absurd (none-ne-some _ is)
+
+pub word_bits : (n : ℕ) → n < 2 ^ 64 → from_bits u64 n ≡ pos n
+word_bits n small =
+    ap (λ b. cond b (pos n) (RattleIntegers.Integer.difference n (2 ^ 64)))
+      (λ i.
+        (leb-eq-true_iff (0 + 0) (n + 0)).1 omega i
+        && (leb-eq-true_iff (n + 0) (2 ^ 64 - 1 + 0)).1 omega i)
+
+pub sum_bits : (a b : ℕ) → from_bits u64 (to_bits u64 (pos a +ℤ pos b)) ≡ pos ((a + b) % 2 ^ 64)
+sum_bits a b = word_bits ((a + b) % 2 ^ 64) omega
+
+pub product_bits : (a b : ℕ) → from_bits u64 (to_bits u64 (pos a *ℤ pos b)) ≡ pos (a * b % 2 ^ 64)
+product_bits a b = word_bits (a * b % 2 ^ 64) omega
+
+difference_modulo : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → modulo (pos a -ℤ pos b) (2 ^ 64) ≡ (a + (2 ^ 64 - b)) % 2 ^ 64
+difference_modulo a zero _ _ = omega
+difference_modulo a (suc b) a_small b_small = by_order (leb (suc b) a) refl
+  where
+    by_order : (is : Bool)
+        → leb (suc b) a ≡ is
+        → modulo (cond is (pos (a - suc b)) (RattleIntegers.Integer.negsuc (suc b - suc a))) (2 ^ 64)
+          ≡ (a + (2 ^ 64 - suc b)) % 2 ^ 64
+    by_order true is = let less = (leb-eq-true_iff (suc b) a).0 is in omega (less, a_small, b_small)
+    by_order false is = let more = (leb-eq-false_iff (suc b) a).0 is in omega (more, a_small, b_small)
+
+pub difference_bits : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → from_bits u64 (to_bits u64 (pos a -ℤ pos b)) ≡ pos ((a + (2 ^ 64 - b)) % 2 ^ 64)
+difference_bits a b a_small b_small =
+    ap (from_bits u64) (difference_modulo a b a_small b_small)
+    ∙ word_bits ((a + (2 ^ 64 - b)) % 2 ^ 64) omega

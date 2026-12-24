@@ -1,0 +1,117 @@
+-- Integer arithmetic, after section 4.3.2. `none` is a trap.
+
+use Prim.Native.Nat
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Wasm.Syntax use
+    BinaryOp, Comparison, Sign, Ty, UnaryOp, Value, ValueTy, Width, float, float_of, int, add, and, bits16, bits32, bits64, bits8,
+    clz, ctz, div, eq, ge, gt, i32, i32_of, i64, i64_of, le, lt, mul, ne, or, popcnt, rem, rotl,
+    rotr, shl, shr, signed, sub, unsigned, xor
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, not
+from std.Option use Option, none, some
+
+abbrev pub width : Ty → ℕ
+width i32 = 32
+width i64 = 64
+
+abbrev pub width_bits : Width → ℕ
+width_bits bits8 = 8
+width_bits bits16 = 16
+width_bits bits32 = 32
+width_bits bits64 = 64
+
+abbrev pub value : Ty → (bits : ℕ) → Value
+value i32 bits = i32_of bits
+value i64 bits = i64_of bits
+
+abbrev pub zero_of : ValueTy → Value
+zero_of (int ty) = value ty 0
+zero_of (float ty) = float_of ty 0
+
+abbrev pub bits_of : Ty → Value → Option ℕ
+bits_of i32 (i32_of bits) = some bits
+bits_of i64 (i64_of bits) = some bits
+bits_of _ _ = none
+
+abbrev pub is_negative : (n bits : ℕ) → Bool
+is_negative n a = leb (2 ^ (n - 1)) a
+
+abbrev pub magnitude : (n bits : ℕ) → ℕ
+magnitude n a = cond (is_negative n a) (2 ^ n - a) a
+
+abbrev pub negated : (n bits : ℕ) → ℕ
+negated n a = (2 ^ n - a) % 2 ^ n
+
+-- From `from` bits to `to` bits.
+abbrev pub extend : Sign → (from to bits : ℕ) → ℕ
+extend unsigned _ _ a = a
+extend signed from to a = cond (is_negative from a) (a + (2 ^ to - 2 ^ from)) a
+
+abbrev pub signed_quotient : (n a b : ℕ) → Option ℕ
+signed_quotient n a b =
+    let q = magnitude n a / magnitude n b in
+    cond (beq (is_negative n a) (is_negative n b))
+      (cond (eqb q (2 ^ (n - 1))) none (some q))  -- MIN / -1 doesn't fit
+      (some (negated n q))
+
+abbrev pub signed_remainder : (n a b : ℕ) → ℕ
+signed_remainder n a b =
+    let r = magnitude n a % magnitude n b in
+    cond (is_negative n a) (negated n r) r
+
+abbrev pub shifted_right : Sign → (n a k : ℕ) → ℕ
+shifted_right unsigned n a k = a / 2 ^ k
+shifted_right signed n a k =
+    cond (is_negative n a) (a / 2 ^ k + (2 ^ n - 2 ^ (n - k))) (a / 2 ^ k)
+
+abbrev pub rotated_left : (n a k : ℕ) → ℕ
+rotated_left n a k = a * 2 ^ k % 2 ^ n + a / 2 ^ (n - k)
+
+abbrev pub binary_bits : BinaryOp → (n a b : ℕ) → Option ℕ
+binary_bits add n a b = some ((a + b) % 2 ^ n)
+binary_bits sub n a b = some ((a + (2 ^ n - b)) % 2 ^ n)
+binary_bits mul n a b = some (a * b % 2 ^ n)
+binary_bits and _ a b = some (Nat.bit_and a b)
+binary_bits or _ a b = some (Nat.bit_or a b)
+binary_bits xor _ a b = some (Nat.bit_xor a b)
+binary_bits shl n a b = some (a * 2 ^ (b % n) % 2 ^ n)
+binary_bits (shr sign) n a b = some (shifted_right sign n a (b % n))
+binary_bits rotl n a b = some (rotated_left n a (b % n))
+binary_bits rotr n a b = some (rotated_left n a ((n - b % n) % n))
+binary_bits (div unsigned) _ a b = cond (eqb b 0) none (some (a / b))
+binary_bits (div signed) n a b = cond (eqb b 0) none (signed_quotient n a b)
+binary_bits (rem unsigned) _ a b = cond (eqb b 0) none (some (a % b))
+binary_bits (rem signed) n a b = cond (eqb b 0) none (some (signed_remainder n a b))
+
+-- Adding 2^(n-1) modulo 2^n turns the signed order into the unsigned one.
+abbrev pub key : Sign → (n a : ℕ) → ℕ
+key unsigned _ a = a
+key signed n a = (a + 2 ^ (n - 1)) % 2 ^ n
+
+abbrev pub compare_bits : Comparison → (n a b : ℕ) → Bool
+compare_bits eq _ a b = eqb a b
+compare_bits ne _ a b = not (eqb a b)
+compare_bits (lt sign) n a b = ltb (key sign n a) (key sign n b)
+compare_bits (gt sign) n a b = ltb (key sign n b) (key sign n a)
+compare_bits (le sign) n a b = leb (key sign n a) (key sign n b)
+compare_bits (ge sign) n a b = leb (key sign n b) (key sign n a)
+
+abbrev pub flag : Bool → Value
+flag b = i32_of (cond b 1 0)
+
+-- How many times `test` holds at 0, 1, and so on before it first fails, below `count`.
+abbrev pub run_length : (count : ℕ) → (ℕ → Bool) → ℕ
+run_length zero _ = 0
+run_length (suc count) test = cond (test 0) (suc (run_length count λ i. test (suc i))) 0
+
+abbrev pub bit : (a i : ℕ) → ℕ
+bit a i = a / 2 ^ i % 2
+
+abbrev pub ones : (count a : ℕ) → ℕ
+ones zero _ = 0
+ones (suc count) a = bit a count + ones count a
+
+abbrev pub unary_bits : UnaryOp → (n a : ℕ) → ℕ
+unary_bits clz n a = run_length n λ i. eqb (bit a (n - 1 - i)) 0
+unary_bits ctz n a = run_length n λ i. eqb (bit a i) 0
+unary_bits popcnt n a = ones n a

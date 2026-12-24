@@ -1,0 +1,107 @@
+-- What a test sees of a run, as numbers that it can print.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Wasm.Encoder use encoded
+from Wasm.Interpreter use Host, Outcome, finished, out_of_fuel, perform, stuck, trapping
+from Wasm.Memory use Memory, read_number, write_number
+from Wasm.Numbers use width
+from Wasm.Step use Event, Stack, State, Store
+from Wasm.Syntax use
+    FunctionType, Module, Segment, Value, ValueTy, call, f32, f64, float, float_of, i32, i32_of, i64, i64_of, int
+from Wasm.Valid use is_valid
+from native.List use get_elem?, get_or, length
+from native.Bool use leb, ltb
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub bits_in : Value → ℕ
+bits_in (i32_of n) = n
+bits_in (i64_of n) = n
+bits_in (float_of _ n) = n
+
+numbers : List Value → List ℕ
+numbers [] = []
+numbers (v ∷ rest) = bits_in v ∷ numbers rest
+
+words : (bytes : ℕ → ℕ) → List ℕ → List ℕ
+words _ [] = []
+words bytes (at ∷ rest) = read_number bytes at 8 ∷ words bytes rest
+
+requests : List Event → List ℕ
+requests [] = []
+requests (it ∷ earlier) = requests earlier ++ it.function ∷ numbers (reverse it.arguments)
+
+shown : (addresses : List ℕ) → Outcome → List ℕ
+shown addresses (finished s vs) =
+    0 ∷ s.store.memory.pages ∷ numbers (reverse vs) ++ numbers s.store.globals
+      ++ words s.store.memory.bytes addresses ++ requests s.store.history
+shown _ (trapping _) = [ 1 ]
+shown _ (out_of_fuel _) = [ 2 ]
+shown _ _ = [ 3 ]
+
+pub with_segments : (bytes : ℕ → ℕ) → List Segment → ℕ → ℕ
+with_segments bytes [] = bytes
+with_segments bytes (it ∷ rest) = with_segments
+  (λ at. cond (leb it.start at && ltb at (it.start + length it.contents))
+    (get_or it.contents (at - it.start) 0) (bytes at)) rest
+
+pub initial : Module → Store
+initial m = record {
+  memory = record { pages = m.pages; bytes = with_segments (λ _. 0) m.data_segments };
+  globals = m.globals;
+  history = [];
+}
+
+-- A module with one data segment starts with its bytes there, and zeros elsewhere.
+pub initial_bytes : (m : Module) (start : ℕ) (contents : List ℕ)
+    → m.data_segments ≡ [ record { start = start; contents = contents } ]
+    → (a : ℕ)
+    → (initial m).memory.bytes a
+      ≡ cond (leb start a && ltb a (start + length contents)) (get_or contents (a - start) 0) 0
+unfolding initial with_segments
+initial_bytes m start contents one a = ap (λ segments. with_segments (λ _. 0) segments a) one
+
+pub initial_pages : (m : Module) → (initial m).memory.pages ≡ m.pages
+unfolding initial
+initial_pages _ = refl
+
+-- A module starts with no calls of the host.
+pub initial_history : (m : Module) → (initial m).history ≡ []
+unfolding initial
+initial_history _ = refl
+
+-- A host for tests. It answers with numbers made from how often it was asked and from what it was
+-- given, and writes a byte. The test does the same in JavaScript.
+sum : List ℕ → ℕ
+sum [] = 0
+sum (n ∷ rest) = n + sum rest
+
+replies : (seed : ℕ) → List ValueTy → Stack
+replies _ [] = []
+replies seed (ty ∷ rest) = (elim ty [
+  | int kind ↦ elim kind [ i32 ↦ i32_of (seed % 2 ^ 32) | i64 ↦ i64_of (seed % 2 ^ 64) ]
+  | float kind ↦ float_of kind (seed % 1000)
+]) ∷ replies (seed + 1) rest
+
+pub test_host : Module → Host
+test_host m history x arguments memory = elim (get_elem? m.imports x) [
+  | some type ↦
+      let seed = length history + sum (numbers arguments) in
+      some (record {
+        results = reverse (replies seed type.results);
+        received = record memory { bytes = write_number memory.bytes (seed % 1000) 1 (seed % 256) };
+      })
+  | none ↦ none
+]
+
+-- What calling the function leaves: the ending, the pages, the results, the globals, some words of
+-- the memory and the requests to the host.
+pub observed : Module → (function : ℕ) (arguments : List Value) → (addresses : List ℕ) → List ℕ
+observed m x arguments addresses =
+    shown addresses (perform (test_host m) m 100000 (record { store = initial m; locals = [] }) arguments
+      (call (length m.imports + x)))
+
+pub module_bytes : Module → List ℕ
+module_bytes m = cond (is_valid m) 1 0 ∷ encoded m

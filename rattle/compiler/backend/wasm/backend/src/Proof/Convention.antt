@@ -1,0 +1,156 @@
+-- What a caller and a compiled callee agree on: the state as the callee starts, and as it gives back.
+--
+-- After the bootstrap's calling convention through a descriptor (`Rattle.x64_refinement.specs.
+-- Convention`, `signature_by word_passing`; Apache-2.0, Anthropic PBC): every argument takes one word,
+-- itself or its address. A result's size alone says how it comes back: one of at most 16 bytes in the
+-- function's two words (`Bodies.fits_two_words`), as that convention's `in_two_words`, and a larger one at an
+-- address in the caller's frame.
+-- What goes is the processor: the frame pointer, the result's address and the first four words are
+-- the callee's first WebAssembly locals, the fifth and sixth are in its spare slots, below its frame
+-- pointer, and the rest are just above its frame, at the bottom of the
+-- caller's. The callee keeps the caller's private bytes as RattleFunction's frames say
+-- (`MayBecome`, `Start`).
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, ◌%◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded, type_of, type_size, word_bytes
+from RattleDenotation.Operations use Invocation
+from RattleFunction.Agreement use Agree, IsWellFormed, MayBecome, is_private
+from RattleFunction.Processor use Encoding, Setting
+from RattleFunction.Proofs.Frame use Start
+from RattleFunction.Agreement use Encodes
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Provenance, Value
+from RattleMemory.Memory use Memory
+from RattleMini.Item use Places
+from RattleMini.Frames use spare_depth
+from RattleMini.Statements.Calls use is_word
+from RattleMiniProof.Host use Describes
+from Wasm.Memory use page_size
+from Wasm.Step use Store
+use Wasm.Syntax as W
+from Wasm.Syntax use i64_of
+from WasmBackend.Proof.Frame use is_readable_in
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Areas use InArea, Ready
+from WasmBackend.Bodies use fits_two_words
+from native.Bool use leb
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub arguments_of : Invocation → List Value
+arguments_of (Invocation.call _ arguments _) = arguments
+
+abbrev pub result_of : Invocation → Concrete
+result_of (Invocation.call _ _ result) = result
+
+mod _ (setting : Setting) (image : ℕ) (places : Places) where
+  abbrev pub Described : Provenance → Type 0
+  Described = Describes image places
+
+  abbrev pub encoding_in : Memory → Encoding
+  encoding_in = Encodes Described
+
+  abbrev pub HoldsIn : Memory → Value → (ℕ → ℕ) → Type 0
+  HoldsIn memory = Holds setting.program.declarations (encoding_in memory)
+
+  -- The store holds MIR's bytes, where the code may reach them. What it may write, it may read.
+  pub record Shown (memory : Memory) (bytes : ℕ → ℕ) (store : Store) : Type 0 where
+    pub small : store.memory.pages * page_size < 2 ^ 32
+    pub readable : (address : ℕ) → is_readable_in setting memory address ≡ true
+        → address < store.memory.pages * page_size
+    pub has_bytes : (address : ℕ) → is_readable_in setting memory address ≡ true
+        → store.memory.bytes address ≡ bytes address
+    -- And the thread locals' areas, which the code may always reach (`Frame.rights_in`).
+    pub locals_shown : (address : ℕ) → InArea setting.program.declarations image places address
+        → (address < store.memory.pages * page_size) × (store.memory.bytes address ≡ bytes address)
+
+  -- Where a value that goes by address is, padded to whole words.
+  abbrev pub place_for : Concrete → (address : ℕ) → Range
+  place_for ty address = range address (padded (type_size setting.program.declarations ty))
+
+  -- Bytes in a caller's frame, above the callee's, where MIR can't reach them.
+  pub record IsInCaller (memory : Memory) (top : ℕ) (part : Range) : Type 0 where
+    pub is_above : (top ≤ part.start) × (end_of part ≤ end_of setting.stack)
+    pub each : (address : ℕ) → in_range part address ≡ true → is_private setting memory address ≡ true
+
+  -- An argument is in its word, or at the address that its word holds.
+  abbrev pub HasArgument : Memory → (bytes : ℕ → ℕ) (top : ℕ) → Value → (word : ℕ) → Type 0
+  HasArgument memory bytes top value word = elim (is_word (type_of value)) [
+    | true ↦ HoldsIn memory value (word_bytes word)
+    | false ↦
+        IsInCaller memory top (place_for (type_of value) word)
+        × HoldsIn memory value (bytes_from word bytes)
+  ]
+
+  -- Whether a result of this type comes back in the function's two words.
+  abbrev pub is_returned : Concrete → Bool
+  is_returned ty = fits_two_words (type_size setting.program.declarations ty)
+
+  -- Which bytes the callee may write besides its own: the place for its result, if it goes there.
+  abbrev pub lent_by : Concrete → (result : ℕ) (address : ℕ) → Bool
+  lent_by ty result address = not (is_returned ty) && in_range (place_for ty result) address
+
+  -- What a function gives back for a value of this type: the value's bytes are those of the two words, the first
+  -- word's first; or they are at the result's address.
+  abbrev pub GivesBack : Memory → (bytes : ℕ → ℕ) → Concrete → Value → (result first second : ℕ) → Type 0
+  GivesBack later bytes ty value result first second = elim (is_returned ty) [
+    | true ↦ HoldsIn later value (word_bytes (first + 2 ^ 64 * second))
+    | false ↦ HoldsIn later value (bytes_from result bytes)
+  ]
+
+  -- The callee starts, as the caller called it for `i`, with MIR's memory `memory`. `params` are its
+  -- WebAssembly arguments.
+  pub record Entry (i : Invocation) (memory : Memory) (store : Store) (params : List W.Value)
+      : Type 0 where
+    pub start : Start setting
+    pub same_memory : start.memory ≡ memory
+    pub pointer : ℕ  -- the callee's frame pointer
+    pub result : ℕ  -- where the result goes, if it does not come back in the two words
+    pub words : List ℕ  -- one for each argument
+    pub same_count : length words ≡ length (arguments_of i)
+    pub are_words : (pointer < 2 ^ 47) × (result < 2 ^ 64)
+    pub is_aligned : pointer % 16 ≡ 0
+    pub has_params : params ≡ i64_of pointer ∷ i64_of result ∷ map i64_of (take 4 (words ++ replicate 4 0))
+    pub has_top : start.top ≡ pointer + 16 + 8 * (length words - 6)
+    pub is_inside : start.top ≤ end_of setting.stack
+    pub spilled : (index word : ℕ)
+        → get_elem? (drop 6 words) index ≡ some word
+        → load 8 (pointer + 16 + 8 * index) start.bytes ≡ word
+    pub in_spares : (index word : ℕ) → 4 ≤ index → index < 6
+        → get_elem? words index ≡ some word
+        → load 8 (pointer - spare_depth index) start.bytes ≡ word
+    pub small_words : (index word : ℕ) → get_elem? words index ≡ some word → word < 2 ^ 64
+    pub arguments : (index word : ℕ) (value : Value)
+        → get_elem? (arguments_of i) index ≡ some value
+        → get_elem? words index ≡ some word
+        → HasArgument memory start.bytes start.top value word
+    pub has_result_place : is_returned (result_of i) ≡ false
+        → IsInCaller memory start.top (place_for (result_of i) result)
+    pub lends : (address : ℕ) → start.is_lent address ≡ lent_by (result_of i) result address
+    pub well_formed : IsWellFormed setting memory start.bytes
+    pub agree : Agree Described memory start.bytes
+    pub shown : Shown memory start.bytes store
+    pub exposed_are_real : ExposedAreReal memory
+    pub locals_ready : Ready setting image places memory start.bytes
+
+  -- The callee has given back `value`, in its two words or at the result's address, and kept its
+  -- caller's private bytes above its frame.
+  pub record Exit {i : Invocation} {memory : Memory} {store : Store} {params : List W.Value}
+      (entry : Entry i memory store params) (later : Memory) (store' : Store) (first second : ℕ) (value : Value)
+      : Type 0 where
+    pub bytes : ℕ → ℕ
+    pub becomes : MayBecome setting
+        (λ address. leb entry.start.top address && not (entry.start.is_lent address))
+        memory entry.start.bytes later bytes
+    pub well_formed : IsWellFormed setting later bytes
+    pub agree : Agree Described later bytes
+    pub shown : Shown later bytes store'
+    pub exposed_are_real : ExposedAreReal later
+    pub locals_ready : Ready setting image places later bytes
+    pub are_words : (first < 2 ^ 64) × (second < 2 ^ 64)
+    pub has_result : GivesBack later bytes (result_of i) value entry.result first second

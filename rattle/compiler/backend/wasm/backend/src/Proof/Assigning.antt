@@ -1,0 +1,257 @@
+-- Giving a local its value.
+--
+-- After the bootstrap's `RattleMiniProof.Activation.Assigning` (Apache-2.0, Anthropic PBC). Where the
+-- bootstrap carries an x86-64 core, this carries the frame's bytes, and where MIR's moves end in a
+-- state of Rattle's machine, they end at any goal (`WasmBackend.Proof.Moves`). A command that is owed
+-- leaves the frame in exactly the bytes that the command's meaning gives. For now MIR's memory is
+-- as it was when the command runs: so it is for the statements proved so far.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, write
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Objects use Object, object
+from RattleMini.Words use Command, below
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, value as value_of
+from RattleMiniProof.Machine.Scene use Is, Scene
+from RattleMiniProof.Objects.Claims use IsOf, Writes
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree, ◌>>=◌
+from WasmBackend.Proof.Frame use
+    Activation, HasValue, IsFrame, Scope, encoding_in, rights_in, scene_of, the_frame
+from WasmBackend.Proof.Homes use
+    IsHome, home_address, home_facts, home_is_readable, home_is_writable, is_unreachable, with_value
+from WasmBackend.Proof.Moves use At, Computation, along, regrouped, unless_fault
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub object_of : Home → Object
+object_of it = object (below it.depth) it.type
+
+abbrev pub without : Local → Locals → Locals
+without target locals local = cond (eqb local target) none (locals local)
+
+-- A frame that bytes for which a command changed only bytes that MIR can't reach is still well formed.
+pub stays_well_formed :
+    {setting : RattleFunction.Processor.Setting} {memory : Memory} {bytes : ℕ → ℕ} (new : ℕ → ℕ)
+    → IsWellFormed setting memory bytes
+    → ((address : ℕ) → new address < 256)
+    → ((address : ℕ) → (new address ≡ bytes address) ⊎ (is_private setting memory address ≡ true))
+    → IsWellFormed setting memory new
+stays_well_formed {setting} {memory} {bytes} new it are_bytes changes = record {
+  has_bytes = are_bytes;
+  has_image = λ address n found. elim (changes address) [
+    | inl same ↦ same ∙ it.has_image address n found
+    | inr hidden ↦
+        let apart = it.image_is_apart address (grind_qf only found) in
+        absurd (grind_qf only (apart, hidden))
+  ];
+  is_mapped = it.is_mapped;
+  image_is_apart = it.image_is_apart;
+  cache_is_apart = it.cache_is_apart;
+  has_statics = it.has_statics;
+  are_disjoint = it.are_disjoint;
+  owns_stack = it.owns_stack;
+}
+
+mod _ (this : Activation) where
+  -- All that reading a local needs.
+  pub record View : Type 0 where
+    pub h : Heap
+    pub bytes : ℕ → ℕ
+    pub are_bytes : (address : ℕ) → bytes address < 256
+    pub locals : Locals
+    pub has_values : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → HasValue this h.memory bytes local value
+    pub can_read : (it : Home)
+        → IsHome this it
+        → AllIn (rights_in this h).may_read (home_address this it) it.size
+
+  pub record Poised (scope : Scope this) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ) : Type 0 where
+    pub frame : IsFrame this scope locals h.memory bytes
+    pub well_formed : IsWellFormed this.setting h.memory bytes
+
+  pub home_is :
+      (h : Heap) (bytes : ℕ → ℕ) (are_bytes : (address : ℕ) → bytes address < 256) (it : Home)
+      → IsHome this it
+      → Is (scene_of this h bytes are_bytes) (below it.depth) (home_address this it)
+  unfolding CanCompute value_of
+  home_is _ _ _ _ facts = record { can_compute = omega only facts.is_inside; has_value = refl }
+
+  -- MIR has run the statement, and the command is all that is left for the code to do.
+  pub record IsOwed (scope : Scope this) (command : Command) (changed : Locals) (h : Heap)
+      (bytes : ℕ → ℕ) : Type 0 where
+    pub can_run : CanRun (the_frame this) (rights_in this h) bytes command
+    pub gives : IsFrame this scope changed h.memory (after (the_frame this) command bytes)
+    pub well_formed : IsWellFormed this.setting h.memory (after (the_frame this) command bytes)
+
+mod _ {this : Activation} where
+  abbrev pub scene_in : View this → Scene
+  scene_in view = scene_of this view.h view.bytes view.are_bytes
+
+  mod _ {scope : Scope this} {locals : Locals} {h : Heap} {bytes : ℕ → ℕ}
+      (now : Poised this scope locals h bytes) where
+    abbrev pub view_of : View this
+    view_of = record {
+      h = h;
+      bytes = bytes;
+      are_bytes = now.well_formed.has_bytes;
+      locals = locals;
+      has_values = now.frame.has_values;
+      can_read = home_is_readable now.frame.is_laid_out now.well_formed h refl;
+    }
+
+    abbrev pub scene_at : Scene
+    scene_at = scene_of this h bytes now.well_formed.has_bytes
+
+    pub can_write_home : (it : Home)
+        → IsHome this it
+        → AllIn (rights_in this h).may_write (home_address this it) it.size
+    can_write_home = home_is_writable now.frame.is_laid_out now.well_formed h refl
+
+    abbrev pub WritesHome : Command → Home → Value → Type 0
+    WritesHome command it value =
+        IsOf this.context.declarations value it.type
+        → Writes this.context.declarations (encoding_in this h.memory) scene_at command
+            (home_address this it) it.size value
+
+    pub is_owed : (target : Local) (it : Home) (command : Command) (value : Value) (changed : Locals)
+        → this.plan.home target ≡ some it
+        → write this.context (local_types this.f) locals target value ≡ some changed
+        → WritesHome command it value
+        → IsOwed this scope command changed h bytes
+    is_owed target it command value changed is_home written writes =
+        let (ty, listed, kept) = bind_found (get_elem? (local_types this.f) target) _ written in
+        let (is_typed, same) =
+          only_if_found (has_type this.context value ty) (update locals target value) kept in
+        let (own, _, also, is_concrete, _, _, _, _) = this.is_planned.is_home target it is_home in
+        let is_of =
+          is_of_type this.context value ty it.type
+            (rw (← some-injective own ty (sym also ∙ listed)) is_concrete) is_typed in
+        let done = writes is_of in
+        let facts = home_facts this target it is_home in
+        let new = after (the_frame this) command bytes in
+        let inside_home : (address : ℕ)
+              → (home_address this it ≤ address) × (address < home_address this it + padded it.size)
+              → is_private this.setting h.memory address ≡ true =
+          λ address inside.
+            is_unreachable now.frame.is_laid_out now.well_formed address
+              (inl (inl (omega only (inside, facts.is_inside)))) in
+        let changes : (address : ℕ)
+              → (new address ≡ bytes address)
+                ⊎ ((home_address this it ≤ address)
+                    × (address < home_address this it + padded it.size)) =
+          λ address.
+            let cases : ((address < home_address this it)
+                  ⊎ (home_address this it + it.size ≤ address))
+                ⊎ ((home_address this it ≤ address)
+                    × (address < home_address this it + padded it.size)) =
+              omega in
+            elim cases [
+              | inl outside ↦ inl (done.changes.only address outside)
+              | inr inside ↦ inr inside
+            ] in
+        record {
+          can_run = done.changes.can_run;
+          gives =
+              subst (λ it. IsFrame this scope it h.memory new) same
+                (with_value now.frame now.well_formed target value new
+                  (record {
+                    type = ty;
+                    home = it;
+                    has_type_listed = listed;
+                    is_home = is_home;
+                    is_typed = is_typed;
+                    holds = done.holds;
+                  })
+                  λ address. elim (changes address) [
+                    | inl unchanged ↦ inl unchanged
+                    | inr inside ↦ inr (inl inside)
+                  ]);
+          well_formed =
+              stays_well_formed new now.well_formed done.changes.are_bytes λ address.
+                elim (changes address) [
+                  | inl unchanged ↦ inl unchanged
+                  | inr inside ↦ inr (inside_home address inside)
+                ];
+        }
+
+  mod _ {target : Target} {Goal : Memory → Computation → Type 0} {scope : Scope this}
+      {locals : Locals} {h : Heap} {bytes : ℕ → ℕ} where
+    pub finishes :
+        (now : Poised this scope locals h bytes) (local : Local) (it : Home) (command : Command)
+        (value : Value) (rest : Flow → Computation)
+        → this.plan.home local ≡ some it
+        → WritesHome now command it value
+        → ((changed : Locals)
+            → IsOwed this scope command changed h bytes
+            → At target Goal h.memory (rest (normally changed)))
+        → At target Goal h.memory
+            (finish_with this.context (local_types this.f) locals local value >>= rest)
+    finishes now local it command value rest is_home writes next = unless_fault target _ λ flow found.
+        let (changed, written, same) =
+          bind_found (write this.context (local_types this.f) locals local value) _ found in
+        along target (ap rest (sym (some-injective _ _ same)))
+          (next changed (is_owed now local it command value changed is_home written writes))
+
+-- What MIR's own step may change of the heap: its contents, not which bytes may be read or written.
+abbrev pub SameRights : Activation → Heap → Heap → Type 0
+SameRights this h later =
+    ((address : ℕ) → (rights_in this later).may_read address ≡ (rights_in this h).may_read address)
+    × ((address : ℕ) → (rights_in this later).may_write address ≡ (rights_in this h).may_write address)
+
+pub same_rights : (this : Activation) (h : Heap) → SameRights this h h
+same_rights _ _ = (λ _. refl, λ _. refl)
+
+mod _ (target : Target) (this : Activation) (scope : Scope this) where
+  -- MIR computes a value, and then the command puts it in this home. MIR's step may change its heap,
+  -- as a load or an exposure does, but not its rights.
+  abbrev pub Yields : (Locals → Tree (Op ⊕ Call) Value) → Command → Home → Type 1
+  Yields tree command it =
+      (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+      (next : Value → Computation)
+      → Poised this scope locals h bytes
+      → ((value : Value) (later : Heap) → SameRights this h later
+          → (now : Poised this scope locals later bytes)
+          → WritesHome now command it value
+          → At target Goal later.memory (next value))
+      → At target Goal h.memory (tree locals >>= next)
+
+  -- The claim about a statement that compiles to a command. It mentions no instruction.
+  abbrev pub IsDoneBy : (Locals → Computation) → Command → Type 1
+  IsDoneBy tree command =
+      (Goal : Memory → Computation → Type 0) (locals : Locals) (h : Heap) (bytes : ℕ → ℕ)
+      (rest : Flow → Computation)
+      → Poised this scope locals h bytes
+      → ((changed : Locals) (later : Heap) → SameRights this h later
+          → IsOwed this scope command changed later bytes
+          → At target Goal later.memory (rest (normally changed)))
+      → At target Goal h.memory (tree locals >>= rest)
+
+  pub assigns :
+      (tree : Locals → Tree (Op ⊕ Call) Value) (command : Command) (local : Local) (it : Home)
+      → this.plan.home local ≡ some it
+      → Yields tree command it
+      → IsDoneBy (λ locals. tree locals >>= finish_with this.context (local_types this.f) locals local)
+          command
+  assigns tree command local it is_home yields Goal locals h bytes rest now next =
+      regrouped target _ _ rest (
+        yields Goal locals h bytes _ now λ value later same still writes.
+          finishes {target = target} still local it command value rest is_home writes
+            λ changed owed. next changed later same owed)

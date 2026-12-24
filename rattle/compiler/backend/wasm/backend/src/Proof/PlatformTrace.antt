@@ -1,0 +1,53 @@
+-- What the host sees of a run, in the terms of MIR's claims.
+--
+-- A claim (`RattleGuarantees.Guarantee.Claim`, Apache-2.0, Anthropic PBC) speaks of the requests and
+-- replies of the system calls (`RattleDenotation.Platform.Event`) and of how the program ends
+-- (`RattleBehavior.Behavior.Status`). The host of a module sees its calls of the module's imports
+-- (`Wasm.Step.Event`); `HostHistory.Seen` relates the two. Here:
+-- - `exit_code`: `main` gives back its `u8` as a word whose low byte is the value, and the host
+--   exits with that byte (`portable/host.mjs`: `status & 255`), as Rattle's runtime does with
+--   `main`'s value (`RattleBehavior.Behavior.Shows.has_returned`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from RattleFunction.Agreement use Encodes
+from RattleIntegers.Integer use modulo, pos
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Provenance, Value, int, no_provenance
+from RattleMemory.Memory use Memory
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The exit status
+
+-- A one-byte number's bytes, in either order.
+first_digit : (order : Endianness) (n : ℕ) (provenance : Provenance)
+    → RattleLanguage.Bytes.number_bytes order 1 n provenance 0
+      ≡ RattleLanguage.Value.Byte.byte (n % 256) provenance
+first_digit little_endian _ _ = refl
+first_digit big_endian _ _ = refl
+
+-- The word that holds a `u8` has the value as its low byte.
+pub exit_code : (declarations : Declarations) (Describes : Provenance → Type 0) (memory : Memory)
+    (code word : ℕ)
+    → code < 256
+    → Holds declarations (Encodes Describes memory) (int u8 (pos code)) (word_bytes word)
+    → word % 256 ≡ code
+exit_code declarations Describes memory code word small holds =
+    let layout = int_layout declarations.target u8 in
+    let same : holds.layout ≡ layout = some-injective _ _ (sym holds.has_layout) in
+    let encodes : layout.encode holds.nans (int u8 (pos code)) ≡ some holds.bytes =
+      subst (λ l. l.encode holds.nans (int u8 (pos code)) ≡ some holds.bytes) same holds.encodes in
+    let bits : modulo (pos code) (2 ^ 8) ≡ code = grind_qf only small in
+    let are : some (RattleLanguage.Bytes.number_bytes declarations.target.endianness 1 code no_provenance)
+        ≡ some holds.bytes =
+      grind_qf only (encodes, bits, small) in
+    let is_byte : holds.bytes 0 ≡ RattleLanguage.Value.Byte.byte (code % 256) no_provenance =
+      sym (ap (λ b. b 0) (some-injective _ _ are)) ∙ first_digit declarations.target.endianness code no_provenance in
+    let first = holds.each 0 (grind_qf only (ap (λ l. l.size) same)) in
+    let seen = subst (λ b. Encodes Describes memory b (word_bytes word 0)) is_byte first in
+    grind_qf only (seen.0, small)

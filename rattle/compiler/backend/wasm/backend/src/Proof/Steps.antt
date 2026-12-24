@@ -1,0 +1,232 @@
+-- Ported from Rattle's bootstrap proof, `Simple/Memory/Steps.antt` (Copyright 2026 Anthropic PBC,
+-- Apache-2.0), for the WebAssembly frame.
+
+-- Steps that several statements share.
+
+from RattleLanguage.Target use Target
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleDenotation.Context use Action, Context, with_layout
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use block_is, is_own, is_real
+from RattleFunction.Proofs.Blocks use by_test, set_changes
+from RattleFunction.Proofs.Frame use Grows, after_change, block_found, change_agrees, change_grows, own_view
+from RattleFunction.Proofs.Moves use from_done
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Pointer, Value, uninit
+from RattleMemory.Memory use Block, Memory, find_block, holds_static, mark_exposed, perform_memory, pointer_into
+use RattleMemory.Result as Results
+from RattleMemory.Result use Result, done, impossible, required
+from RattleMini.Frames use Home
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Objects use set as set_object
+from RattleMini.Words use Command, Word
+from WasmBackend.Proof.Exposed use set_keeps_real
+from WasmBackend.Proof.Areas use ready_set
+from WasmBackend.Proof.Accesses use IsHidden
+from WasmBackend.Proof.Assigning use Poised, View, WritesHome, can_write_home, home_is, object_of, scene_at
+from WasmBackend.Proof.Homes use IsHome, home_address, still_has_value, with_others_changes
+from WasmBackend.Proof.Moves use along, faulting, remembering
+from RattleMiniProof.Invariant use Heap
+from WasmBackend.Proof.Moves use misuses
+from WasmBackend.Proof.Frame use Activation, Described, IsFrame, PublicIn, Scope, encoding_in
+from WasmBackend.Proof.Moves use At, Computation
+from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
+from RattleMiniProof.Machine.Scene use CanComputeIn, Gives, Scene, value_in
+from RattleMiniProof.Objects.Claims use Writes
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+from WasmBackend.Proof.Tables use on_x86
+from RattleMiniProof.Scalars use bits_of, scalar_size
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub gives_word : (scene : Scene) (size : ℕ) (word : Word) (bits : ℕ)
+    → CanComputeIn scene word
+    → value_in scene word % 256 ^ size ≡ bits % 256 ^ size
+    → Gives scene size (of_word word) bits
+unfolding CanCompute value_of
+gives_word scene size word _ can same = record {
+  low = can;
+  high = λ _. tt;
+  has_bits = ap (λ n. n % 256 ^ size) (omega only) ∙ same;
+}
+
+pub layout_found :
+    (context : Context) (ty : Concrete) (layout : Layout) (then : Layout → Option Action)
+    → layout_of context.declarations ty ≡ some layout
+    → with_layout context ty then ≡ then layout
+layout_found _ _ _ _ has_layout = rw has_layout
+
+-- ## Statics
+
+found_block : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
+    → find_block test first memory ≡ some (id, it)
+    → (index : ℕ) × (id ≡ first + index) × (get_elem? memory index ≡ some it) × (test it ≡ true)
+found_block _ _ [] _ _ found = absurd (cc only found)
+found_block test first (head ∷ rest) id it found =
+    let by_head = λ (b : Bool) (is : test head ≡ b).
+      ap (λ c. cond c (some (first, head)) (find_block test (first + 1) rest)) (sym is) ∙ found in
+    by_test (test head)
+      (λ passes.
+        let same : ◌≡◌ {A = BlockId × Block} (first, head) (id, it) =
+          cc only (by_head true passes) in
+        let is_head = ap (λ (pair : BlockId × Block). pair.1) same in
+        (0, omega only (ap (λ (pair : BlockId × Block). pair.0) same), ap some is_head,
+          ap test (sym is_head) ∙ passes))
+      λ fails.
+        let (index, is_id, has_block, passes) =
+          found_block test (first + 1) rest id it (by_head false fails) in
+        (suc index, omega only is_id, has_block, passes)
+
+abbrev static_result : Memory → Option (BlockId × Block) → Result (Pointer × Memory)
+static_result memory option =
+    Results.◌>>=◌ (required option)
+      λ found. done (pointer_into found.0 found.1.addresses.start, memory)
+
+result_found : (memory : Memory) (option : Option (BlockId × Block)) (answer : Pointer × Memory)
+    → static_result memory option ≡ done answer
+    → (found : BlockId × Block) × (option ≡ some found)
+      × ◌≡◌ {A = Pointer × Memory} (pointer_into found.0 found.1.addresses.start, memory) answer
+result_found _ (some found) _ gives = (found, refl, from_done _ _ gives)
+result_found _ none _ gives = absurd (cc only gives)
+
+static_is_possible : (id : StaticId) (memory : Memory)
+    → ¬ (perform_memory x86_64 (find_static id) tt memory ≡ impossible)
+static_is_possible id memory =
+    elim (find_block (holds_static id) 0 memory)
+      as (λ found. ¬ (static_result memory found ≡ impossible)) [
+        | some _ ↦ λ wrong. absurd (cc only wrong)
+        | none ↦ λ wrong. absurd (cc only wrong)
+      ]
+
+abbrev exposing : Memory → BlockId → Option Block → Memory
+exposing memory id found = elim found [
+  | some it ↦ set memory id (record it { exposed = true })
+  | none ↦ memory
+]
+
+abbrev is_some_real : Option Block → Bool
+is_some_real found = elim found [ some it ↦ is_real it | none ↦ false ]
+
+pub after_exposing :
+    {tg : Target} {this : Activation} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {bytes : ℕ → ℕ}
+    → IsFrame this scope locals memory bytes
+    → (found : Option BlockId)
+    → ((id : BlockId) → found ≡ some id → block_is is_real memory id ≡ true)
+    → IsFrame this scope locals (mark_exposed found memory) bytes
+after_exposing frame none _ = frame
+after_exposing {this} {scope} {locals} {memory} {bytes} frame (some id) is_shared =
+    let setting = this.setting in
+    let in_frame = frame.is_laid_out.in_frame in
+    let (old, has_old, is_really) = block_found is_real memory id (is_shared id refl) in
+    let new = record old { exposed = true } in
+    let changes = set_changes memory id old new has_old in
+    let grows = change_grows {setting = setting} changes λ it found.
+      let same : old ≡ it = cc only (has_old, found) in
+      (ap (λ (b : Block). b.kind) same, ap (λ (b : Block). b.addresses) same) in
+    let same_view : own_view setting (some new) ≡ own_view setting (some old) =
+      let view = λ (it : Block) (b : Bool).
+        only_if (old.live && is_own setting old)
+          (cond b (record old { contents = λ _. uninit; exposed = false }) it) in
+      ap (view new) is_really ∙ sym (ap (view old) is_really) in
+    subst⁻¹ (λ it. IsFrame this scope locals (exposing memory id it) bytes) has_old
+      (with_others_changes frame (exposing memory id (some old)) bytes grows
+        (after_change in_frame scope.blocks bytes changes grows
+          (change_agrees changes (Described this) bytes bytes grows in_frame.agree
+            (λ address. in_frame.agree id old address has_old) λ _ _ _ _ _ _. refl)
+          (λ _ _ _. refl) (λ _ _. refl)
+          (same_view ∙ ap (own_view setting) (sym has_old) ∙ in_frame.blocks id)
+          (in_frame.are_new id))
+        (set_keeps_real memory id old new has_old (λ _. is_really)
+          (frame.is_laid_out.exposed_are_real id old has_old).1 frame.is_laid_out.exposed_are_real)
+        (ready_set setting this.image this.places id old new frame.is_laid_out.locals_ready has_old refl
+          refl (λ _ has. has) λ _. inl refl)
+        λ _ _. refl)
+
+mod _ {this : Activation} {scope : Scope this} {locals : Locals} {h : Heap}
+    {bytes : ℕ → ℕ} (now : Poised this scope locals h bytes) where
+  -- The locals, once MIR has stored.
+  abbrev pub view_later : (later : Heap)
+      → Grows this.setting h.memory later.memory
+      → IsHidden scope later.memory
+      → View this
+  view_later later grows hidden = record {
+    h = later;
+    bytes = bytes;
+    are_bytes = now.well_formed.has_bytes;
+    locals = locals;
+    has_values = λ local value is_set.
+        still_has_value this bytes (now.frame.has_values local value is_set) grows λ _ _ _. refl;
+    can_read = λ it facts a low high.
+        grind_qf only (hidden.ours a (inl (inl (omega only (facts.is_inside, low, high)))));
+  }
+
+  pub sets_home : (home : Home) (it : Number) (command : Command) (value : Value) (n : ℤ)
+      → IsHome this home
+      → set_object (object_of home) it ≡ some command
+      → number_of value ≡ some n
+      → HasPublicProvenance (PublicIn this h.memory) value
+      → Gives (scene_at now) (scalar_size value) it (bits_of value)
+      → WritesHome now command home value
+  sets_home home it command value n facts sets is_number is_public gives is_of =
+      let same : scalar_size value ≡ home.size = some-injective _ _ (
+        sym (
+          scalar_has_size this.context.declarations (on_x86 {this = this}) (Described this) h.memory
+            value home.type n is_number is_of)
+        ∙ facts.has_size) in
+      subst
+        (λ size.
+          Writes this.context.declarations (encoding_in this h.memory) (scene_at now) command
+            (home_address this home) size value)
+        same
+        (set_writes this.context.declarations (on_x86 {this = this}) (Described this) h.memory
+          (scene_at now) (object_of home) it command (home_address this home) value n sets is_of
+          is_number is_public (home_is this h bytes now.well_formed.has_bytes home facts)
+          (rw same (can_write_home now home facts)) gives)
+
+  mod _ (tg : Target) {goal : Memory → Computation → Type 0} where
+    pub as_action : (next : Value → Computation) {action same : Option Action}
+        → action ≡ same
+        → At tg goal h.memory (run_action same >>= next)
+        → At tg goal h.memory (run_action action >>= next)
+    as_action next equal = along tg (ap (λ it. run_action it >>= next) equal)
+
+    pub after_static : (id : StaticId) (next : Pointer → Computation)
+        → ((pointer : Pointer)
+            → pointer.address ≡ this.setting.image.static_address id
+            → PublicIn this h.memory pointer.provenance
+            → At tg goal h.memory (next pointer))
+        → At tg goal h.memory (node (op (inl (on_memory (find_static id))) next))
+    unfolding perform_memory
+    after_static id next rest = by_found (find_block (holds_static id) 0 h.memory) refl
+      where
+        by_found : (found : Option (BlockId × Block))
+            → find_block (holds_static id) 0 h.memory ≡ found
+            → At tg goal h.memory (node (op (inl (on_memory (find_static id))) next))
+        by_found (some found) is_found =
+            let (index, is_id, is_block, is_static) =
+              found_block (holds_static id) 0 h.memory found.0 found.1 is_found in
+            let is_index : found.0 ≡ index = omega only is_id in
+            let has_block = ap (get_elem? h.memory) is_index ∙ is_block in
+            let (is_really, is_placed) =
+              now.well_formed.has_statics found.0 found.1 id has_block is_static in
+            remembering {choice = tt} {answer = pointer_into found.0 found.1.addresses.start}
+              (root-node _) (rw is_found refl)
+              (rest (pointer_into found.0 found.1.addresses.start) is_placed
+                (ap is_some_real has_block ∙ is_really))
+        by_found none is_none = faulting (misuses {choice = tt} (root-node _) (rw is_none refl))

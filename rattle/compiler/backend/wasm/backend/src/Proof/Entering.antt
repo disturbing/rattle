@@ -1,0 +1,394 @@
+-- A compiled function's prologue: the frame check, the activation that its frame stands for, and what
+-- it may change in the frame before the body.
+--
+-- After the bootstrap's `Control/Entering` (bootstrap/proof/src/Control/Entering/Opening.antt and
+-- Receiving.antt, Copyright 2026 Anthropic PBC, Apache-2.0), over WebAssembly's locals and an `Entry`
+-- in place of the processor's registers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Wasm.Interpreter use Host, after_label, compute, perform, run, trapping
+from Wasm.Step use Stack, State
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, i32_of, i64_of, ◌then◌, ◌⨾◌
+from WasmBackend.Bodies use overflows, trap_host
+from WasmBackend.Proof.Host use Declined
+from WasmBackend.Bodies use stops as stopping_code
+from WasmBackend.Words use Promoted, inside_frame, number_code, valid
+from WasmBackend.Words use frame_pointer as fp_local
+from WasmBackend.Proof.Runs use Leads, after_it, begins, if_performs, label_end, leads_done, leads_if, leads_straight, leads_then
+from WasmBackend.Bodies use fits_two_words
+from WasmCompiler.Correct use then-done
+from Rattle.assembler.specs.Machine use stored
+from RattleMini.Words use below
+from RattleMiniProof.Machine.Meaning use AllIn
+from Wasm.Memory use is_inside
+from WasmBackend.Proof.Commands use addresses_run, inside_written, unwrapped
+from WasmBackend.Proof.Frame use rights_in, scene_of, the_frame
+from WasmBackend.Proof.Returned use stored_has_bytes, stored_in, stored_same
+from WasmBackend.Proof.Statements use from_some
+from WasmBackend.Proof.WordCode use Helps, Shows, code_frame
+from WasmBackend.Words use address_code, as_address
+from native.List use length
+from Rattle.assembler.specs.Machine use load
+from RattleFunction.Agreement use Agree, IsWellFormed, has_byte
+from RattleFunction.Proofs.Frame use InFrame, frame_at_start, is_spill, no_slots
+from RattleLanguage.Bytes use end_of
+from RattleMini.Frames use result_depth
+from RattleMiniProof.Invariant use Heap
+from WasmBackend.Proof.Frame use Described, IsLaidOut, Scope, frame_pointer
+from WasmBackend.Proof.Homes use arguments_top, is_ordered
+from RattleFunction.Proofs.Blocks use any_at
+from Rattle.x64_refinement.specs.Convention use padded, type_size
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Operations use Invocation
+from RattleFunction.Agreement use is_private
+from RattleFunction.Processor use Setting
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use AbortKind, Function, local_types, stack_overflow
+from RattleLanguage.Target use x86_64
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Plan
+from RattleMini.Item use Item, Places
+from RattleMini.Objects use size
+from RattleMiniProof.Invariant use IsPlanFor
+from RattleMiniProof.Objects.Layouts use is_type_size
+from Wasm.Step use Store
+from WasmBackend.Proof.Convention use Entry, result_of
+from WasmBackend.Proof.Frame use Activation
+from WasmBackend.Proof.Exposed use ExposedAreReal
+from WasmBackend.Proof.Areas use Ready, ready_bytes
+from WasmBackend.Proof.Kept use Goes, Spends, goes_within
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The host's calls that stop the program stop it: the hook for the kind gives no reply, and the call
+-- traps, unless the fuel runs out first.
+abbrev pub Stops : Host → Module → Type 0
+Stops h m =
+    (kind : AbortKind) (rest : Code) (fuel : ℕ) (s : State) (vs : Stack)
+    → Spends s (run h m fuel s vs (stopping_code (trap_host kind) then rest))
+      ⊎ ((run h m fuel s vs (stopping_code (trap_host kind) then rest) ≡ trapping s.store) × Declined h kind s.store)
+
+-- ---- The frame check
+
+abbrev pub check_code : (needed : ℕ) → Code
+check_code needed =
+    W.local_get fp_local ⨾ number_code needed
+    then W.compare W.i64 (W.lt W.unsigned) ⨾ W.if W.plain (stopping_code overflows) done ⨾ done
+
+mod _ (h : Host) (m : Module) (stops : Stops h m) where
+  -- An `if` whose arm stops the program.
+  if_stops : (s : State) (vs : Stack) (c : ℕ) → eqb c 0 ≡ false → (rest : Code) (fuel : ℕ)
+      → Spends s (run h m fuel s (i32_of c ∷ vs) ((W.if W.plain (stopping_code overflows) done ⨾ done) then rest))
+        ⊎ ((run h m fuel s (i32_of c ∷ vs) ((W.if W.plain (stopping_code overflows) done ⨾ done) then rest) ≡ trapping s.store)
+          × Declined h stack_overflow s.store)
+  unfolding run perform after_label
+  if_stops s vs c _ rest zero = inl (_, refl, refl)
+  if_stops s vs c _ rest (suc zero) = inl (_, refl, refl)
+  if_stops s vs c _ rest (suc (suc zero)) = inl (_, refl, refl)
+  if_stops s vs c not_zero rest (suc (suc (suc fuel))) =
+      let o = run h m fuel s [] (stopping_code overflows) in
+      let same : run h m (suc (suc (suc fuel))) s (i32_of c ∷ vs)
+            (W.if W.plain (stopping_code overflows) done ⨾ rest)
+          ≡ after_it h m (suc (suc fuel)) rest (label_end h m [] vs o) =
+        begins h m (suc (suc fuel)) s (i32_of c ∷ vs) (W.if W.plain (stopping_code overflows) done) rest
+        ∙ ap (after_it h m (suc (suc fuel)) rest)
+            (if_performs h m fuel s vs c [] (stopping_code overflows) done
+              ∙ ap (λ b. label_end h m [] vs (run h m fuel s [] (cond b done (stopping_code overflows))))
+                  not_zero) in
+      let ends : Spends s (o) ⊎ ((o ≡ trapping s.store) × Declined h stack_overflow s.store) =
+        subst (λ code. Spends s (run h m fuel s [] code)
+            ⊎ ((run h m fuel s [] code ≡ trapping s.store) × Declined h stack_overflow s.store))
+          (then-done (stopping_code overflows)) (stops stack_overflow done fuel s []) in
+      elim ends [
+        | inl spent ↦
+            inl (spent.0, same ∙ ap (λ x. after_it h m (suc (suc fuel)) rest (label_end h m [] vs x)) spent.1, spent.2)
+        | inr (trapped, asked) ↦
+            inr (same ∙ ap (λ x. after_it h m (suc (suc fuel)) rest (label_end h m [] vs x)) trapped, asked)
+      ]
+
+  -- The check passes when the frame pointer is no lower than what is needed, and stops the program
+  -- when it is.
+  pub checks : (s : State) (vs : Stack) (pointer needed : ℕ)
+      → get_elem? s.locals fp_local ≡ some (i64_of pointer)
+      → pointer < 2 ^ 64 → needed < 2 ^ 64
+      → (rest : Code) (fuel : ℕ)
+      → ((pointer < needed)
+          × (Spends s (run h m fuel s vs (check_code needed then rest))
+            ⊎ ((run h m fuel s vs (check_code needed then rest) ≡ trapping s.store) × Declined h stack_overflow s.store)))
+        ⊎ ((needed ≤ pointer) × Goes h m fuel (run h m fuel s vs (check_code needed then rest)) s vs rest)
+  unfolding compute
+  checks s vs pointer needed is_pointer small small' rest fuel = by_test (ltb pointer needed) refl
+    where
+      first : (b : Bool) → ltb pointer needed ≡ b
+          → Leads h m s vs
+              (W.local_get fp_local ⨾ number_code needed then W.compare W.i64 (W.lt W.unsigned) ⨾ done)
+              s (i32_of (cond b 1 0) ∷ vs)
+      first b is =
+          let at : needed % 2 ^ 64 ≡ needed = omega only small' in
+          leads_straight h m _ (rw (is_pointer, at, is) refl)
+
+      by_test : (b : Bool) → ltb pointer needed ≡ b
+          → ((pointer < needed)
+              × (Spends s (run h m fuel s vs (check_code needed then rest))
+                ⊎ ((run h m fuel s vs (check_code needed then rest) ≡ trapping s.store) × Declined h stack_overflow s.store)))
+            ⊎ ((needed ≤ pointer) × Goes h m fuel (run h m fuel s vs (check_code needed then rest)) s vs rest)
+      by_test true is =
+          inl (grind_qf only is,
+            elim ((first true is).goes ((W.if W.plain (stopping_code overflows) done ⨾ done) then rest) fuel) [
+              | inl ran_out ↦ inl ran_out
+              | inr (more, _, at) ↦ elim (if_stops s vs 1 refl rest more) [
+                | inl spent ↦ inl (spent.0, at ∙ spent.1, spent.2)
+                | inr (trapped, asked) ↦ inr (at ∙ trapped, asked)
+              ]
+            ])
+      by_test false is =
+          inr (grind_qf only is,
+            elim ((first false is).goes ((W.if W.plain (stopping_code overflows) done ⨾ done) then rest) fuel) [
+              | inl ran_out ↦ inl ran_out
+              | inr (more, le, at) ↦
+                  subst (λ o. Goes h m fuel o s vs rest) (sym at)
+                    (goes_within le ((leads_if h m {c = 0} {results = []} (leads_done h m)).goes rest more))
+            ])
+
+-- An element of a list, below its length.
+pub found_at : {A : Type 0} (l : List A) (j : ℕ) → j < length l → (a : A) × (get_elem? l j ≡ some a)
+found_at [] j never = absurd (omega only never)
+found_at (a ∷ _) zero _ = (a, refl)
+found_at (_ ∷ rest) (suc j) inside = found_at rest j (omega only inside)
+
+-- ---- The callee's activation
+
+mod _ (setting : Setting) (image : ℕ) (places : Places) (thread : ℕ) where
+  -- What the link and MIR say about the function that a call `i` runs.
+  pub record Planned (i : Invocation) : Type 0 where
+    pub f : Function
+    pub context : Context
+    pub plan : Plan
+    pub same_declarations : context.declarations ≡ setting.program.declarations
+    pub is_for_x86 : setting.program.declarations.target ≡ x86_64
+    pub has_started : can_start context f ≡ true
+    pub is_planned : IsPlanFor context (local_types f) plan
+    pub has_result_type : concrete context f.result ≡ some (result_of i)
+    pub small_thread : thread < 2 ^ 64
+    pub no_thread : thread ≡ 0
+    pub promoted : List Promoted
+    pub promoted_valid : valid promoted ≡ true
+    pub promoted_inside : inside_frame plan.homes_end promoted ≡ true
+    pub stack_low : end_of setting.stack < 2 ^ 32
+    pub image_not_null : 0 < image
+    pub static_address : (id : RattleLanguage.Syntax.StaticId) (address : ℕ)
+        → RattleMiniProof.Host.IsAt image places (RattleMini.Item.static_item id) address
+        → setting.image.static_address id ≡ address
+    pub has_tables : WasmBackend.Proof.Image.HasTables setting.program.declarations setting.image image places
+    pub places_fit : (item : Item) (offset : ℕ)
+        → places item ≡ some offset
+        → offset < 2 ^ 31 × image + offset + 8 < 2 ^ 32
+
+  mod _ {i : Invocation} {memory : Memory} {store : Store} {params : List W.Value}
+      (planned : Planned i) (entry : Entry setting image places i memory store params)
+      (has_room : setting.stack.start + planned.plan.size + 80 ≤ entry.pointer)
+      -- The address for a result that the two words don't hold; for any other, which has none, any number.
+      (result : ℕ)
+      (is_result : fits_two_words (type_size setting.program.declarations (result_of i)) ≡ false → result ≡ entry.result) where
+    pub lent : fits_two_words (type_size setting.program.declarations (result_of i)) ≡ false
+        → (entry.start.top ≤ result)
+          × ((n a : ℕ) → size setting.program.declarations (result_of i) ≡ some n
+              → result ≤ a → a < result + n
+              → (is_private setting entry.start.memory a ≡ true) × (entry.start.is_lent a ≡ true))
+    lent by_address =
+        let place = entry.has_result_place by_address in
+        rw (is_result by_address) (place.is_above.0, λ n a sized low high.
+          let type_sized : type_size setting.program.declarations (result_of i) ≡ n =
+            is_type_size setting.program.declarations (result_of i) n sized in
+          let inside : in_range (range entry.result (padded (type_size setting.program.declarations (result_of i)))) a
+              ≡ true = grind_qf only (low, high, type_sized) in
+          (rw entry.same_memory (place.each a inside),
+            entry.lends a ∙ grind_qf only (by_address, inside)))
+
+    abbrev pub activation_of : Activation
+    activation_of = record {
+      setting = setting;
+      image = image;
+      places = places;
+      f = planned.f;
+      context = planned.context;
+      plan = planned.plan;
+      start = entry.start;
+      pointer = entry.pointer;
+      thread = thread;
+      result = result;
+      same_declarations = planned.same_declarations;
+      is_for_x86 = planned.is_for_x86;
+      has_started = planned.has_started;
+      is_planned = planned.is_planned;
+      fits = record {
+        pointer = entry.are_words.0;
+        thread = planned.small_thread;
+        places = λ item offset found.
+          let fit = planned.places_fit item offset found in (fit.0, omega only fit.1);
+      };
+      has_room = has_room;
+      is_below = omega only entry.has_top;
+      is_aligned = entry.is_aligned;
+      is_inside = entry.is_inside;
+      stack_low = planned.stack_low;
+      image_not_null = planned.image_not_null;
+      has_tables = planned.has_tables;
+      static_address = planned.static_address;
+      places_low = λ item offset found. (planned.places_fit item offset found).1;
+      result_type = result_of i;
+      has_result_type = planned.has_result_type;
+      result_is_lent = lent;
+      start_real = subst⁻¹ ExposedAreReal entry.same_memory entry.exposed_are_real;
+      start_ready =
+          subst⁻¹ (λ m. Ready setting image places m entry.start.bytes) entry.same_memory
+            entry.locals_ready;
+      no_thread = planned.no_thread;
+      promoted = planned.promoted;
+      promoted_valid = planned.promoted_valid;
+      promoted_inside = planned.promoted_inside;
+    }
+
+-- ---- The frame as the function starts
+
+-- The outermost scope: no blocks yet.
+abbrev pub outermost : (this : Activation) → Scope this
+outermost this = record {
+  top = this.plan.homes_end;
+  blocks = no_slots;
+  frames = [];
+  has_top = omega only this.is_planned.is_ordered;
+  has_blocks = λ _ _ never. absurd (cc only never);
+}
+
+mod _ (this : Activation) (agree : Agree (Described this) this.start.memory this.start.bytes)
+    (well_formed : IsWellFormed this.setting this.start.memory this.start.bytes) where
+  -- Only bytes between the stack's start and the frame pointer have changed.
+  abbrev pub KeepsRest : (bytes : ℕ → ℕ) → Type 0
+  KeepsRest bytes =
+      (address : ℕ)
+      → (address < this.setting.stack.start) ⊎ (frame_pointer this ≤ address)
+      → bytes address ≡ this.start.bytes address
+
+  pub is_free : (address : ℕ)
+      → (this.setting.stack.start ≤ address) × (address < arguments_top this)
+      → is_private this.setting this.start.memory address ≡ true
+  is_free address inside =
+      is_spill (frame_at_start {start = this.start} {Describes = Described this} agree)
+        well_formed address inside.1 (grind_qf only (inside, (is_ordered this).is_inside))
+        λ _ _ never. absurd (cc only never)
+
+  pub in_frame : (bytes : ℕ → ℕ)
+      → KeepsRest bytes
+      → InFrame this.start (Described this) no_slots this.start.memory bytes
+  in_frame bytes keeps =
+      let order = is_ordered this in
+      let first = frame_at_start {start = this.start} {Describes = Described this} agree in
+      record {
+        agree = λ id block address found has.
+            let cases : ((address < this.setting.stack.start) ⊎ (frame_pointer this ≤ address))
+                ⊎ ((this.setting.stack.start ≤ address) × (address < arguments_top this)) =
+              omega only (order.has_reserve, order.has_frame, order.has_return, order.has_plan) in
+            elim cases [
+              | inl outside ↦ rw (keeps address outside) (first.agree id block address found has)
+              | inr inside ↦ absurd (
+                  grind_qf only (is_free address inside,
+                    any_at (has_byte address) this.start.memory id block found has))
+            ];
+        grows = first.grows;
+        blocks = first.blocks;
+        are_new = first.are_new;
+        keeps_callers = λ address above _. keeps address (omega only (above, order.has_return));
+      }
+
+  pub laid_out : (bytes : ℕ → ℕ)
+      → KeepsRest bytes
+      → load 8 (frame_pointer this - result_depth) bytes ≡ this.result
+      → IsLaidOut this (outermost this) this.start.memory bytes
+  laid_out bytes keeps has_result = record {
+    in_frame = in_frame bytes keeps;
+    has_result_address = has_result;
+    exposed_are_real = this.start_real;
+    locals_ready = ready_bytes this.setting this.image this.places this.start_ready λ address it.
+        let order = is_ordered this in
+        let cases : ((address < this.setting.stack.start) ⊎ (frame_pointer this ≤ address))
+            ⊎ ((this.setting.stack.start ≤ address) × (address < arguments_top this)) =
+          omega only (order.has_reserve, order.has_frame, order.has_return, order.has_plan) in
+        elim cases [
+          | inl outside ↦ keeps address outside
+          | inr inside ↦ absurd (
+              grind_qf only (inside, order.is_inside, this.start_ready.off_stack address it))
+        ];
+  }
+
+-- ---- A store of the prologue's
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (this : Activation)
+    (agree : Agree (Described this) this.start.memory this.start.bytes)
+    (well_formed : IsWellFormed this.setting this.start.memory this.start.bytes)
+    (hp : Heap) (same_memory : hp.memory ≡ this.start.memory) where
+  -- The top of the frame may be written, but for where the image's address would be.
+  pub top_is_writable : (depth : ℕ) → result_depth ≤ depth → depth ≤ 64
+      → AllIn (rights_in this hp).may_write (frame_pointer this - depth) 8
+  top_is_writable depth low high a from below_end =
+      let order = is_ordered this in
+      let is_hidden : is_private this.setting hp.memory a ≡ true =
+        rw same_memory (is_free this agree well_formed a
+          (omega only (from, below_end, low, high, order.has_reserve, order.has_frame, order.has_plan,
+            order.has_return))) in
+      let is_deep : 64 ≤ frame_pointer this = omega only (order.has_frame, order.has_plan) in
+      grind_qf only (is_hidden, from, below_end, low, high, is_deep)
+
+  -- A store of a local's word below the frame pointer.
+  pub stores_below : (bytes : ℕ → ℕ) (are : (address : ℕ) → bytes address < 256) (s : State)
+      → Shows (scene_of this hp bytes are) s
+      → (depth : ℕ) → result_depth ≤ depth → depth ≤ 64
+      → (j word : ℕ) → get_elem? s.locals j ≡ some (i64_of word) → word < 2 ^ 64
+      → (vs : Stack)
+      → Leads h wasm s vs
+          ((W.local_get fp_local ⨾ number_code depth then W.binary W.i64 W.sub ⨾ as_address)
+            then (W.local_get j ⨾ W.store W.i64 W.bits64 0 ⨾ done))
+          (stored_in s (frame_pointer this - depth) 8 word) vs
+        × Shows (scene_of this hp (stored 8 (frame_pointer this - depth) word bytes)
+            (stored_has_bytes 8 (frame_pointer this - depth) word bytes are))
+          (stored_in s (frame_pointer this - depth) 8 word)
+  unfolding compute RattleMiniProof.Machine.Meaning.CanCompute RattleMiniProof.Machine.Meaning.value WasmBackend.Words.word_code
+  stores_below bytes are s shows depth low high j word found small vs =
+      let rights = rights_in this hp in
+      let order = is_ordered this in
+      let address = frame_pointer this - depth in
+      let writable = top_is_writable depth low high in
+      let unwrapped_address : address % 2 ^ 32 ≡ address =
+        unwrapped h wasm (the_frame this) this.fits rights helps s shows address 8 omega writable in
+      let addresses : Leads h wasm s vs
+          (W.local_get fp_local ⨾ number_code depth then W.binary W.i64 W.sub ⨾ as_address)
+          s (i32_of (address % 2 ^ 32) ∷ vs) =
+        from_some
+          {P = WasmBackend.Proof.Commands.Addresses h wasm (the_frame this) this.fits rights helps (below depth)}
+          (address_code (code_frame (the_frame this)) (below depth)) refl
+          (addresses_run h wasm (the_frame this) this.fits rights helps (below depth))
+          bytes are s shows (omega only (order.has_plan, order.has_frame, high)) vs in
+      let inside_memory : is_inside s.store.memory address 8 ≡ true =
+        inside_written h wasm (the_frame this) this.fits rights helps s shows address 8 omega writable in
+      let plus_zero : address + 0 ≡ address = omega in
+      let store_last : Leads h wasm s (i32_of address ∷ vs)
+          (W.local_get j ⨾ W.store W.i64 W.bits64 0 ⨾ done)
+          (stored_in s address 8 word) vs =
+        leads_straight h wasm _ (rw (found, plus_zero, inside_memory) refl) in
+      (leads_then h wasm addresses (rw unwrapped_address store_last),
+        record {
+          pointer = shows.pointer;
+          small = shows.small;
+          readable = shows.readable;
+          writable = shows.writable;
+          has_bytes = λ a readable.
+              WasmBackend.Proof.Commands.writes_stored 8 address word s.store.memory.bytes a
+              ∙ stored_same 8 address word s.store.memory.bytes bytes a (shows.has_bytes a readable);
+        })

@@ -1,0 +1,229 @@
+-- Whether a module is valid, by the algorithm of the specification's appendix.
+--
+-- An engine refuses every other module, so a compiler has to give valid ones.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
+from Wasm.Floats use int_like
+from Wasm.Memory use page_size
+from Wasm.Step use all_fit, same_ty, ty_of
+from Wasm.Syntax use
+    Code, Conversion, Function, FunctionType, Instr, Module, Segment, Ty, Value, ValueTy, Width,
+    binary, bits16, bits32, bits64, bits8, block, br, br_if, br_table, call, call_indirect, change, compare, const,
+    convert, demote, done, drop, eqz, extend_i32, extend_low, f32, f64, float, float_binary,
+    float_compare, float_unary, frame, function_in, global_get, global_set, i32, i64, if, int,
+    label, load, load_float, local_get, local_set, local_tee, loop, memory_copy, memory_fill,
+    memory_grow, memory_size, nop, promote, return, select, store, store_float, to_float, to_int,
+    truncate, truncate_saturating, type_of, unary, unreachable, wrap_i64, ◌⨾◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- The types on the stack, the top one first. Code after a jump never runs, so there the stack is
+-- `unreached` below: it has whatever is asked for. A type of `none` is any type.
+pub record Typing : Type 0 where
+  pub stack : List (Option ValueTy)
+  pub unreached : Bool
+
+pub record Context : Type 0 where
+  pub locals : List ValueTy
+  pub labels : List (List ValueTy)  -- what a branch to each takes; the innermost first
+  pub results : List ValueTy
+
+abbrev only_if : {A : Type 0} → Bool → A → Option A
+only_if b a = cond b (some a) none
+
+abbrev ◌then?◌ : {A B : Type 0} → Option A → (A → Option B) → Option B
+some a then? f = f a
+none then? _ = none
+infixr 15 ◌then?◌
+
+abbrev suits : Option ValueTy → ValueTy → Bool
+suits none _ = true
+suits (some a) b = same_ty a b
+
+-- Takes a value of this type.
+abbrev takes : ValueTy → Typing → Option Typing
+takes ty t = elim t.stack [
+  | found ∷ rest ↦ only_if (suits found ty) (record t { stack = rest })
+  | [] ↦ only_if t.unreached t
+]
+
+-- The last one is on top, so these come reversed.
+abbrev takes_all : List ValueTy → Typing → Option Typing
+takes_all [] t = some t
+takes_all (ty ∷ rest) t = takes ty t then? takes_all rest
+
+abbrev gives : List ValueTy → Typing → Typing
+gives [] t = t
+gives (ty ∷ rest) t = gives rest (record t { stack = some ty ∷ t.stack })
+
+abbrev passes : (before after : List ValueTy) → Typing → Option Typing
+passes before after t = takes_all (reverse before) t then? λ t. some (gives after t)
+
+abbrev jumped : Typing
+jumped = record { stack = []; unreached = true }
+
+-- Exactly these are left.
+abbrev leaves : List ValueTy → Typing → Bool
+leaves tys t = elim (takes_all (reverse tys) t) [
+  | some rest ↦ elim rest.stack [ [] ↦ true | _ ∷ _ ↦ false ]
+  | none ↦ false
+]
+
+abbrev any_value : Typing → Option (Option ValueTy × Typing)
+any_value t = elim t.stack [
+  | found ∷ rest ↦ some (found, record t { stack = rest })
+  | [] ↦ only_if t.unreached (none, t)
+]
+
+abbrev selected : (a b : Option ValueTy) → Option (Option ValueTy)
+selected none b = some b
+selected (some a) b = only_if (suits b a) (some a)
+
+abbrev narrow_enough : Ty → Width → Bool
+narrow_enough i32 bits64 = false
+narrow_enough _ _ = true
+
+abbrev narrower : Ty → Width → Bool
+narrower i32 bits8 = true
+narrower i32 bits16 = true
+narrower i64 bits8 = true
+narrower i64 bits16 = true
+narrower i64 bits32 = true
+narrower _ _ = false
+
+abbrev conversion_type : Conversion → ValueTy × ValueTy
+conversion_type wrap_i64 = (int i64, int i32)
+conversion_type (extend_i32 _) = (int i32, int i64)
+conversion_type (extend_low ty _) = (int ty, int ty)
+conversion_type (truncate to from _) = (float from, int to)
+conversion_type (truncate_saturating to from _) = (float from, int to)
+conversion_type (convert to from _) = (int from, float to)
+conversion_type demote = (float f64, float f32)
+conversion_type promote = (float f32, float f64)
+conversion_type (to_float ty) = (int (int_like ty), float ty)
+conversion_type (to_int ty) = (float ty, int (int_like ty))
+
+abbrev is_conversion : Conversion → Bool
+is_conversion (extend_low ty w) = narrower ty w
+is_conversion _ = true
+
+abbrev is_offset : ℕ → Bool
+is_offset offset = ltb offset (2 ^ 32)
+
+abbrev begun : FunctionType → Typing
+begun type = gives type.parameters (record { stack = []; unreached = false })
+
+abbrev ends_as : FunctionType → Option Typing → Bool
+ends_as type (some t) = leaves type.results t
+ends_as _ none = false
+
+mod _ (m : Module) where
+  -- After a jump the stack may fit labels of different types, so each is asked by itself.
+  abbrev all_reach : Context → (arity : ℕ) → Typing → List ℕ → Bool
+  all_reach _ _ _ [] = true
+  all_reach c arity t (depth ∷ rest) =
+      elim (get_elem? c.labels depth) [
+        | some tys ↦ eqb (length tys) arity && elim (takes_all (reverse tys) t) [ some _ ↦ true | none ↦ false ]
+        | none ↦ false
+      ]
+      && all_reach c arity t rest
+
+  mutual
+    instr_type : Context → Instr → Typing → Option Typing
+    instr_type _ unreachable _ = some jumped
+    instr_type _ nop t = some t
+    instr_type _ drop t = any_value t then? λ (_, t). some t
+    instr_type _ select t =
+        takes (int i32) t then? λ t. any_value t then? λ (b, t). any_value t then? λ (a, t).
+        selected a b then? λ ty. some (record t { stack = ty ∷ t.stack })
+    instr_type c return t = takes_all (reverse c.results) t then? λ _. some jumped
+    instr_type _ (const v) t = only_if (all_fit [ v ]) (gives [ ty_of v ] t)
+    instr_type _ (unary ty _) t = passes [ int ty ] [ int ty ] t
+    instr_type _ (binary ty _) t = passes [ int ty, int ty ] [ int ty ] t
+    instr_type _ (compare ty _) t = passes [ int ty, int ty ] [ int i32 ] t
+    instr_type _ (eqz ty) t = passes [ int ty ] [ int i32 ] t
+    instr_type _ (float_unary ty _) t = passes [ float ty ] [ float ty ] t
+    instr_type _ (float_binary ty _) t = passes [ float ty, float ty ] [ float ty ] t
+    instr_type _ (float_compare ty _) t = passes [ float ty, float ty ] [ int i32 ] t
+    instr_type _ (change conversion) t =
+        let (from, to) = conversion_type conversion in
+        only_if (is_conversion conversion) t then? passes [ from ] [ to ]
+    instr_type c (local_get x) t = get_elem? c.locals x then? λ ty. some (gives [ ty ] t)
+    instr_type c (local_set x) t = get_elem? c.locals x then? λ ty. takes ty t
+    instr_type c (local_tee x) t = get_elem? c.locals x then? λ ty. passes [ ty ] [ ty ] t
+    instr_type _ (global_get x) t = get_elem? m.globals x then? λ v. some (gives [ ty_of v ] t)
+    instr_type _ (global_set x) t = get_elem? m.globals x then? λ v. takes (ty_of v) t
+    instr_type _ (load ty w _ offset) t =
+        only_if (narrow_enough ty w && is_offset offset) t then? passes [ int i32 ] [ int ty ]
+    instr_type _ (store ty w offset) t =
+        only_if (narrow_enough ty w && is_offset offset) t then? passes [ int i32, int ty ] []
+    instr_type _ (load_float ty offset) t =
+        only_if (is_offset offset) t then? passes [ int i32 ] [ float ty ]
+    instr_type _ (store_float ty offset) t =
+        only_if (is_offset offset) t then? passes [ int i32, float ty ] []
+    instr_type _ memory_size t = some (gives [ int i32 ] t)
+    instr_type _ memory_grow t = passes [ int i32 ] [ int i32 ] t
+    instr_type _ memory_copy t = passes [ int i32, int i32, int i32 ] [] t
+    instr_type _ memory_fill t = passes [ int i32, int i32, int i32 ] [] t
+    instr_type c (block type body) t =
+        cond (ends_as type (code_type (record c { labels = type.results ∷ c.labels }) body (begun type)))
+          (passes type.parameters type.results t) none
+    instr_type c (loop type body) t =
+        cond (ends_as type (code_type (record c { labels = type.parameters ∷ c.labels }) body (begun type)))
+          (passes type.parameters type.results t) none
+    instr_type c (if type on_true on_false) t =
+        let inner = record c { labels = type.results ∷ c.labels } in
+        cond (ends_as type (code_type inner on_true (begun type)) && ends_as type (code_type inner on_false (begun type)))
+          (takes (int i32) t then? passes type.parameters type.results) none
+    instr_type c (br depth) t =
+        get_elem? c.labels depth then? λ tys. takes_all (reverse tys) t then? λ _. some jumped
+    instr_type c (br_if depth) t =
+        takes (int i32) t then? λ t. get_elem? c.labels depth then? λ tys. passes tys tys t
+    instr_type c (br_table depths last) t =
+        takes (int i32) t then? λ t. get_elem? c.labels last then? λ tys.
+        only_if (all_reach c (length tys) t depths) tt then? λ _.
+        takes_all (reverse tys) t then? λ _. some jumped
+    instr_type _ (call x) t =
+        function_in m x then? λ f. passes (type_of f).parameters (type_of f).results t
+    instr_type _ (call_indirect type) t =
+        takes (int i32) t then? passes type.parameters type.results
+    instr_type _ (label _ _ _ _) _ = none
+    instr_type _ (frame _ _ _ _) _ = none
+
+    code_type : Context → Code → Typing → Option Typing
+    code_type _ done t = some t
+    code_type c (first ⨾ rest) t = instr_type c first t then? code_type c rest
+
+  body_fits : Context → FunctionType → Code → Bool
+  body_fits c type body = ends_as type (code_type c body (begun type))
+
+  function_fits : Function → Bool
+  function_fits f =
+      body_fits
+        (record {
+          locals = f.type.parameters ++ f.locals;
+          labels = [ f.type.results ];
+          results = f.type.results;
+        })
+        (record { parameters = []; results = f.type.results })
+        f.body
+
+  abbrev all : {A : Type 0} → (A → Bool) → List A → Bool
+  all _ [] = true
+  all f (a ∷ rest) = f a && all f rest
+
+  entry_exists : Option ℕ → Bool
+  entry_exists none = true
+  entry_exists (some x) = ltb x (length m.imports + length m.functions)
+
+  segment_fits : Segment → Bool
+  segment_fits it =
+      leb (it.start + length it.contents) (m.pages * page_size) && all (λ b. ltb b 256) it.contents
+
+  pub is_valid : Bool
+  is_valid =
+      all function_fits m.functions && all entry_exists m.table && all_fit m.globals
+      && leb m.pages m.max_pages && leb m.max_pages 65536 && all segment_fits m.data_segments

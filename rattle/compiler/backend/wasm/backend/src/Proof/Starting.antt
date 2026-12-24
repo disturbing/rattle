@@ -1,0 +1,213 @@
+-- MIR's first memory: one block for each of the program's statics, where the module puts it.
+--
+-- After Rattle's runtime theory (`compiler/backend/runtime/theory/lemmas/Memory/Statics.antt`,
+-- `adds_static` and `adds_statics`; Apache-2.0, Anthropic PBC), with the places of the WebAssembly
+-- module instead of a linked executable's: `initial_memory` succeeds, and gives these blocks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use
+    AreDistinct, Each, each_passes, each_weaken, each_with_last
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use instantiate
+use RattleLanguage.Value as Values
+from RattleLanguage.Value use uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of, new_block, static
+from RattleMemory.Result use Result, done, required, ◌>>=◌
+from native.Bool use ltb
+from native.List use length, length-append
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use Path, ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub append_nil : {A : Type 0} (xs : List A) → xs ≡ xs ++ []
+append_nil [] = refl
+append_nil (first ∷ rest) = ap (λ later. first ∷ later) (append_nil rest)
+
+with_required : {A B : Type 0} {found : Option A} {a : A} (next : A → Result B) {result : Result B}
+    → found ≡ some a
+    → next a ≡ result
+    → (required found >>= next) ≡ result
+with_required _ is_found same = rw is_found same
+
+mod _ (program : Program) (placement : Placement program.declarations.target)
+    (is_for_x86 : program.declarations.target ≡ x86_64) where
+  -- A static whose type has a layout, and whose value fits it, at its place.
+  pub record IsEmitted (item : Static) : Type 0 where
+    pub context : Context
+    pub has_context :
+        (context.declarations ≡ program.declarations)
+        × (instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+            ≡ some context.environment)
+    pub layout : Layout
+    pub has_layout : type_layout context item.type ≡ some layout
+    pub bytes : Bytes
+    pub has_bytes :
+        bind (value_of_constant program placement item.id context item.initial)
+          (layout.encode (placement.of_nans item.id))
+        ≡ some bytes
+    pub is_above : 0 < placement.of_static item.id
+    pub is_below : placement.of_static item.id + layout.size < 2 ^ 64
+    pub is_aligned : placement.of_static item.id % layout.align ≡ 0
+
+  abbrev pub place_of : (item : Static) → IsEmitted item → Range
+  place_of item emitted = range (placement.of_static item.id) emitted.layout.size
+
+  abbrev pub block_of : (item : Static) → IsEmitted item → Bytes → Block
+  block_of item emitted bytes =
+      let addresses = place_of item emitted in
+      record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+        writable = item.writable;
+      }
+
+  -- The block is a static's, apart from the rest, which come after it.
+  pub record IsStatic (fill : Bytes → Bytes) (rest : List Static) (block : Block) : Type 0 where
+    pub item : Static
+    pub emitted : IsEmitted item
+    pub is_block : block ≡ block_of item emitted (fill emitted.bytes)
+    pub differs : Each (λ (other : Static). ¬ (item.id ≡ other.id)) rest
+    pub apart : Each
+        (λ (other : Static). (later : IsEmitted other)
+          → overlap (place_of item emitted) (place_of other later) ≡ false)
+        rest
+
+  -- The statics are at places apart.
+  abbrev pub AreApart : List Static → Type 0
+  AreApart [] = Unit
+  AreApart (first ∷ rest) =
+      ((emitted : IsEmitted first)
+        → Each
+            (λ (other : Static). (later : IsEmitted other)
+              → overlap (place_of first emitted) (place_of other later) ≡ false)
+            rest)
+      × AreApart rest
+
+  pub snoc_append : (front : Memory) (block : Block) (back : Memory)
+      → (front ++ [ block ]) ++ back ≡ front ++ (block ∷ back)
+  snoc_append [] _ _ = refl
+  snoc_append (first ∷ rest) block back = ap (λ later. first ∷ later) (snoc_append rest block back)
+
+  -- The blocks that the statics get, in order.
+  abbrev pub blocks_of : (fill : Bytes → Bytes) (items : List Static) → Each IsEmitted items → Memory
+  blocks_of _ [] _ = []
+  blocks_of fill (item ∷ rest) (emitted, others) =
+      block_of item emitted (fill emitted.bytes) ∷ blocks_of fill rest others
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) (fill : Bytes → Bytes)
+      (has_contents : (item : Static) (emitted : IsEmitted item)
+        → contents item emitted.context emitted.layout ≡ some (fill emitted.bytes)) where
+    adds_static :
+        (item : Static) (emitted : IsEmitted item) (rest : List Static) (memory : Memory)
+        → Each (IsStatic fill (item ∷ rest)) memory
+        → add_static program placement contents item memory
+          ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ])
+    adds_static item emitted rest memory earlier =
+        let addresses = place_of item emitted in
+        let is_context : Path Context
+            (record {
+              declarations = program.declarations;
+              environment = emitted.context.environment;
+            })
+            emitted.context =
+          rw (← emitted.has_context.0) in
+        let is_new =
+          each_passes (IsStatic fill (item ∷ rest)) (λ old. not (holds_static item.id old))
+            (λ _ old. rw old.is_block (grind_qf only old.differs.0)) memory earlier in
+        let is_clear =
+          each_passes (IsStatic fill (item ∷ rest)) (is_clear_of addresses)
+            (λ _ old.
+              let is_apart : overlap (place_of old.item old.emitted) addresses ≡ false =
+                old.apart.0 emitted in
+              rw (old.is_block, is_apart))
+            memory earlier in
+        let is_above : ltb 0 addresses.start ≡ true = grind_qf only emitted.is_above in
+        let is_below : ltb (end_of addresses) (address_space program.declarations.target) ≡ true =
+          rw is_for_x86 (grind_qf only emitted.is_below) in
+        let with_bytes = λ (layout : Layout) (bytes : Bytes).
+          let own = range (placement.of_static item.id) layout.size in
+          allocate program.declarations.target
+            (record (new_block (static item.id) own (overwrite own bytes λ _. uninit)) {
+              writable = item.writable;
+            })
+            layout.align memory
+          >>= λ (allocated : Values.Pointer × Memory). done allocated.1 in
+        let with_layout = λ (context : Context) (layout : Layout).
+          required (contents item context layout) >>= with_bytes layout in
+        let with_context = λ (context : Context).
+          required (type_layout context item.type) >>= with_layout context in
+        let allocates : with_bytes emitted.layout (fill emitted.bytes)
+            ≡ done (memory ++ [ block_of item emitted (fill emitted.bytes) ]) =
+          rw (is_above, emitted.is_aligned, is_below, is_clear) in
+        rw is_new (
+          with_required
+            (λ environment.
+              with_context
+                (record { declarations = program.declarations; environment = environment }))
+            emitted.has_context.1
+            (ap with_context is_context
+              ∙ with_required (with_layout emitted.context) emitted.has_layout (
+                  with_required (with_bytes emitted.layout) (has_contents item emitted)
+                    allocates)))
+
+    pub adds_statics : (rest : List Static)
+        → (emitted : Each IsEmitted rest)
+        → AreDistinct rest
+        → AreApart rest
+        → (memory : Memory) → Each (IsStatic fill rest) memory
+        → (larger : Memory) × (add_statics program placement contents rest memory ≡ done larger)
+          × Each (IsStatic fill []) larger
+          × (length larger ≡ length memory + length rest)
+          × (larger ≡ memory ++ blocks_of fill rest emitted)
+    adds_statics [] _ _ _ memory earlier = (memory, refl, earlier, omega, append_nil memory)
+    adds_statics (item ∷ rest) (emitted, others) (differs, distinct) (apart, aparts) memory earlier =
+        let block = block_of item emitted (fill emitted.bytes) in
+        let still =
+          each_weaken (IsStatic fill (item ∷ rest)) (IsStatic fill rest)
+            (λ _ old. record {
+              item = old.item;
+              emitted = old.emitted;
+              is_block = old.is_block;
+              differs = old.differs.1;
+              apart = old.apart.1;
+            })
+            memory earlier in
+        let (larger, is_done, are_statics, has_count, is_larger) =
+          adds_statics rest others distinct aparts (memory ++ [ block ]) (
+            each_with_last (IsStatic fill rest) memory block still
+              (record {
+                item = item;
+                emitted = emitted;
+                is_block = refl;
+                differs = differs;
+                apart = apart emitted;
+              })) in
+        (larger, rw (adds_static item emitted rest memory earlier) is_done, are_statics,
+          omega only (has_count, length-append memory [ block ]),
+          is_larger ∙ snoc_append memory block (blocks_of fill rest others))
+
+  -- So MIR's first memory is these blocks, with each static's bytes.
+  pub first_memory : (emitted : Each IsEmitted program.statics) → AreDistinct program.statics
+      → AreApart program.statics
+      → (memory : Memory) × (initial_memory program placement ≡ done memory)
+        × Each (IsStatic (λ bytes. bytes) []) memory
+        × (length memory ≡ length program.statics)
+        × (memory ≡ blocks_of (λ bytes. bytes) program.statics emitted)
+  first_memory emitted distinct apart =
+      let blank : Static → Context → Layout → Option Bytes = λ _ _ _. some λ _. uninit in
+      let (_, blank_done, _, _, _) =
+        adds_statics blank (λ _ _. uninit) (λ _ _. refl) program.statics emitted distinct apart []
+          tt in
+      let contents : Static → Context → Layout → Option Bytes = λ item context layout.
+        bind (value_of_constant program placement item.id context item.initial)
+          (layout.encode (placement.of_nans item.id)) in
+      let (memory, is_done, are_statics, has_count, is_memory) =
+        adds_statics contents (λ bytes. bytes) (λ item it. it.has_bytes) program.statics emitted
+          distinct apart [] tt in
+      (memory, rw blank_done is_done, are_statics, omega only has_count, is_memory)

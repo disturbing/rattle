@@ -1,0 +1,202 @@
+-- The theorem for a whole program, part 1: the module that `module_of` gives, run from its first
+-- state, ends as MIR's call of `main` may from MIR's first memory.
+--
+-- MIR's program is the source's, with the listed statics. Its first memory is what
+-- `initial_memory` gives, with each static where the data segment puts it (`starts`). What is
+-- assumed: that the host keeps its contract (`Host.HostContract`).
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Syntax use StaticId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee
+from RattleMachine.Statics use initial_memory
+from RattleMemory.Result use done
+from RattleMini.Item use Item, static_item
+from RattleMini.Program use are_distinct
+from RattleMini.Source use Source
+from RattleMiniProof.Host use IsAt
+from RattleFunction.Processor use Setting, in_cache
+from WasmBackend.Proof.Host use HostContract
+from RattleLanguage.Options use all
+from Wasm.Interpreter use Host, run
+from Wasm.Observed use initial
+from Wasm.Syntax use Module
+from WasmBackend.Program use
+    main_is_first,
+    Layout, Tree, data_bytes, entry, has_static, image, laid, leaf, module_of, numbered, page,
+    places_in
+from WasmBackend.Proof.Emitted use is_at, placement, program
+from WasmBackend.Proof.Frame use Activation
+from WasmBackend.Proof.Held use has_tables, locals_in_segment, locals_ready
+from WasmBackend.Proof.Image use HasTables
+from WasmBackend.Proof.Launching use
+    agree, exposed_real, first as mir_start, memory, no_own, setting_here, shown, well_formed
+from WasmBackend.Proof.Linking use
+    Listed, both_true, main_first, item_from, listing, one_tree, places_fit, segment_of, static_from
+from WasmBackend.Proof.Whole use Gives, Launch, Mir, ProgramEnds, program_ends, rest_here
+from WasmBackend.Proof.Functions use platform_of
+from Rattle.x64_refinement.specs.Convention use type_size
+from WasmBackend.Bodies use fits_two_words
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+no_args : (args : List Concrete) → length args ≡ 0 → args ≡ []
+no_args [] _ = refl
+no_args (_ ∷ _) never = absurd (cc only never)
+
+-- The first callee is `main` when the check says so.
+first_is : {source : Source} (cs : List Callee) → main_is_first source cs ≡ true
+    → get_elem? cs 0 ≡ some (record { id = source.main; generic_args = [] })
+first_is [] never = absurd (cc only never)
+first_is {source} (first ∷ _) holds =
+    let facts : (first.id ≡ source.main) × (length first.generic_args ≡ 0) = grind_qf only holds in
+    ap some (λ i. record { id = facts.0 i; generic_args = no_args first.generic_args facts.1 i })
+
+mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of source layout ≡ some m)
+    (h : Host)
+    (is_for_x86 : source.declarations.target ≡ x86_64)
+    where
+  -- ---- `main`, as Rattle's runtime calls it: no generic arguments, no arguments, a `u8` back
+
+  abbrev pub main : Callee
+  main = record { id = source.main; generic_args = [] }
+
+  abbrev pub result : Concrete
+  result = scalar (Ty.int u8)
+
+  pub is_main : get_elem? layout.callees 0 ≡ some main
+  is_main = first_is {source = source} layout.callees (main_first source layout m is_module)
+
+  pub result_ok : fits_two_words (type_size source.declarations result) ≡ true
+  result_ok = refl
+
+  -- ---- What the link step gives
+
+  abbrev pub tree : Tree
+  tree = (segment_of source layout m is_module).0
+
+  abbrev pub end : ℕ
+  end = (segment_of source layout m is_module).1
+
+  pub is_laid :
+      laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf) ≡ some (tree, end)
+  is_laid = (segment_of source layout m is_module).2
+
+  abbrev pub bytes : List ℕ
+  bytes = (segment_of source layout m is_module).3
+
+  pub has_bytes : data_bytes source layout.statics (places_in tree) 0 layout.datums ≡ some bytes
+  has_bytes = (segment_of source layout m is_module).4
+
+  pub small : image + length bytes + 8 < 2 ^ 31
+  small = (segment_of source layout m is_module).5
+
+  pub has_segments : m.data_segments ≡ [ record { start = image; contents = bytes } ]
+  has_segments = (segment_of source layout m is_module).6
+
+  pub has_pages : m.pages ≡ (image + length bytes) / page + 2
+  has_pages = (segment_of source layout m is_module).7
+
+  pub fits : (item : Item) (offset : ℕ) → places_in tree item ≡ some offset → offset < 2 ^ 31
+  fits item offset found =
+      let (other, _, other_laid, fit) = places_fit source layout m is_module in
+      let same = (one_tree other_laid is_laid).0 in
+      (fit item offset (subst (λ (t : Tree). places_in t item ≡ some offset) (sym same) found)).0
+
+  pub is_listed : Listed source layout tree ≡ true
+  is_listed =
+      let (other, _, other_laid, passes) = listing source layout m is_module in
+      subst (λ (t : Tree). Listed source layout t ≡ true) (one_tree other_laid is_laid).0 passes
+
+  pub are_kept : all (has_static source (places_in tree)) layout.statics ≡ true
+  are_kept = (both_true _ _ is_listed).0
+
+  pub once : are_distinct layout.statics ≡ true
+  once = (both_true _ _ is_listed).1
+
+  pub from_datums : (id : StaticId) (offset : ℕ) → places_in tree (static_item id) ≡ some offset
+      → (j : ℕ) × (get_elem? layout.datums j ≡ some (static_item id))
+  from_datums = static_from source layout tree end is_laid
+
+  -- ---- The setting, and MIR's first memory
+
+  abbrev pub setting : Setting
+  setting =
+      setting_here source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+        has_bytes small from_datums m has_segments has_pages
+
+  pub launch : Launch setting (places_in tree) m
+  launch = record {
+    exposed_are_real =
+        exposed_real source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums;
+    memory = memory source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+      has_bytes small from_datums;
+    placement = placement source layout.statics tree;
+    is_first =
+        (mir_start source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums).1;
+    well_formed =
+        well_formed source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums m has_segments has_pages;
+    agree =
+        agree source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums m has_segments has_pages;
+    shown =
+        shown source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums m has_segments has_pages
+          (locals_in_segment source layout.statics tree is_for_x86 fits are_kept once layout.datums
+            bytes has_bytes small from_datums m has_segments has_pages
+            (item_from source layout tree end is_laid));
+    locals_ready =
+        locals_ready source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums m has_segments has_pages (item_from source layout tree end is_laid);
+    no_own =
+        no_own source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+          has_bytes small from_datums m has_segments has_pages;
+  }
+
+  -- MIR's first memory is `initial_memory`'s.
+  pub starts : initial_memory setting.program launch.placement ≡ done launch.memory
+  starts = launch.is_first
+
+  pub static_address : (id : StaticId) (address : ℕ)
+      → IsAt image (places_in tree) (static_item id) address
+      → setting.image.static_address id ≡ address
+  static_address id _ (offset, found, is_address) =
+      is_at source layout.statics tree (static_item id) offset found ∙ sym is_address
+
+  pub tables : HasTables setting.program.declarations setting.image image (places_in tree)
+  tables =
+      has_tables source layout.statics tree is_for_x86 fits are_kept once layout.datums bytes
+        has_bytes small from_datums m has_segments has_pages
+        (item_from source layout tree end is_laid)
+
+  -- ---- The theorem
+
+  -- The setting has no cache words.
+  pub no_cache : (a : ℕ) → in_cache setting.image a ≡ false
+  no_cache a = grind_qf
+
+  -- For every fuel, the entry's run is out of fuel, or MIR's `main` may fault from its first
+  -- memory, or it traps where MIR's `main` aborts, or MIR's `main` returns a byte and the entry
+  -- asks the host for `exit_group` with it.
+  pub program_runs : (contract : HostContract h setting)
+      → (fuel : ℕ)
+      → ProgramEnds h m (platform_of x86_64 setting)
+          (Mir source layout m is_module h setting contract refl refl is_for_x86 refl tree end is_laid
+            launch main is_main result result_ok static_address tables 
+            (rest_here source layout m is_module h setting contract refl refl is_for_x86 refl tree end
+            is_laid launch main is_main result result_ok static_address tables no_cache) fuel)
+          (Gives source layout m is_module h setting contract refl refl is_for_x86 refl tree end is_laid launch
+            main is_main result result_ok)
+          (run h m fuel (record { store = initial m; locals = [] }) [] entry.body)
+  program_runs contract fuel =
+      program_ends source layout m is_module h setting contract refl refl is_for_x86 refl tree end
+        is_laid launch main is_main result result_ok static_address tables
+        (rest_here source layout m is_module h setting contract refl refl is_for_x86 refl tree end
+          is_laid launch main is_main result result_ok static_address tables no_cache) fuel
