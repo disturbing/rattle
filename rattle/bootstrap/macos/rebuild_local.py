@@ -31,7 +31,7 @@ def main():
     if not compiler.exists() or not library.exists():
         sys.exit("Put rattle and libantt_facade.dylib in build/ first (from a release or self-host).")
     if not (HERE.parents[2] / "antt/target/release/antt").exists():
-        sys.exit("Build antt first: cargo build --release --manifest-path antt/Cargo.toml")
+        sys.exit("Build antt first: cd antt && cargo build --release --locked")
     run("generate_mounts.py")
     run("generate_sources.py")
     with TemporaryDirectory(dir=BUILD, prefix="bootstrap-") as tmp:
