@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors, 2026.
 
 //! A value as bytes, for a later run of the same build. So this is no format: it
 //! changes with the types, and whoever stores it does so under the build's id.
@@ -562,5 +563,13 @@ mod tests {
         let (first, second): (Arc<[u64]>, Arc<[u64]>) = value_of(&bytes).expect("read back");
         assert_eq!(&*first, [111; 4]);
         assert_eq!(&*second, [222; 4]);
+    }
+
+    #[test]
+    fn leb128_u64_rejects_overflow_past_64_bits() {
+        let two_pow_64 = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(value_of::<u64>(&two_pow_64).is_none());
+        let u64_max = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(value_of::<u64>(&u64_max), Some(u64::MAX));
     }
 }

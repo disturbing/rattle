@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by RattleX Contributors, 2026.
 
 //! Numbers, texts and runs of bytes, as the sections of a checked file have them.
 
