@@ -56,6 +56,7 @@
 //! the parent maps with the thread's two arguments. The new thread frees the block when it ends. It never frees
 //! anything else of its own, since Windows owns its stack.
 
+use crate::processor;
 use runtime::{Calls, Fills, RuntimeConfig, at, breakpoint, inputs, routine, settings, table_bytes, ud2};
 use runtime::{fill_in_pointers, find_thread_pointer, load_locals_size, load_stack_size, record_settings};
 use assembler::AluOp::{Add, And, Cmp, Sub};
@@ -194,10 +195,10 @@ pub fn object(
         let symbol = Runtime::SystemCall(ItemId::root("exit_group"));
         definitions.push(routine(symbol, "_exit_group", exit()));
     }
-    if calls.has(ItemId::root("report")) {
-        let symbol = Runtime::SystemCall(ItemId::root("report"));
-        definitions.push(routine(symbol, "_report", write(Some(STD_ERROR_HANDLE))));
-    }
+    // The start needs these two whatever the program calls.
+    let symbol = Runtime::SystemCall(ItemId::root("report"));
+    definitions.push(routine(symbol, "_report", write(Some(STD_ERROR_HANDLE))));
+    definitions.push(processor::text());
     let mut imports = vec![main];
     imports.extend(fills.imports.clone());
     Object::new(definitions, imports)
@@ -225,6 +226,10 @@ fn load_stack_limit(asm: &mut Assembler) {
 fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills) -> Code {
     let mut asm = Assembler::new();
     asm.emit(Alu(And, Rsp, Imm(-16)));
+    // Nothing of Rattle's may run before this.
+    let report = Symbol::Runtime(Runtime::SystemCall(ItemId::root("report")));
+    processor::require_version_3(&mut asm, report, fail);
+
     asm.emit(Mov(R12, Imm(STACK_BYTES)));
     record_settings(&mut asm, tables);
     fill_in_pointers(&mut asm);
@@ -250,6 +255,15 @@ fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills) -> Code {
     call_import(&mut asm, TERMINATE_PROCESS);
     asm.emit(Ud2);
     asm.finish_short()
+}
+
+/// Ends the process with 1. `rsp` is a multiple of 16.
+fn fail(asm: &mut Assembler) {
+    asm.emit(Mov(Rcx, Imm(CURRENT_PROCESS)));
+    asm.emit(Mov(Rdx, Imm(1)));
+    asm.emit(Alu(Sub, Rsp, Imm(32)));
+    call_import(asm, TERMINATE_PROCESS);
+    asm.emit(Ud2);
 }
 
 fn returns(value: i32) -> Code {
