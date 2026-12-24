@@ -41,7 +41,7 @@ def antt_files(folder, *globs):
     return sorted({it for pattern in globs for it in folder.glob(pattern) if it.is_file()})
 
 
-def prove(rattle, crate, interfaces, out, logic):
+def prove(rattle, crate, interfaces, out, logic, target):
     given, deps = attributes(crate), dependencies(crate)
     folder = RATTLE / "library" / crate
     sliced = ["--sliced"] if given.get("sliced") else []
@@ -49,7 +49,7 @@ def prove(rattle, crate, interfaces, out, logic):
 
     def step(name, output, *words):
         start = time.monotonic()
-        subprocess.run([str(it) for it in (rattle, name, "--crate-name", crate, "--output", out / output, *logic, *words)],
+        subprocess.run([str(it) for it in (rattle, name, "--target", target, "--crate-name", crate, "--output", out / output, *logic, *words)],
                        cwd=RATTLE, check=True)
         print(f"[library] {crate} {name}: {time.monotonic() - start:.0f}s", flush=True)
 
@@ -86,6 +86,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rattle", type=Path, default=RATTLE.parent / "build/rattle")
     parser.add_argument("--interfaces", type=Path, required=True)
+    parser.add_argument("--target", default="arm64-macos", help="what the interfaces were made for (default: %(default)s)")
     parser.add_argument("--logic-cache", type=Path, default=RATTLE.parent / "build/logic-cache")
     parser.add_argument("-j", "--threads", type=int, default=4)
     parser.add_argument("out", type=Path)
@@ -98,7 +99,7 @@ def main():
     for name, folder in libraries:
         logic += ["--logic", f"{name}={folder}"]
     for crate in given.crates:
-        prove(rattle, crate, given.interfaces.resolve(), out, logic)
+        prove(rattle, crate, given.interfaces.resolve(), out, logic, given.target)
 
 
 if __name__ == "__main__":

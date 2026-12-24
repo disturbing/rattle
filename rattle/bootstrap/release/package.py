@@ -64,6 +64,7 @@ CRATES = {
 # The systems that an archive can be for. install.sh chooses among them.
 SYSTEMS = {
     "arm64-macos": ("rattle", "libantt_facade.dylib"),
+    "arm64-linux": ("rattle",),
     "x86_64-linux": ("rattle",),
     "x86_64-linux-baseline": ("rattle",),  # for processors without AVX2 and what came with it
 }
