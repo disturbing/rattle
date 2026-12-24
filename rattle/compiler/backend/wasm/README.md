@@ -118,8 +118,16 @@ which every claim allows, so you still need to run a program to know that it mak
   - `calls_system`: a system call, by its Linux number and six words, is answered as the program's row
     for it allows, with a result that fits a signed word and replies that fit their buffers.
 
-  A host that refuses everything provably meets it (`refusing_meets`). The hosts in `portable/` are
-  written to meet it, but nothing proves that they do.
+  A host that refuses everything meets it under conditions (`refusing_meets`). This host maps nothing,
+  unmaps nothing, never answers an overflow, a panic or a call that exits, and answers each other system
+  call with one error, writing nothing. The conditions: the error fits a signed word; by their numbers,
+  the calls that it never answers are exactly those whose rows in the program's table exit, and
+  `exit_group` is among them; and the row of each other call allows the error, whatever came before.
+  Nothing here proves these conditions for Linux's table. The hosts in `portable/` are written to meet
+  the contract, but nothing proves that they do.
+
+  *(Modified by d-rattle: the paragraph above differs from the source, by77er/rattle-wasm at 3964cfd04,
+  which says that such a host provably meets the contract, without the conditions.)*
 - **`AreIndices`**: the build's indices are the crates', with the statics that Linux's loader adds.
   Every build checks this by computing (`Checked.are_indices`), so in practice it isn't trusted.
 - **No arguments and no environment**: the host gives none, so the claim is the one for `no_inputs`.
