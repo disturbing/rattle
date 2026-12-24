@@ -96,7 +96,8 @@ options:
   --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
                             or x86_64-windows (default on Windows, for the steps that take it). No
                             machine-code theorem covers ARM64 yet: a verdict for these targets is about MIR
-                            only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
+                            only. NAME.TARGET.rt takes the place of NAME.rt for ARM64, with aarch64-linux or
+                            arm64-macos, and NAME.windows.rt does for Windows; a step that
                             makes or checks a proof refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
@@ -602,6 +603,16 @@ impl<'a> Arguments<'a> {
         if !self.names_target && (self.reads_source() || matches!(self.step, Step::Link)) {
             self.target = Target::X86_64Windows;
             self.is_windows = true;
+        }
+    }
+
+    /// What stands before `.rt` in the names of the files that only this target reads.
+    pub fn twins(&self) -> Option<&'static str> {
+        match self.target {
+            Target::Arm64Macos => Some("arm64-macos"),
+            Target::Arm64Linux => Some("aarch64-linux"),
+            Target::X86_64Linux => None,
+            Target::X86_64Windows => Some("windows"),
         }
     }
 

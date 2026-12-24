@@ -4,8 +4,8 @@
 
 """check.py STD_SRC [--write]
 
-A hand-written Windows twin (`NAME.windows.rt`) is a copy of its original (`NAME.rt`) with a few lines changed. For each
-pair named in `PAIRS` this checks two things.
+A hand-written twin (`NAME.windows.rt`, or `NAME.aarch64-linux.rt` and `NAME.arm64-macos.rt`) is a copy of its original
+(`NAME.rt`) with a few lines changed. For each pair named in `PAIRS` this checks two things.
 
 1. The public interface is the same. The interface of a file is its text with every function body cut out: the item
    headers and their contracts (`requires`, `ensures`, `spec`, `always`, `ghost`, `panics_only_if`, ...) stay. The two
@@ -21,6 +21,8 @@ import sys
 
 PAIRS = {
     "env": ("env.rt", "env.windows.rt"),
+    "env.aarch64-linux": ("env.rt", "env.aarch64-linux.rt"),
+    "env.arm64-macos": ("env.rt", "env.arm64-macos.rt"),
     "strings": ("env/strings.rt", "env/strings.windows.rt"),
     "lookup": ("net/lookup.rt", "net/lookup.windows.rt"),
     "settings": ("net/dns/settings.rt", "net/dns/settings.windows.rt"),
@@ -39,6 +41,15 @@ INTERFACE_DIFFERENCES = {
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
+    ],
+    "env.aarch64-linux": [
+        ("    pub const ARCH: &str = \"x86_64\";", "    pub const ARCH: &str = \"aarch64\";", "the constants of the target"),
+    ],
+    "env.arm64-macos": [
+        ("    pub const ARCH: &str = \"x86_64\";", "    pub const ARCH: &str = \"aarch64\";", "the constants of the target"),
+        ("    pub const OS: &str = \"linux\";", "    pub const OS: &str = \"macos\";", "the constants of the target"),
+        ("    pub const DLL_EXTENSION: &str = \"so\";", "    pub const DLL_EXTENSION: &str = \"dylib\";", "the constants of the target"),
+        ("    pub const DLL_SUFFIX: &str = \".so\";", "    pub const DLL_SUFFIX: &str = \".dylib\";", "the constants of the target"),
     ],
     "lookup": [
         ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),
