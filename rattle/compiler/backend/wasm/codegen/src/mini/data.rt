@@ -134,41 +134,51 @@ impl<'c, 'a> Initial<'c, 'a> {
         if concrete(self.environment, ty)? == wanted { Some(()) } else { None }
     }
 
-    /// The bytes that the semantics gives a scalar that is no integer.
-    fn scalar_bytes(&self, own: Ty, bits: u128) -> Option<Vec<u8>> {
-        match own {
-            Ty::Unit => Some(Vec::new()),
-            Ty::Bool if bits < 2 => Some(digits(1, bits)),
-            Ty::RawPointer if bits < 1 << 64 => Some(digits(8, bits)),
-            Ty::NonNull if bits != 0 && bits < 1 << 64 => Some(digits(8, bits)),
-            Ty::Float(format) if bits < 1 << size_of_float(format) * 8 => {
-                Some(digits(size_of_float(format), bits))
+    /// The bytes that the semantics gives a constant that is no integer, where the type is `wanted`. A pointer
+    /// may be a constant of type `raw_pointer` where `non_null` is wanted.
+    fn scalar_bytes(&self, wanted: Ty, own: Ty, bits: u128) -> Option<Vec<u8>> {
+        match (wanted, own) {
+            (Ty::Unit, Ty::Unit) if bits == 0 => Some(Vec::new()),
+            (Ty::Bool, Ty::Bool) if bits < 2 => Some(digits(1, bits)),
+            (Ty::RawPointer, Ty::RawPointer) if bits < 1 << 64 => Some(digits(8, bits)),
+            (Ty::NonNull, Ty::RawPointer) if bits != 0 && bits < 1 << 64 => Some(digits(8, bits)),
+            (Ty::Float(format), Ty::Float(own)) if format == own => {
+                let size = size_of_float(format);
+                if bits < 1 << (size * 8) { Some(digits(size, bits)) } else { None }
             }
-            // A NaN with no bits has no bytes of its own, and gets the first that there are.
-            Ty::MaybeNan(format)
-                if bits < 1 << size_of_float(format) * 8 && !nan_bits(format, bits) =>
-            {
-                Some(digits(size_of_float(format), bits))
+            (Ty::MaybeNan(format), Ty::MaybeNan(own)) if format == own => {
+                let size = size_of_float(format);
+                if bits >= 1 << (size * 8) {
+                    None
+                } else if nan_bits(format, bits) {
+                    Some(digits(size, canonical_nan(format)))
+                } else {
+                    Some(digits(size, bits))
+                }
             }
             _ => None,
         }
     }
 
     fn scalar_chunks(&mut self, wanted: Concrete, ty: Ty, bits: u128) -> Option<Chunks> {
-        self.is_same(ty, wanted)?;
         match self.program.types.view(wanted) {
             View::MaybeUninit(inner) => {
+                self.is_same(ty, wanted)?;
                 let size = self.program.size(inner)?;
                 if bits == 0 { Some(vec![Chunk::Zeros(size)]) } else { None }
             }
             View::Scalar(Ty::Int(own)) => {
+                self.is_same(ty, wanted)?;
                 let size = (own.width() / 8) as u64;
                 if size < 16 && bits >> (8 * size) != 0 {
                     return None;
                 }
                 Some(vec![Chunk::Literal(digits(size, bits))])
             }
-            View::Scalar(own) => Some(vec![Chunk::Literal(self.scalar_bytes(own, bits)?)]),
+            View::Scalar(own) => {
+                let given = self.program.scalar(concrete(self.environment, ty)?)?;
+                Some(vec![Chunk::Literal(self.scalar_bytes(own, given, bits)?)])
+            }
             _ => None,
         }
     }
@@ -284,6 +294,14 @@ impl<'c, 'a> Initial<'c, 'a> {
     }
 }
 
+/// What a NaN with no bits is stored as.
+fn canonical_nan(format: mir::Format) -> u128 {
+    match format {
+        mir::Format::Binary32 => 0x7fc0_0000,
+        mir::Format::Binary64 => 0x7ff8_0000_0000_0000,
+    }
+}
+
 fn size_of_float(format: mir::Format) -> u64 {
     match format {
         mir::Format::Binary32 => 4,
@@ -291,7 +309,7 @@ fn size_of_float(format: mir::Format) -> u64 {
     }
 }
 
-/// Whether the number that the bytes make is one of these. The range may wrap.
+/// Whether the number that the bytes make is one of these.
 fn is_within(chunks: &[Chunk], first: u64, last: u64) -> bool {
     let mut bytes = Vec::new();
     for it in chunks {
@@ -305,11 +323,7 @@ fn is_within(chunks: &[Chunk], first: u64, last: u64) -> bool {
     for byte in bytes.iter().rev() {
         n = n << 8 | *byte as u128;
     }
-    if first <= last {
-        first as u128 <= n && n <= last as u128
-    } else {
-        first as u128 <= n || n <= last as u128
-    }
+    first as u128 <= n && n <= last as u128
 }
 
 /// The items that they point to.

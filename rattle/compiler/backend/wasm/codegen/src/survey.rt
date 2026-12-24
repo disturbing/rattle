@@ -1,0 +1,159 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs, and in which order the module has it.
+//!
+//! The AnTT backend takes this as a hint, that a build finds by rounds of `RattleMini.Survey`: its theorem holds
+//! for every layout that `module_of` takes. So nothing here has to be proved, but both sides order items by the
+//! same hash, so that their modules can be compared.
+
+use crate::mini::data::needs_in;
+use crate::mini::program::{Places, Program};
+use crate::mini::words::{Callee, Item};
+use crate::program::{Error, Layout};
+use base::ItemId;
+use layout::{Concrete, View};
+use mir::{Format, Ty};
+use std::collections::{HashMap, HashSet};
+
+/// `RattleMini.Linker.Directory.mix`.
+fn mix(so_far: u64, next: u128) -> u64 {
+    let n = so_far as u128 * 0x1e37_79b9_7f4a_7c15 + next + 1;
+    (n % 1_000_000_000_000_000_003) as u64
+}
+
+fn scalar_number(ty: Ty) -> u128 {
+    match ty {
+        Ty::Int(own) => own.width() as u128 + if own.is_signed() { 1 } else { 0 },
+        Ty::Float(Format::Binary32) => 34,
+        Ty::Float(Format::Binary64) => 66,
+        Ty::MaybeNan(Format::Binary32) => 35,
+        Ty::MaybeNan(Format::Binary64) => 67,
+        Ty::Bool => 1,
+        Ty::RawPointer => 2,
+        Ty::NonNull => 3,
+        _ => 0,
+    }
+}
+
+/// An item, and what it names.
+type Need = (Item, Vec<Item>);
+
+impl<'a> Program<'a> {
+    #[partial]
+    fn mix_type(&self, ty: Concrete, so_far: u64) -> u64 {
+        match self.types.view(ty) {
+            View::Scalar(own) => mix(so_far, 8 * scalar_number(own)),
+            View::Array(element, count) => self.mix_type(element, mix(so_far, 8 * count as u128 + 1)),
+            View::Simd(lane, count) => self.mix_type(lane, mix(so_far, 8 * count as u128 + 2)),
+            View::MaybeUninit(inner) => self.mix_type(inner, mix(so_far, 3)),
+            View::Const(n) => {
+                let high = mix(so_far, 8 * (n >> 32) as u128 + 4);
+                mix(high, (n & 0xffff_ffff) as u128)
+            }
+            View::Instance(id) => self.mix_arguments(ty, mix(so_far, 8 * id.to_bits() as u128 + 5)),
+            View::Witness(id) => self.mix_arguments(ty, mix(so_far, 8 * id.to_bits() as u128 + 6)),
+        }
+    }
+
+    #[partial]
+    fn mix_arguments(&self, of: Concrete, so_far: u64) -> u64 {
+        mix(self.mix_types(&self.types.arguments_of(of), so_far), 7)
+    }
+
+    #[partial]
+    fn mix_types(&self, all: &[Concrete], so_far: u64) -> u64 {
+        let mut found = so_far;
+        for ty in all {
+            found = self.mix_type(*ty, found);
+        }
+        found
+    }
+
+    fn hash(&self, item: &Item) -> u64 {
+        match item {
+            Item::Function(it) => self.mix_types(&it.generic_args, mix(1, it.id.to_bits() as u128)),
+            Item::Descriptor(it) => self.mix_types(&it.generic_args, mix(2, it.id.to_bits() as u128)),
+            Item::Table(of) => self.mix_type(*of, 3),
+            Item::Static(id) if id.to_bits() == 2001 => 1,
+            Item::Static(id) => mix(4, id.to_bits() as u128),
+            Item::Local(id) => mix(5, id.to_bits() as u128),
+        }
+    }
+
+    fn needs_of(&mut self, listed: &HashSet<ItemId>, item: &Item) -> Result<Vec<Item>, Error> {
+        match item {
+            Item::Function(callee) => {
+                self.function_code(callee);
+                Ok(self.places.take_noted())
+            }
+            Item::Descriptor(callee) => Ok(vec![Item::Function(callee.clone())]),
+            _ => Ok(needs_in(&self.datum_of(listed, item)?.chunks)),
+        }
+    }
+
+    /// Everything that `main` and the statics need, and what each item names.
+    pub fn survey(&mut self, statics: &[ItemId]) -> Result<(Layout, Needs), Error> {
+        self.places = Places::survey();
+        let mut listed = HashSet::new();
+        let main = Callee { id: self.main, generic_args: Vec::new() };
+        let mut waiting = vec![Item::Function(main.clone())];
+        for id in statics {
+            listed.insert(*id);
+            waiting.push(Item::Static(*id));
+        }
+        let mut seen = HashSet::new();
+        let mut needs: Vec<Need> = Vec::new();
+        while let Some(item) = waiting.pop() {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            let mut named = self.needs_of(&listed, &item)?;
+            let mut own = HashSet::new();
+            named.retain(|it| own.insert(it.clone()));
+            waiting.extend_from_slice(&named);
+            needs.push((item, named));
+        }
+
+        let mut order: Vec<(u64, Item)> = Vec::new();
+        for it in &needs {
+            order.push((self.hash(&it.0), it.0.clone()));
+        }
+        order.sort_by(|a, b| a.0.cmp(&b.0));
+        let (mut callees, mut datums) = (vec![main.clone()], Vec::new());
+        for (_, item) in order {
+            match item {
+                Item::Function(callee) => {
+                    if callee != main {
+                        callees.push(callee);
+                    }
+                }
+                other => datums.push(other),
+            }
+        }
+        let layout = Layout { callees, datums, statics: statics.to_vec() };
+        Ok((layout, Needs { needs: needs.into_iter().collect() }))
+    }
+}
+
+#[derive(Drop)]
+pub struct Needs {
+    needs: HashMap<Item, Vec<Item>>,
+}
+
+impl Needs {
+    /// What `first` can reach by calls, pointers to functions, tables and statics.
+    pub fn reached_from(&self, first: Item) -> HashSet<Item> {
+        let mut seen = HashSet::new();
+        let mut waiting = vec![first];
+        while let Some(item) = waiting.pop() {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            if let Some(named) = self.needs.get(&item) {
+                waiting.extend_from_slice(named);
+            }
+        }
+        seen
+    }
+}
