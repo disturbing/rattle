@@ -102,16 +102,32 @@ jobs:
           name: arm64-linux-seed
           path: seed
 
+      - name: See that the seed works on this machine
+        env:
+          SEED_SHA256: ${{ needs.seed.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          uname -a; lscpu; free -g; df -h .
+          echo "$SEED_SHA256  seed/rattle" | sha256sum --check --strict -
+          chmod +x seed/rattle
+          seed/rattle --help > /dev/null
+          # It takes seconds. The next step needs many minutes before it runs the seed at all.
+          library=rattle/library
+          seed/rattle build --unproved --crate-name hello --output hello \
+            --library-crates core,os,access,global,alloc,heap,std \
+            "core=$library/core/src/lib.rt" "os=$library/os/src/lib.rt,core" \
+            "access=$library/access/src/lib.rt,core,os" "global=$library/global/src/lib.rt,core" \
+            "alloc=$library/alloc/src/lib.rt,core,global" "heap=$library/heap/src/lib.rt,core,os,access,alloc" \
+            "std=$library/std/src/lib.rt,core,os,access,heap,global,alloc" \
+            "hello=rattle/tests/programs/hello/src/main.rt,core,os,std"
+          test "$(./hello)" = hello
+
       - name: Build two stages, which must be equal
         id: build
         env:
-          SEED_SHA256: ${{ needs.seed.outputs.sha256 }}
           ANTT_CACHE_DIR: ${{ runner.temp }}/antt-cache
         run: |
           set -euo pipefail
-          nproc; free -g; df -h .
-          echo "$SEED_SHA256  seed/rattle" | sha256sum --check --strict -
-          chmod +x seed/rattle
           (cd antt && rustup target add aarch64-unknown-linux-musl)
           # A stage took up to 14 GB with 3 jobs, and this machine has 16.
           python3 -B rattle/bootstrap/linux-arm64/build_rattle_linux.py self-host --static \
