@@ -686,3 +686,69 @@ third_party-enum_layout-arrange-with_tag_in_niche-returns-clause-plan known =
       ∙ same
       ∙ ap (λ it. bind it (hosted_by cases)) (sym known.last_largest-host.ensures.value) in
     plan
+
+pub third_party-enum_layout-arrange-try_large_explicit_tag_in_front-ordered_gap_for_large_layout-gap-requires-clause-used :
+    goal.third_party-enum_layout-arrange-try_large_explicit_tag_in_front-ordered_gap_for_large_layout-gap-requires-clause-used-goal
+third_party-enum_layout-arrange-try_large_explicit_tag_in_front-ordered_gap_for_large_layout-gap-requires-clause-used known =
+    let cases = cases_in known.args.variants.old in
+    let used : known.as_slice-3.result.now ≡ tags_in_front known.args.size cases = cc in
+    rw used (tags_are_small known.args.size cases)
+
+pub third_party-enum_layout-arrange-try_large_explicit_tag_in_front-follow-requires-clause-fits :
+    goal.third_party-enum_layout-arrange-try_large_explicit_tag_in_front-follow-requires-clause-fits-goal
+third_party-enum_layout-arrange-try_large_explicit_tag_in_front-follow-requires-clause-fits known = rw known.new.ensures.value (
+    follow_in_front known.args.variants.old known.requires.prepared known.requires.fields
+      known.args.size known.requires.size)
+
+pub third_party-enum_layout-arrange-try_large_explicit_tag_in_front-variants_end-requires :
+    goal.third_party-enum_layout-arrange-try_large_explicit_tag_in_front-variants_end-requires-goal
+third_party-enum_layout-arrange-try_large_explicit_tag_in_front-variants_end-requires known = rw known.as_slice-5.ensures.value (
+    ends_in_word known.args.variants.old known.requires.prepared known.requires.fields
+      known.args.size known.requires.size known.borrow-follow.new known.follow.ensures.value.cases
+      (rw known.new.ensures.value at known.follow.ensures.value.placed))
+
+pub third_party-enum_layout-arrange-try_large_explicit_tag_in_front-padded-requires-clause-fits :
+    goal.third_party-enum_layout-arrange-try_large_explicit_tag_in_front-padded-requires-clause-fits-goal
+third_party-enum_layout-arrange-try_large_explicit_tag_in_front-padded-requires-clause-fits known =
+    let align : known.max-align.result ≡ max known.args.size
+          (cases_align x86_64 (cases_in known.args.variants.old)) =
+      grind (usual, ap (λ it. cases_align x86_64 (cases_in it)) known.as_slice-4.ensures.value) in
+    let end : known.max-end.result ≡ max known.args.size
+          (largest end_of_variant known.borrow-follow.new) =
+      grind (usual, ap (largest end_of_variant) known.as_slice-5.ensures.value) in
+    rw (align, end)
+      (in_front_pads known.args.variants.old known.requires.prepared known.requires.fields
+        known.args.size known.requires.size known.borrow-follow.new known.follow.ensures.value.cases
+        (rw known.new.ensures.value at known.follow.ensures.value.placed))
+
+pub third_party-enum_layout-arrange-try_large_explicit_tag_in_front-returns-clause-unnamed-2 : goal.third_party-enum_layout-arrange-try_large_explicit_tag_in_front-returns-clause-unnamed-2-goal
+third_party-enum_layout-arrange-try_large_explicit_tag_in_front-returns-clause-unnamed-2 known =
+    let cases = cases_in known.args.variants.old in
+    let size = known.args.size in
+    let arranged : AreArranged (in_front size) cases known.args.variants.old
+        known.borrow-follow.new =
+      rw known.new.ensures.value at (
+        (simp (known.end-used, known.end-variants) at
+          (bridge.beside known.args.used.new known.follow.ensures.value)).0) in
+    let wanted = with_tag_in_front x86_64 cases size in
+    let used : known.as_slice-3.result.now ≡ tags_in_front size cases = cc in
+    let gap =
+      subst
+        (λ it.
+          (niche_of known.in_ok-gap.field-0 ≡ niche (range 0 size) (longest_gap (256 ^ size) it))
+          × (are_distinct it ≡ true))
+        used (rw known.in_ok-gap.is at known.ordered_gap_for_large_layout-gap.ensures.value) in
+    let align : known.max-align.result ≡ wanted.align = cc in
+    bridge.but known.args.used.new (
+      simp (known.end-used, known.end-variants)
+        (let end_of_case =
+              λ (case : Case). fields_end (place_in_order case.order size case.extents) in
+            let last : known.variants_end.result ≡ largest end_of_case cases = cc (
+              ends_agree (in_front size) known.borrow-follow.new arranged.placed
+              ∙ ap (largest end_of_case) arranged.cases) in
+            let total : known.padded.result ≡ wanted.size =
+              known.padded.ensures.value
+              ∙ ap₂ round_up (known.max-end.ensures.value ∙ ap (max size) last) align in
+            rw known.new.ensures.value
+              ((λ i. plan_with (total i) (align i) (gap.0 i) (in_front size), arranged), gap.1),
+          refl))
