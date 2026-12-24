@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests what decides which compiler, tests and shared results CI takes: toolchain.py, affected.py, bazel-cache.sh,
-workflow_rules.py and the last job of ci.yml."""
+workflow_rules.py, known_failures.py and the last job of ci.yml."""
 
 import base64
 import copy
@@ -25,7 +25,7 @@ def load(name):
     return module
 
 
-toolchain, affected, rules = load("toolchain"), load("affected"), load("workflow_rules")
+toolchain, affected, rules, known = (load(it) for it in ["toolchain", "affected", "workflow_rules", "known_failures"])
 
 
 class Tree(unittest.TestCase):
@@ -363,7 +363,7 @@ class Rules(unittest.TestCase):
             ("job check must need", lambda _, jobs: jobs["check"].update({"if": f"{rules.ON_MAIN} || true"})),
             ("job check must not have a right", lambda _, jobs: jobs["check"].update(permissions={"contents": "write"})),
             ("job build must not have a right", lambda _, jobs: jobs["build"].update(permissions={"contents": "write"})),
-            ("job release must not have a right", lambda _, jobs: jobs["release"]["permissions"].update({"attestations": "write"})),
+            ("job record must not have a right", lambda _, jobs: jobs["record"]["permissions"].update({"attestations": "write"})),
             ("job build must not take a secret", lambda _, jobs: jobs["build"].update(environment="main-cache")),
             ("job publish must not take a secret", lambda _, jobs: jobs["publish"].update(environment="main-cache")),
             ("must run on ubuntu-latest", lambda _, jobs: jobs["publish"].update({"runs-on": "battleship-16core"})),
@@ -371,6 +371,110 @@ class Rules(unittest.TestCase):
         ]:
             with self.subTest(message):
                 self.assertIn(message, self.broken("full.yml", change))
+
+
+class Judging(unittest.TestCase):
+    """The events are cut down from what Bazel 9.3.1 wrote for a target of each kind."""
+
+    PROOF, TEST = ("//a:a", "RattleTheorem"), ("//t:red", "test")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def file(self, name, text):
+        if text is None:
+            return {"name": "test.log", "uri": f"file://{self.folder}/gone"}
+        name += str(len(list(self.folder.iterdir())))
+        (self.folder / name).write_text(text)
+        return {"name": "test.log", "uri": f"file://{self.folder}/{name}"}
+
+    def proof(self, text="error: `f` has goals that proofs/ doesn't answer\n"):
+        done = {"actionCompleted": {"label": "//a:a", "primaryOutput": "a.theorem"}}
+        return [
+            {"id": done, "action": {"exitCode": 1, "type": "RattleTheorem", "stderr": self.file("stderr", text)}},
+            {"id": {"targetCompleted": {"label": "//a:a_test"}}, "children": [done], "completed": {}},
+            {"id": {"targetCompleted": {"label": "//b:verdict_test"}}, "children": [done], "completed": {}},
+        ]
+
+    def red(self, text="error: two\n", status="FAILED", label="//t:red"):
+        return [
+            {"id": {"testResult": {"label": label}}, "testResult": {"status": status, "testActionOutput": [self.file("log", text)]}},
+            {"id": {"testSummary": {"label": label}}, "testSummary": {"overallStatus": status}},
+        ]
+
+    def judge(self, *parts, listed=None, code=1, has_all=True):
+        events = [*self.red("", "PASSED", "//t:green"), *(it for part in parts for it in part)]
+        if code is not None:
+            events.append({"id": {"buildFinished": {}}, "finished": {"exitCode": {"code": code} if code else {}}})
+        return known.judge([json.dumps(it) for it in events], listed or {}, has_all)
+
+    def test_a_run_is_good_if_only_listed_errors_occur(self):
+        self.assertTrue(self.judge(code=0)["good"])
+        self.assertFalse(self.judge(self.proof())["good"])
+        self.assertFalse(self.judge(self.red())["good"])
+        report = self.judge(self.proof(), self.red(), listed={self.PROOF: {"goals: f"}, self.TEST: {"two"}})
+        self.assertTrue(report["good"])
+        self.assertEqual(report["blocked"], ["//a:a_test", "//b:verdict_test"])
+        self.assertTrue(self.judge(self.proof(), listed={self.PROOF: None})["good"])
+
+    def test_a_known_failure_hides_no_other(self):
+        both = "error: `f` has goals that proofs/ doesn't answer\nerror: `g` has goals that its tactic doesn't prove\nfound 2 errors\n"
+        report = self.judge(self.proof(both), listed={self.PROOF: {"goals: f"}})
+        self.assertFalse(report["good"])
+        self.assertEqual(report["failures"][0]["new_errors"], ["goals: g"])
+        for text in ["", None, "error: nothing named `f` is in scope\n", both.replace("found 2", "found 3")]:
+            with self.subTest(text):
+                self.assertFalse(self.judge(self.proof(text), listed={self.PROOF: {"goals: f", "goals: g"}})["good"])
+        self.assertFalse(self.judge(self.red(status="TIMEOUT"), listed={self.TEST: {"two"}})["good"])
+        self.assertFalse(self.judge(self.red(), listed={self.TEST: set()})["good"])
+        self.assertTrue(self.judge(self.red("a diff"), listed={self.TEST: set()})["good"])
+
+    def test_what_it_cannot_read_is_not_good(self):
+        for code in [None, 2, 8, 37]:
+            self.assertFalse(self.judge(code=code)["good"], code)
+        self.assertFalse(known.judge([], {})["good"])
+        self.assertFalse(known.judge(['{"id": {"buildFinished": {}}, "finished": {}}'], {})["good"], "nothing ran")
+        unnamed = [{"id": {"targetCompleted": {"label": "//c:c"}}, "completed": {}}]
+        self.assertFalse(self.judge(unnamed)["good"])
+        aborted = [{"id": {"targetCompleted": {"label": "//c:c"}}, "aborted": {"reason": "ANALYSIS_FAILURE"}}]
+        self.assertFalse(self.judge(aborted)["good"])
+        aborted[0]["aborted"]["reason"] = "SKIPPED"
+        self.assertTrue(self.judge(aborted)["good"])
+
+    def test_it_says_which_entries_are_out_of_date(self):
+        listed = {self.PROOF: {"goals: f", "goals: g"}, ("//b:b", "RattleTheorem"): None, ("//t:green", "test"): {"x"}}
+        found = self.judge(self.proof(), listed=listed)
+        self.assertTrue(found["good"])
+        self.assertEqual([(it["target"], it["errors"]) for it in found["out_of_date"]],
+                         [("//a:a", ["goals: g"]), ("//b:b", []), ("//t:green", ["x"])])
+        part = self.judge(self.proof(), listed=listed, has_all=False)
+        self.assertEqual([it["target"] for it in part["out_of_date"]], ["//a:a", "//t:green"])
+
+    def test_the_list_only_gets_shorter(self):
+        old = {self.PROOF: {"goals: f", "goals: g"}, self.TEST: None}
+        for new in [old, {}, {self.PROOF: {"goals: f"}}, {self.TEST: {"any"}}]:
+            self.assertEqual(list(known.shorter(old, new)), [])
+        for new in [{self.PROOF: {"goals: h"}}, {self.PROOF: None}, {("//n:n", "test"): set()}]:
+            self.assertEqual(len(list(known.shorter(old, new))), 1)
+
+    def test_the_list_can_be_read(self):
+        self.assertIsInstance(known.read_list(known.LIST), dict)
+
+    def test_a_run_proposes_the_list_that_it_needs(self):
+        report = self.judge(self.proof(), self.red(), listed={self.PROOF: {"goals: f", "goals: g"}, self.TEST: None, ("//b:b", "X"): set()})
+        before = [{"target": it[0], "step": it[1], "errors": errors, "why": "w"}
+                  for it, errors in [(self.PROOF, ["goals: f", "goals: g"]), (self.TEST, "unlisted"), (("//b:b", "X"), [])]]
+        after = list(known.propose(before, report))
+        self.assertEqual([(it["target"], it["errors"]) for it in after], [("//a:a", ["goals: f"]), ("//t:red", ["two"])])
+
+    def test_the_notes_keep_what_was_there_and_say_it_once(self):
+        report = self.judge(self.proof(), listed={self.PROOF: {"goals: f"}})
+        once = known.notes("A compiler.\r\n", report, "c0ffee", "https://run/1")
+        self.assertTrue(once.startswith("A compiler.\n\n"))
+        self.assertIn("Known failures: 1", once)
+        self.assertEqual(known.notes(once, report, "c0ffee", "https://run/1"), once)
 
 
 class Result(unittest.TestCase):
