@@ -441,6 +441,10 @@ jobs:
           fi
           echo "hygiene ok"
 
+      # They only read the tree, in less than a second.
+      - name: Test what the scripts for macOS and ARM64 rely on
+        run: python3 -B .github/scripts/test_macos_port.py
+
       - name: Discard job caches
         if: always()
         run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
@@ -497,6 +501,10 @@ jobs:
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
           echo "From the seed: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
           df -h .
+
+      # A compiler that was itself miscompiled wrote such code here, while x86-64 programs were right. This runs none of it.
+      - name: Check the ARM64 code that it makes
+        run: python3 -B rattle/bootstrap/macos/check_frames.py rattle/build/rattle
 
       - name: Hand the compiler to this run's other jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

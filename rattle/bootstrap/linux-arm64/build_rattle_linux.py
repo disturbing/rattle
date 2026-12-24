@@ -7,6 +7,9 @@ Builds `libantt_facade.so` (via Cargo, offline-capable with `antt/Cargo.lock`) a
 all 210 Rattle compiler crates in topological waves into a dynamic-PIE `aarch64-linux`
 `rattle` binary (`$ORIGIN/libantt_facade.so`, ARMv8.0-A zero-LSE, `NT_GNU_BUILD_ID`).
 
+With `--static`, `rattle` is one file that has AnTT and musl in it, and needs no library of the
+machine that runs it. `static_image.py` joins it.
+
 Supports:
   - `bootstrap`: single-stage build from an existing `rattle` seed (native ARM64 Linux or macOS cross-link)
   - `self-host`: full 2-stage native ARM64 Linux self-host verifying byte-for-byte fixed point
@@ -42,6 +45,7 @@ MACOS_BOOT_DIR = RATTLE_DIR / "bootstrap" / "macos"
 sys.path.insert(0, str(MACOS_BOOT_DIR))
 import build_rattle as br  # noqa: E402
 import generate_sources as gs  # noqa: E402
+import static_image  # noqa: E402
 
 LIBRARY_CRATES = "core,os,access,heap,global,alloc,std"
 
@@ -194,8 +198,12 @@ def compile_stage(
     dynamic_linker: str | None,
     offline: bool,
     skip_existing: bool,
-) -> tuple[Path, Path, Path]:
-    """Compile all 210 crates, generate `antt.shims`, ensure `libantt_facade.so`, and link `rattle`."""
+    is_static: bool = False,
+) -> tuple[Path, Path | None, Path]:
+    """Compile all 210 crates, generate `antt.shims`, ensure `libantt_facade.so`, and link `rattle`.
+
+    A static `rattle` has the facade in it, so there is no `libantt_facade.so`.
+    """
     stage_dir.mkdir(parents=True, exist_ok=True)
     compiler = compiler.resolve()
     t0 = time.monotonic()
@@ -221,15 +229,17 @@ def compile_stage(
         )
         print(f"[shims] generated {shims_file} ({shims_file.stat().st_size:,} bytes)", flush=True)
 
-    stage_so = stage_dir / "libantt_facade.so"
-    if so_path is not None:
+    stage_so = None if is_static else stage_dir / "libantt_facade.so"
+    if stage_so is None:
+        pass
+    elif so_path is not None:
         if so_path.resolve() != stage_so.resolve():
             shutil.copy2(so_path, stage_so)
         print(f"[facade] reused {so_path} -> {stage_so}", flush=True)
     else:
         build_facade_so(shims_file, stage_so, offline=offline)
 
-    out_bin = stage_dir / "rattle"
+    out_bin = stage_dir / ("rattle.dynamic" if is_static else "rattle")
     mirs = [str(stage_dir / f"{br.crate_name(c)}.mir") for c in crates]
     cmd = [
         str(compiler),
@@ -254,6 +264,9 @@ def compile_stage(
     res = subprocess.run(cmd, cwd=RATTLE_DIR, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"arm64-link failed:\n{res.stdout}\n{res.stderr}")
+    if is_static:
+        program, out_bin = out_bin, stage_dir / "rattle"
+        static_image.join_compiler(program, shims_file, out_bin, stage_dir / "static", jobs, offline)
     out_bin.chmod(0o755)
     print(
         f"[link] built {out_bin} ({out_bin.stat().st_size:,} bytes, "
@@ -264,8 +277,13 @@ def compile_stage(
     return out_bin, stage_so, shims_file
 
 
-def verify_linux_binary(rattle_bin: Path, run_smoke: bool = True) -> None:
-    """Verify ELF hygiene (NT_GNU_BUILD_ID, 0-LSE .text) and run a native smoke test on aarch64 Linux."""
+def verify_linux_binary(rattle_bin: Path, run_smoke: bool = True, emitted: Path | None = None) -> None:
+    """Verify ELF hygiene (NT_GNU_BUILD_ID, 0-LSE .text) and run a native smoke test on aarch64 Linux.
+
+    `emitted` is the file whose code is Rattle's own, if that isn't `rattle_bin`. A static `rattle` also has
+    Rust's code, which uses LSE only where it finds that the processor has it.
+    """
+    emitted = emitted or rattle_bin
     if shutil.which("readelf"):
         notes = subprocess.run(["readelf", "-n", str(rattle_bin)], capture_output=True, text=True, check=True)
         if "NT_GNU_BUILD_ID" not in notes.stdout:
@@ -273,7 +291,7 @@ def verify_linux_binary(rattle_bin: Path, run_smoke: bool = True) -> None:
         print("[verify] NT_GNU_BUILD_ID present", flush=True)
 
         if shutil.which("objdump"):
-            ph = subprocess.run(["readelf", "-lW", str(rattle_bin)], capture_output=True, text=True, check=True)
+            ph = subprocess.run(["readelf", "-lW", str(emitted)], capture_output=True, text=True, check=True)
             off = length = None
             for line in ph.stdout.splitlines():
                 if "LOAD" in line and "R E" in line:
@@ -292,7 +310,7 @@ def verify_linux_binary(rattle_bin: Path, run_smoke: bool = True) -> None:
                         "aarch64",
                         f"--start-address={hex(off)}",
                         f"--stop-address={hex(off + length)}",
-                        str(rattle_bin),
+                        str(emitted),
                     ],
                     capture_output=True,
                     text=True,
@@ -356,6 +374,7 @@ def main() -> None:
         p.add_argument("--antt", type=Path, default=None, help="Path to standalone `antt` binary for source generation")
         p.add_argument("--out-dir", type=Path, default=REPO_DIR / "build/linux-rattle", help="Final install directory")
         p.add_argument("--work-dir", type=Path, default=REPO_DIR / "build/linux-selfhost", help="Staging directory")
+        p.add_argument("--static", action="store_true", help="Put AnTT and musl into `rattle`, so it needs no library")
         p.add_argument("--dynamic-linker", default=None, help="Optional ELF PT_INTERP path (e.g. /lib/ld-musl-aarch64.so.1)")
         p.add_argument("-j", "--jobs", type=int, default=min(os.cpu_count() or 4, 8), help="Parallel crate workers")
         p.add_argument("--offline", action="store_true", help="Pass --offline to cargo when building libantt_facade.so")
@@ -372,6 +391,8 @@ def main() -> None:
         args.so = args.so.resolve()
     if args.antt is not None:
         args.antt = args.antt.resolve()
+    if args.static and (args.so is not None or args.dynamic_linker is not None):
+        ap.error("--static takes neither --so nor --dynamic-linker")
 
     ensure_generated_sources(args.antt)
 
@@ -384,17 +405,18 @@ def main() -> None:
             args.dynamic_linker,
             args.offline,
             args.skip_existing,
+            args.static,
         )
         args.out_dir.mkdir(parents=True, exist_ok=True)
         final_bin = args.out_dir / "rattle"
         final_so = args.out_dir / "libantt_facade.so"
         if bin1.resolve() != final_bin.resolve():
             shutil.copy2(bin1, final_bin)
-        if so1.resolve() != final_so.resolve():
+        if so1 is not None and so1.resolve() != final_so.resolve():
             shutil.copy2(so1, final_so)
         if not args.no_verify:
-            verify_linux_binary(final_bin)
-        print(f"[DONE] installed {final_bin} + {final_so}", flush=True)
+            verify_linux_binary(final_bin, emitted=bin1.with_name("rattle.dynamic") if args.static else None)
+        print(f"[DONE] installed {final_bin}{'' if so1 is None else f' + {final_so}'}", flush=True)
         return
 
     # Full 2-stage native ARM64 Linux self-host fixed-point verification
@@ -406,6 +428,7 @@ def main() -> None:
         args.dynamic_linker,
         args.offline,
         args.skip_existing,
+        args.static,
     )
     bin2, _, shims2 = compile_stage(
         bin1,
@@ -415,6 +438,7 @@ def main() -> None:
         args.dynamic_linker,
         args.offline,
         False,
+        args.static,
     )
 
     h1, h2 = sha256_file(bin1), sha256_file(bin2)
@@ -431,10 +455,11 @@ def main() -> None:
     final_bin = args.out_dir / "rattle"
     final_so = args.out_dir / "libantt_facade.so"
     shutil.copy2(bin2, final_bin)
-    shutil.copy2(so1, final_so)
+    if so1 is not None:
+        shutil.copy2(so1, final_so)
     if not args.no_verify:
-        verify_linux_binary(final_bin)
-    print(f"[DONE] installed fixed-point {final_bin} + {final_so} (sha256={h2})", flush=True)
+        verify_linux_binary(final_bin, emitted=bin2.with_name("rattle.dynamic") if args.static else None)
+    print(f"[DONE] installed fixed-point {final_bin}{'' if so1 is None else f' + {final_so}'} (sha256={h2})", flush=True)
 
 
 if __name__ == "__main__":
