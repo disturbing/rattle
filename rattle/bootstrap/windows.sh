@@ -13,7 +13,8 @@
 #   1. checks its inputs, and says what is missing
 #   2. builds link_windows (compiler/cli/link_windows) for Linux: the program that links for Windows and has no proof
 #   3. compiles std, and the crates below compiler/cli/rattle, for x86_64-windows (`--target`; a file NAME.windows.rt takes
-#      the place of NAME.rt)
+#      the place of NAME.rt), with the dev generator, and std with the baseline one too. O3's code uses the red zone,
+#      which Windows doesn't have, so the link would refuse it
 #   4. links build/windows/rattle.exe, and checks that every function it imports from rattle_host.dll is one that the DLL
 #      exports
 #   5. writes build/windows/SHA256SUMS: the sha256 of rattle.exe and of the DLL
@@ -63,19 +64,29 @@ if [ -z "${REUSE:-}" ] || [ ! -x "$out/linux/link_windows" ]; then
 fi
 link_windows=$out/linux/link_windows
 
-# 3. std and the compiler for Windows. `step` is steps.sh's, with the target added: each step then reads NAME.windows.rt.
+# 3. std and the compiler for Windows. `step` is steps.sh's, with the target added to those that read source: each then
+# reads NAME.windows.rt. The dev generator's `object` and `export` read bodies, and take no target.
 # TARGET makes `dependencies` list the crates that a crate needs on Windows only (compiler/cli/windows.deps).
 echo "std and compiler crates for $target"
 if [ -z "${REUSE:-}" ] || [ ! -f "$out/objects/rattle.object" ]; then
-  rm -rf "$out/objects"
-  mkdir -p "$out/objects"
+  rm -rf "$out/objects" "$out/baseline"
+  mkdir -p "$out/objects" "$out/baseline"
   (
     step() {
-      "$1" "$4" --target $target --library-crates "$libraries" \
+      local for_target=(--target "$target")
+      case "$4 ${5:-}" in
+        *" --interface" | *" --baseline" | "interface "* | "codegen-interface "* | "bodies "*) ;;
+        *) for_target=() ;;
+      esac
+      "$1" "$4" "${for_target[@]}" --library-crates "$libraries" \
         --crate-name "$(name "$3")" --output "$2/$(name "$3").$4" "${@:5}"
     }
     export TARGET=$target
-    compile "$compiler" "$out/objects" compiler/cli/rattle
+    compile "$compiler" "$out/baseline" library/std
+    optimize "$compiler" "$out/objects"
+    for crate in $(crates library/std); do
+      step "$compiler" "$out/objects" "$crate" export "$out/objects/$(name "$crate").bodies"
+    done
   )
 fi
 
@@ -162,6 +173,8 @@ PYTHON
 rm -rf "$out/std"
 mkdir -p "$out/std"
 for crate in core os access heap global alloc std; do
-  cp "$out"/objects/$crate.interface "$out"/objects/$crate.codegen-interface "$out"/objects/$crate.object "$out/std/"
+  cp "$out"/objects/$crate.{interface,codegen-interface,export} "$out/std/"
+  cp "$out/objects/$crate.object" "$out/std/$crate.dev"
+  cp "$out/baseline/$crate.object" "$out/std/"
 done
 (cd "$out" && cp "$dll" rattle_host.dll && sha256sum rattle.exe rattle_host.dll > SHA256SUMS && cat SHA256SUMS)
