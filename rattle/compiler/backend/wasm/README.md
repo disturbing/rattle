@@ -38,6 +38,12 @@ The compiled library is kept between builds in `$RATTLE_CACHE`, or else in `$XDG
 `$HOME/.cache/rattle`. An entry is found by the compiler, the library's sources and the options that made it, and is
 checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever removed, so delete the folder when it is large.
 
+### Write programs for it in the Rust dialect
+
+No build for this target checks a proof. In Rattle's own dialect, overflow and an index that is out of bounds are
+undefined then: the program can go on with a wrong number or write over other memory, without a message. So start each crate
+with `#![dialect(Rust)]`, which makes both panic, or prove the program for another target first.
+
 ### What it can't compile
 
 A program that can reach one of these is refused, with the name of the function. Nothing is compiled to a silent trap.
