@@ -1,0 +1,68 @@
+-- Copyright 2026 Open Rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Assign {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use Rattle.goal_lemmas.specs.Loops as loops
+use Rattle.register_alloc.crate.needs {𝓁} as goal
+from Rattle.register_alloc.specs.Ranges use Ranged
+from Rattle.register_alloc.types use vregs-Assignment as Assignment, vregs-VRegs as VRegs
+from native.List use get_elem?, get_or, get_or-replicate, length-set, set
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- No bound is about where a bundle is.
+reassigned : (v : VRegs) (new : List Assignment) → Ranged v → Ranged (record v { assigned = new })
+reassigned v new it = record {
+  gprs = it.gprs;
+  first = it.first;
+  count = it.count;
+  nranges = it.nranges;
+  bundles = it.bundles;
+  firsts = it.firsts;
+  lasts = it.lasts;
+  ranges = it.ranges;
+}
+
+-- A turn makes one class at most one slot wider.
+wider : (ws : List ℕ) (file i k : ℕ) {w : ℕ} → get_elem? ws file ≡ some w → get_or ws i 0 ≤ k
+    → get_or (set ws file (w + 1)) i 0 ≤ k + 1
+wider [] file i k is low = omega low
+wider (x ∷ ws) zero zero k is low = grind_qf
+wider (x ∷ ws) zero (suc i) k is low = omega low
+wider (x ∷ ws) (suc file) zero k is low = omega low
+wider (x ∷ ws) (suc file) (suc i) k is low = wider ws file i k is low
+
+pub assign-impl-Queue-pack_rare_aperture-loop-k-3-init :
+    goal.assign-impl-Queue-pack_rare_aperture-loop-k-3-init-goal
+assign-impl-Queue-pack_rare_aperture-loop-k-3-init known =
+    record {
+      starts = omega;
+      stays = grind_qf;
+      holds = (known.requires.0, (refl, refl, refl), refl, refl,
+          omega (get_or-replicate {A = ℕ} 0 0 {i = 0} 2 omega), omega (get_or-replicate {A = ℕ} 0 0 {i = 1} 2 omega));
+    }
+
+pub assign-impl-Queue-pack_rare_aperture-loop-k-3-preserved-3 :
+    goal.assign-impl-Queue-pack_rare_aperture-loop-k-3-preserved-3-goal
+assign-impl-Queue-pack_rare_aperture-loop-k-3-preserved-3 known =
+    let holds = known.loop-k-3.invariant.holds in
+    let k = known.loop-k-3.k in
+    let width : (i : ℕ) → get_or known.loop-k-3.widths i 0 ≤ k
+        → get_or known.if-slot-widths.widths i 0 ≤ k + 1 =
+      λ i low. elim known.if-slot-widths.branch [
+        | inl way ↦ rw way.widths-is (
+          wider known.loop-k-3.widths known.file.result i k known.element-widths.is low)
+        | inr way ↦ rw way.widths-is (omega low)
+      ] in
+    loops.ranged_at (known.loop-k-3.k + 1) grind_qf (record {
+      starts = omega;
+      stays = grind_qf;
+      holds = (reassigned _ _ holds.0, holds.1,
+          length-set known.loop-k-3.links _ _ ∙ holds.2,
+          length-set known.loop-k-3.owners _ _ ∙ holds.3,
+          width 0 holds.4, width 1 holds.5);
+    })
