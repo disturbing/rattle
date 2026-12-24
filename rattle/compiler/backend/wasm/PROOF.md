@@ -52,7 +52,7 @@ AnTT function gives, or `None` where that gives `none`.
 - [ ] 6. `selecting.rt`, `words.rt`: the same instructions for a word and for a command.
 - [ ] 7. `bodies.rt`, `bodies/uses.rt`, `bodies/choices.rt`, `bodies/functions.rt`: the same function.
 - [ ] 8. `mini/data.rt`, `loading.rt`, `program.rt`: the same data and the same module.
-- [ ] 9. `sinking.rt`, `checks.rt`: the same MIR.
+- [ ] 9. `resume.rt`, `sinking.rt`, `checks.rt`: the same MIR.
 - [ ] 10. `lib.rt`: the theorem above.
 - [ ] 11. `input` and `build/wasm.rt`: that what is pruned and optimized before stands for the program (`ArePassed`).
 - [ ] 12. `verdict --target wasm32`, which writes a module only with the theorem. Then `--unproved` isn't needed.
@@ -108,7 +108,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`leb.rt`**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
 - [ ] **`lib.rt`**
-  - otherwise: `rewritten` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`)
+  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`)
 - [ ] **`listing.rt`**
   - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `type_text`, `arguments_text`, `callee_text`, `item_text`
   - otherwise: `layout_text` (none: only the comparison uses it)
@@ -165,6 +165,8 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `module_of`, `entry`
   - otherwise: `fmt` (a message); `describe` (a message)
+- [ ] **`resume.rt`**
+  - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `inside` (as there, with `inside_arms`); `resumed` (as there, with `entries` and `or_abort`)
 - [ ] **`selecting.rt`**
   - as in `WasmBackend.Selecting`: `local_type`, `value_in`, `is_divisor`, `never_traps`, `effect`, `effects`, `all_set`, `cost`, `select_code`, `branch_code`
   - otherwise: `on_one` (cases of `effect`); `on_two` (cases of `effect`)

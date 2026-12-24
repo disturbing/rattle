@@ -11,7 +11,8 @@
 //! `plain` is what a build without `-O3` does, and `checked` one with it. `o3` and `sunk` leave out rewrites that come
 //! after the optimizer, and `compare.py` takes them with `--path plain` and `--path sunk`.
 //!
-//! It writes OUTPUT.terms, OUTPUT.layout and OUTPUT.wasm, and prints the id of `main` and the depth limit of types.
+//! It writes OUTPUT.terms, OUTPUT.layout and OUTPUT.wasm, and OUTPUT.stubs with the names of the functions that `main`
+//! reaches and that the backend can't compile, for which `rattle build` refuses the program. It prints the id of `main` and the depth limit of types.
 
 #![targets("x86_64-linux")]
 
@@ -95,6 +96,16 @@ fn run(words: &[String]) -> Result<(), String> {
     disk::write(&format!("{output}.terms"), terms::of_crates(&units).as_bytes())?;
     disk::write(&format!("{output}.layout"), layout.as_bytes())?;
     disk::write(&format!("{output}.wasm"), &built.module)?;
+    let mut stubs = String::new();
+    for unit in &units {
+        for it in unit.functions() {
+            if built.reachable_stubs.contains(&it.id()) {
+                stubs.push_str(it.name().as_str());
+                stubs.push('\n');
+            }
+        }
+    }
+    disk::write(&format!("{output}.stubs"), stubs.as_bytes())?;
     println!("{} {}", main.to_bits(), limits.max_type_depth());
     Ok(())
 }

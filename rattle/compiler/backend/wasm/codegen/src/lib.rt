@@ -18,6 +18,7 @@ mod listing;
 mod loading;
 mod mini;
 mod program;
+mod resume;
 mod selecting;
 mod sinking;
 mod survey;
@@ -46,8 +47,8 @@ pub struct Source<'a> {
 #[derive(Drop)]
 pub struct Compiled {
     pub module: Vec<u8>,
-    /// The functions that are here only as a trap, since this backend can't compile something in them. The first
-    /// are those that `main` can reach.
+    /// The functions that this backend can't compile. Each is here only as a trap, or, if it uses a table that a
+    /// program builds as it runs (`builds_tables`), traps where it does. The first are those that `main` can reach.
     pub reachable_stubs: Vec<ItemId>,
     pub other_stubs: Vec<ItemId>,
     /// The functions that `main` can reach and that may start a thread. There are none here, so starting one fails.
@@ -63,7 +64,18 @@ pub enum Rewrites {
     SinkingAndChecks,
 }
 
+/// `None` if the function stays as it is.
 fn rewritten(function: &PackedFunction, rewrites: Rewrites) -> Option<PackedFunction> {
+    match resume::resumed(function) {
+        Some(it) => match swept(&it, rewrites) {
+            Some(more) => Some(more),
+            None => Some(it),
+        },
+        None => swept(function, rewrites),
+    }
+}
+
+fn swept(function: &PackedFunction, rewrites: Rewrites) -> Option<PackedFunction> {
     let sunk = if rewrites == Rewrites::None { None } else { sinking::sink_function(function) };
     if rewrites != Rewrites::SinkingAndChecks {
         return sunk;
@@ -83,6 +95,20 @@ fn starts_thread(function: &PackedFunction) -> bool {
     let mut walk = Preorder::new(f.body, ());
     while let Some(statement) = &walk.next_untagged() {
         if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _)) = statement {
+            return true;
+        }
+        walk.enter(statement, ());
+    }
+    false
+}
+
+/// Whether it opens a table for a witness, or names a `dyn`'s generic method. The AnTT backend compiles only that
+/// statement to a trap, and the rest of the function as usual, so such a function isn't among its stubs.
+fn builds_tables(function: &PackedFunction) -> bool {
+    let f = function.get();
+    let mut walk = Preorder::new(f.body, ());
+    while let Some(statement) = &walk.next_untagged() {
+        if matches!(statement, Statement::WithWitness(..)) || bodies::is_late(statement) {
             return true;
         }
         walk.enter(statement, ());
@@ -154,12 +180,15 @@ fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Resu
             compiled.other_stubs.push(id);
         }
     }
-    let mut starting = HashSet::new();
+    let (mut starting, mut building) = (HashSet::new(), HashSet::new());
     for item in &reached {
         if let Item::Function(callee) = item {
             let id = callee.id;
             if program.functions.get(&id).is_some_and(|it| starts_thread(*it)) && starting.insert(id) {
                 compiled.starting_threads.push(id);
+            }
+            if program.functions.get(&id).is_some_and(|it| builds_tables(*it)) && building.insert(id) {
+                compiled.reachable_stubs.push(id);
             }
         }
     }

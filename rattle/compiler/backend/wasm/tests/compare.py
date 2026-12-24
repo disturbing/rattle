@@ -83,6 +83,14 @@ def write_modules(work, options):
     words = ["awk", "-v", "crates=" + " ".join(crates), "-v", "terms=RattleGenerated.Terms", "-f", quote]
     environment = dict(os.environ, LC_ALL="C")
     subprocess.run(words + [os.path.abspath(options.listing)], cwd=work, env=environment, check=True)
+    # quote.awk doesn't bring in the name that a coroutine's term has.
+    for name in os.listdir(source):
+        path = os.path.join(source, name)
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        if name.startswith("Mir") and re.search(r"\bresumed\b", text):
+            with open(path, "w", encoding="utf-8") as file:
+                file.write("from RattleDenotation.Coroutine use resumed\n" + text)
     with open(os.path.join(source, "Whole.antt"), "w", encoding="utf-8") as file:
         file.write(WHOLE.format(depth=options.depth, main=options.main, indices=INDICES[options.path]))
     with open(os.path.join(rattle, "bootstrap", "imports"), encoding="utf-8") as file:
