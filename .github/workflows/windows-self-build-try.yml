@@ -1,0 +1,100 @@
+# Tries job self-build of windows-e2e.yml with what run 51570171029 left, on a Windows machine alone. Not for merging.
+# The branch is that run's commit, 9034f63b7, with this file, self_build.sh, and what a Windows machine can't make:
+# rattle/tests/windows/self/try holds the three generated crates and the order of the crates (sources.sh wrote them on
+# Linux; the source hash in them is the one in that run's files).
+
+name: windows-self-build-try
+
+on:
+  push:
+    branches: [work/win-self-build-try]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-self-build-try
+  cancel-in-progress: true
+
+jobs:
+  self-build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # compiler/ and library/ have symlinks, and the sources are hashed.
+      - name: Check out symlinks and line endings as they are
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take rattle.exe and the DLL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-rattle
+          path: windows
+          run-id: 51570171029
+          github-token: ${{ github.token }}
+
+      - name: Take the objects that Linux made
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-objects
+          path: in
+          run-id: 51570171029
+          github-token: ${{ github.token }}
+
+      - name: Lay out the sources as sources.sh does
+        env:
+          # Of the hashes of the 6,340 files that sources.sh laid out on Linux.
+          TREE: 4a7ca9a617d669ef2de5d8191e12b4b26e894d7e51c7354ade848bf1277aca39
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          (cd windows && sha256sum --check SHA256SUMS)
+          mkdir -p self/tree linux
+          (cd rattle && find -L compiler library -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
+            tar --create --dereference --null --files-from=- | tar --extract --directory ../self/tree)
+          cp -r rattle/tests/windows/self/try/build self/tree/
+          cp rattle/tests/windows/self/try/crates self/
+          tar --extract --gzip --file in/objects.tar.gz --directory linux objects
+          (cd linux/objects && sha256sum -- *.object) > self/objects.sha256
+          tree=$(cd self/tree && find . -type f -print0 | sort -z | xargs -0 sha256sum |
+            sed 's/^\([0-9a-f]*\) [ *]/\1  /' | sha256sum | cut -c 1-64)
+          echo "$(wc -l < self/crates) crates, $(wc -l < self/objects.sha256) objects of Linux, tree $tree"
+          [ "$tree" = "$TREE" ] || { echo "the sources differ from those on Linux" >&2; exit 1; }
+
+      - name: rattle.exe builds itself, twice
+        run: |
+          nproc; grep MemTotal /proc/meminfo || true
+          rattle/tests/windows/self/self_build.sh self windows self-work
+          grep ' rattle.exe$' self-work/2.sha256 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the hashes and the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-build-hashes
+          path: |
+            self-work/*.sha256
+            self-work/differences
+            self-work/*/*.log
+          retention-days: 5
+
+      - name: Keep the objects of a run that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-build-objects
+          path: |
+            self-work/*/*.object
+            self-work/*/rattle.exe
+          retention-days: 5
