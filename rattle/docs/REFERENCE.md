@@ -41,7 +41,13 @@ Such a library can't share a name with one that our logic uses, which [`bazel/BU
 
 A build proves a crate afresh after any edit. While you work on a large one, `bazel run //PACKAGE:NAME.dev` rechecks only what changed. It gives no verdict. Add `-- --only PREFIX` to check just some functions, and run `NAME.tests.dev` for its tests.
 
-A crate's root may list the targets that it supports, as in `#![targets("x86_64-linux")]`, and each of its dependencies has to support those too. That is the only target so far. Without the line a crate still builds for it, but its goals have to hold for a 32-bit `usize` too.
+A crate's root may list the targets it supports, as in `#![targets("x86_64-linux", "wasm-js")]`. Each dependency must support every listed target. In edition 2026, omitting the list selects `x86_64-linux`. An empty list selects no targets.
+
+Only an explicit `#![targets("x86_64-linux")]` lets the whole crate assume a 64-bit `usize`. Otherwise a function's goals must allow a 32-bit `usize` unless the function itself [requires 64 bits](../compiler/proving/derivation/README.md).
+
+`rattle build --unproved --target wasm-js` builds an experimental WebAssembly module. List source crates in dependency order and give `--wasm-export NAME` once per public function to export. Each name must identify exactly one public function at a crate root. The build needs no `main`. Every crate must declare `wasm-js`, including any `core` it uses. The standard `core` still targets Linux.
+
+The module accepts and returns `i32`, `u32`, `isize` and `usize` as WebAssembly `i32` values. JavaScript sees signed results. Use `result >>> 0` to read an unsigned result. Constants and static initializers use 32-bit pointers and a 32-bit `usize`. The emitter handles straight-line integer arithmetic and direct calls. It rejects reachable code that needs memory, external functions or other unsupported operations. This target has no incremental builds or proof verdicts.
 
 The steps that read source and write no proof take `--target x86_64-windows`, and the default is `x86_64-linux`. For Windows, a file `NAME.windows.rt` takes the place of `NAME.rt` when both are there, or when only it is. The submodules of either are in the folder `NAME/`, and a `NAME.rs` or `NAME/mod.rs` beside it is a second file, as it is beside `NAME.rt`. A crate's root file and a `#[path]` are never replaced. For Linux a `.windows.rt` file is never read. A step that makes or checks a proof refuses `--target x86_64-windows`, since nothing models Windows yet, and `#![targets]` still names only `x86_64-linux`. `build` refuses it too, since it writes only ELF files. `object --baseline --target x86_64-windows` compiles a crate for it.
 
