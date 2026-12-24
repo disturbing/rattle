@@ -33,9 +33,13 @@ drain() {
   done
 }
 
-# hashes FILE..: the same line for a file everywhere. Git's sha256sum puts a * before the name.
+# Takes the * from before each name in a list of sha256sum: Git's puts it there, and Linux's doesn't.
+unmark() {
+  sed 's|^\([0-9a-f]*\) [ *]|\1  |' "$@"
+}
+
 hashes() {
-  sha256sum "$@" | sed 's|^\([0-9a-f]*\) [ *]|\1  |'
+  sha256sum "$@" | unmark
 }
 
 # compile COMPILER OUT STEP CRATE ARGUMENT..
@@ -103,7 +107,7 @@ stage "${COMPILER:-$build/rattle.exe}" 1
 stage "${COMPILER:-$work/1/rattle.exe}" 2
 
 failed=0
-{ cat "$sources/objects.sha256"; (cd "$build" && hashes rattle.exe); } > "$work/linux.sha256"
+{ unmark "$sources/objects.sha256"; (cd "$build" && hashes rattle.exe); } > "$work/linux.sha256"
 same "stage 2 is stage 1, in each object and in rattle.exe" "$work/1.sha256" "$work/2.sha256"
 same "stage 1 is what Linux made" "$work/linux.sha256" "$work/1.sha256"
 grep ' rattle.exe$' "$work/2.sha256"
