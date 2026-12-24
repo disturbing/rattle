@@ -1,0 +1,356 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What to write in place of an instruction that older processors lack. It writes the same registers as the
+//! instruction, those that nothing reads again, and maybe the flags.
+
+use crate::decode::Newer;
+use crate::lanes::{self, Needs, Operation, Rounding};
+use crate::routines::Routine;
+use crate::writer::{FLAGS, Operand, RAX, RCX, RSP, Set, Writer, float, word};
+
+/// The registers to take first. The dev generator has `rax`, `r11`, `xmm14` and `xmm15` for this.
+const WORDS: [u8; 14] = [0, 11, 1, 2, 6, 7, 8, 9, 10, 3, 5, 12, 13, 14];
+
+/// A register to write to, and how much lower the stack pointer is until `give_back`.
+#[derive(Clone, Copy)]
+struct Loan {
+    register: u8,
+    moved: u32,
+}
+
+const SPILL: u32 = 16;
+
+/// Of the general registers but those of `busy`, one that nothing reads, or one that is saved meanwhile.
+fn lend_word(out: &mut Writer, live: Set, busy: Set) -> Loan {
+    for register in WORDS {
+        if (live | busy) & word(register) == 0 {
+            return Loan { register, moved: 0 };
+        }
+    }
+    let register = WORDS.into_iter().find(|&it| busy & word(it) == 0).unwrap_or(RAX);
+    out.move_stack((SPILL as i32).wrapping_neg());
+    out.store(true, &Operand::on_stack(0), register);
+    Loan { register, moved: SPILL }
+}
+
+fn give_word(out: &mut Writer, loan: Loan) {
+    if loan.moved != 0 {
+        out.load(true, loan.register, &Operand::on_stack(0));
+        out.move_stack(SPILL as i32);
+    }
+}
+
+fn lend_float(out: &mut Writer, live: Set, busy: Set) -> Loan {
+    for register in (0..16u8).rev() {
+        if (live | busy) & float(register) == 0 {
+            return Loan { register, moved: 0 };
+        }
+    }
+    let register = (0..16u8).find(|&it| busy & float(it) == 0).unwrap_or(0);
+    out.move_stack((SPILL as i32).wrapping_neg());
+    out.store_vector(&Operand::on_stack(0), register);
+    Loan { register, moved: SPILL }
+}
+
+fn give_float(out: &mut Writer, loan: Loan) {
+    if loan.moved != 0 {
+        out.load_vector(loan.register, &Operand::on_stack(0));
+        out.move_stack(SPILL as i32);
+    }
+}
+
+fn changes_flags(newer: &Newer) -> bool {
+    match newer {
+        Newer::CountOnes { .. } | Newer::LeadingZeros { .. } | Newer::TrailingZeros { .. } => true,
+        Newer::ShiftBy { .. } | Newer::Fused { .. } => true,
+        Newer::Lanes { prefix, opcode, is_wide, by, .. } => {
+            let operation = Operation { prefix: *prefix, opcode: *opcode, is_wide: *is_wide, by: *by };
+            matches!(lanes::needs(&operation), Needs::Memory)
+        }
+        _ => false,
+    }
+}
+
+fn moved(newer: Newer, by: u32) -> Newer {
+    match newer {
+        Newer::CountOnes { is_wide, to, from } => {
+            Newer::CountOnes { is_wide, to, from: from.with_stack_moved(by) }
+        }
+        Newer::LeadingZeros { is_wide, to, from } => {
+            Newer::LeadingZeros { is_wide, to, from: from.with_stack_moved(by) }
+        }
+        Newer::TrailingZeros { is_wide, to, from } => {
+            Newer::TrailingZeros { is_wide, to, from: from.with_stack_moved(by) }
+        }
+        Newer::ShiftBy { way, is_wide, to, from, count } => {
+            Newer::ShiftBy { way, is_wide, to, from: from.with_stack_moved(by), count }
+        }
+        Newer::Fused { is_double, is_packed, to, left, right } => {
+            Newer::Fused { is_double, is_packed, to, left, right: right.with_stack_moved(by) }
+        }
+        _ => newer,
+    }
+}
+
+/// `live` is what may be read after the instruction, and `spread` the constant for `Newer::Spread`. Gives `None` for
+/// registers that no instruction here has.
+pub fn replace(newer: Newer, live: Set, spread: u64) -> Option<Writer> {
+    let mut out = Writer::new();
+    if changes_flags(&newer) && live & FLAGS != 0 {
+        // `pushfq` and `popfq`, with room for alignment left out: nothing here needs any.
+        out.uses_stack = true;
+        out.raw(&[0x9C]);
+        write(&mut out, moved(newer, 8), live, spread)?;
+        out.raw(&[0x9D]);
+        return Some(out);
+    }
+    write(&mut out, newer, live, spread)?;
+    Some(out)
+}
+
+fn write(out: &mut Writer, newer: Newer, live: Set, spread: u64) -> Option<()> {
+    match newer {
+        Newer::CountOnes { is_wide, to, from } => {
+            if to == RSP {
+                return None;
+            }
+            let taken = live | word(to) | from.address_uses() | from.as_register().map_or(0, word);
+            if let Some(half) = free_word(taken)
+                && let Some(mask) = free_word(taken | word(half))
+            {
+                out.load(is_wide, to, &from);
+                count_ones(out, to, half, mask);
+                return Some(());
+            }
+            match from.as_register() {
+                Some(register) if is_wide => out.call(Routine::Ones { to, from: register }),
+                _ => {
+                    out.load(is_wide, to, &from);
+                    out.call(Routine::Ones { to, from: to });
+                }
+            }
+        }
+        Newer::LeadingZeros { is_wide, to, from } => {
+            // `bsr` gives the index of the highest one, and for 0 no number and ZF.
+            let bits: u32 = if is_wide { 64 } else { 32 };
+            let loan = scan(out, 0x0FBD, is_wide, to, from, live, 2 * bits - 1);
+            out.op(0, is_wide, 0x83, 6, &Operand::register(to));
+            out.raw(&[(bits - 1) as u8]);
+            give_word(out, loan);
+        }
+        Newer::TrailingZeros { is_wide, to, from } => {
+            let loan = scan(out, 0x0FBC, is_wide, to, from, live, if is_wide { 64 } else { 32 });
+            give_word(out, loan);
+        }
+        Newer::ShiftBy { way, is_wide, to, from, count } => {
+            if to == RSP || count == RSP {
+                return None;
+            }
+            shift_by(out, (way, is_wide), to, from, count, live);
+        }
+        Newer::Round { is_double, to, from, mode } => {
+            let rounding = Rounding { is_double, is_packed: false, mode };
+            if !round_here(out, &rounding, to, from, live) {
+                out.call(Routine::Round { is_double, mode, to, from });
+            }
+        }
+        Newer::Apart { prefix, opcode, to, left, right } => {
+            let opcode = 0x0F00 | opcode as u32;
+            if left != to && right.as_register() == Some(to) {
+                let loan = lend_float(out, live, float(to) | float(left));
+                out.copy(loan.register, left);
+                out.op(prefix, false, opcode, loan.register, &right);
+                out.copy(to, loan.register);
+                give_float(out, loan);
+            } else {
+                out.copy(to, left);
+                out.op(prefix, false, opcode, to, &right);
+            }
+        }
+        Newer::Fused { is_double, is_packed, to, left, right } => {
+            if let Some(right) = right.as_register() {
+                fused(out, (is_double, is_packed), (to, left, right), live);
+                return Some(());
+            }
+            let loan = lend_float(out, live, float(to) | float(left));
+            let right = right.with_stack_moved(loan.moved);
+            let prefix = match (is_packed, is_double) {
+                (true, _) => 0,
+                (false, true) => 0xF2,
+                (false, false) => 0xF3,
+            };
+            out.op(prefix, false, 0x0F10, loan.register, &right);
+            fused(out, (is_double, is_packed), (to, left, loan.register), live);
+            give_float(out, loan);
+        }
+        Newer::Lanes { prefix, opcode, is_wide, to, from, by } => {
+            on_lanes(out, Operation { prefix, opcode, is_wide, by }, to, from, live);
+        }
+        Newer::ShiftLanes { opcode, way, to, from, count } => {
+            out.copy(to, from);
+            lanes::shift(out, (opcode, way), to, count);
+        }
+        Newer::Spread { is_wide, to, .. } => {
+            let loan = lend_word(out, live, 0);
+            out.constant(loan.register, spread);
+            out.op(0x66, is_wide, 0x0F6E, to, &Operand::register(loan.register));
+            lanes::spread(out, if is_wide { 0x0F_3859 } else { 0x0F_3858 }, to, to);
+            give_word(out, loan);
+        }
+    }
+    Some(())
+}
+
+/// `bsr` or `bsf`, with this result for a 0. The caller gives back the loan.
+fn scan(out: &mut Writer, opcode: u32, is_wide: bool, to: u8, from: Operand, live: Set, of_zero: u32) -> Loan {
+    let own = from.address_uses() | from.as_register().map_or(0, word);
+    let loan = lend_word(out, live, word(to) | own);
+    out.op(0, is_wide, opcode, to, &from.with_stack_moved(loan.moved));
+    out.small_constant(loan.register, of_zero);
+    out.op(0, is_wide, 0x0F44, to, &Operand::register(loan.register));
+    loan
+}
+
+/// The older shifts take their count from `cl`.
+fn shift_by(out: &mut Writer, (way, is_wide): (u8, bool), to: u8, from: Operand, count: u8, live: Set) {
+    let shift = |out: &mut Writer, register: u8| out.op(0, is_wide, 0xD3, way, &Operand::register(register));
+    if to != RCX && count == RCX {
+        out.load(is_wide, to, &from);
+        shift(out, to);
+        return;
+    }
+    if to != RCX && to != count {
+        out.load(is_wide, to, &from);
+        let busy = live | word(to) | word(count) | word(RCX);
+        if live & word(RCX) == 0 {
+            out.mov(RCX, count);
+            shift(out, to);
+        } else if let Some(saved) = WORDS.into_iter().find(|&it| busy & word(it) == 0) {
+            out.mov(saved, RCX);
+            out.mov(RCX, count);
+            shift(out, to);
+            out.mov(RCX, saved);
+        } else {
+            out.exchange(RCX, count);
+            shift(out, to);
+            out.exchange(RCX, count);
+        }
+        return;
+    }
+
+    let own = from.address_uses() | from.as_register().map_or(0, word);
+    let loan = lend_word(out, live, word(to) | word(count) | word(RCX) | own);
+    out.load(is_wide, loan.register, &from.with_stack_moved(loan.moved));
+    if to == RCX {
+        out.mov(RCX, count);
+        shift(out, loan.register);
+    } else {
+        // The count is in the register for the result.
+        out.exchange(RCX, to);
+        shift(out, loan.register);
+        out.mov(RCX, to);
+    }
+    out.mov(to, loan.register);
+    give_word(out, loan);
+}
+
+/// Adds neighbouring bits, then pairs, then fours. The product's top byte is the sum of the bytes.
+fn count_ones(out: &mut Writer, to: u8, half: u8, mask: u8) {
+    let by = |out: &mut Writer, register: u8, count: u8| {
+        out.wide(0xC1, 5, register);
+        out.raw(&[count]);
+    };
+    out.mov(half, to);
+    by(out, half, 1);
+    out.constant(mask, 0x5555_5555_5555_5555);
+    out.wide(0x23, half, mask);
+    out.wide(0x2B, to, half);
+
+    out.mov(half, to);
+    by(out, half, 2);
+    out.constant(mask, 0x3333_3333_3333_3333);
+    out.wide(0x23, half, mask);
+    out.wide(0x23, to, mask);
+    out.wide(0x03, to, half);
+
+    out.mov(half, to);
+    by(out, half, 4);
+    out.wide(0x03, to, half);
+    out.constant(mask, 0x0F0F_0F0F_0F0F_0F0F);
+    out.wide(0x23, to, mask);
+    out.constant(mask, 0x0101_0101_0101_0101);
+    out.wide(0x0FAF, to, mask);
+    by(out, to, 56);
+}
+
+fn fused(out: &mut Writer, (is_double, is_packed): (bool, bool), (to, left, right): (u8, u8, u8), live: Set) {
+    let taken = live | float(to) | float(left) | float(right);
+    let routine = match (free_floats::<5>(taken), free_word(live)) {
+        (Some(spare), Some(general)) if !is_packed => {
+            Routine::Quick { is_double, to, left, right, spare, general }
+        }
+        _ => Routine::Fused { is_double, is_packed, to, left, right },
+    };
+    out.call(routine);
+}
+
+/// So many vector registers that nothing reads.
+fn free_floats<const N: usize>(taken: Set) -> Option<[u8; N]> {
+    let mut found = [0u8; N];
+    let mut free = (0..16u8).rev().filter(|&it| taken & float(it) == 0);
+    for place in found.iter_mut() {
+        *place = free.next()?;
+    }
+    Some(found)
+}
+
+fn free_word(taken: Set) -> Option<u8> {
+    WORDS.into_iter().find(|&it| taken & word(it) == 0)
+}
+
+/// Whether there were registers for it.
+fn round_here(out: &mut Writer, rounding: &Rounding, to: u8, from: u8, live: Set) -> bool {
+    let taken = live | float(to) | float(from);
+    let (Some(spare), Some(general)) = (free_floats::<4>(taken), free_word(live)) else {
+        return false;
+    };
+    lanes::round(out, rounding, to, from, spare, general);
+    true
+}
+
+fn on_lanes(out: &mut Writer, operation: Operation, to: u8, from: u8, live: Set) {
+    let Operation { prefix, opcode, by, .. } = operation;
+    if lanes::is_old(&operation) {
+        out.op(prefix, false, opcode, to, &Operand::register(from));
+        if opcode == 0x0FC2 {
+            out.raw(&[by]);
+        }
+        return;
+    }
+    if matches!(opcode, 0x0F_3858 | 0x0F_3859 | 0x0F_3878 | 0x0F_3879) {
+        return lanes::spread(out, opcode, to, from);
+    }
+
+    let taken = live | float(to) | float(from);
+    let is_done = match lanes::needs(&operation) {
+        Needs::Memory => false,
+        Needs::Rounding(rounding) => round_here(out, &rounding, to, from, live),
+        Needs::Vectors(_) | Needs::Constant => match (free_floats::<3>(taken), free_word(live)) {
+            (Some([one, two, copy]), Some(general)) => {
+                let source = if to == from {
+                    out.copy(copy, from);
+                    copy
+                } else {
+                    from
+                };
+                lanes::write(out, &operation, to, source, &[one, two], general);
+                true
+            }
+            _ => false,
+        },
+    };
+    if !is_done {
+        out.call(Routine::Lanes { operation, to, from });
+    }
+}

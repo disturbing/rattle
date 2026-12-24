@@ -1,0 +1,243 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operands as machine code spells them, and what writes instructions on them.
+
+use crate::routines::Routine;
+
+/// The general registers from bit 0, the vector registers from bit 16, and the flags.
+pub type Set = u64;
+pub const FLAGS: Set = 1 << 32;
+pub const NOTHING: Set = 0;
+pub const EVERYTHING: Set = 0x1_FFFF_FFFF;
+
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RSP: u8 = 4;
+
+pub const fn word(register: u8) -> Set {
+    1u64 << (register & 15)
+}
+
+pub const fn float(register: u8) -> Set {
+    0x1_0000u64 << (register & 15)
+}
+
+/// Memory, or a register of either kind: the bytes from ModRM on, whose middle field is 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Operand {
+    bytes: [u8; 6],
+    len: usize,
+    /// The bits for REX.X and REX.B.
+    high: u8,
+}
+
+impl Operand {
+    /// `bytes` has at most 6.
+    pub fn new(bytes: &[u8], high: u8) -> Operand {
+        let mut it = Operand { bytes: [0; 6], len: bytes.len(), high };
+        for (to, &from) in it.bytes.iter_mut().zip(bytes) {
+            *to = from;
+        }
+        it.bytes[0] &= 0xC7;
+        it
+    }
+
+    pub const fn register(number: u8) -> Operand {
+        Operand {
+            bytes: [0xC0 | number & 7, 0, 0, 0, 0, 0],
+            len: 1,
+            high: number >> 3 & 1,
+        }
+    }
+
+    pub fn on_stack(offset: u32) -> Operand {
+        let [a, b, c, d] = offset.to_le_bytes();
+        if offset < 128 {
+            Operand::new(&[0x44, 0x24, a], 0)
+        } else {
+            Operand::new(&[0x84, 0x24, a, b, c, d], 0)
+        }
+    }
+
+    pub const fn as_register(&self) -> Option<u8> {
+        if self.bytes[0] >= 0xC0 { Some(self.bytes[0] & 7 | (self.high & 1) << 3) } else { None }
+    }
+
+    const fn has_index(&self) -> bool {
+        self.bytes[0] & 7 == 4
+    }
+
+    const fn base(&self) -> Option<u8> {
+        let high = (self.high & 1) << 3;
+        if !self.has_index() {
+            return if self.bytes[0] == 5 { None } else { Some(self.bytes[0] & 7 | high) };
+        }
+        let base = self.bytes[1] & 7;
+        if self.bytes[0] < 0x40 && base == 5 { None } else { Some(base | high) }
+    }
+
+    const fn index(&self) -> Option<u8> {
+        if !self.has_index() {
+            return None;
+        }
+        let index = self.bytes[1] >> 3 & 7 | (self.high & 2) << 2;
+        if index == 4 { None } else { Some(index) }
+    }
+
+    /// What an address is made of. Of a register, nothing.
+    pub fn address_uses(&self) -> Set {
+        if self.as_register().is_some() {
+            return NOTHING;
+        }
+        self.base().map_or(NOTHING, word) | self.index().map_or(NOTHING, word)
+    }
+
+    /// Whether it is memory below the stack pointer, where a call would write.
+    pub fn is_below_stack(&self) -> bool {
+        if self.as_register().is_some() || self.base() != Some(RSP) {
+            return false;
+        }
+        match self.bytes[0] >> 6 {
+            1 => self.bytes[2] >= 0x80,
+            2 => self.bytes[5] >= 0x80,
+            _ => false,
+        }
+    }
+
+    /// The same place once the stack pointer is `by` lower.
+    pub fn with_stack_moved(&self, by: u32) -> Operand {
+        if self.as_register().is_some() || self.base() != Some(RSP) {
+            return *self;
+        }
+        let offset = match self.bytes[0] >> 6 {
+            0 => 0,
+            1 => (self.bytes[2].cast_signed() as i32).cast_unsigned(),
+            _ => u32::from_le_bytes([self.bytes[2], self.bytes[3], self.bytes[4], self.bytes[5]]),
+        };
+        let [a, b, c, d] = offset.wrapping_add(by).to_le_bytes();
+        Operand::new(&[0x84, self.bytes[1], a, b, c, d], self.high)
+    }
+}
+
+/// Instructions, and where the calls of routines are in them: each at the 4 bytes of its distance.
+#[derive(Drop, Default)]
+pub struct Writer {
+    pub bytes: Vec<u8>,
+    pub calls: Vec<(usize, Routine)>,
+    /// It writes below the stack pointer that it starts with.
+    pub uses_stack: bool,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// `opcode` has its escape bytes first, and `prefix` is 0 for none.
+    pub fn op(&mut self, prefix: u8, is_wide: bool, opcode: u32, register: u8, operand: &Operand) {
+        if prefix != 0 {
+            self.bytes.push(prefix);
+        }
+        let rex = (is_wide as u8) << 3 | (register >> 3 & 1) << 2 | operand.high & 3;
+        if rex != 0 {
+            self.bytes.push(0x40 | rex);
+        }
+        for byte in opcode.to_be_bytes().into_iter().skip_while(|&it| it == 0) {
+            self.bytes.push(byte);
+        }
+        self.bytes.push(operand.bytes[0] | (register & 7) << 3);
+        for &byte in operand.bytes.iter().take(operand.len).skip(1) {
+            self.bytes.push(byte);
+        }
+    }
+
+    /// Of 64 bits, on general registers.
+    pub fn wide(&mut self, opcode: u32, register: u8, other: u8) {
+        self.op(0, true, opcode, register, &Operand::register(other));
+    }
+
+    pub fn mov(&mut self, to: u8, from: u8) {
+        if to != from {
+            self.wide(0x8B, to, from);
+        }
+    }
+
+    pub fn load(&mut self, is_wide: bool, to: u8, from: &Operand) {
+        self.op(0, is_wide, 0x8B, to, from);
+    }
+
+    pub fn store(&mut self, is_wide: bool, to: &Operand, from: u8) {
+        self.op(0, is_wide, 0x89, from, to);
+    }
+
+    pub fn exchange(&mut self, one: u8, other: u8) {
+        self.wide(0x87, one, other);
+    }
+
+    pub fn small_constant(&mut self, to: u8, value: u32) {
+        if to >= 8 {
+            self.bytes.push(0x41);
+        }
+        self.bytes.push(0xB8 | to & 7);
+        self.raw(&value.to_le_bytes());
+    }
+
+    pub fn constant(&mut self, to: u8, value: u64) {
+        if value <= u32::MAX as u64 {
+            return self.small_constant(to, value as u32);
+        }
+        self.raw(&[0x48 | to >> 3, 0xB8 | to & 7]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    /// Adds to the stack pointer and leaves the flags.
+    pub fn move_stack(&mut self, by: i32) {
+        self.uses_stack = true;
+        self.raw(&[0x48, 0x8D, 0xA4, 0x24]);
+        self.raw(&by.to_le_bytes());
+    }
+
+    /// On vector registers.
+    pub fn sse(&mut self, prefix: u8, opcode: u8, to: u8, from: u8) {
+        self.op(prefix, false, 0x0F00 | opcode as u32, to, &Operand::register(from));
+    }
+
+    /// The same with a constant byte.
+    pub fn sse_by(&mut self, prefix: u8, opcode: u8, to: u8, from: u8, by: u8) {
+        self.sse(prefix, opcode, to, from);
+        self.bytes.push(by);
+    }
+
+    /// `movaps`.
+    pub fn copy(&mut self, to: u8, from: u8) {
+        if to != from {
+            self.sse(0, 0x28, to, from);
+        }
+    }
+
+    /// `movups`.
+    pub fn load_vector(&mut self, to: u8, from: &Operand) {
+        self.op(0, false, 0x0F10, to, from);
+    }
+
+    pub fn store_vector(&mut self, to: &Operand, from: u8) {
+        self.op(0, false, 0x0F11, from, to);
+    }
+
+    pub fn call(&mut self, routine: Routine) {
+        self.uses_stack = true;
+        self.bytes.push(0xE8);
+        self.calls.push((self.bytes.len(), routine));
+        self.raw(&[0; 4]);
+    }
+
+    pub fn ret(&mut self) {
+        self.bytes.push(0xC3);
+    }
+}

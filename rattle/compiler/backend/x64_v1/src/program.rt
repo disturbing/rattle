@@ -1,0 +1,77 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a whole program for any x86-64 processor. These are `codegen::link_program` and `codegen::link_hosted`
+//! with `lower` before the linker.
+
+use crate::lower::{self, lower};
+use crate::routines::STACK_BYTES;
+use codegen::program::{byte_routines, declare_main};
+use codegen::{BuildError, fills, system_calls};
+use limits::CompilationConfig;
+use link::Rope;
+use object::Object;
+use pool::Pool;
+use runtime::{Calls, RuntimeConfig, Starter};
+
+#[derive(Debug, Drop)]
+pub enum LinkError {
+    Build(BuildError),
+    Lower(lower::Error),
+    /// From 2 GiB on, the linker sends some calls through a stub that changes `rax`, which `lower`'s must not.
+    TooLarge,
+}
+
+pub fn link_program(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, LinkError> {
+    let main = declare_main(main_crate);
+    let fills = fills::unproved(&[fills::holders(&objects, pool)]).map_err(|error| LinkError::Build(error))?;
+    fills::check_short(&fills).map_err(|error| LinkError::Build(error))?;
+    let reserve = tables::stack_reserve().wrapping_add(STACK_BYTES);
+    let calls = system_calls::in_objects(&objects, pool);
+    objects.push(runtime::unproved_object(main, Starter::Linux, &calls, &fills, config, reserve));
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+    finish(objects, pool)
+}
+
+/// `objects` has its image's stubs too. The image is as it was: whoever built it chose its processor.
+pub fn link_hosted(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, LinkError> {
+    if foreign_stack > (i32::MAX as u64).wrapping_sub(STACK_BYTES as u64) {
+        return Err(LinkError::Build(BuildError::ForeignStackTooLarge));
+    }
+    let reserve = tables::stack_reserve().max(foreign_stack as u32).wrapping_add(STACK_BYTES);
+    let fills = fills::unproved(objects.as_slice()).map_err(|error| LinkError::Build(error))?;
+    let (entry, calls) = (hosted::entry(), Calls::all());
+    let standalone = vec![
+        runtime::unproved_object(entry, Starter::Libc, &calls, &fills, config, reserve),
+        tables::object(limits),
+        byte_routines(),
+    ];
+    objects.append(&mut hosted::runtime(&standalone, declare_main(main_crate), reserve as i32));
+    finish(objects, pool)
+}
+
+fn finish(objects: Vec<Object>, pool: &Pool) -> Result<Rope, LinkError> {
+    let lowered = lower(&objects, pool).map_err(|error| LinkError::Lower(error))?;
+    let linked = link::link(&lowered, pool);
+    // The compiler ends soon after, so nothing gives this memory back.
+    std::mem::forget((objects, lowered));
+    let program = linked.map_err(|error| LinkError::Build(BuildError::Link(error)))?;
+    if program.len() >= 1 << 31 {
+        return Err(LinkError::TooLarge);
+    }
+    Ok(program)
+}

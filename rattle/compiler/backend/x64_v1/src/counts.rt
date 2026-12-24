@@ -1,0 +1,65 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A routine for `popcnt` on 64 bits. It changes only the register that the instruction writes, and the flags.
+//!
+//! Like each routine, it writes below the `rsp` that the function had. `lower` calls none where the function may have
+//! something there, and the link fails instead (`find_below_stack`).
+
+use crate::lower::raw;
+use assembler::AluOp::{Add, And, Sub};
+use assembler::Instruction::{Alu, Imul, Lea, Load, Mov, MovAbs, Ret, ShiftImm, Store};
+use assembler::Register::{self, *};
+use assembler::ShiftOp::Shr;
+use assembler::Source::{Imm, Reg};
+use assembler::{Assembler, Width};
+use object::Code;
+use runtime::at;
+
+/// Leaves the index of the highest one of `from`, which isn't 0: `bsr`.
+pub(crate) fn highest_one(asm: &mut Assembler, to: Register, from: Register) {
+    let (to, from) = (to as u8, from as u8);
+    raw(asm, &[0x48 | to >> 3 << 2 | from >> 3, 0x0F, 0xBD, 0xC0 | (to & 7) << 3 | from & 7]);
+}
+
+/// Adds neighbouring bits, then pairs, then fours. The product's top byte is the sum of the bytes.
+pub fn count_ones(to: Register, from: Register) -> Code {
+    let (half, mask) = match to {
+        Rax => (Rcx, Rdx),
+        Rcx => (Rax, Rdx),
+        _ => (Rax, Rcx),
+    };
+    let mut asm = Assembler::new();
+    asm.emit(Lea(Rsp, at(Rsp, -16)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 0), half));
+    asm.emit(Store(Width::Bits64, at(Rsp, 8), mask));
+    asm.emit(Mov(to, Reg(from)));
+
+    asm.emit(Mov(half, Reg(to)));
+    asm.emit(ShiftImm(Shr, half, 1));
+    asm.emit(MovAbs(mask, 0x5555_5555_5555_5555));
+    asm.emit(Alu(And, half, Reg(mask)));
+    asm.emit(Alu(Sub, to, Reg(half)));
+
+    asm.emit(Mov(half, Reg(to)));
+    asm.emit(ShiftImm(Shr, half, 2));
+    asm.emit(MovAbs(mask, 0x3333_3333_3333_3333));
+    asm.emit(Alu(And, half, Reg(mask)));
+    asm.emit(Alu(And, to, Reg(mask)));
+    asm.emit(Alu(Add, to, Reg(half)));
+
+    asm.emit(Mov(half, Reg(to)));
+    asm.emit(ShiftImm(Shr, half, 4));
+    asm.emit(Alu(Add, to, Reg(half)));
+    asm.emit(MovAbs(mask, 0x0F0F_0F0F_0F0F_0F0F));
+    asm.emit(Alu(And, to, Reg(mask)));
+    asm.emit(MovAbs(mask, 0x0101_0101_0101_0101));
+    asm.emit(Imul(to, Reg(mask)));
+    asm.emit(ShiftImm(Shr, to, 56));
+
+    asm.emit(Load(half, Width::Bits64, at(Rsp, 0)));
+    asm.emit(Load(mask, Width::Bits64, at(Rsp, 8)));
+    asm.emit(Lea(Rsp, at(Rsp, 16)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
