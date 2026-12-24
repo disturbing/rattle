@@ -1,0 +1,108 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `cli::steps::link_inputs` with `x64_v1` as the linker, unless the program is for `x86-64-v3`.
+
+use crate::entry;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::stored::{self, Input};
+use cli::{disk, messages, steps};
+use hosted::{Boundary, Image};
+use object::Object;
+use pool::Pool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use x64_v1::LinkError;
+
+static IS_VERSION_3: AtomicBool = AtomicBool::new(false);
+
+/// From now on, every link is the usual one.
+pub fn use_version_3() {
+    IS_VERSION_3.store(true, Ordering::Relaxed);
+}
+
+#[unconfined]
+pub fn link_inputs(arguments: &Arguments<'_>, inputs: Vec<Input>, pool: &Pool) -> Result<(), String> {
+    if IS_VERSION_3.load(Ordering::Relaxed) || arguments.is_windows {
+        return steps::link_inputs(arguments, inputs, pool);
+    }
+    if let Some(path) = arguments.image {
+        return link_hosted(arguments, path, stored::load_whole(inputs, pool)?, pool);
+    }
+    steps::check_needs_no_image(&stored::load_crossings(&inputs, pool)?)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let needed = stored::load_reached(&inputs, main, pool)?;
+    parallel::leave(pool, inputs);
+
+    let (limits, config) = (arguments.limits, arguments.runtime());
+    let program = x64_v1::link_program(needed, arguments.crate_name, limits, config, pool)
+        .map_err(|error| link_error(arguments, &error))?;
+    let outcome = disk::write_executable(arguments.output, &program);
+    parallel::leave(pool, program.into_runs());
+    outcome
+}
+
+/// `cli::steps::link_hosted`, likewise. It makes programs only, and no libraries.
+#[unconfined]
+fn link_hosted(
+    arguments: &Arguments<'_>,
+    path: &str,
+    objects: Vec<Object>,
+    pool: &Pool,
+) -> Result<(), String> {
+    let mut file = disk::read(path)?;
+    entry::skip_check(&mut file);
+    let mut image = Image::new(file).map_err(|error| steps::image_error(path, &error))?;
+    let boundary = Boundary::of(objects.as_slice(), arguments.crate_name)
+        .map_err(|error| format!("error: {}", messages::export_error(&error)))?;
+    if boundary.is_library() {
+        return Err(String::from("error: a foreign library needs `--cpu x86-64-v3`, since this link makes only programs"));
+    }
+    let objects = adapters::add(objects, arguments.limits)
+        .map_err(|error| format!("error: {}", messages::adapter_error(&error)))?;
+    let pruned = link_prune::prune(&objects, boundary.roots(), pool);
+    let mut needed = link_prune::without_pointees(&pruned, pool);
+    std::mem::forget((objects, pruned));
+
+    let stubs = image
+        .stubs(&boundary, &needed)
+        .map_err(|error| steps::image_error(path, &error))?;
+    // The runtime calls some of the stubs, so all of them stay.
+    needed.push(stubs);
+
+    let program = x64_v1::link_hosted(
+        needed,
+        arguments.crate_name,
+        arguments.limits,
+        arguments.runtime(),
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| link_error(arguments, &error))?;
+    let executable = image
+        .join(program)
+        .map_err(|error| steps::image_error(path, &error))?;
+    disk::write_executable(arguments.output, &executable)
+}
+
+fn link_error(arguments: &Arguments<'_>, error: &LinkError) -> String {
+    match error {
+        LinkError::Build(error) => steps::link_error(arguments, error),
+        LinkError::TooLarge => String::from("error: this link makes no program of 2 GiB or more"),
+        LinkError::Lower(x64_v1::Error::Unknown(name, at)) => format!(
+            "error: `{}` has an instruction, {at} bytes in, that this link doesn't know. The code of \
+             `-O3` and of an `asm fn` needs `--cpu x86-64-v3`",
+            name.as_str(),
+        ),
+        LinkError::Lower(x64_v1::Error::NoRoom(name, at)) => format!(
+            "error: `{}` has an instruction that processors without AVX2 lack, {at} bytes in, and this link can't \
+             put anything in its place",
+            name.as_str(),
+        ),
+        LinkError::Lower(x64_v1::Error::Astray(name, at)) => format!(
+            "error: `{}` has a jump or a distance, {at} bytes in, that leads to no instruction",
+            name.as_str(),
+        ),
+    }
+}

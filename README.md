@@ -47,7 +47,7 @@ Building the compiler takes hours. This installs a prebuilt one instead:
 curl -fsSL https://github.com/disturbing/rattle/releases/latest/download/install.sh | bash
 ```
 
-It downloads about 620 MB plus the source, checks both files' SHA-256, installs into `~/.rattle` and adds the `rattle` command to `~/.local/bin`. It needs x86-64 Linux (or WSL2) with AVX2, or a Mac with Docker Desktop. On a Mac, run Bazel inside Linux. At the end it prints the `RATTLE_ROOT` line for Bazel projects.
+It downloads about 620 MB plus the source, checks both files' SHA-256, installs into `~/.rattle` and adds the `rattle` command to `~/.local/bin`. It needs x86-64 Linux (or WSL2) with AVX2, or a Mac with Docker Desktop. AVX2 is [a feature of the processor](rattle/README.md#getting-started), so it can't be installed, and a virtual machine has to expose it (in QEMU, `-cpu host`). [Another build](rattle/README.md#processors-without-avx2) runs without it, but isn't released yet. On a Mac, run Bazel inside Linux. At the end it prints the `RATTLE_ROOT` line for Bazel projects.
 
 The [release](https://github.com/disturbing/rattle/releases/tag/toolchain-3237c1496) has the compiler and the recorded proofs of its standard library. Both come from [rattleup](https://github.com/mikamika06/rattleup)'s unofficial build of upstream `3237c1496`, without this fork's later changes. We haven't reproduced that build ourselves. Bazel trusts the recorded proofs and always checks your own.
 

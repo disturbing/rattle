@@ -1,0 +1,237 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `rattle` command for x86-64 processors that lack AVX2. **Nothing here is proved**, and the compiler's programs
+//! that have a verdict (`rattle`, `bootstrap`, `verified`) don't reach the code that this calls
+//! (`compiler/backend/x64_v1`).
+//!
+//! It has `rattle`'s modules, by links to their files, and three of its own: this one, `linker` and
+//! `build::executable`. So it checks proofs as `rattle` does, and a verdict's executable has the same bytes. But what
+//! `build --unproved` and `link --unproved` make for x86-64 Linux runs on every x86-64 processor, unless they get
+//! `--cpu x86-64-v3`.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+mod assembly;
+mod axioms;
+mod bodies;
+mod build;
+mod config;
+mod entry;
+mod expand;
+mod foreign;
+mod hosted;
+mod ids;
+mod inputs;
+mod interpret;
+mod linker;
+mod notes;
+mod proofs;
+mod proved;
+mod sources;
+mod testing;
+
+use cli::arguments::{Arguments, Level, Step, Target, USAGE};
+use cli::{disk, steps};
+use pool::{Pool, Started};
+use std::io::Write;
+use std::process::ExitCode;
+use std::thread::Builder;
+
+/// It can't say when it panics, so it only calls what does.
+#[unconfined]
+fn main() -> ExitCode {
+    start()
+}
+
+#[unconfined]
+fn start() -> ExitCode
+    panics_only_if { AnttMayPanic }
+{
+    // This thread takes a share of the pool's work, so it needs as much stack as a worker has.
+    let thread = Builder::new().stack_size(limits::WORKER_STACK_BYTES).spawn(
+        ||
+            panics_only_if { AnttMayPanic }
+        { cli::finish(run()) },
+    );
+
+    match thread {
+        Ok(thread) => thread.join(),
+        Err(_) => cli::finish(Err(String::from("error: can't start a thread"))),
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String>
+    panics_only_if { AnttMayPanic }
+{
+    let Ok(words) = std::env::try_args() else {
+        return Err(String::from("error: can't read the arguments as UTF-8"));
+    };
+    let words: Vec<String> = words.skip(1).collect();
+    if asks_for_help(&words) {
+        return print_usage();
+    }
+
+    let (words, cpu) = without_cpu(words);
+    let arguments = Arguments::parse(&words)?;
+    choose_link(&arguments, cpu)?;
+    let prepared = disk::remove_old_output(arguments.output);
+    if arguments.json_diagnostics && prepared.is_err() {
+        return finish_build(prepared.map_err(build::Failure::from), true);
+    }
+    prepared?;
+    if !arguments.if_io_tests.is_empty() && !testing::has_io_test(&arguments.if_io_tests)? {
+        return disk::write(arguments.output, &[]);
+    }
+
+    // The other steps run side by side, so they don't assume that they have the machine.
+    let mut threads = 1;
+    if matches!(arguments.step, Step::Build)
+        && let Ok(processors) = std::thread::available_parallelism()
+    {
+        threads = processors.get();
+    }
+    let most = arguments.threads.unwrap_or(threads);
+
+    // Unless it is told, a clean build finds out how many of them it has work for.
+    let may_grow = arguments.threads.is_none() && !arguments.is_incremental;
+    let first = if may_grow {
+        most.min(limits::OPENING_THREADS)
+    } else {
+        most
+    };
+    let started = Started::new();
+    let pool = Pool::noting(first, &started);
+
+    match arguments.step {
+        Step::Expand => expand::run(&arguments, &pool),
+        Step::Logic => proofs::logic(&arguments),
+        Step::Contracts => proofs::contracts(&arguments, &pool),
+        Step::Theorem => proofs::theorem(&arguments, &pool),
+        Step::Typing => proofs::typing(&arguments),
+        Step::Verdict if arguments.image.is_some() => {
+            proofs::conditional_verdict(&arguments, &pool)
+        }
+        Step::Verdict => {
+            proofs::verdict(&arguments, &pool)?;
+            if matches!(arguments.target, Target::X86_64Linux) && !arguments.writes_mir {
+                disk::note("the verdict is about an executable for x86-64-v3, so it needs a processor with AVX2")?;
+            }
+            Ok(())
+        }
+        Step::Interpret => interpret::run(&arguments),
+        Step::Build => {
+            let outcome = build::build(&arguments, &pool, &started, most);
+            if outcome.is_ok() {
+                pool.end(started);
+            }
+            finish_build(outcome, arguments.json_diagnostics)
+        }
+        Step::Bodies => bodies::bodies(&arguments, &pool),
+        Step::Export => bodies::export(&arguments),
+        Step::Object if !matches!(arguments.level(), Level::Baseline) => {
+            bodies::object(&arguments, &pool)
+        }
+        Step::Interface
+        | Step::CodegenInterface
+        | Step::Shims
+        | Step::Mir
+        | Step::Object
+        | Step::Imports
+        | Step::Arm64Link => { cli::compile(&arguments, &pool) }
+        Step::Link => {
+            let (versions, inputs) = steps::open_objects(&arguments, &pool)?;
+            steps::check_versions(&versions)?;
+            linker::link_inputs(&arguments, inputs, &pool)
+        }
+        Step::TestList => testing::list(&arguments, &pool),
+    }
+}
+
+/// The processors that a program is for.
+#[derive(Clone, Copy)]
+enum Cpu {
+    Any,
+    Version3,
+}
+
+/// Takes out a `--cpu` for x86-64, which `Arguments` knows only for ARM64.
+fn without_cpu(words: Vec<String>) -> (Vec<String>, Option<Cpu>) {
+    let (mut others, mut cpu): (Vec<String>, Option<Cpu>) = (Vec::new(), None);
+    for word in words {
+        let named = match word.as_str() {
+            "x86-64" => Some(Cpu::Any),
+            "x86-64-v3" => Some(Cpu::Version3),
+            _ => None,
+        };
+        let is_value = matches!(others.last(), Some(last) if last.as_str() == "--cpu");
+        if is_value && named.is_some() {
+            others.pop();
+            cpu = named;
+        } else {
+            others.push(word);
+        }
+    }
+    (others, cpu)
+}
+
+fn choose_link(arguments: &Arguments<'_>, cpu: Option<Cpu>) -> Result<(), String> {
+    let is_link = matches!(arguments.step, Step::Build | Step::Link);
+    if !is_link || !matches!(arguments.target, Target::X86_64Linux) {
+        return match cpu {
+            None => Ok(()),
+            Some(Cpu::Version3) if matches!(arguments.step, Step::Verdict) => Ok(()),
+            Some(Cpu::Any) if matches!(arguments.step, Step::Verdict) => {
+                Err(String::from("error: a verdict covers only code for `--cpu x86-64-v3`"))
+            }
+            Some(_) => Err(String::from(
+                "error: only `build` and `link` for `x86_64-linux` take `--cpu x86-64` or `--cpu x86-64-v3`",
+            )),
+        };
+    }
+    if matches!(cpu, Some(Cpu::Version3)) {
+        linker::use_version_3();
+    } else if matches!(arguments.level(), Level::O3) {
+        return Err(String::from(
+            "error: `-O3` makes programs only for processors with AVX2, so it needs `--cpu x86-64-v3` here",
+        ));
+    }
+    Ok(())
+}
+
+const CPU_USAGE: &str = "
+This is the build of `rattle` for x86-64 processors without AVX2. For `build` and `link`, it takes also:
+  --cpu x86-64      for x86_64-linux, a program that runs on every x86-64 processor (default here);
+                    -O3, an `asm fn` and foreign libraries need the other one
+  --cpu x86-64-v3   the program that the usual build makes, which needs AVX2, BMI1, BMI2, FMA and LZCNT";
+
+#[never_panics]
+#[unconfined]
+fn finish_build(outcome: Result<(), build::Failure>, json: bool) -> Result<(), String> {
+    if json {
+        let report = match &outcome {
+            Ok(()) => String::from("{\"version\":1,\"error_count\":0,\"diagnostics\":[]}"),
+            Err(failure) => failure.json(),
+        };
+        std::io::stdout().write_all(format!("{report}\n").as_bytes())
+            .map_err(|error| format!("error: can't print the diagnostic report: {error}"))?;
+    }
+    outcome.map_err(|failure| failure.into_text())
+}
+
+/// A later word may be an option's value.
+#[never_panics]
+fn asks_for_help(words: &[String]) -> bool {
+    words.iter().take(2).any(|word| word.as_str() == "--help")
+}
+
+#[never_panics]
+#[unconfined]
+fn print_usage() -> Result<(), String> {
+    let outcome = std::io::stdout().write_all(format!("{USAGE}\n{CPU_USAGE}\n").as_bytes());
+    outcome.map_err(|error| format!("error: can't print the usage: {error}"))
+}
