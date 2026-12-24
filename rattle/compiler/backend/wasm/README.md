@@ -18,12 +18,58 @@ it for anything that matters.
 |---|---|
 | `model/` | WebAssembly in AnTT: syntax, a step relation, an interpreter proved to follow it, a validity check and an encoder. It covers WebAssembly 1.0 with sign extension, saturating conversion, bulk memory, multiple results and mutable exported globals. |
 | `compiler/` | The first experiment: a small compiler from MIR without calls, with its theorem (`Correct.body_follows`). |
+| `codegen/`, `input/`, `tests/` | By d-rattle: the same backend in Rattle, for `rattle build`, and its comparison with `backend/`. |
 | `backend/` | The backend for whole programs. `Words` and `Bodies` follow Rattle's bootstrap backend, `Program` lays out the module, and `Proof/` is its proof. |
 | `processor/` | WebAssembly as an instance of Rattle's `Processor` interface. Only the types are checked. |
 | `portable/` | The hosts that run a compiled program: `host.mjs` for JavaScript and `host.wat` for Wasmtime's WASI. `runtimes.sh` runs a module in one runtime. |
 | `tools/` | The build (`wasm.sh`), the reference build (`reference.sh`), the comparison (`compare.sh`), and scripts that plant errors to check that the proof refuses them. `tools/listing/` is a copy of Rattle's `listing` tool with two added steps. |
 | `test/`, `tests/wasm/` | Tests of the model against V8 and the official test suite, and the programs that the comparison runs. |
 | `bench/` | Six benchmarks in plain Rattle, proved never to panic (`bench/NAME/`), against Rust (`bench/rust/`), with results in `bench/RESULTS.md`. The retired Rust-dialect versions are in `bench/legacy/`. |
+
+## `rattle build --target wasm32`
+
+*Modified by d-rattle: this section is new. The rest of this file is by77er's.*
+
+`rattle build --unproved --target wasm32` needs none of the tools below, only the compiler. It uses `codegen/`, a
+counterpart in Rattle of `backend/` that is meant to give the same bytes. `tests/` compares them, and `PROOF.md` lists
+what is left to prove. The host is `portable/run.mjs`, or `portable/channel.mjs` for Workers.
+
+The compiled library is kept between builds in `$RATTLE_CACHE`, or else in `$XDG_CACHE_HOME/rattle` or
+`$HOME/.cache/rattle`. An entry is found by the compiler, the library's sources and the options that made it, and is
+checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever removed, so delete the folder when it is large.
+
+### What it can't compile
+
+A program that can reach one of these is refused, with the name of the function. Nothing is compiled to a silent trap.
+"AnTT" means that `backend/` can't compile it either: for one program of each kind, both gave the same bytes, with the
+same functions left out. "Ours" means that only this command refuses it. The first rows are those that an ordinary
+program is most likely to meet. That order is a judgement, not a count.
+
+| What | For example | Where |
+|---|---|---|
+| Printing through `dyn Display` or `dyn Error` | `Box<dyn Error>` anywhere, even if only `{:?}` prints it. `dyn Debug` works | AnTT |
+| Square roots, rounding and remainders of floats | `sqrt`, `floor`, `ceil`, `trunc`, `round`, `round_ties_even`, `fract`, `%`, `rem_euclid`, `div_euclid`, `copysign`, `mul_add` | AnTT |
+| The functions built on those | `sin`, `cos`, `tan`, `tanh`, `atan2`, `exp`, `ln`, `log2`, `log10`, `powf`, `cbrt`, `hypot` | AnTT |
+| Threads | `thread::spawn`. `backend/` compiles it, and the start fails as the program runs | Ours |
+| 128-bit integers to floats | `n as f64` for `u128` and `i128`. Floats to 128 bits work | AnTT |
+| Vectors of floats | `f32x4` sums, `sqrt`, `reduce_sum`. Conversion from integers works | AnTT |
+| Reducing or reordering vectors | `reduce_sum`, `reduce_max`, `simd_swizzle!`, `swizzle_dyn`, `interleave`, `rotate_elements_left` | AnTT |
+| Other generic methods of a `dyn` trait, and tables that a program builds as it runs | `trait A { fn f<T>(&self, x: T); }` through `&dyn A` | AnTT |
+| `extern "C"` functions as values | `let g: extern "C" fn(u32) -> u32 = f;`. `backend/` compiles it to stop when it is called | Ours |
+| Generic recursion with ever larger types | `f::<T>` calls `f::<(T, T)>` | AnTT, by its code: too large to compare |
+
+A program can also meet these limits as it runs. It then ends with a message:
+
+- The stack has 1 MiB, against 8 MiB on Linux: a function that calls itself 10,000 times overflowed it. At `-O3` the
+  JavaScript engine's own stack can end first (`RangeError`).
+- The host answers only the system calls that it has. `run.mjs` has a clock that moves only when the program sleeps, and
+  neither host has files, arguments, an environment or sockets.
+
+This comes from 333 small programs, each built with this command without and with `-O3` and run in Node, against Rattle's
+interpreter: 258 gave the same output and 70 were refused as above. Three aren't Rattle that the front end takes. Of the last two,
+one overflowed the stack and one asked for the date, which `run.mjs` starts at 0. They cover the integer, float, cast, atomic and
+vector operations and common library types, one or a few values each, so an operation that works here can still be wrong
+for other values.
 
 ## Building and checking
 
