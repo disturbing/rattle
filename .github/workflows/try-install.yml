@@ -1,0 +1,26 @@
+# Not for main. Follows a release's own instructions on a clean machine.
+name: try-install
+on:
+  push:
+    branches: [work/try-install]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install and build as the notes say
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/disturbing/rattle/releases/download/toolchain-f4088922c/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          R=~/.rattle/rattle-f4088922c-x86_64-linux
+          printf 'fn main() {\n    println!("hello");\n}\n' > hello.rt
+          rattle build --unproved --target x86_64-linux --crate-name hello --output hello $(cat $R/lib/x86_64-linux/std.crates) hello=hello.rt,core,std
+          test "$(./hello)" = hello && echo "ok native"
+          rattle build --unproved --target x86_64-linux -O3 --whole-program --crate-name hello --output hello3 $(cat $R/lib/x86_64-linux/std.crates) hello=hello.rt,core,std
+          test "$(./hello3)" = hello && echo "ok native O3"
+          rattle build --unproved --target wasm32 --crate-name hello --output hello.wasm $(cat $R/lib/wasm32/std.crates) hello=hello.rt,core,std
+          node --version
+          test "$(node $R/wasm/run.mjs hello.wasm < /dev/null 2> end)" = hello && cat end && echo "ok wasm32"
