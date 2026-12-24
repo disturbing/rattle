@@ -109,6 +109,8 @@ fn float_binary_code(op: FloatBinaryOp) -> u8 {
         FloatBinaryOp::Minus => 8,
         FloatBinaryOp::Times => 9,
         FloatBinaryOp::Over => 10,
+        FloatBinaryOp::Minimum => 11,
+        FloatBinaryOp::Maximum => 12,
     }
 }
 
@@ -130,8 +132,8 @@ fn float_base(ty: FloatTy, of_f32: u8, of_f64: u8) -> u8 {
     }
 }
 
-fn conversion(it: Conversion) -> u8 {
-    match it {
+fn conversion(out: &mut Vec<u8>, it: Conversion) {
+    let code = match it {
         Conversion::WrapI64 => 0xa7,
         Conversion::ExtendI32(s) => 0xac + is_signed(s),
         Conversion::ExtendLow(Ty::I32, Width::Bits8) => 0xc0,
@@ -143,7 +145,15 @@ fn conversion(it: Conversion) -> u8 {
         Conversion::Promote => 0xbb,
         Conversion::ToInt(ty) => float_base(ty, 0xbc, 0xbd),
         Conversion::ToFloat(ty) => float_base(ty, 0xbe, 0xbf),
-    }
+        Conversion::TruncateSaturating(to, from, s) => {
+            out.push(0xfc);
+            base(to, 0, 4) + float_base(from, 0, 2) + is_signed(s)
+        }
+        Conversion::Convert(to, from, s) => {
+            float_base(to, 0xb2, 0xb7) + base(from, 0, 2) + is_signed(s)
+        }
+    };
+    out.push(code);
 }
 
 fn constant(out: &mut Vec<u8>, value: Value) {
@@ -155,6 +165,14 @@ fn constant(out: &mut Vec<u8>, value: Value) {
         Value::I64Of(bits) => {
             out.push(0x42);
             s64(out, bits);
+        }
+        Value::FloatOf(FloatTy::F32, bits) => {
+            out.push(0x43);
+            out.extend_from_slice(&(bits as u32).to_le_bytes());
+        }
+        Value::FloatOf(FloatTy::F64, bits) => {
+            out.push(0x44);
+            out.extend_from_slice(&bits.to_le_bytes());
         }
     }
 }
@@ -281,7 +299,7 @@ impl Types {
             Instr::FloatCompare(ty, op) => {
                 out.push(float_base(*ty, 0x5b, 0x61) + float_compare_code(*op))
             }
-            Instr::Change(it) => out.push(conversion(*it)),
+            Instr::Change(it) => conversion(out, *it),
             Instr::MemoryCopy => out.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]),
             Instr::MemoryFill => out.extend_from_slice(&[0xfc, 0x0b, 0x00]),
         }

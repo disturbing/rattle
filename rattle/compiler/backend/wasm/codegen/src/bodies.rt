@@ -194,6 +194,97 @@ fn float_change(out: &mut Code, from: FloatTy, to: FloatTy) {
     }
 }
 
+// ---- Casts between numbers, of at most 64 bits
+
+fn sign_of(ty: IntTy) -> Sign {
+    if ty.is_signed() { Sign::Signed } else { Sign::Unsigned }
+}
+
+/// With an integer's word on the stack, whose bits past the type's own may be anything: they become the
+/// sign's, or zeros. `None` for a type that no word holds.
+fn whole_code(out: &mut Code, ty: IntTy) -> Option<()> {
+    let w = match ty {
+        IntTy::U64 | IntTy::I64 => return Some(()),
+        IntTy::U8 | IntTy::I8 => Width::Bits8,
+        IntTy::U16 | IntTy::I16 => Width::Bits16,
+        IntTy::U32 | IntTy::I32 => Width::Bits32,
+        _ => return None,
+    };
+    if ty.is_signed() {
+        out.push(Instr::Change(Conversion::ExtendLow(Ty::I64, w)));
+    } else {
+        low_part(out, w);
+    }
+    Some(())
+}
+
+/// The nearest float, with ties to even.
+fn int_to_float(out: &mut Code, ty: IntTy, f: FloatTy) -> Option<()> {
+    whole_code(out, ty)?;
+    out.push(Instr::Change(Conversion::Convert(f, Ty::I64, sign_of(ty))));
+    Some(())
+}
+
+/// The smaller or the larger of the float on the stack and the one with these bits.
+fn bounded(out: &mut Code, f: FloatTy, op: FloatBinaryOp, of_f32: u64, of_f64: u64) {
+    let bits = if let FloatTy::F32 = f { of_f32 } else { of_f64 };
+    out.push(Instr::Const(Value::FloatOf(f, bits)));
+    out.push(Instr::FloatBinary(f, op));
+}
+
+/// Rounds toward zero, stops at the ends of the type's range, and gives 0 for a NaN. A type that is narrower than
+/// 32 bits has its ends set on the float, where a NaN stays one.
+fn float_to_int(out: &mut Code, f: FloatTy, ty: IntTy) -> Option<()> {
+    let (most, least) = (FloatBinaryOp::Minimum, FloatBinaryOp::Maximum);
+    let to = match ty {
+        IntTy::U64 | IntTy::I64 => Ty::I64,
+        IntTy::U32 | IntTy::I32 => Ty::I32,
+        IntTy::U8 => {
+            bounded(out, f, most, 0x437f_0000, 0x406f_e000_0000_0000);
+            Ty::I32
+        }
+        IntTy::U16 => {
+            bounded(out, f, most, 0x477f_ff00, 0x40ef_ffe0_0000_0000);
+            Ty::I32
+        }
+        IntTy::I8 => {
+            bounded(out, f, most, 0x42fe_0000, 0x405f_c000_0000_0000);
+            bounded(out, f, least, 0xc300_0000, 0xc060_0000_0000_0000);
+            Ty::I32
+        }
+        IntTy::I16 => {
+            bounded(out, f, most, 0x46ff_fe00, 0x40df_ffc0_0000_0000);
+            bounded(out, f, least, 0xc700_0000, 0xc0e0_0000_0000_0000);
+            Ty::I32
+        }
+        _ => return None,
+    };
+    out.push(Instr::Change(Conversion::TruncateSaturating(to, f, sign_of(ty))));
+    if let Ty::I32 = to {
+        out.push(Instr::Change(Conversion::ExtendI32(sign_of(ty))));
+    }
+    Some(())
+}
+
+/// How a cast's code finds its operand on the stack, and leaves its result there.
+#[derive(Clone, Copy)]
+enum Form {
+    AsAWord(IntTy),
+    AsAFloat(FloatTy),
+}
+
+/// The code of a cast between these, one of them a float. Every kind of cast has the same: where MIR's strict
+/// ones need a number that fits, this gives that number.
+fn cast_code(out: &mut Code, from: Form, into: Form) -> Option<()> {
+    match (from, into) {
+        (Form::AsAWord(_), Form::AsAWord(_)) => return None,
+        (Form::AsAWord(ty), Form::AsAFloat(f)) => int_to_float(out, ty, f)?,
+        (Form::AsAFloat(f), Form::AsAWord(ty)) => float_to_int(out, f, ty)?,
+        (Form::AsAFloat(f), Form::AsAFloat(g)) => float_change(out, f, g),
+    }
+    Some(())
+}
+
 /// The modulus that widens a system call's operand of this type with zeros, or 0 if it needs none.
 fn call_modulus(ty: MirTy) -> Option<u64> {
     match ty {
@@ -308,6 +399,13 @@ impl<'c, 'a> Inside<'c, 'a> {
             }
             _ => None,
         }
+    }
+
+    fn number_form(&self, ty: MirTy) -> Option<Form> {
+        if let MirTy::Int(own) = self.program.scalar(self.concrete(ty)?)? {
+            return Some(Form::AsAWord(own));
+        }
+        Some(Form::AsAFloat(self.float_type(ty)?))
     }
 
     /// The two words of an operand of at most 16 bytes.
@@ -782,6 +880,29 @@ impl<'c, 'a> Inside<'c, 'a> {
         }
     }
 
+    fn number_cast(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        types: (MirTy, MirTy),
+        a: &Operand,
+    ) -> Option<()> {
+        let home = self.plan.home(to)?;
+        let from = self.number_form(types.0)?;
+        let into = self.number_form(types.1)?;
+        passed_code(out, self.as_word(a)?);
+        if let Form::AsAFloat(f) = from {
+            to_float(out, f);
+        }
+        cast_code(out, from, into)?;
+        if let Form::AsAFloat(f) = into {
+            from_float(out, f);
+        }
+        keep(out, h.temporary, home);
+        Some(())
+    }
+
     /// With every home in the frame.
     fn special(
         &mut self,
@@ -808,16 +929,11 @@ impl<'c, 'a> Inside<'c, 'a> {
                 keep(out, h.temporary, home);
                 Some(())
             }
-            Rvalue::RoundingCast(_, old, new, a) => {
-                let home = self.plan.home(to)?;
-                let from = self.float_type(*old)?;
-                let into = self.float_type(*new)?;
-                passed_code(out, self.as_word(a)?);
-                to_float(out, from);
-                float_change(out, from, into);
-                from_float(out, into);
-                keep(out, h.temporary, home);
-                Some(())
+            Rvalue::Cast(old, new, a)
+            | Rvalue::TruncatingCast(old, new, a)
+            | Rvalue::SaturatingCast(old, new, a)
+            | Rvalue::RoundingCast(_, old, new, a) => {
+                self.number_cast(out, h, to, (*old, *new), a)
             }
             _ => None,
         }
@@ -859,18 +975,9 @@ impl<'c, 'a> Inside<'c, 'a> {
         self.keep_mem(out, h, home)
     }
 
-    /// An operand as a float: from its `f64` local, or its word, reinterpreted.
-    fn float_pushed(&self, out: &mut Code, h: Homes<'_>, f: FloatTy, it: Passed) -> Option<()> {
+    fn passed_word(&self, out: &mut Code, h: Homes<'_>, it: Passed) -> Option<()> {
         match it {
-            Passed::WordAt(depth) => {
-                if let (FloatTy::F64, Access::InLocal(index, true)) =
-                    (f, home_access(h.promoted, depth, Width::Bits64))
-                {
-                    out.push(Instr::LocalGet(index));
-                    return Some(());
-                }
-                self.frame(h).load_below(out, depth, Width::Bits64)?;
-            }
+            Passed::WordAt(depth) => self.frame(h).load_below(out, depth, Width::Bits64)?,
             Passed::AddressAt(_) => {
                 if !h.promoted.is_empty() {
                     return None;
@@ -879,6 +986,18 @@ impl<'c, 'a> Inside<'c, 'a> {
             }
             Passed::ANumber(n) => number_code(out, n),
         }
+        Some(())
+    }
+
+    /// An operand as a float: from its `f64` local, or its word, reinterpreted.
+    fn float_pushed(&self, out: &mut Code, h: Homes<'_>, f: FloatTy, it: Passed) -> Option<()> {
+        if let (Passed::WordAt(depth), FloatTy::F64) = (it, f) {
+            if let Access::InLocal(index, true) = home_access(h.promoted, depth, Width::Bits64) {
+                out.push(Instr::LocalGet(index));
+                return Some(());
+            }
+        }
+        self.passed_word(out, h, it)?;
         to_float(out, f);
         Some(())
     }
@@ -897,7 +1016,33 @@ impl<'c, 'a> Inside<'c, 'a> {
         self.keep_in(out, h, home)
     }
 
-    /// A float operation or rounding cast. An `f64` result stays a float until it is kept.
+    /// An `f64` result stays a float until it is kept.
+    fn number_cast_in(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        to: u32,
+        types: (MirTy, MirTy),
+        a: &Operand,
+    ) -> Option<()> {
+        let home = self.plan.home(to)?;
+        let from = self.number_form(types.0)?;
+        let into = self.number_form(types.1)?;
+        let it = self.as_word(a)?;
+        match from {
+            Form::AsAWord(_) => self.passed_word(out, h, it)?,
+            Form::AsAFloat(f) => self.float_pushed(out, h, f, it)?,
+        }
+        cast_code(out, from, into)?;
+        match into {
+            Form::AsAWord(_) => {}
+            Form::AsAFloat(FloatTy::F64) => return self.keep_float(out, h, home),
+            Form::AsAFloat(FloatTy::F32) => from_float(out, FloatTy::F32),
+        }
+        self.keep_in(out, h, home)
+    }
+
+    /// A float operation or a cast. An `f64` result stays a float until it is kept.
     fn float_code(
         &mut self,
         out: &mut Code,
@@ -920,18 +1065,11 @@ impl<'c, 'a> Inside<'c, 'a> {
                 float_operation(out, *op, f)?;
                 self.keep_in(out, h, home)
             }
-            Rvalue::RoundingCast(_, old, new, a) => {
-                let home = self.plan.home(to)?;
-                let from = self.float_type(*old)?;
-                let into = self.float_type(*new)?;
-                let it = self.as_word(a)?;
-                self.float_pushed(out, h, from, it)?;
-                float_change(out, from, into);
-                if let FloatTy::F64 = into {
-                    return self.keep_float(out, h, home);
-                }
-                from_float(out, into);
-                self.keep_in(out, h, home)
+            Rvalue::Cast(old, new, a)
+            | Rvalue::TruncatingCast(old, new, a)
+            | Rvalue::SaturatingCast(old, new, a)
+            | Rvalue::RoundingCast(_, old, new, a) => {
+                self.number_cast_in(out, h, to, (*old, *new), a)
             }
             _ => None,
         }

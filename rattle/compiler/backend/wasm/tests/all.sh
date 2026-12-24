@@ -7,6 +7,8 @@
 # For each program, without -O3 and with it:
 # - `rattle build --unproved --target wasm32` and DUMP (tests/dump) have to write the same module;
 # - the AnTT backend has to compute the same bytes and find the same layout (compare.py --survey);
+#   The survey asks the bootstrap's x86 backend what a function names. That one refuses the casts of `casts`, so only
+#   its bytes are compared, with our layout: the theorem holds for each.
 # - in Node, the module has to print what the interpreter prints for the same MIR, and end the same way.
 #   `clocks` and `channel` are left out of that: the interpreter has no such calls. workerd.mjs runs `channel`.
 #
@@ -62,7 +64,9 @@ for program; do
             --crate-name "$program" --output "$at.built" "${listed[@]}" "$program=$root$below" 2> "$at.notes" ||
             { cat "$at.notes"; fail "$at: build"; continue; }
         cmp "$at.built" "$at.wasm" || fail "$at: the build's module isn't the dump's"
-        python3 "$here/compare.py" --survey --path "$path" --main "$main" --depth "$depth" \
+        survey=(--survey)
+        [[ $program != casts ]] || survey=()
+        python3 "$here/compare.py" ${survey[@]+"${survey[@]}"} --path "$path" --main "$main" --depth "$depth" \
             "$antt" "$at.terms" "$at.layout" "$at.wasm" "$at.work" > "$at.compared" 2>&1 || fail "$at: compare.py"
         echo "$at: $(paste -sd' ' "$at.compared")"
         [[ $program != clocks && $program != channel ]] || continue
