@@ -148,6 +148,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       skip_heavy: ${{ steps.classify.outputs.skip_heavy }}
+      wasm: ${{ steps.wasm.outputs.wasm }}
     steps:
       - name: Isolate AnTT and Bazel caches
         run: |
@@ -221,6 +222,17 @@ jobs:
           printf '  %s\n' "${files[@]:-}"
           echo "skip_heavy=${skip_heavy}"
           echo "skip_heavy=${skip_heavy}" >> "$GITHUB_OUTPUT"
+
+      - name: Does it reach the wasm32 backend's own AnTT project?
+        id: wasm
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=HEAD^1 ;; # HEAD is GitHub's merge of the two.
+            workflow_dispatch) base=$(git merge-base origin/main HEAD) ;;
+            *) base=HEAD ;;
+          esac
+          echo "wasm=$(python3 -I .github/scripts/affected.py --wasm "$base")" | tee -a "$GITHUB_OUTPUT"
 
       - name: Check caretaker files, workflow pins, YAML, and Windows filenames
         run: |
@@ -538,6 +550,46 @@ jobs:
         if: always()
         run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
+  # It needs no compiler and no machine of ours, so forks get it too.
+  wasm-logic:
+    name: wasm-logic
+    needs: hygiene
+    if: github.event_name != 'push' && needs.hygiene.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: antt checks the four libraries
+        run: .github/scripts/wasm-check.sh logic "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/checks"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
   rattle-tests:
     name: bazel-test
     needs: [hygiene, published-compiler]
@@ -651,7 +703,7 @@ jobs:
 
   result:
     name: ci
-    needs: [contract-guard, hygiene, published-compiler, rattle-tests]
+    needs: [contract-guard, hygiene, published-compiler, rattle-tests, wasm-logic]
     if: always() && github.event_name != 'push' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -683,6 +735,8 @@ jobs:
           PUBLISHED_COMPILER: ${{ needs.published-compiler.result }}
           BAZEL_TEST: ${{ needs.rattle-tests.result }}
           SKIP_HEAVY: ${{ needs.hygiene.outputs.skip_heavy }}
+          WASM: ${{ needs.hygiene.outputs.wasm }}
+          WASM_LOGIC: ${{ needs.wasm-logic.result }}
         run: |
           set -euo pipefail
           fail=0
@@ -692,6 +746,7 @@ jobs:
           }
           need docs-rules-hygiene "$HYGIENE" success
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then need contract-guard "$CONTRACT_GUARD" success; fi
+          if [ "$WASM" != false ]; then need wasm-logic "$WASM_LOGIC" success; fi
           if [ "$SKIP_HEAVY" = true ]; then
             echo "Only documents and workflows changed, so there is nothing to build."
           else

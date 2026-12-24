@@ -2,6 +2,8 @@
 """Says whether a Bazel run is good: nothing failed but what .github/known-failures.json lists.
 
 known_failures.py judge EVENTS REPORT [--all]  writes what the run showed to REPORT, and fails if the run isn't good
+known_failures.py checks REPORT [TARGET STATUS LOG]..
+                                               the same for checks outside Bazel, whose step is `wasm-check`
 known_failures.py shorter OLD NEW              fails if the list NEW allows anything that OLD doesn't
 known_failures.py propose REPORT               prints the list without what is gone, and with errors in place of `unlisted`
 known_failures.py notes REPORT COMMIT RUN      puts what passed into a release's notes, from its input to its output
@@ -148,7 +150,27 @@ def seen_by(target, unbuilt):
 
 
 def judge(lines, known, has_all=False):
-    failed, unbuilt, passed, code = read_run(lines)
+    return compare(*read_run(lines), known, has_all)
+
+
+def judge_checks(checks, known):
+    """For (target, status, output) of each check that ran on its own. They are all there are."""
+    failed = {}
+    for target, status, text in checks:
+        if status:
+            # antt writes FILE:LINE:COLUMN: KIND: MESSAGE. A line moves with any edit above it, so it isn't kept.
+            own = re.findall(r"^(\S+\.antt):\d+:\d+: ([A-Z]\w*: .*)$", text, re.MULTILINE)
+            shown = "\n".join(it for it in text.splitlines() if not own or re.match(r"\S+\.antt:\d+:\d+: ", it))
+            failed[target, "wasm-check"] = {"errors": errors_in(text) | {f"{file}: {it}" for file, it in own}, "tail": tail(shown)}
+    passed = {it for it, status, _ in checks if not status}
+    ours = {name: errors for name, errors in known.items() if name[1] == "wasm-check"}
+    report = compare(failed, {}, passed, 1 if failed else 0, ours, False)
+    report["out_of_date"] += [{"target": name[0], "step": name[1], "errors": sorted(ours[name] or [])}
+                              for name in sorted(ours) if name[0] in passed]
+    return report
+
+
+def compare(failed, unbuilt, passed, code, known, has_all):
     broken = {target for target, step in failed if step != "test"}
     for target, causes in unbuilt.items():
         if not causes or not causes <= broken:
@@ -173,11 +195,11 @@ def judge(lines, known, has_all=False):
     is_complete = code in ENDED and bool(passed or (failed and not has_all))
     if is_complete:
         for name, allowed in sorted(known.items()):
-            if name not in failed:
+            if name not in failed and name[1] != "wasm-check":
                 # Of an action, only a run that had everything can say that it would have run.
                 if has_all or (name[1] == "test" and name[0] in passed):
                     out_of_date.append({"target": name[0], "step": name[1], "errors": sorted(allowed or [])})
-            elif allowed and not failed[name]["errors"] - allowed and allowed - failed[name]["errors"]:
+            elif allowed and name in failed and not failed[name]["errors"] - allowed and allowed - failed[name]["errors"]:
                 out_of_date.append({"target": name[0], "step": name[1], "errors": sorted(allowed - failed[name]["errors"])})
     return {
         "complete": is_complete, "good": is_complete and not new, "all": has_all, "bazel_status": code, "passed": len(passed),
@@ -225,21 +247,28 @@ def notes(before, report, commit, run):
     return "\n\n".join([kept, PASSED, f"At {commit}, in [the last full run]({run}):", *describe(report)]) + "\n"
 
 
+def finish(result, report):
+    Path(report).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
+    text = "\n".join(describe(result))
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+            file.write(text + "\n\n")
+    return 0 if result["good"] else 1
+
+
 def main(words):
     match words:
+        case ["checks", report, *rest] if rest and len(rest) % 3 == 0:
+            checks = [(target, int(status), Path(log).read_text(encoding="utf-8", errors="replace"))
+                      for target, status, log in zip(*[iter(rest)] * 3)]
+            return finish(judge_checks(checks, read_list(LIST)), report)
         case ["judge", events, report, *options] if options in ([], ["--all"]):
             found = []
             if Path(events).is_file():
                 with open(events, encoding="utf-8", errors="replace") as lines:
                     found = list(lines)
-            result = judge(found, read_list(LIST), bool(options))
-            Path(report).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
-            text = "\n".join(describe(result))
-            print(text)
-            if os.environ.get("GITHUB_STEP_SUMMARY"):
-                with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
-                    file.write(text + "\n\n")
-            return 0 if result["good"] else 1
+            return finish(judge(found, read_list(LIST), bool(options)), report)
         case ["shorter", old, new]:
             longer = list(shorter(read_list(old), read_list(new)))
             for it in longer:

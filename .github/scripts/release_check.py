@@ -34,7 +34,7 @@ def has_passed(repository, commit, run=gh):
     runs = run(f"repos/{repository}/actions/workflows/full.yml/runs?branch=main&head_sha={commit}&per_page=50",
                "--jq", ".workflow_runs[].id").split()
     return any(
-        "success" in run(f"repos/{repository}/actions/runs/{it}/jobs", "--jq", ".jobs[] | select(.name == \"full-check\") | .conclusion").split()
+        "success" in run(f"repos/{repository}/actions/runs/{it}/jobs", "--jq", ".jobs[] | select(.name == \"full-good\") | .conclusion").split()
         for it in runs)
 
 
