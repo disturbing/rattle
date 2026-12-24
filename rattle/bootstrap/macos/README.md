@@ -27,7 +27,7 @@ python3 -B rattle/bootstrap/macos/check_programs.py --jobs 4               # eve
 python3 -B rattle/bootstrap/macos/check_programs.py tests/language/...    # or some of it
 ```
 
-`rebuild_local.py` starts from the `rattle` and `libantt_facade.dylib` in `build/`, and needs `antt` (`cargo build --release --manifest-path antt/Cargo.toml`). `prepare_std.py` caches the compiled standard library crates in `build/arm64-library/`, keyed by the compiler and the library sources.
+`rebuild_local.py` starts from the `rattle` and `libantt_facade.dylib` in `build/`, and needs `antt` (`cd antt && cargo build --release --locked`). `prepare_std.py` caches the compiled standard library crates in `build/arm64-library/`, keyed by the compiler and the library sources.
 
 ## Self-Hosted Fixed-Point Check
 
@@ -148,8 +148,9 @@ mkdir -p build/ray_tracer
 ### Full Bootstrap (Stage 0 → Stage 1 → Stage 2 → Stage 3 == Stage 4)
 
 ```sh
-# 1. Build native macOS AnTT (`antt` and `antt-core`, which runs the Aeneas-verified `proved` kernel)
-cargo build --release --manifest-path antt/Cargo.toml
+# 1. Build native macOS AnTT (`antt` and `antt-core`, which runs the Aeneas-verified `proved` kernel).
+#    rustup only takes the toolchain of rust-toolchain.toml from inside antt/
+(cd antt && RUSTC_WRAPPER= cargo build --release --locked)
 
 # 2. Generate AnTT mounts and computed Rattle compiler sources
 python3 rattle/bootstrap/macos/generate_mounts.py
@@ -166,6 +167,41 @@ python3 rattle/bootstrap/macos/build_rattle.py self-host build/stage1/bootstrap 
 # 5. Verify everything end-to-end
 ./rattle/bootstrap/macos/rattle-macos self-test
 ```
+
+## Releases
+
+`install.sh` installs an archive that [`package.py`](../release/package.py) made. It needs macOS 15 or later on Apple silicon, and only tools that macOS has: no Docker, Xcode, Git or Python. It checks each archive's SHA-256 before it unpacks it. `RATTLE_PROOFS=1` adds the recorded proofs of the library, for programs whose proofs use it.
+
+```sh
+curl -fsSL https://github.com/disturbing/rattle/releases/latest/download/install.sh | sh
+R=~/.rattle/rattle-VERSION-arm64-macos
+
+# Build with the compiled standard library
+rattle build --unproved --target arm64-macos --crate-name hello --output hello $(cat $R/std.crates) hello=hello.rt,core,std
+
+# Check the logic once, which RATTLE_PROOFS=1 makes unnecessary. Then prove a program and build it from its MIR
+mkdir $R/checked && rattle logic --crate-name checked_linux_logic --output $R/checked --threads 8 $(cat $R/logic.words)
+rattle theorem --crate-name NAME --output NAME.theorem --checked-logic $R/checked $(cat $R/logic.words) \
+  --antt Lib.antt=proofs/Lib.antt --untracked NAME.rt
+rattle verdict --crate-name NAME --target arm64-macos --output NAME --checked-logic $R/checked $(cat $R/logic.words) NAME.theorem
+```
+
+A program over `core` also needs `--interface $R/lib/core.rti --contracts $R/proofs/core.contracts` for its theorem, and `$R/proofs/core.theorem` before its own for its verdict. As above, the verdict covers the MIR and not the ARM64 code.
+
+To make a release, build the compiler as above and commit everything. Then:
+
+```sh
+P=rattle/bootstrap/release/package.py
+python3 $P notices build/notices
+python3 $P pack --system arm64-macos --compiler build/rattle --notices build/notices dist
+tar -xJf dist/rattle-*-arm64-macos.tar.xz -C build
+python3 rattle/bootstrap/macos/prove_library.py --interfaces build/rattle-*-arm64-macos/lib build/library-proofs \
+  core os access global alloc heap  # not std: three of its functions have goals that AnTT doesn't prove
+python3 $P pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
+python3 $P finish dist
+```
+
+`finish` writes `install.sh` and `SHA256SUMS` for all archives in the folder, so those of other systems go there first. `test_install.py` tests the installer without a release.
 
 ## Architecture Highlights
 
