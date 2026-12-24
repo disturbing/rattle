@@ -5,6 +5,7 @@
 
 use cli::arguments::{Arguments, has_name, name_and_path, parse_name};
 use cli::disk;
+use driver::Written;
 use link_versions::Versions;
 use mir_library::Layouts;
 use resolve::Interface;
@@ -26,6 +27,8 @@ pub struct Crate<'a> {
     pub variables: Vec<(String, String)>,
     /// Whether a `.windows.rt` file stands in for its `.rt` file.
     pub is_windows: bool,
+    /// How the program has its files' paths.
+    pub written: Option<Written>,
     pub is_library: bool,
     /// Whether some source depends on it.
     pub is_wanted: bool,
@@ -102,15 +105,16 @@ impl Interfaces {
     }
 }
 
-/// Each word is `NAME=PATH`, with a comma and a name for each dependency.
+/// Each word is `NAME=PATH`, with a comma and a name for each dependency. `starts` is as in `Written::of_root`.
 #[never_panics]
 pub fn parse<'a>(
     words: &'a [&'a str],
     arguments: &Arguments<'_>,
+    starts: &[String],
 ) -> Result<Vec<Crate<'a>>, String> {
     let (mut crates, mut names, mut first_named) = (Vec::new(), HashMap::new(), HashMap::new());
     for &word in words {
-        let mut it = parse_one(word, &names, &crates, &mut first_named, arguments)?;
+        let mut it = parse_one(word, &names, &crates, &mut first_named, arguments, starts)?;
         if names.insert(it.name, it.position).is_some() {
             return Err(format!("error: two crates are named `{}`", it.name));
         }
@@ -194,6 +198,7 @@ fn parse_one<'a>(
     crates: &[Crate<'a>],
     first_named: &mut HashMap<usize, usize>,
     arguments: &Arguments<'_>,
+    starts: &[String],
 ) -> Result<Crate<'a>, String> {
     let (name, rest) = name_and_path(word)?;
     let mut parts = rest.split(",");
@@ -214,6 +219,7 @@ fn parse_one<'a>(
 
     // Crates share the load of the built ones that they start with, however each names them.
     named.sort_by_key(|it| it.0);
+    let is_library = has_name(&arguments.library_crates, name);
     let below: Vec<usize> = named.iter().map(|it| it.1).collect();
     let dependencies: Vec<&str> = named.iter().map(|it| it.2).collect();
     Ok(Crate {
@@ -225,7 +231,8 @@ fn parse_one<'a>(
         edition: arguments.edition_of(name),
         variables: arguments.variables_of(name),
         is_windows: arguments.is_windows,
-        is_library: has_name(&arguments.library_crates, name),
+        written: Written::of_root(path, name, is_library, starts),
+        is_library,
         is_wanted: false,
         given: dependencies.clone(),
         partners: Vec::new(),

@@ -1,0 +1,84 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The paths that a program has in it, for its panics and `file!`. A program shouldn't say where the one who built it
+//! keeps files, so `rattle build` writes none that is absolute. The compiler's own messages have the real ones.
+
+/// How a crate with an absolute root has its files' paths written: with `to` in place of `folder`, which is that of its
+/// root.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Written {
+    name: String,
+    folder: String,
+    to: String,
+}
+
+impl Written {
+    /// `None` for a relative root, whose files' paths stay as they are. `starts` has the folder where the build starts,
+    /// maybe under several names.
+    ///
+    /// A library's files are in `library/NAME/src`, as in Rattle's own tree, wherever it is installed. Any other
+    /// crate's are relative to `starts` if they are below, and else to their root's folder, which is then called NAME.
+    pub fn of_root(root: &str, name: &str, is_library: bool, starts: &[String]) -> Option<Written> {
+        let root = with_slashes(root);
+        if !is_absolute(root.as_str()) {
+            return None;
+        }
+        let (folder, _) = root.rsplit_once('/')?;
+        let mut to = String::from(name);
+        if is_library {
+            to = format!("library/{name}/src");
+        } else {
+            for start in starts {
+                let start = with_slashes(start.as_str());
+                // From the top of the file system, a relative path would say as much as an absolute one.
+                if !start.trim_end_matches('/').contains('/') {
+                    continue;
+                }
+                if let Some(rest) = below(start.as_str(), folder) {
+                    to = String::from(rest);
+                    break;
+                }
+            }
+        }
+        Some(Written { name: String::from(name), folder: String::from(folder), to })
+    }
+
+    /// The path of one of the crate's files as the program has it.
+    pub fn path(&self, path: &str) -> String {
+        let path = with_slashes(path);
+        if let Some(rest) = below(self.folder.as_str(), path.as_str()) {
+            return if self.to.is_empty() { String::from(rest) } else { format!("{}/{rest}", self.to) };
+        }
+        if !is_absolute(path.as_str()) {
+            return path;
+        }
+        // An absolute `#[path]` led there.
+        let file = path.rsplit_once('/').map_or(path.as_str(), |it| it.1);
+        format!("{}/{file}", self.name)
+    }
+}
+
+/// `/a`, `C:/a`, `C:\a` or `\\host\a`. The first is Unix's, the others Windows's.
+fn is_absolute(path: &str) -> bool {
+    path.starts_with("/") || is_of_windows(path)
+}
+
+fn is_of_windows(path: &str) -> bool {
+    match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        [b'\\', b'\\', ..] => true,
+        _ => false,
+    }
+}
+
+/// On Unix `\` is like any other character of a name.
+fn with_slashes(path: &str) -> String {
+    if is_of_windows(path) { path.replace("\\", "/") } else { String::from(path) }
+}
+
+/// What follows the folder in the path, or nothing if they are the same.
+fn below<'a>(folder: &str, path: &'a str) -> Option<&'a str> {
+    let rest = path.strip_prefix(folder.trim_end_matches('/'))?;
+    if rest.is_empty() { Some(rest) } else { rest.strip_prefix("/") }
+}

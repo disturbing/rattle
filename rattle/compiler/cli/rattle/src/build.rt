@@ -37,9 +37,30 @@ use object::Object;
 use objects::{Afterward, Policy, Shelved};
 use pool::{Pool, Started};
 use schedule::{STEPS_PER_CRATE, Schedule};
+use std::env;
 
 /// A build that defines this many symbols gives its memory back side by side, however short its source is.
 const DEFINITIONS_OF_A_BRIEF_BUILD: usize = 1024;
+
+/// The folder where the build starts, as the host names it and as the shell does: a link may be in the way.
+#[never_panics]
+#[unconfined]
+fn starts() -> Vec<String> {
+    let Ok(host) = env::current_dir() else {
+        return Vec::new();
+    };
+    let Some(host) = host.as_path().to_str() else {
+        return Vec::new();
+    };
+    let mut found = vec![String::from(host)];
+    // If something else than a shell started the build, this may be another folder, which has another name.
+    if let Ok(shell) = env::var("PWD") {
+        if shell.rsplit_once('/').map(|it| it.1) == host.rsplit_once('/').map(|it| it.1) {
+            found.push(shell);
+        }
+    }
+    found
+}
 
 /// The pool may grow to `most_threads`.
 #[never_panics]
@@ -50,7 +71,7 @@ pub fn build(
     started: &Started,
     most_threads: usize,
 ) -> Result<(), Failure> {
-    let listed = crates::parse(&arguments.inputs, arguments)?;
+    let listed = crates::parse(&arguments.inputs, arguments, &starts())?;
     if arguments.is_incremental {
         return incremental::run(arguments, &listed, pool).map_err(Failure::from);
     }
