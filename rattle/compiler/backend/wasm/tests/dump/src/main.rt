@@ -4,10 +4,13 @@
 //! What `compare.py` needs of a program: the MIR that the backend compiles, as terms, and the layout and the module
 //! that it made. Only tests use it.
 //!
-//!     dump NAME OUTPUT plain|checked BODIES...
+//!     dump NAME OUTPUT plain|o3|sunk|checked BODIES...
 //!
 //! NAME is the crate with `main`, and BODIES what `rattle bodies` wrote for each crate, dependencies first. It takes
-//! the MIR through the same steps as `rattle build --target wasm32`, so the module has to be the one that this writes.
+//! the MIR through the same steps as `rattle build --target wasm32`, so the module has to be the one that this writes:
+//! `plain` is what a build without `-O3` does, and `checked` one with it. `o3` and `sunk` leave out rewrites that come
+//! after the optimizer, and `compare.py` takes them with `--path plain` and `--path sunk`.
+//!
 //! It writes OUTPUT.terms, OUTPUT.layout and OUTPUT.wasm, and prints the id of `main` and the depth limit of types.
 
 #![targets("x86_64-linux")]
@@ -50,12 +53,14 @@ fn run(words: &[String]) -> Result<(), String> {
     let (Some(name), Some(output), Some(path), Some(files)) =
         (words.get(0), words.get(1), words.get(2), words.get(3..))
     else {
-        return Err(String::from("error: expected NAME OUTPUT plain|checked BODIES..."));
+        return Err(String::from("error: expected NAME OUTPUT plain|o3|sunk|checked BODIES..."));
     };
-    let is_o3 = match path.as_str() {
-        "plain" => false,
-        "checked" => true,
-        _ => return Err(String::from("error: expected plain or checked")),
+    let (is_o3, rewrites) = match path.as_str() {
+        "plain" => (false, Rewrites::None),
+        "o3" => (true, Rewrites::None),
+        "sunk" => (true, Rewrites::Sinking),
+        "checked" => (true, Rewrites::SinkingAndChecks),
+        _ => return Err(String::from("error: expected plain, o3, sunk or checked")),
     };
     let limits = CompilationConfig::default();
     let (mut hints, mut crates) = (Vec::new(), Vec::new());
@@ -85,7 +90,6 @@ fn run(words: &[String]) -> Result<(), String> {
         }
     }
     let source = Source { limits, main, functions, declarations };
-    let rewrites = if is_o3 { Rewrites::SinkingAndChecks } else { Rewrites::None };
     let (built, layout) =
         wasm32::compile_with_layout(&source, rewrites).map_err(|error| format!("error: {error}"))?;
     disk::write(&format!("{output}.terms"), terms::of_crates(&units).as_bytes())?;
