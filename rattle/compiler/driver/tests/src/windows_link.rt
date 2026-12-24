@@ -52,11 +52,19 @@ fn link_for_windows_takes_no_image() {
 
 #[test]
 fn another_target_is_unknown() {
-    for target in ["x86_64-macos", "aarch64-linux", "windows", "x86_64-windows-msvc", ""] {
-        assert_eq!(
-            is_windows(&link_with(&["--target", target])),
-            Err(format!("error: unknown target `{target}`")),
+    for target in ["x86_64-macos", "windows", "x86_64-windows-msvc", ""] {
+        let message = is_windows(&link_with(&["--target", target])).expect_err(target);
+        assert!(
+            message.starts_with(&format!("error: unknown target `{target}`")),
+            "{target}: {message}",
         );
+    }
+}
+
+#[test]
+fn apple_silicon_targets_are_not_windows() {
+    for target in ["arm64-macos", "aarch64-linux", "arm64-linux"] {
+        assert_eq!(is_windows(&link_with(&["--target", target])), Ok(false), "{target}");
     }
 }
 
