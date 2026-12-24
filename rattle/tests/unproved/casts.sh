@@ -47,6 +47,34 @@ fn main() -> u8 {
     if CUT != black_box(133u8) {
         return 7;
     }
+    // A negative number to a wider unsigned type: its sign fills the high bits.
+    if black_box(-3i32) as u64 != black_box(0xFFFF_FFFF_FFFF_FFFDu64) {
+        return 8;
+    }
+    if black_box(-3i32) as usize != black_box(0xFFFF_FFFF_FFFF_FFFDusize) {
+        return 9;
+    }
+    if black_box(-3i16) as u64 != black_box(0xFFFF_FFFF_FFFF_FFFDu64) {
+        return 10;
+    }
+    if black_box(-3i16) as u32 != black_box(0xFFFF_FFFDu32) {
+        return 11;
+    }
+    if black_box(-3i8) as u32 != black_box(0xFFFF_FFFDu32) {
+        return 12;
+    }
+    if black_box(-3i8) as u16 != black_box(0xFFFDu16) {
+        return 13;
+    }
+    if black_box(-3i8) as u64 != black_box(0xFFFF_FFFF_FFFF_FFFDu64) {
+        return 14;
+    }
+    if black_box(-3i8) as usize != black_box(0xFFFF_FFFF_FFFF_FFFDusize) {
+        return 15;
+    }
+    if black_box(-3i16) as usize != black_box(0xFFFF_FFFF_FFFF_FFFDusize) {
+        return 16;
+    }
     0
 }
 END
