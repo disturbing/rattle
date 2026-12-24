@@ -17,6 +17,8 @@ The Rattle compiler is written in Rattle, so something else has to compile it fi
 
 For stage 1, AnTT runs a small Rattle compiler that is itself written in AnTT. [The reference front end](../reference/README.md) lowers source to MIR, and a simple backend in `backend/` turns that MIR into an executable. This backend is verified against [the same theorem](../compiler/backend/refinement/README.md) as the main compiler, and AnTT checks its proof directly. That theorem assumes that the reference's MIR never faults, which we don't prove.
 
+No stage proves the compiler's code, so nothing checks there that the number of an `as` fits. From stage 2 on, each step therefore gets `--lossy-casts`, which keeps the low bits, as `rattle build --unproved` does. A compiler that you give for stage 1 may be older than that option, so it doesn't get it.
+
 ## Rechecking proofs
 
 The `rattle` executable normally checks proofs itself, so a buggy compiler could accept a bad proof. For a program without `async`, assembly, or foreign code, you can instead [recheck its proofs](recheck/README.md) with AnTT alone and then compile it with the bootstrap backend.
