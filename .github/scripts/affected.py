@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""affected.py BASE [HEAD]: prints a Bazel query for the tests that a changed compiler has to pass in a pull request.
+
+Every action has the compiler as an input, so when that changes, Bazel's cache has no result for any test or proof.
+All of them take hours. This picks:
+
+- SMOKE, a fixed suite,
+- the tests and the compiler's proofs in each Bazel package that the change touches, and
+- for a package of the compiler or the library, those of the crates that name it, since they rely on its contracts.
+
+full.yml runs the others on main, within the hour. When the compiler is the published one, ci.yml doesn't use this:
+it asks for every test and proof, and Bazel runs those whose inputs changed.
+"""
+
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+
+ROOT = Path(__file__).resolve().parents[2]
+
+# What it accepts and proves, what it has to reject, and the code that it makes, at every level.
+SMOKE = [
+    "//library/core/...",
+    "//tests/errors/...",
+    "//tests/first_programs/...",
+    "//tests/language/...",
+    "//tests/programs/cat/...",
+    "//tests/programs/hello/...",
+    "//tests/runner/...",
+]
+# These have no package of this workspace (rattle/REPO.bazel), or no package at all.
+OUTSIDE = ["third_party/couplet/cases", "third_party/couplet/examples", "tests/outside"]
+
+
+def changed(base, head, root=ROOT):
+    # A renamed file counts in both of its places.
+    words = ["git", "-C", root, "diff", "--name-only", "--no-renames", "-z", base, head]
+    listed = subprocess.run(words, check=True, capture_output=True).stdout
+    return [it for it in listed.decode("utf-8", "surrogateescape").split("\0") if it]
+
+
+def package(path, rattle):
+    """The package of a file, or None."""
+    for folder in PurePosixPath(path).parents:
+        if any(folder.is_relative_to(it) for it in OUTSIDE):
+            return None
+        if (rattle / folder / "BUILD.bazel").is_file():
+            return "" if str(folder) == "." else str(folder)
+    return None
+
+
+def packages(files, rattle):
+    inside = [it.removeprefix("rattle/") for it in files if it.startswith("rattle/")]
+    # The top package has only the compiler itself.
+    return sorted({it for it in (package(path, rattle) for path in inside) if it})
+
+
+def query(names):
+    def without_manual(targets):
+        # A query lists these, though `bazel test //...` skips them. Some need gigabytes, or a processor that the
+        # machine may lack. The compiler's proofs have the tag too, and //compiler:proved lists those.
+        return f"(tests({targets}) except attr(tags, '\\bmanual\\b', tests({targets})))"
+
+    runs = f"({without_manual('//...')} union tests(//compiler:proved))"
+    parts = [without_manual(it) for it in SMOKE]
+    if names:
+        parts.append(f"({runs} intersect ({' union '.join(f'//{it}:*' for it in names)}))")
+    for top in ["compiler", "library"]:
+        touched = [it for it in names if it.split("/")[0] == top]
+        if touched:
+            # Two steps: the crate that names this one, and that crate's test.
+            targets = " union ".join(f"//{it}:*" for it in touched)
+            parts.append(f"({runs} intersect rdeps(//{top}/..., {targets}, 2))")
+    return " union ".join(parts)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        sys.exit(__doc__)
+    found = packages(changed(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "HEAD"), ROOT / "rattle")
+    print(f"Changed packages: {' '.join('//' + it for it in found) or 'none'}", file=sys.stderr)
+    print(query(found))

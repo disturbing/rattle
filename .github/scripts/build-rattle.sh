@@ -11,8 +11,8 @@
 # checked against both sums before it runs, and it is never cached.
 #
 # A seed must know every lang item of library/core. If a change adds one, use the new item in a
-# later change than the one that teaches it to the compiler, or replace the seed: start ci.yml
-# on main by hand with run_bootstrap, publish its artifact rattle-from-antt as a release, and
+# later change than the one that teaches it to the compiler, or replace the seed: start full.yml
+# on main by hand with from_antt, publish its artifact rattle-from-antt as a release, and
 # put its address and the two sums here.
 
 set -euo pipefail
