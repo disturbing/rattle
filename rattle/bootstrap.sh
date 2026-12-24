@@ -35,7 +35,8 @@ bootstrap/mounts/generate.sh
 
 echo "Stage 1"
 if [ "$given" ]; then
-  compile "$given" build/stage1 compiler/cli/bootstrap
+  # It may be older than this tree, so it isn't asked for this tree's options.
+  WITHOUT_LOSSY_CASTS=yes compile "$given" build/stage1 compiler/cli/bootstrap
   link "$given" build/stage1 bootstrap
 else
   compile_with_antt build/stage1/bootstrap

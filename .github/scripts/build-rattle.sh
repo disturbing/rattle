@@ -62,7 +62,7 @@ build_bridge() (
   root() {
     if [ "$1" = library/core ]; then echo build/seed/core/src/lib.rt; else tree_root "$1"; fi
   }
-  compile build/seed/rattle build/seed/bridge compiler/cli/bootstrap
+  WITHOUT_LOSSY_CASTS=yes compile build/seed/rattle build/seed/bridge compiler/cli/bootstrap
   link build/seed/rattle build/seed/bridge bootstrap
 )
 

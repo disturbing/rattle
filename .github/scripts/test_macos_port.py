@@ -47,6 +47,14 @@ class Port(unittest.TestCase):
         script = (ROOT / "rattle/bootstrap/macos/rattle-macos").read_text(encoding="utf-8")
         self.assertIn(f'ARM64_NOTE = "{note[1]}"', script)
 
+    def test_the_compiler_has_the_option_that_the_build_looks_for(self):
+        # A new name would turn it off without an error, since a compiler that lacks it is only noted.
+        usage = (ROOT / "rattle/compiler/cli/src/arguments.rt").read_text(encoding="utf-8")
+        script = (ROOT / "rattle/bootstrap/macos/build_rattle.py").read_text(encoding="utf-8")
+        self.assertIn('cmd += ["--lossy-casts", cname]', script)
+        for option in ("--lossy-casts CRATE", "--library-crates "):
+            self.assertIn("\n  " + option, usage)
+
     def test_the_mounts_keep_the_names_of_constants(self):
         path = ROOT / "rattle/compiler/backend/link/src/elf/format.rt"
         source = path.read_text(encoding="utf-8")
