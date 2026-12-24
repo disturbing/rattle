@@ -55,15 +55,15 @@ stage() {
   # The roots are relative, as in the Linux build: a panic's message holds its file's path. So are the outputs, which keeps
   # the longest command (the link, with every object) far below the 32,767 characters that Windows allows.
   while IFS='|' read -r crate root direct below; do
-    options=()
+    options=(--lossy-casts "$crate")
     for dependency in $direct; do
       options+=(--interface "$out/$dependency.interface" --codegen-interface "$out/$dependency.codegen-interface")
     done
     drain "$jobs"
-    compile "$1" "$out" bodies "$crate" --target "$target" ${options[@]+"${options[@]}"} "$root" &
+    compile "$1" "$out" bodies "$crate" --target "$target" "${options[@]}" "$root" &
     running+=($!)
-    compile "$1" "$out" interface "$crate" --target "$target" ${options[@]+"${options[@]}"} "$root"
-    compile "$1" "$out" codegen-interface "$crate" --target "$target" ${options[@]+"${options[@]}"} "$root"
+    compile "$1" "$out" interface "$crate" --target "$target" "${options[@]}" "$root"
+    compile "$1" "$out" codegen-interface "$crate" --target "$target" "${options[@]}" "$root"
   done < "$sources/crates"
   drain 1
   echo "stage $2: bodies after $((SECONDS - started)) s"
