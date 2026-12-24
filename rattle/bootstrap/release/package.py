@@ -15,6 +15,7 @@ notices and version of Python give the same bytes. An archive holds:
     lib/TARGET/ each library crate, compiled for a target: .rti and .rtc to check against, .rtb to make code from.
                 For x86-64 also its machine code, .rts (.rto for --baseline), and .rtg, the bodies that others copy
     library/    the library's sources and specs, to read
+    wasm/       hosts in JavaScript for what `--target wasm32` makes, with their license and notice
     logic/      the logic that proofs are checked with, by the names in logic.hashes
     notices/    all licenses and notices
     BUILD-INFO  the commit, and the checksums of the files in bin/
@@ -33,10 +34,12 @@ import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 RATTLE = HERE.parents[1]
@@ -47,7 +50,7 @@ import prove_macos  # noqa: E402
 REPO = RATTLE.parent
 FACADE = REPO / "build/macos-facade-dylib"
 
-# What `build` takes the compiled library for. x86_64-windows isn't here, since `build` writes no Windows program.
+# What the library is compiled for. A build for wasm32 takes the files of x86_64-linux.
 TARGETS = ("x86_64-linux", "arm64-macos", "aarch64-linux")
 
 # In the order of their dependencies, with those.
@@ -67,6 +70,13 @@ SYSTEMS = {
     "arm64-linux": ("rattle",),
     "x86_64-linux": ("rattle",),
     "x86_64-linux-baseline": ("rattle",),  # for processors without AVX2 and what came with it
+    "x86_64-windows": ("rattle.exe", "rattle_host.dll"),
+}
+
+# How each installer writes the checksum of an archive. It gets those that it can unpack.
+INSTALLERS = {
+    "install.sh": (".tar.xz", "    {system}) echo {sum} ;;"),
+    "install.ps1": (".zip", "    '{system}' = '{sum}'"),
 }
 
 LICENSES = re.compile(r"^(MIT|Apache-2\.0|LLVM-exception|Unlicense|0BSD|Zlib|Unicode-3\.0|OR|AND|WITH|[ ()/])+$")
@@ -176,6 +186,23 @@ def check_macos(files):
         run("codesign", "--verify", "--strict", file)
 
 
+def check_linux(file):
+    """The file has to run on any Linux, so it asks for no dynamic linker and no C library."""
+    data = file.read_bytes()
+    if data[:6] != b"\x7fELF\2\1":
+        sys.exit(f"{file.name} is not a 64-bit ELF file")
+    at, = struct.unpack_from("<Q", data, 32)
+    size, count = struct.unpack_from("<HH", data, 54)
+    kinds = {struct.unpack_from("<I", data, at + size * it)[0] for it in range(count)}
+    interpreter, needed = 3, 1
+    if interpreter in kinds:
+        sys.exit(f"{file.name} asks for a dynamic linker")
+    for it in range(count):
+        kind, _, start, _, _, length = struct.unpack_from("<IIQQQQ", data, at + size * it)
+        if kind == 2 and any(tag == needed for tag, _ in struct.iter_unpack("<qQ", data[start:start + length])):
+            sys.exit(f"{file.name} asks for a shared library")
+
+
 def compile_library(compiler, target, folder):
     """The paths are relative, since the compiler may keep them for its messages. A target has files of its own, since
     a source file can have a twin that takes its place for one target."""
@@ -187,14 +214,16 @@ def compile_library(compiler, target, folder):
         root = f"library/{name}/src/lib.rt"
         run(compiler, "interface", *flags, "--codegen-output", folder / f"{name}.rtc",
             "--output", folder / f"{name}.rti", root, cwd=RATTLE)
-        if target.startswith(("arm64-", "aarch64-")):
-            run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb", root, cwd=RATTLE)
-            continue
-        run(compiler, "bodies", *flags, "--output", folder / f"{name}.rtb",
+        # In an unproved build, `as` keeps the low bits of a number that doesn't fit, so here too.
+        run(compiler, "bodies", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rtb",
             "--export-output", folder / f"{name}.rtg", root, cwd=RATTLE)
+        if target.startswith(("arm64-", "aarch64-")):
+            (folder / f"{name}.rtg").unlink()
+            continue
         run(compiler, "object", "--target", target, "--crate-name", name, "--output", folder / f"{name}.rts",
             folder / f"{name}.rtb", *(folder / f"{dep}.rtg" for dep in deps), cwd=RATTLE)
-        run(compiler, "object", "--baseline", *flags, "--output", folder / f"{name}.rto", root, cwd=RATTLE)
+        run(compiler, "object", "--baseline", *flags, "--lossy-casts", name, "--output", folder / f"{name}.rto", root,
+            cwd=RATTLE)
 
 
 def copy_sources(target):
@@ -232,6 +261,15 @@ def check_names_no_folder(root):
                 sys.exit(f"{file.relative_to(root)} names a folder of this machine")
 
 
+def targets_of(system):
+    """Only a compiler that runs on Windows writes programs for it."""
+    return (*TARGETS, "x86_64-windows") if system == "x86_64-windows" else TARGETS
+
+
+def ending_of(system):
+    return ".zip" if system == "x86_64-windows" else ".tar.xz"
+
+
 def pack_proofs(system, proofs, checked, output, allow_dirty):
     name = f"rattle-{commit(allow_dirty)[:9]}-{system}"
     crates = [it for it in CRATES if (proofs / f"{it}.theorem").exists() and (proofs / f"{it}.typing").exists()]
@@ -246,12 +284,20 @@ def pack_proofs(system, proofs, checked, output, allow_dirty):
         shutil.copytree(checked, root / "checked")
         check_names_no_folder(root)
         output.mkdir(parents=True, exist_ok=True)
-        archive = output / f"{name}-proofs.tar.xz"
+        archive = output / f"{name}-proofs{ending_of(system)}"
         write_archive(root, archive)
     print(f"{archive}: {archive.stat().st_size:,} bytes, for {', '.join(crates)}")
 
 
-def pack(system, compiler, given_notices, output, allow_dirty):
+def check_same_sources(file, folder):
+    """The compiler refuses a library file with another stamp than its own, which is a hash of the compiler's sources."""
+    stamp = (folder / "core.rti").read_bytes()[len("rattle "):][:16]
+    if stamp not in file.read_bytes():
+        sys.exit(f"{file.name} is built from other sources than the compiler that made the library")
+
+
+def pack(system, compiler, library_compiler, given_notices, output, allow_dirty):
+    """`library_compiler` runs on this machine, and `compiler` may be for another."""
     head = commit(allow_dirty)
     name = f"rattle-{head[:9]}-{system}"
     with tempfile.TemporaryDirectory() as temp:
@@ -263,24 +309,37 @@ def pack(system, compiler, given_notices, output, allow_dirty):
             file.chmod(0o755)
         if system.endswith("-macos"):
             check_macos(binaries)
-        for target in TARGETS:
-            compile_library(binaries[0], target, root / "lib" / target)
+        elif "-linux" in system:
+            check_linux(binaries[0])
+        for target in targets_of(system):
+            compile_library(library_compiler or binaries[0], target, root / "lib" / target)
+        check_same_sources(binaries[0], root / "lib/x86_64-linux")
         copy_sources(root / "library")
         copy_logic(root)
+        (root / "wasm").mkdir()
+        for file in ("portable/run.mjs", "portable/host.mjs", "portable/channel.mjs", "LICENSE", "NOTICE"):
+            shutil.copyfile(RATTLE / "compiler/backend/wasm" / file, root / "wasm" / Path(file).name)
         shutil.copytree(given_notices, root / "notices")
         shutil.copyfile(REPO / "LICENSE", root / "LICENSE")
         shutil.copyfile(REPO / "NOTICE", root / "NOTICE")
-        (root / "BUILD-INFO").write_text(f"commit {head}\nsystem {system}\ntargets {' '.join(TARGETS)}\n" + "".join(
+        (root / "BUILD-INFO").write_text(f"commit {head}\nsystem {system}\ntargets {' '.join((*targets_of(system), 'wasm32'))}\n" + "".join(
             f"{sha256(file.read_bytes())}  bin/{file.name}\n" for file in binaries))
         check_names_no_folder(root)
         output.mkdir(parents=True, exist_ok=True)
-        archive = output / f"{name}.tar.xz"
+        archive = output / f"{name}{ending_of(system)}"
         write_archive(root, archive)
     print(f"{archive}: {archive.stat().st_size:,} bytes")
 
 
 def write_archive(root, archive):
     """Its bytes depend only on the names, the contents and whether each file can run."""
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as target:
+            for path in sorted(it for it in root.rglob("*") if it.is_file()):
+                member = zipfile.ZipInfo(path.relative_to(root.parent).as_posix())
+                member.create_system, member.external_attr = 3, 0o100644 << 16
+                target.writestr(member, path.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+        return
     with lzma.open(archive, "wb", preset=9) as stream, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for path in [root, *sorted(root.rglob("*"))]:
             member = tarfile.TarInfo(str(path.relative_to(root.parent)))
@@ -295,21 +354,26 @@ def write_archive(root, archive):
 
 def finish(output):
     """Every archive has to be of one commit, as the installer downloads them all from one release."""
-    archives = sorted(output.glob("rattle-*.tar.xz"))
-    found = [re.fullmatch(r"rattle-([0-9a-f]{9})-(.+)\.tar\.xz", it.name) for it in archives]
+    archives = sorted(it for ending in (".tar.xz", ".zip") for it in output.glob(f"rattle-*{ending}"))
+    found = [re.fullmatch(r"rattle-([0-9a-f]{9})-(.+?)(\.tar\.xz|\.zip)", it.name) for it in archives]
     versions = {it[1] for it in found if it}
     if not all(found) or len(versions) != 1 or any(it[2].removesuffix("-proofs") not in SYSTEMS for it in found):
         sys.exit(f"{output} has to hold archives of one commit, for systems of {', '.join(SYSTEMS)}")
-    rows = "\n".join(f"    {it[2]}) echo {sha256(file.read_bytes())} ;;" for it, file in zip(found, archives))
-    script = (HERE / "install.sh").read_text()
-    for key, value in {"VERSION": versions.pop(), "CHECKSUMS": rows, "SYSTEMS": ", ".join(it[2] for it in found if not it[2].endswith("-proofs"))}.items():
-        if script.count(f"@{key}@") != 1:
-            sys.exit(f"install.sh has to have @{key}@ once")
-        script = script.replace(f"@{key}@", value)
-    installer = output / "install.sh"
-    installer.write_text(script)
-    installer.chmod(0o755)
-    sums = "".join(f"{sha256(file.read_bytes())}  {file.name}\n" for file in [*archives, installer])
+    version, installers = versions.pop(), []
+    systems = ", ".join(it[2] for it in found if not it[2].endswith("-proofs"))
+    for name, (ending, row) in INSTALLERS.items():
+        rows = [row.format(system=it[2], sum=sha256(file.read_bytes())) for it, file in zip(found, archives) if it[3] == ending]
+        if not rows:
+            continue
+        script = (HERE / name).read_text()
+        for key, value in {"VERSION": version, "CHECKSUMS": "\n".join(rows), "SYSTEMS": systems}.items():
+            if script.count(f"@{key}@") != 1:
+                sys.exit(f"{name} has to have @{key}@ once")
+            script = script.replace(f"@{key}@", value)
+        installers.append(output / name)
+        installers[-1].write_text(script)
+        installers[-1].chmod(0o755)
+    sums = "".join(f"{sha256(file.read_bytes())}  {file.name}\n" for file in [*archives, *installers])
     (output / "SHA256SUMS").write_text(sums)
     print(sums, end="")
 
@@ -322,6 +386,7 @@ def main():
     step = steps.add_parser("pack")
     step.add_argument("--system", required=True, choices=SYSTEMS)
     step.add_argument("--compiler", required=True, type=Path)
+    step.add_argument("--library-compiler", type=Path, help="one from the same sources that runs here, if --compiler doesn't")
     step.add_argument("--notices", required=True, type=Path)
     step.add_argument("--allow-dirty", action="store_true", help="for a trial, not for a release")
     step.add_argument("output", type=Path)
@@ -337,7 +402,7 @@ def main():
     if given.step == "notices":
         notices(given.target.resolve())
     elif given.step == "pack":
-        pack(given.system, given.compiler.resolve(), given.notices.resolve(), given.output.resolve(), given.allow_dirty)
+        pack(given.system, given.compiler.resolve(), given.library_compiler and given.library_compiler.resolve(), given.notices.resolve(), given.output.resolve(), given.allow_dirty)
     elif given.step == "pack-proofs":
         pack_proofs(given.system, given.proofs.resolve(), given.checked.resolve(), given.output.resolve(), given.allow_dirty)
     else:

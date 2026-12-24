@@ -102,6 +102,8 @@ def main():
             for target in package.TARGETS:
                 crates = (folder / "lib" / target / "std.crates").read_text()
                 expect(crates.count(f"={folder}/lib/{target}/") == 7, f"names the library for {target} on {name}", done)
+            expect((folder / "lib/wasm32/std.crates").read_text().count(f"={folder}/lib/x86_64-linux/") == 7,
+                   f"names the library for wasm32 on {name}", done)
             expect(f"--target {name} " in done.stdout and f"/lib/{name}/std.crates" in done.stdout,
                    f"says how to build for {name}", done)
             expect((folder / "logic.words").read_text() == f"--logic-hashes {folder}/logic.hashes --logic std={folder}/logic/std "
