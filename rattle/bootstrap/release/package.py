@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-# Copyright 2026 Anthropic PBC
+# Copyright 2026 d-rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 """Packs a compiler as a release archive, and writes the installer and checksums of the archives.
 
     package.py notices build/notices            # for macOS; Linux has bootstrap/notices.sh
     package.py pack --system arm64-macos --compiler build/rattle --notices build/notices dist
+    package.py pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
     package.py finish dist                      # when the archives of all systems are there
 
 `pack` runs on the system that it packs for, since the compiler itself compiles the library. The same tree, compiler,
@@ -12,9 +13,15 @@ notices and version of Python give the same bytes. An archive holds:
 
     bin/        the compiler, and on macOS the prover's library beside it
     lib/        each library crate, compiled: .rti and .rtc to check against, .rtb to make code from
-    library/    the library's sources, specs and proofs, to read
+    library/    the library's sources and specs, to read
+    logic/      the logic that proofs are checked with, by the names in logic.hashes
     notices/    all licenses and notices
     BUILD-INFO  the commit, and the checksums of the files in bin/
+
+The archive of `pack-proofs` adds to that folder what macos/prove_library.py made with the same compiler:
+
+    proofs/     the contracts and the theorem of each library crate that has a proof
+    checked/    the logic as the compiler checked it
 """
 from pathlib import Path
 import argparse
@@ -32,6 +39,10 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 RATTLE = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent / "macos"))
+import generate_sources  # noqa: E402
+import prove_macos  # noqa: E402
+
 REPO = RATTLE.parent
 FACADE = REPO / "build/macos-facade-dylib"
 
@@ -177,13 +188,53 @@ def copy_sources(target):
     names = run("git", "ls-files", "-z", "--", *(f"library/{name}" for name in CRATES), cwd=RATTLE).split("\0")
     for name in filter(None, names):
         source, copy = RATTLE / name, target / Path(name).relative_to("library")
-        if "/tests/" in name:
+        if name.split("/")[2] in ("tests", "proofs"):
             continue
         copy.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
             shutil.copytree(source, copy)
         else:
             shutil.copyfile(source, copy)
+
+
+def copy_logic(root):
+    hashes = []
+    for name, source in prove_macos.collect_logic_libraries():
+        hashes.append(generate_sources.hash_library(name, source))
+        for folder, _, files in os.walk(source, followlinks=True):
+            for file in (Path(folder, it) for it in files if it.endswith(".antt")):
+                copy = root / "logic" / name / file.relative_to(source)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, copy)
+    (root / "logic.hashes").write_text("".join(hashes))
+
+
+def check_names_no_folder(root):
+    names = [os.fsencode(Path.home()), os.fsencode(REPO)]
+    for file in root.rglob("*"):
+        if file.is_file():
+            data = file.read_bytes()
+            if any(name in data for name in names):
+                sys.exit(f"{file.relative_to(root)} names a folder of this machine")
+
+
+def pack_proofs(system, proofs, checked, output, allow_dirty):
+    name = f"rattle-{commit(allow_dirty)[:9]}-{system}"
+    crates = [it for it in CRATES if (proofs / f"{it}.theorem").exists() and (proofs / f"{it}.typing").exists()]
+    if any(dep not in crates for it in crates for dep in CRATES[it]):
+        sys.exit("a crate has a theorem, but one below it has none")
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp, name)
+        (root / "proofs").mkdir(parents=True)
+        for crate in crates:
+            for suffix in ("contracts", "contracts.below", "contracts.layouts", "contracts.records", "theorem"):
+                shutil.copyfile(proofs / f"{crate}.{suffix}", root / f"proofs/{crate}.{suffix}")
+        shutil.copytree(checked, root / "checked")
+        check_names_no_folder(root)
+        output.mkdir(parents=True, exist_ok=True)
+        archive = output / f"{name}-proofs.tar.xz"
+        write_archive(root, archive)
+    print(f"{archive}: {archive.stat().st_size:,} bytes, for {', '.join(crates)}")
 
 
 def pack(system, compiler, given_notices, output, allow_dirty):
@@ -201,15 +252,13 @@ def pack(system, compiler, given_notices, output, allow_dirty):
             check_macos(binaries)
         compile_library(binaries[0], root / "lib")
         copy_sources(root / "library")
+        copy_logic(root)
         shutil.copytree(given_notices, root / "notices")
         shutil.copyfile(REPO / "LICENSE", root / "LICENSE")
         shutil.copyfile(REPO / "NOTICE", root / "NOTICE")
         (root / "BUILD-INFO").write_text(f"commit {head}\nsystem {system}\n" + "".join(
             f"{sha256(file.read_bytes())}  bin/{file.name}\n" for file in binaries))
-        home = os.fsencode(Path.home())
-        for file in root.rglob("*"):
-            if file.is_file() and (home in file.read_bytes() or os.fsencode(REPO) in file.read_bytes()):
-                sys.exit(f"{file.relative_to(root)} names a folder of this machine")
+        check_names_no_folder(root)
         output.mkdir(parents=True, exist_ok=True)
         archive = output / f"{name}.tar.xz"
         write_archive(root, archive)
@@ -235,11 +284,11 @@ def finish(output):
     archives = sorted(output.glob("rattle-*.tar.xz"))
     found = [re.fullmatch(r"rattle-([0-9a-f]{9})-(.+)\.tar\.xz", it.name) for it in archives]
     versions = {it[1] for it in found if it}
-    if not all(found) or len(versions) != 1 or any(it[2] not in SYSTEMS for it in found):
+    if not all(found) or len(versions) != 1 or any(it[2].removesuffix("-proofs") not in SYSTEMS for it in found):
         sys.exit(f"{output} has to hold archives of one commit, for systems of {', '.join(SYSTEMS)}")
     rows = "\n".join(f"    {it[2]}) echo {sha256(file.read_bytes())} ;;" for it, file in zip(found, archives))
     script = (HERE / "install.sh").read_text()
-    for key, value in {"VERSION": versions.pop(), "CHECKSUMS": rows, "SYSTEMS": ", ".join(it[2] for it in found)}.items():
+    for key, value in {"VERSION": versions.pop(), "CHECKSUMS": rows, "SYSTEMS": ", ".join(it[2] for it in found if not it[2].endswith("-proofs"))}.items():
         if script.count(f"@{key}@") != 1:
             sys.exit(f"install.sh has to have @{key}@ once")
         script = script.replace(f"@{key}@", value)
@@ -262,6 +311,12 @@ def main():
     step.add_argument("--notices", required=True, type=Path)
     step.add_argument("--allow-dirty", action="store_true", help="for a trial, not for a release")
     step.add_argument("output", type=Path)
+    step = steps.add_parser("pack-proofs")
+    step.add_argument("--system", required=True, choices=SYSTEMS)
+    step.add_argument("--proofs", required=True, type=Path)
+    step.add_argument("--checked", required=True, type=Path)
+    step.add_argument("--allow-dirty", action="store_true", help="for a trial, not for a release")
+    step.add_argument("output", type=Path)
     step = steps.add_parser("finish")
     step.add_argument("output", type=Path)
     given = parser.parse_args()
@@ -269,6 +324,8 @@ def main():
         notices(given.target.resolve())
     elif given.step == "pack":
         pack(given.system, given.compiler.resolve(), given.notices.resolve(), given.output.resolve(), given.allow_dirty)
+    elif given.step == "pack-proofs":
+        pack_proofs(given.system, given.proofs.resolve(), given.checked.resolve(), given.output.resolve(), given.allow_dirty)
     else:
         finish(given.output.resolve())
 
