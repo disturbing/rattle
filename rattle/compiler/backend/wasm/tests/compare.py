@@ -96,7 +96,7 @@ def write_modules(work, options):
 
 
 def computed(work, options):
-    words = [options.antt, "nf", "--whole", "--step-limit", "400000000000", "--memory-limit", options.memory]
+    words = [options.antt, "nf", "--whole", "-j", "2", "--step-limit", "400000000000", "--memory-limit", options.memory]
     environment = dict(os.environ)
     environment.setdefault("ANTT_CACHE_DIR", os.path.join(work, "cache"))
     done = subprocess.run(
