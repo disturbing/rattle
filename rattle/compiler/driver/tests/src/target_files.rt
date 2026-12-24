@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! For ARM64, a file `NAME.aarch64-linux.rt` or `NAME.arm64-macos.rt` stands in for `NAME.rt`, as `windows_files` tests
-//! for Windows. `std::env` has such files, for its constants.
+//! for Windows. `std::env` has such files, for its constants. And a step that is given no `--target` has its default.
 
-use cli::arguments::Arguments;
+use cli::arguments::{Arguments, Target};
 use driver::Session;
 use engine::Mode;
 use files::Memory;
@@ -37,10 +37,76 @@ fn chosen(options: &[&str]) -> String {
 
 #[test]
 fn each_target_has_its_own_file() {
-    assert_eq!(chosen(&[]), "src/a.rt");
     assert_eq!(chosen(&["--target", "x86_64-linux"]), "src/a.rt");
     assert_eq!(chosen(&["--target", "aarch64-linux"]), "src/a.aarch64-linux.rt");
     assert_eq!(chosen(&["--target", "arm64-linux"]), "src/a.aarch64-linux.rt");
     assert_eq!(chosen(&["--target", "arm64-macos"]), "src/a.arm64-macos.rt");
     assert_eq!(chosen(&["--target", "x86_64-windows"]), "src/a.windows.rt");
+}
+
+/// The target of this step, given no `--target`, in a `rattle` that runs on that system.
+fn default_of(step: &str, options: &[&str], runs_on: Target) -> Target {
+    let mut words = vec![String::from(step)];
+    for word in options {
+        words.push(String::from(*word));
+    }
+    for word in ["--crate-name", "app", "--output", "o", "input"] {
+        words.push(String::from(word));
+    }
+    match Arguments::parse(&words) {
+        Ok(arguments) => arguments.default_target(runs_on),
+        Err(message) => panic!("{step}: {message}"),
+    }
+}
+
+const ARM64: [Target; 2] = [Target::Arm64Macos, Target::Arm64Linux];
+
+#[test]
+fn a_program_is_for_the_system_that_rattle_runs_on() {
+    for runs_on in ARM64 {
+        for step in ["build", "arm64-link"] {
+            assert!(default_of(step, &["--unproved"], runs_on) == runs_on, "{step}");
+        }
+        assert!(default_of("build", &["--unproved", "-O3"], runs_on) == runs_on);
+        for step in ["interface", "codegen-interface", "shims", "mir", "bodies", "expand", "test-list"] {
+            assert!(default_of(step, &[], runs_on) == runs_on, "{step}");
+        }
+    }
+}
+
+#[test]
+fn a_proof_and_x86_64_code_are_for_linux_on_every_system() {
+    for runs_on in ARM64 {
+        assert!(default_of("link", &["--unproved"], runs_on) == Target::X86_64Linux);
+        for level in ["--baseline", "-O3", "--notes"] {
+            assert!(default_of("object", &[level], runs_on) == Target::X86_64Linux, "{level}");
+        }
+        for step in ["contracts", "theorem", "typing", "verdict"] {
+            assert!(default_of(step, &[], runs_on) == Target::X86_64Linux, "{step}");
+        }
+    }
+}
+
+#[test]
+fn on_x86_64_linux_every_step_is_for_it() {
+    for step in ["interface", "mir", "bodies", "object", "contracts", "theorem", "typing", "verdict"] {
+        assert!(default_of(step, &[], Target::X86_64Linux) == Target::X86_64Linux, "{step}");
+    }
+    for step in ["build", "link", "arm64-link"] {
+        assert!(default_of(step, &["--unproved"], Target::X86_64Linux) == Target::X86_64Linux, "{step}");
+    }
+}
+
+/// A `--target` that is given stays, whatever the system.
+#[test]
+fn a_given_target_stays() {
+    let targets = [
+        ("x86_64-linux", Target::X86_64Linux),
+        ("aarch64-linux", Target::Arm64Linux),
+        ("arm64-macos", Target::Arm64Macos),
+    ];
+    for (word, target) in targets {
+        let words = ["mir", "--target", word, "--crate-name", "app", "--output", "o", "input"].map(String::from);
+        assert!(Arguments::parse(&words).expect(word).target == target, "{word}");
+    }
 }

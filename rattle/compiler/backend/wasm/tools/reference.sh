@@ -10,9 +10,9 @@ crates=core,os,access,heap,global,alloc,std
 mkdir -p "$out"
 cat > "$out/stdin"
 libraries=$(for c in ${crates//,/ }; do echo "$c=$here/ext/lib/$c/$c.rti"; done)
-"$R/build/rattle" build --unproved --crate-name "$name" --output "$out/$name" --library-crates $crates \
+"$R/build/rattle" build --unproved --target x86_64-linux --crate-name "$name" --output "$out/$name" --library-crates $crates \
   $libraries "$name=$file,core,std"
-"$R/build/rattle" mir --crate-name "$name" --output "$out/$name.rtm" --library-crates $crates \
+"$R/build/rattle" mir --target x86_64-linux --crate-name "$name" --output "$out/$name.rtm" --library-crates $crates \
   $(for c in core std; do echo "--interface $here/ext/lib/$c/$c.rti"; done) "$file"
 set +e
 "$out/$name" < "$out/stdin" > "$out/x86.stdout" 2> "$out/x86.stderr"

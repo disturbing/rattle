@@ -49,7 +49,7 @@ step() {
 host_step() {
     local casts=(--lossy-casts "$2")
     [[ $2 != plain_casts ]] || casts=()
-    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "host/$2.$3" \
+    "$rattle" "$1" --target x86_64-linux --library-crates "$names" --crate-name "$2" --output "host/$2.$3" \
         ${casts[@]+"${casts[@]}"} ${host_used[@]+"${host_used[@]}"} "$4"
 }
 for crate in "${crates[@]}"; do
