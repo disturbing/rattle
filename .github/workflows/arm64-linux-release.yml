@@ -5,7 +5,8 @@
 #   seed          battleship-16core  the first ARM64 compiler. No ARM64 Linux compiler has been published, so this
 #                                    builds the tree's compiler for x86-64 as ci.yml does, from the same pinned seed
 #                                    (.github/scripts/build-rattle.sh), and has it cross-build an ARM64 one
-#   self-host     ubuntu-24.04-arm   that one builds stage 1, stage 1 builds stage 2, and the two must be equal
+#   self-host     ubuntu-24.04-arm   that one builds stage 1, and stage 1 builds stage 2. All of Rattle's code must be equal
+#                                    in the three, though the first was made on x86-64. AnTT's part isn't compared
 #   check         ubuntu-24.04-arm   stage 2 builds, proves and refuses in an image that has no files, and is packed
 #
 # So it trusts the seed that ci.yml trusts, and no other. Two equal stages show that the compiler makes itself, not
@@ -37,6 +38,7 @@ jobs:
     timeout-minutes: 240
     outputs:
       sha256: ${{ steps.build.outputs.sha256 }}
+      program: ${{ steps.build.outputs.program }}
     steps:
       - name: Isolate AnTT's cache
         run: |
@@ -66,8 +68,10 @@ jobs:
           python3 -B rattle/bootstrap/linux-arm64/build_rattle_linux.py bootstrap --static --no-verify \
             --compiler rattle/build/rattle --antt rattle/build/cargo/release/antt --jobs 8 --out-dir out
           sha256=$(sha256sum < out/rattle | cut -d ' ' -f 1)
+          program=$(sha256sum < build/linux-selfhost/stage1/rattle.dynamic | cut -d ' ' -f 1)
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "Cross-built seed: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "program=$program" >> "$GITHUB_OUTPUT"
+          echo "Cross-built seed: \`$sha256\`, with Rattle's part \`$program\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Hand it to job self-host
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -126,15 +130,30 @@ jobs:
         id: build
         env:
           ANTT_CACHE_DIR: ${{ runner.temp }}/antt-cache
+          SEED_PROGRAM: ${{ needs.seed.outputs.program }}
         run: |
           set -euo pipefail
           (cd antt && rustup target add aarch64-unknown-linux-musl)
           # A stage took up to 14 GB with 3 jobs, and this machine has 16.
           python3 -B rattle/bootstrap/linux-arm64/build_rattle_linux.py self-host --static \
             --compiler seed/rattle --jobs 2 --out-dir out
+          # A compiler on x86-64 made the seed's, so this also compares the two systems.
+          echo "$SEED_PROGRAM  build/linux-selfhost/stage2/rattle.dynamic" | sha256sum --check --strict -
           sha256=$(sha256sum < out/rattle | cut -d ' ' -f 1)
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "Stage 1 = stage 2: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Stage 1 = stage 2 = seed in Rattle's part \`$SEED_PROGRAM\`. The file: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep what differs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-linux-stages
+          path: |
+            build/linux-selfhost/stage*/rattle.dynamic
+            build/linux-selfhost/stage*/antt.shims
+          if-no-files-found: ignore
+          retention-days: 5
+          overwrite: true
 
       - name: Hand it to job check
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
