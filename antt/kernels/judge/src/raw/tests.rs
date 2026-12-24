@@ -214,6 +214,11 @@ fn cells_commit_what_is_named_and_go_back_whole() {
     assert_eq!(committed_in(all), 5 * page);
     assert!(ensure(&all[..0]));
     assert_eq!(committed_in(all), 5 * page);
+    // Pages that are released are committed again, and zero.
+    all[..4 * page / 8].iter().for_each(|w| w.set(3));
+    release(&all[..4 * page / 8]);
+    assert_eq!(committed_in(all), 5 * page);
+    assert!(all[..4 * page / 8].iter().all(|w| w.get() == 0));
     let at = all.as_ptr();
     drop(cells);
     assert!(freed(at));
