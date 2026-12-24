@@ -26,6 +26,12 @@ run ceil_is_floor "float_whole toward_positive = some W.ceil" "float_whole towar
 run trunc_is_floor "float_whole toward_zero = some W.trunc" "float_whole toward_zero = some W.floor"
 run ties_even_is_trunc "float_whole ties_even = some W.nearest" "float_whole ties_even = some W.trunc"
 run ties_away_is_nearest "float_whole ties_away = none" "float_whole ties_away = some W.nearest"
+# Ties away from zero
+run a_whole_half "just_below_half W.f64 = 0x3fdfffffffffffff" "just_below_half W.f64 = 0x3fe0000000000000"
+run a_whole_half_f32 "just_below_half W.f32 = 0x3effffff" "just_below_half W.f32 = 0x3f000000"
+run half_unsigned "⨾ (operand then W.float_binary f W.copysign ⨾ W.float_binary f W.plus" "⨾ (operand then W.float_binary f W.copysign ⨾ W.float_unary f W.abs ⨾ W.float_binary f W.plus"
+run away_to_even "W.float_binary f W.plus ⨾ W.float_unary f W.trunc ⨾ done))" "W.float_binary f W.plus ⨾ W.float_unary f W.nearest ⨾ done))"
+run half_taken_off "W.float_binary f W.copysign ⨾ W.float_binary f W.plus" "W.float_binary f W.copysign ⨾ W.float_binary f W.minus"
 run sqrt_is_nearest "float_unary_op (sqrt _) = some W.sqrt" "float_unary_op (sqrt _) = some W.nearest"
 run copysign_is_minus "float_operation copy_sign f = some (W.float_binary f W.copysign ⨾ from_float f)" "float_operation copy_sign f = some (W.float_binary f W.minus ⨾ from_float f)"
 run copysign_kept_is_plus "float_arith copy_sign W.f64 = some W.copysign" "float_arith copy_sign W.f64 = some W.plus"
@@ -33,11 +39,11 @@ run neg_is_abs "float_unary_op neg = some W.neg" "float_unary_op neg = some W.ab
 run abs_is_neg "float_unary_op (abs strict) = some W.abs" "float_unary_op (abs strict) = some W.neg"
 run abs_in_any_mode "float_unary_op (abs strict) = some W.abs" "float_unary_op (abs _) = some W.neg"
 # The width
-run one_as_f64 "passed_code it then to_float f then W.float_unary f wop" "passed_code it then to_float f then W.float_unary W.f64 wop"
-run one_in_as_f64 "some (it' then W.float_unary f wop ⨾ kept)" "some (it' then W.float_unary W.f64 wop ⨾ kept)"
+run one_as_f64 "steps ← float_steps op f (passed_code it then to_float f)" "steps ← float_steps op W.f64 (passed_code it then to_float f)"
+run one_in_as_f64 "steps ← float_steps op f it'" "steps ← float_steps op W.f64 it'"
 run copysign_as_f64 "float_operation copy_sign f = some (W.float_binary f W.copysign ⨾ from_float f)" "float_operation copy_sign f = some (W.float_binary W.f64 W.copysign ⨾ from_float f)"
 # The form that the result is kept in
-run word_not_reinterpreted "W.float_unary f wop ⨾ (from_float f then keep temporary home)" "W.float_unary f wop ⨾ (keep temporary home)"
+run word_not_reinterpreted "some (steps then from_float f then keep temporary home)" "some (steps then keep temporary home)"
 run kept_as_word "kept ← cast_keep (as_a_float f) home" "kept ← cast_keep as_a_word home"
 # `choose_bits` of a constant
 run constant_off_by_one "some (number_code bits then keep temporary home)" "some (number_code (bits + 1) then keep temporary home)"

@@ -307,9 +307,9 @@ which every claim allows, so you still need to run a program to know that it mak
 - **Casts between 128-bit integers and floats.** The backend refuses a program that has one. The integers
   of 8 to 64 bits are covered. *(Added by d-rattle, with the proof in `Proof/Casts.antt`.)*
 - **Some operations on floats.** The backend refuses a program whose MIR has `rem`, `min`, `max`, `minimum`,
-  `maximum`, `mul_add`, `is_nan` or `canonical` on floats, or rounds one to a whole number with ties away from
-  zero (`f64::round`). `sqrt`, `floor`, `ceil`, `trunc`, `round_ties_even`, `fract` and `copysign` are covered.
-  *(Added by d-rattle, with the proofs in `Proof/FloatUnary.antt` and `Proof/FloatOps.antt`.)*
+  `maximum`, `mul_add`, `is_nan` or `canonical` on floats. `sqrt`, `floor`, `ceil`, `trunc`, `round`,
+  `round_ties_even`, `fract`, `copysign`, negation and `abs` are covered. *(Added by d-rattle, with the proofs in
+  `Proof/FloatUnary.antt` and `Proof/FloatOps.antt`.)*
 - **What `tools/wasm.sh` finds.** Its survey (`RattleMini.Survey`) asks Rattle's bootstrap x86-64 backend, not
   this one, whether a function has code. That backend has none for casts between integers and floats, `sqrt`,
   whole numbers or `copysign`. So the functions that such a function calls may be left out, and then it gets no
@@ -336,7 +336,7 @@ catch 20 and the official test suite the other four.
 
 *(Added by d-rattle:)* `tools/plant-casts.sh` plants twelve errors in the casts between integers and
 floats, in signedness, rounding, saturation and widths. The proof refuses each. `tools/plant-floats.sh` plants
-eighteen in the square root, the whole numbers, the sign, `copy_sign` and constants, with a control that has none.
+twenty-three in the square root, the whole numbers, the sign, `copy_sign` and constants, with a control that has none.
 `tools/plant-pieces.sh` does the same with ten errors in how the data is cut into pieces.
 `tools/plant-fill.sh` does so with ten in the copies that fill an array, and `tools/plant-tests.sh` with twelve in
 the tests that take a comparison.
