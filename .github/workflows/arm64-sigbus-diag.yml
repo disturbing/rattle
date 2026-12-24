@@ -1,0 +1,94 @@
+# Finds out why the cross-built ARM64 Linux compiler ends with SIGBUS on GitHub's ARM64 machine. Not for merging.
+# It takes the compiler that run 51571898254 made, runs it in small steps, and the failing one under gdb.
+
+name: arm64-sigbus-diag
+
+on:
+  push:
+    branches: [work/arm64-sigbus-diag]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: arm64-sigbus-diag
+  cancel-in-progress: true
+
+jobs:
+  look:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm64-linux-seed
+          path: seed
+          run-id: 51571898254
+          github-token: ${{ github.token }}
+
+      - name: The machine
+        run: |
+          uname -a; lscpu; getconf PAGESIZE; ulimit -a; free -m; df -h . /tmp
+          grep -H . /sys/kernel/mm/transparent_hugepage/{enabled,shmem_enabled} /proc/sys/vm/{overcommit_memory,nr_hugepages,max_map_count} || true
+          cat /proc/cpu/alignment 2>/dev/null || true
+          sha256sum seed/rattle; chmod +x seed/rattle
+
+      - name: Smaller and smaller steps
+        run: |
+          set +e
+          cd rattle
+          try() { echo "::group::$*"; "$@" > /tmp/out 2> /tmp/err; echo "status $?"; tail -c 600 /tmp/out; tail -c 600 /tmp/err; echo "::endgroup::"; }
+          r=../seed/rattle core=(--library-crates "core,os,access,heap,global,alloc,std" --crate-name core)
+          try $r --help
+          try $r
+          try $r interface --crate-name x --output /tmp/x /nothing.rt
+          printf '#![no_core]\n' > /tmp/empty.rt
+          try $r interface --crate-name x --output /tmp/x /tmp/empty.rt
+          try $r expand "${core[@]}" --output /tmp/x library/core/src/lib.rt
+          for threads in 1 2; do
+            try $r interface --target aarch64-linux "${core[@]}" --threads "$threads" --output /tmp/x library/core/src/lib.rt
+          done
+          try $r interface --target x86_64-linux "${core[@]}" --output /tmp/x library/core/src/lib.rt
+          exit 0
+
+      - name: The failing step under gdb
+        run: |
+          set +e
+          sudo apt-get install -y -q gdb > /dev/null 2>&1; gdb --version | head -1
+          cat > /tmp/look.gdb <<'END'
+          set pagination off
+          set confirm off
+          handle SIGSEGV stop print nopass
+          handle SIGBUS stop print nopass
+          run
+          printf "\n==== signal\n"
+          p $_siginfo.si_signo
+          p $_siginfo.si_code
+          p/x $_siginfo._sifields._sigfault.si_addr
+          printf "\n==== registers\n"
+          info registers
+          printf "\n==== code\n"
+          x/24i $pc-64
+          x/12wx $pc-16
+          printf "\n==== memory at x0, x1\n"
+          x/8gx $x0 & -64
+          x/8gx $x1 & -64
+          printf "\n==== stack\n"
+          x/32gx $sp & -16
+          bt 25
+          printf "\n==== mappings\n"
+          info proc mappings
+          END
+          sed -i 's/^          //' /tmp/look.gdb
+          cd rattle
+          gdb -batch -x /tmp/look.gdb --args ../seed/rattle interface --target aarch64-linux \
+            --library-crates core,os,access,heap,global,alloc,std --crate-name core \
+            --output /tmp/core.interface --codegen-output /tmp/core.rtc library/core/src/lib.rt 2>&1 | tail -400
+          exit 0
