@@ -5,7 +5,7 @@
 
 use super::refused;
 use base::Name;
-use driver::{Error, Stop};
+use driver::{Error, Misfit, Stop};
 use limits::Limit;
 use syntax::{Feature, TokenKind};
 
@@ -114,12 +114,25 @@ pub fn compile_error(error: &Error) -> String {
         Error::TypeTooLarge => String::from(
             "this uses a type that is too large, nests too deeply or holds too many others",
         ),
+        Error::Misfit(misfit) => String::from(misfit_error(*misfit)),
         Error::ChangedByTests(name) => format!(
             "an item that is only for tests changes `{}`, by taking a name that it uses or by coming before it",
             name.as_str()
         ),
         Error::Internal(rule) =>
             format!("this couldn't be checked, which is a bug in the compiler: it broke its rule `{rule:?}`"),
+    }
+}
+
+fn misfit_error(misfit: Misfit) -> &'static str {
+    match misfit {
+        Misfit::Unknown =>
+            "this `repr` isn't supported on a type with generic parameters, or that holds a slice, a `dyn`, a generic type or another crate's private fields",
+        Misfit::MovesField =>
+            "a field that is aligned to more than its struct's `packed` allows isn't supported yet",
+        Misfit::HoldsAligned => "a `packed` struct can't hold a type with a `repr(align)`",
+        Misfit::MovesVariant =>
+            "`repr(C)` isn't supported yet on an enum where one variant's first field needs less alignment than another variant's fields; starting that variant with an empty array such as `[u64; 0]` gives the same layout",
     }
 }
 
