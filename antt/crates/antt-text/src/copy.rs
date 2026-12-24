@@ -634,6 +634,8 @@ pub struct Copier<'g> {
     levels_written: bool,
     /// [`Copier::naming_the_levels_past_those`]
     spare_levels: Option<fn(u32) -> String>,
+    /// [`Copier::for_core_text`]
+    is_core_text: bool,
     stack: StackBudget,
     cap: Option<usize>,
     /// [`Copier::for_texts_of_at_most`]
@@ -804,6 +806,7 @@ impl<'g> Copier<'g> {
             level_bounds: Arc::new([]),
             levels_written: false,
             spare_levels: None,
+            is_core_text: false,
             stack,
             cap: None,
             longest_text: None,
@@ -1018,6 +1021,15 @@ impl<'g> Copier<'g> {
     #[must_use]
     pub fn writing_names(mut self, write: NameWriter) -> Copier<'g> {
         self.names = Some(write);
+        self
+    }
+
+    /// Copy for a text of the core language, which `Session::load` reads, and not for the surface language. There `Path` is a keyword, which no
+    /// variable hides, and `Prim.Path` is no way to write it. In the surface language `Path` is a name of the prelude: where a variable or an
+    /// item is spelled so, a path type is written with `Prim.Path`, or its text would mean something else.
+    #[must_use]
+    pub fn for_core_text(mut self) -> Copier<'g> {
+        self.is_core_text = true;
         self
     }
 
@@ -8576,7 +8588,16 @@ impl Walk<'_, '_> {
                     }
                     Some((a0, a1)) => {
                         let x = occurs(ts, a, 0).then(|| self.fresh(names, binders[0]));
-                        // (The word `Path` here is the core text's keyword, which a variable cannot hide (nor a `Path` binder, which is written quoted). So it is always written as `Path`, as `Printer` writes it.)
+                        // (In the surface language the word `Path` is the prelude's. Where something else is spelled so, the item is written whole, and applied.
+                        // In core text it is a keyword, which nothing hides, and it is written as `Printer` writes it.)
+                        let whole = (x.is_none()
+                            && !self.of.is_core_text
+                            && self.is_hidden_from_the_prelude(names, "Path"))
+                        .then(|| {
+                            let path =
+                                self.reference(names, self.floor, 1, "Prim.Path".into(), None);
+                            self.add(Node::Def(Item::Known(path), [].into()))
+                        });
                         self.typed.push(names.len());
                         names.push(x.clone().unwrap_or_else(|| "_".into()));
                         let from = self.nodes.len();
@@ -8595,7 +8616,13 @@ impl Walk<'_, '_> {
                         let a1 = self.go(names, a1);
                         names.pop();
                         self.typed.pop();
-                        Node::Path(x, a, a0, a1)
+                        match whole {
+                            Some(path) => {
+                                let f = self.add(Node::App(path, a));
+                                Node::App(self.add(Node::App(f, a0)), a1)
+                            }
+                            None => Node::Path(x, a, a0, a1),
+                        }
                     }
                     None => {
                         self.typed.extend(names.len()..names.len() + binders.len());
