@@ -7,6 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "rattle/bootstrap/macos"))
+import generate_mounts as gm  # noqa: E402
 import generate_sources as gs  # noqa: E402
 
 
@@ -45,6 +46,16 @@ class Port(unittest.TestCase):
                          (ROOT / "rattle/compiler/cli/rattle/src/proved.rt").read_text(encoding="utf-8"))
         script = (ROOT / "rattle/bootstrap/macos/rattle-macos").read_text(encoding="utf-8")
         self.assertIn(f'ARM64_NOTE = "{note[1]}"', script)
+
+    def test_the_mounts_keep_the_names_of_constants(self):
+        path = ROOT / "rattle/compiler/backend/link/src/elf/format.rt"
+        source = path.read_text(encoding="utf-8")
+        wanted = re.findall(r"^(?:pub )?const ([A-Z0-9_]+): u", source, re.M)
+        env = {}
+        gm.parse_constants("", path, env)
+        self.assertIn("DF_1_PIE", wanted)
+        self.assertEqual(list(env), wanted)
+        self.assertEqual(env["PT_GNU_STACK"], 0x6474E551)
 
 
 if __name__ == "__main__":
