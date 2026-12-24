@@ -8,7 +8,7 @@ use crate::mini::frames::Plan;
 use crate::mini::words::Item;
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
-use mir::{Declaration, Impl, PackedDeclaration, PackedFunction, Ty};
+use mir::{Declaration, Generics, Impl, PackedDeclaration, PackedFunction, Ty};
 use std::collections::HashMap;
 
 /// Each item's number: a function's place in the table, or a datum's offset in the image.
@@ -78,26 +78,56 @@ pub struct Inside<'c, 'a> {
 
 impl<'a> Program<'a> {
     pub fn scalar(&self, ty: Concrete) -> Option<Ty> {
-        match self.types.view(ty) {
-            View::Scalar(own) => Some(own),
+        match self.types.try_view(ty) {
+            Some(View::Scalar(own)) => Some(own),
             _ => None,
         }
     }
 
     /// The type and the number of its elements.
     pub fn as_elements(&self, ty: Concrete) -> Option<(Concrete, u64)> {
-        match self.types.view(ty) {
-            View::Array(element, count) | View::Simd(element, count) => Some((element, count)),
+        match self.types.try_view(ty) {
+            Some(View::Array(element, count) | View::Simd(element, count)) => Some((element, count)),
             _ => None,
         }
     }
 
+    // A handle from another table has no layout, no parts and no arguments.
+
+    pub fn layout_of(&mut self, ty: Concrete) -> Option<layout::Layout> {
+        if self.types.owns(ty) { self.types.layout(ty).ok() } else { None }
+    }
+
+    pub fn part_of(&mut self, witness: Concrete, index: u32) -> Option<Concrete> {
+        if self.types.owns(witness) { self.types.part(witness, index).ok() } else { None }
+    }
+
+    pub fn argument_of(&self, witness: Concrete, index: u32) -> Option<Concrete> {
+        if self.types.owns(witness) { self.types.argument(witness, index).ok() } else { None }
+    }
+
+    pub fn arguments_of(&self, of: Concrete) -> Vec<Concrete> {
+        if self.types.owns(of) { self.types.arguments_of(of) } else { Vec::new() }
+    }
+
+    pub fn environment_of(
+        &mut self,
+        generics: &Generics<'_>,
+        arguments: &[Concrete],
+    ) -> Option<Environment> {
+        if self.types.owns_all(arguments) {
+            self.types.instantiate(generics, arguments).ok()
+        } else {
+            None
+        }
+    }
+
     pub fn size(&mut self, ty: Concrete) -> Option<u64> {
-        Some(self.types.layout(ty).ok()?.size())
+        Some(self.layout_of(ty)?.size())
     }
 
     pub fn alignment(&mut self, ty: Concrete) -> Option<u64> {
-        Some(self.types.layout(ty).ok()?.align())
+        Some(self.layout_of(ty)?.align())
     }
 
     /// A field's offset and type.
@@ -115,7 +145,7 @@ impl<'a> Program<'a> {
     }
 
     pub fn impl_of(&self, witness: Concrete) -> Option<Impl<'a>> {
-        let View::Witness(id) = self.types.view(witness) else {
+        let Some(View::Witness(id)) = self.types.try_view(witness) else {
             return None;
         };
         match self.types.declaration(id)? {

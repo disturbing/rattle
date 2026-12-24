@@ -8,7 +8,7 @@ use crate::mini::terms::{
     ALL_ONES, ZERO, are_equal, both, by_halves, differ, difference, either, is_before, minus, opposite, pair,
     pick, picked, plus, product, product_is_long, shifted_left, shifted_right, sum,
 };
-use crate::mini::words::{Binary, Number, Unary, Width, Word, binary as word_binary, literal, of_word, unary as word_unary};
+use crate::mini::words::{Binary, Number, Unary, Width, Word, binary as word_binary, literal, low_word, of_word, unary as word_unary};
 use mir::{BinaryOp, IntTy, Mode, UnaryOp, WideOp};
 
 /// It takes both words.
@@ -42,12 +42,12 @@ fn power(n: u64) -> u128 {
 
 /// `to_bits ty (min_value ty)`.
 fn least(ty: IntTy) -> u128 {
-    if ty.is_signed() { power(width(ty) - 1) } else { 0 }
+    if ty.is_signed() { power(width(ty).saturating_sub(1)) } else { 0 }
 }
 
 /// `to_bits ty (max_value ty)`.
 fn greatest(ty: IntTy) -> u128 {
-    let above = if ty.is_signed() { power(width(ty) - 1) } else { power(width(ty)) };
+    let above = if ty.is_signed() { power(width(ty).saturating_sub(1)) } else { power(width(ty)) };
     above.wrapping_sub(1)
 }
 
@@ -91,9 +91,9 @@ fn reversed(bits: u64, total: u64, a: &Word, count: u64) -> Word {
         return ZERO;
     }
     let i = count - 1;
-    let shifted = word_binary(Binary::ShiftRight, a, &Word::Number(i * bits));
-    let group = both(&shifted, &Word::Number((1u64 << bits) - 1));
-    let moved = word_binary(Binary::ShiftLeft, &group, &Word::Number((total - count) * bits));
+    let shifted = word_binary(Binary::ShiftRight, a, &Word::Number(i.saturating_mul(bits)));
+    let group = both(&shifted, &Word::Number(low_word(power(bits).saturating_sub(1))));
+    let moved = word_binary(Binary::ShiftLeft, &group, &Word::Number(total.saturating_sub(count).saturating_mul(bits)));
     plus(&moved, &reversed(bits, total, a, i))
 }
 
@@ -199,7 +199,7 @@ fn saturate(ty: IntTy, overflows: &Word, downward: &Word, result: &Number) -> Nu
 }
 
 fn amount_of(ty: IntTy, b: &Number) -> Word {
-    both(&b.low, &Word::Number(width(ty) - 1))
+    both(&b.low, &Word::Number(width(ty).saturating_sub(1)))
 }
 
 fn moved_left(ty: IntTy, a: &Number, amount: &Word) -> Number {
@@ -323,7 +323,7 @@ fn zeros_above(ty: IntTy, a: &Number) -> Word {
         )
     } else {
         let zeros = word_unary(Unary::LeadingZeros, &own_bits(ty, a));
-        minus(&zeros, &Word::Number(64 - width(ty)))
+        minus(&zeros, &Word::Number(64u64.saturating_sub(width(ty))))
     }
 }
 
@@ -336,7 +336,7 @@ fn zeros_below(ty: IntTy, a: &Number) -> Word {
             &plus(&word_unary(Unary::TrailingZeros, &a.high), &Word::Number(64)),
         )
     } else {
-        let stop = Word::Number(power(width(ty)) as u64);
+        let stop = Word::Number(low_word(power(width(ty))));
         word_unary(Unary::TrailingZeros, &either(&a.low, &stop))
     }
 }
@@ -439,7 +439,7 @@ pub fn funnel(
         return None;
     }
     let (one, own) = (Word::Number(1), own_bits(ty, low));
-    let other = minus(&Word::Number(width(ty) - 1), &amount.low);
+    let other = minus(&Word::Number(width(ty).saturating_sub(1)), &amount.low);
     let word = if to_the_left {
         let first = word_binary(Binary::ShiftRight, &own, &one);
         either(

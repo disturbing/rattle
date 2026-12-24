@@ -68,7 +68,7 @@ fn lay(end: u64, mut pieces: Vec<Piece>) -> Option<Chunks> {
         if offset < from {
             return None;
         }
-        from = push_gap(&mut found, from, offset) + total(&chunks);
+        from = push_gap(&mut found, from, offset).saturating_add(total(&chunks));
         found.append(&mut chunks);
     }
     if end < from {
@@ -80,7 +80,7 @@ fn lay(end: u64, mut pieces: Vec<Piece>) -> Option<Chunks> {
 
 fn push_gap(to: &mut Chunks, from: u64, end: u64) -> u64 {
     if from != end {
-        to.push(Chunk::Zeros(end - from));
+        to.push(Chunk::Zeros(end.saturating_sub(from)));
     }
     end
 }
@@ -92,7 +92,12 @@ pub struct Datum {
 }
 
 pub fn digits(count: u64, n: u128) -> Vec<u8> {
-    n.to_le_bytes()[..count as usize].to_vec()
+    n.to_le_bytes().iter().copied().take(count as usize).collect()
+}
+
+/// Whether it needs more than this many bytes.
+fn is_over(n: u128, bytes: u64) -> bool {
+    bytes < 16 && n >> (8 * bytes) != 0
 }
 
 fn word(n: u64) -> Chunk {
@@ -144,11 +149,11 @@ impl<'c, 'a> Initial<'c, 'a> {
             (Ty::NonNull, Ty::RawPointer) if bits != 0 && bits < 1 << 64 => Some(digits(8, bits)),
             (Ty::Float(format), Ty::Float(own)) if format == own => {
                 let size = size_of_float(format);
-                if bits < 1 << (size * 8) { Some(digits(size, bits)) } else { None }
+                if is_over(bits, size) { None } else { Some(digits(size, bits)) }
             }
             (Ty::MaybeNan(format), Ty::MaybeNan(own)) if format == own => {
                 let size = size_of_float(format);
-                if bits >= 1 << (size * 8) {
+                if is_over(bits, size) {
                     None
                 } else if nan_bits(format, bits) {
                     Some(digits(size, canonical_nan(format)))
@@ -161,7 +166,7 @@ impl<'c, 'a> Initial<'c, 'a> {
     }
 
     fn scalar_chunks(&mut self, wanted: Concrete, ty: Ty, bits: u128) -> Option<Chunks> {
-        match self.program.types.view(wanted) {
+        match self.program.types.try_view(wanted)? {
             View::MaybeUninit(inner) => {
                 self.is_same(ty, wanted)?;
                 let size = self.program.size(inner)?;
@@ -170,7 +175,7 @@ impl<'c, 'a> Initial<'c, 'a> {
             View::Scalar(Ty::Int(own)) => {
                 self.is_same(ty, wanted)?;
                 let size = (own.width() / 8) as u64;
-                if size < 16 && bits >> (8 * size) != 0 {
+                if is_over(bits, size) {
                     return None;
                 }
                 Some(vec![Chunk::Literal(digits(size, bits))])
@@ -185,7 +190,7 @@ impl<'c, 'a> Initial<'c, 'a> {
 
     /// The numbers that a restricted type's bytes may make.
     fn restriction(&self, ty: Concrete) -> Option<(u64, u64)> {
-        let View::Instance(id) = self.program.types.view(ty) else {
+        let Some(View::Instance(id)) = self.program.types.try_view(ty) else {
             return None;
         };
         match self.program.types.declaration(id)? {
@@ -288,7 +293,7 @@ impl<'c, 'a> Initial<'c, 'a> {
         for it in fields.clone() {
             let (offset, ty) = self.program.types.try_shape(own)?.field(variant, index)?;
             pieces.push((offset, self.chunks_of(ty, &it)?));
-            index += 1;
+            index = index.saturating_add(1);
         }
         if index == count { lay(size, pieces) } else { None }
     }
@@ -315,7 +320,7 @@ fn is_within(chunks: &[Chunk], first: u64, last: u64) -> bool {
     for it in chunks {
         match it {
             Chunk::Literal(own) => bytes.extend_from_slice(own),
-            Chunk::Zeros(size) => bytes.resize(bytes.len() + *size as usize, 0),
+            Chunk::Zeros(size) => bytes.resize(bytes.len().saturating_add(*size as usize), 0),
             Chunk::Pointer(..) => return false,
         }
     }
@@ -340,7 +345,7 @@ pub fn needs_in(chunks: &[Chunk]) -> Vec<Item> {
 impl<'a> Program<'a> {
     fn closed_environment<'t>(&mut self, terms: &List<'t, Term<'t>>) -> Option<Environment> {
         let generics = Generics { parameter_count: 0, terms: terms.clone() };
-        self.types.instantiate(&generics, &[]).ok()
+        self.environment_of(&generics, &[])
     }
 
     /// `listed` has the statics that the program has.
@@ -370,11 +375,12 @@ impl<'a> Program<'a> {
     /// A witness that lacks some of its impl's arguments has no methods.
     fn declares_method(&self, witness: Concrete, index: u32, found: &Impl<'_>) -> bool {
         (index as usize) < found.methods.len()
+            && self.types.owns(witness)
             && self.types.argument_count(witness) == Ok(found.generics.parameter_count as usize)
     }
 
     fn rows(&mut self, witness: Concrete, found: &Impl<'_>) -> Option<Chunks> {
-        let count = found.methods.len().max(found.parts.len()) as u32 + 1;
+        let count = u32::try_from(found.methods.len().max(found.parts.len())).ok()?.saturating_add(1);
         let mut chunks = Vec::new();
         for index in 0..count {
             chunks.push(match self.method_of(witness, found.trait_id, index) {
@@ -382,10 +388,10 @@ impl<'a> Program<'a> {
                 None if !self.declares_method(witness, index, found) => Chunk::Zeros(8),
                 None => return None,
             });
-            chunks.push(match self.types.part(witness, index) {
-                Ok(part) => Chunk::Pointer(Item::Table(part), 0),
-                Err(_) if index as usize >= found.parts.len() => Chunk::Zeros(8),
-                Err(_) => return None,
+            chunks.push(match self.part_of(witness, index) {
+                Some(part) => Chunk::Pointer(Item::Table(part), 0),
+                None if index as usize >= found.parts.len() => Chunk::Zeros(8),
+                None => return None,
             });
         }
         Some(chunks)
@@ -394,9 +400,9 @@ impl<'a> Program<'a> {
     pub fn table_datum(&mut self, it: Concrete) -> Option<Datum> {
         let chunks = match self.impl_of(it) {
             Some(found) => self.rows(it, &found)?,
-            None => match self.types.layout(it) {
-                Ok(found) => vec![word(found.size()), word(found.align())],
-                Err(_) => vec![Chunk::Zeros(16)],
+            None => match self.layout_of(it) {
+                Some(found) => vec![word(found.size()), word(found.align())],
+                None => vec![Chunk::Zeros(16)],
             },
         };
         Some(Datum { chunks, align: 8 })

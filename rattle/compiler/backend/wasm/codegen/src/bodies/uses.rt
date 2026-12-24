@@ -238,7 +238,10 @@ impl<'c, 'a> Inside<'c, 'a> {
     /// The arguments, as the prologue receives them.
     pub fn parameter_uses(&self, uses: &mut Uses, count: u64) {
         for index in 0..count {
-            if let Some(home) = self.plan.home(index as u32) {
+            let Ok(local) = u32::try_from(index) else {
+                return;
+            };
+            if let Some(home) = self.plan.home(local) {
                 uses.range(home.depth, home.size);
             }
         }
@@ -264,7 +267,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         // Of two parts that overlap, neither is kept.
         let mut last = 0;
         for (depth, w) in &uses.parts {
-            if last + byte_count(*w) > *depth {
+            if byte_count(*w).saturating_add(last) > *depth {
                 uses.ranges.push((*depth, byte_count(*w)));
             }
             last = *depth;
@@ -275,10 +278,10 @@ impl<'c, 'a> Inside<'c, 'a> {
         let mut found = Vec::new();
         for (depth, w) in &uses.parts {
             let size = byte_count(*w);
-            if 64 + size <= *depth && *depth <= self.plan.homes_end && is_apart(&ranges, *depth, size) {
+            if size.saturating_add(64) <= *depth && *depth <= self.plan.homes_end && is_apart(&ranges, *depth, size) {
                 found.push(Promoted {
                     depth: *depth,
-                    index: index + found.len() as u64,
+                    index: index.saturating_add(found.len() as u64),
                     width: *w,
                     float: size == 8 && floats.contains(depth),
                 });
@@ -308,7 +311,7 @@ fn merged(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// Whether the `size` bytes at `depth` are apart from every range.
 fn is_apart(ranges: &[(u64, u64)], depth: u64, size: u64) -> bool {
-    let low = depth - size;
+    let low = depth.saturating_sub(size);
     let next = ranges.partition_point(|it| it.1 <= low);
     match ranges.get(next) {
         Some(it) => depth <= it.0,

@@ -80,8 +80,12 @@ export async function start(module, { channel, stdin = new Uint8Array(0), stdout
     },
   };
 
+  // The heap wants its segments aligned, and maps several times as much to get one that the host didn't align.
+  const SEGMENT = 2 << 20;
   const mapped = (size) => {
-    try { return BigInt(memory.grow(Math.ceil(Number(size) / PAGE)) * PAGE); } catch { return 0n; }
+    const end = memory.buffer.byteLength, start = size > SEGMENT / 2 ? Math.ceil(end / SEGMENT) * SEGMENT : end;
+    try { memory.grow((start - end) / PAGE + Math.ceil(Number(size) / PAGE)); } catch { return 0n; }
+    return BigInt(start);
   };
   const host = {
     m: memory,

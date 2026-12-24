@@ -31,10 +31,11 @@ fn function_type(out: &mut Vec<u8>, it: &FunctionType) {
     tys(out, &it.results);
 }
 
-fn is_signed(sign: Sign) -> u8 {
+/// The unsigned form of an instruction comes right after its signed one.
+fn by_sign(sign: Sign, signed: u8) -> u8 {
     match sign {
-        Sign::Signed => 0,
-        Sign::Unsigned => 1,
+        Sign::Signed => signed,
+        Sign::Unsigned => signed.saturating_add(1),
     }
 }
 
@@ -51,13 +52,13 @@ fn binary_code(op: BinaryOp) -> u8 {
         BinaryOp::Add => 3,
         BinaryOp::Sub => 4,
         BinaryOp::Mul => 5,
-        BinaryOp::Div(s) => 6 + is_signed(s),
-        BinaryOp::Rem(s) => 8 + is_signed(s),
+        BinaryOp::Div(s) => by_sign(s, 6),
+        BinaryOp::Rem(s) => by_sign(s, 8),
         BinaryOp::And => 10,
         BinaryOp::Or => 11,
         BinaryOp::Xor => 12,
         BinaryOp::Shl => 13,
-        BinaryOp::Shr(s) => 14 + is_signed(s),
+        BinaryOp::Shr(s) => by_sign(s, 14),
     }
 }
 
@@ -65,10 +66,10 @@ fn compare_code(op: Comparison) -> u8 {
     match op {
         Comparison::Eq => 1,
         Comparison::Ne => 2,
-        Comparison::Lt(s) => 3 + is_signed(s),
-        Comparison::Gt(s) => 5 + is_signed(s),
-        Comparison::Le(s) => 7 + is_signed(s),
-        Comparison::Ge(s) => 9 + is_signed(s),
+        Comparison::Lt(s) => by_sign(s, 3),
+        Comparison::Gt(s) => by_sign(s, 5),
+        Comparison::Le(s) => by_sign(s, 7),
+        Comparison::Ge(s) => by_sign(s, 9),
     }
 }
 
@@ -82,12 +83,12 @@ fn base(ty: Ty, of_i32: u8, of_i64: u8) -> u8 {
 fn load_code(ty: Ty, width: Width, s: Sign) -> u8 {
     match (ty, width) {
         (Ty::I32, Width::Bits32) => 0x28,
-        (Ty::I32, Width::Bits8) => 0x2c + is_signed(s),
-        (Ty::I32, _) => 0x2e + is_signed(s),
+        (Ty::I32, Width::Bits8) => by_sign(s, 0x2c),
+        (Ty::I32, _) => by_sign(s, 0x2e),
         (Ty::I64, Width::Bits64) => 0x29,
-        (Ty::I64, Width::Bits8) => 0x30 + is_signed(s),
-        (Ty::I64, Width::Bits16) => 0x32 + is_signed(s),
-        (Ty::I64, Width::Bits32) => 0x34 + is_signed(s),
+        (Ty::I64, Width::Bits8) => by_sign(s, 0x30),
+        (Ty::I64, Width::Bits16) => by_sign(s, 0x32),
+        (Ty::I64, Width::Bits32) => by_sign(s, 0x34),
     }
 }
 
@@ -135,7 +136,7 @@ fn float_base(ty: FloatTy, of_f32: u8, of_f64: u8) -> u8 {
 fn conversion(out: &mut Vec<u8>, it: Conversion) {
     let code = match it {
         Conversion::WrapI64 => 0xa7,
-        Conversion::ExtendI32(s) => 0xac + is_signed(s),
+        Conversion::ExtendI32(s) => by_sign(s, 0xac),
         Conversion::ExtendLow(Ty::I32, Width::Bits8) => 0xc0,
         Conversion::ExtendLow(Ty::I32, _) => 0xc1,
         Conversion::ExtendLow(Ty::I64, Width::Bits8) => 0xc2,
@@ -147,10 +148,10 @@ fn conversion(out: &mut Vec<u8>, it: Conversion) {
         Conversion::ToFloat(ty) => float_base(ty, 0xbe, 0xbf),
         Conversion::TruncateSaturating(to, from, s) => {
             out.push(0xfc);
-            base(to, 0, 4) + float_base(from, 0, 2) + is_signed(s)
+            by_sign(s, base(to, 0, 4).saturating_add(float_base(from, 0, 2)))
         }
         Conversion::Convert(to, from, s) => {
-            float_base(to, 0xb2, 0xb7) + base(from, 0, 2) + is_signed(s)
+            by_sign(s, float_base(to, 0xb2, 0xb7).saturating_add(base(from, 0, 2)))
         }
     };
     out.push(code);
@@ -168,7 +169,7 @@ fn constant(out: &mut Vec<u8>, value: Value) {
         }
         Value::FloatOf(FloatTy::F32, bits) => {
             out.push(0x43);
-            out.extend_from_slice(&(bits as u32).to_le_bytes());
+            out.extend_from_slice(&((bits % (1 << 32)) as u32).to_le_bytes());
         }
         Value::FloatOf(FloatTy::F64, bits) => {
             out.push(0x44);
@@ -192,7 +193,7 @@ impl Types {
         if self.first.iter().all(|it| it.0 != *ty) {
             self.first.push((ty.clone(), self.count));
         }
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
     }
 
     /// Every type is there, since `encoded_as` adds them all.
@@ -290,14 +291,14 @@ impl Types {
             }
             Instr::Const(value) => constant(out, *value),
             Instr::Eqz(ty) => out.push(base(*ty, 0x45, 0x50)),
-            Instr::Compare(ty, op) => out.push(base(*ty, 0x45, 0x50) + compare_code(*op)),
-            Instr::Unary(ty, op) => out.push(base(*ty, 0x67, 0x79) + unary_code(*op)),
-            Instr::Binary(ty, op) => out.push(base(*ty, 0x67, 0x79) + binary_code(*op)),
+            Instr::Compare(ty, op) => out.push(base(*ty, 0x45, 0x50).saturating_add(compare_code(*op))),
+            Instr::Unary(ty, op) => out.push(base(*ty, 0x67, 0x79).saturating_add(unary_code(*op))),
+            Instr::Binary(ty, op) => out.push(base(*ty, 0x67, 0x79).saturating_add(binary_code(*op))),
             Instr::FloatBinary(ty, op) => {
-                out.push(float_base(*ty, 0x8b, 0x99) + float_binary_code(*op))
+                out.push(float_base(*ty, 0x8b, 0x99).saturating_add(float_binary_code(*op)))
             }
             Instr::FloatCompare(ty, op) => {
-                out.push(float_base(*ty, 0x5b, 0x61) + float_compare_code(*op))
+                out.push(float_base(*ty, 0x5b, 0x61).saturating_add(float_compare_code(*op)))
             }
             Instr::Change(it) => conversion(out, *it),
             Instr::MemoryCopy => out.extend_from_slice(&[0xfc, 0x0a, 0x00, 0x00]),
@@ -408,7 +409,7 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
         constant(&mut elements, Value::I32Of(start));
         elements.push(0x0b);
         with_number(&mut elements, 0x01, *x);
-        start += 1;
+        start = start.saturating_add(1);
     }
     section(&mut out, 9, m.table.len() as u64, &elements);
 

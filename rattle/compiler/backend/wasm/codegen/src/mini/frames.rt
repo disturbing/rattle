@@ -14,7 +14,7 @@ pub const RESULT_DEPTH: u64 = 16;
 pub const FIRST_HOME: u64 = 64;
 
 pub fn spare_depth(index: u64) -> u64 {
-    24 + 8 * index
+    index.saturating_mul(8).saturating_add(24)
 }
 
 #[derive(Clone, Copy)]
@@ -44,8 +44,11 @@ pub fn padded(size: u64) -> u64 {
     size.saturating_add(7) / 8 * 8
 }
 
-/// The unit isn't 0.
+/// The unit isn't 0: if it is, this gives 0.
 pub fn round_up(n: u64, unit: u64) -> u64 {
+    if unit == 0 {
+        return 0;
+    }
     n.saturating_add(unit - 1) / unit * unit
 }
 
@@ -72,11 +75,11 @@ impl<'a> Program<'a> {
     fn homes_from(
         &mut self,
         environment: &Environment,
-        types: &mut dyn Iterator<Item = Ty>,
+        types: Vec<Ty>,
     ) -> Option<(Vec<Home>, u64)> {
         let mut homes = Vec::new();
         let mut depth = FIRST_HOME;
-        while let Some(ty) = types.next() {
+        for ty in types {
             let own = concrete(environment, ty)?;
             let size = self.size(own)?;
             depth = depth.saturating_add(padded(size));
@@ -104,9 +107,9 @@ impl<'a> Program<'a> {
         match statement {
             Statement::Call(_, _, arguments) => {
                 let mut end = top;
-                let mut count = 0;
+                let mut count = 0u64;
                 for it in arguments.clone() {
-                    count += 1;
+                    count = count.saturating_add(1);
                     if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = it {
                         end = end.saturating_add(padded(self.size_or_zero(environment, ty)));
                     }
@@ -146,10 +149,10 @@ impl<'a> Program<'a> {
     }
 
     pub fn plan_for(&mut self, environment: &Environment, f: &Function<'_>) -> Option<Plan> {
-        let mut types = f.parameters.clone().chain(f.variables.clone());
-        let (homes, homes_end) = self.homes_from(environment, &mut types)?;
+        let types = f.parameters.clone().chain(f.variables.clone()).collect();
+        let (homes, homes_end) = self.homes_from(environment, types)?;
         let (limit, most_passed) = self.body_needs(environment, &f.body, homes_end);
-        let size = round_up(limit.saturating_add(8 * most_passed.saturating_sub(6)), 16);
+        let size = round_up(limit.saturating_add(most_passed.saturating_sub(6).saturating_mul(8)), 16);
         if homes_end <= limit && limit <= size && size < 1 << 30 {
             Some(Plan { homes, homes_end, limit, size })
         } else {

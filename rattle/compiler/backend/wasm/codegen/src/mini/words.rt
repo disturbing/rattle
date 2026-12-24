@@ -74,6 +74,7 @@ pub enum Half {
 }
 
 /// Its parts are shared, since a value that is used twice is there twice.
+#[partial]
 #[derive(Clone, Drop)]
 pub enum Word {
     Number(u64),
@@ -108,6 +109,7 @@ pub fn choose(test: &Word, a: &Word, b: &Word) -> Word {
     Word::Choose(Rc::new(test.clone()), Rc::new(a.clone()), Rc::new(b.clone()))
 }
 
+#[partial]
 #[derive(Drop)]
 pub enum Command {
     Skip,
@@ -129,16 +131,25 @@ pub fn both(first: Command, rest: Command) -> Command {
 }
 
 /// An integer of any width, as two words.
+#[partial]
 #[derive(Clone, Drop)]
 pub struct Number {
     pub low: Word,
     pub high: Word,
 }
 
+pub fn low_word(n: u128) -> u64 {
+    (n % (1 << 64)) as u64
+}
+
+pub fn high_word(n: u128) -> u64 {
+    (n >> 64) as u64
+}
+
 pub fn literal(n: u128) -> Number {
     Number {
-        low: Word::Number(n as u64),
-        high: Word::Number((n >> 64) as u64),
+        low: Word::Number(low_word(n)),
+        high: Word::Number(high_word(n)),
     }
 }
 

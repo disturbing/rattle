@@ -90,7 +90,7 @@ impl<'c, 'a> Inside<'c, 'a> {
             return None;
         }
         let it = self.local(index)?;
-        if let View::Simd(own, _) = self.program.types.view(it.ty) {
+        if let Some(View::Simd(own, _)) = self.program.types.try_view(it.ty) {
             if self.program.scalar(own).is_some() {
                 return self.program.field(&it, 0, lane);
             }
@@ -220,7 +220,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         if arithmetic::is_long(ty) {
             return None;
         }
-        let amount = Word::Number(arithmetic::width(ty) - 1);
+        let amount = Word::Number(arithmetic::width(ty).saturating_sub(1));
         Some(binary(Binary::ShiftRight, &arithmetic::own_bits(ty, &it), &amount))
     }
 
@@ -258,7 +258,7 @@ impl<'c, 'a> Inside<'c, 'a> {
             VectorOp::EachLane(_)
             | VectorOp::AllOnesIf(_)
             | VectorOp::Select(Mask::TopBits(_), _, _) => {
-                let View::Simd(_, count) = self.program.types.view(to.ty) else {
+                let Some(View::Simd(_, count)) = self.program.types.try_view(to.ty) else {
                     return None;
                 };
                 let mut parts = Vec::new();
@@ -269,7 +269,7 @@ impl<'c, 'a> Inside<'c, 'a> {
             }
             VectorOp::ToBitmask(a) => {
                 let own = self.type_of(a)?;
-                let View::Simd(_, count) = self.program.types.view(own) else {
+                let Some(View::Simd(_, count)) = self.program.types.try_view(own) else {
                     return None;
                 };
                 let mut flags = Vec::new();

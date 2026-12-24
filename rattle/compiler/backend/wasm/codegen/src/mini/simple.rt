@@ -14,6 +14,7 @@ use layout::{Concrete, View};
 use mir::{BulkOp, GenericArg, ImplConstant, Intrinsic, Local, Operand, Place, Rvalue, Statement};
 
 /// What fills in one field.
+#[partial]
 #[derive(Drop)]
 pub enum Part {
     Operand(Operand),
@@ -28,8 +29,8 @@ enum Held {
 
 impl<'a> Program<'a> {
     fn as_const(&self, it: Concrete) -> Option<u64> {
-        match self.types.view(it) {
-            View::Const(n) => Some(n),
+        match self.types.try_view(it) {
+            Some(View::Const(n)) => Some(n),
             _ => None,
         }
     }
@@ -45,12 +46,12 @@ impl<'a> Program<'a> {
             match found.constants.clone().nth(index as usize)? {
                 ImplConstant::InStatic(id) => return Some(Held::ByStatic(id)),
                 ImplConstant::Forwarded(parameter, own, which) => {
-                    witness = self.types.argument(witness, parameter).ok()?;
+                    witness = self.argument_of(witness, parameter)?;
                     trait_id = own;
                     index = which;
                 }
                 ImplConstant::ConstParameter(parameter) => {
-                    let it = self.types.argument(witness, parameter).ok()?;
+                    let it = self.argument_of(witness, parameter)?;
                     return Some(Held::ByTable(self.as_const(it)?));
                 }
             }
@@ -94,7 +95,7 @@ impl<'c, 'a> Inside<'c, 'a> {
                 Part::Operand(a) => self.write(a, &to)?,
                 Part::Number(number) => self.program.set(&to, number)?,
             });
-            index += 1;
+            index = index.saturating_add(1);
         }
         let tag = self.program.set_tag(it, variant)?;
         Some(both(all(commands), tag))
@@ -103,7 +104,7 @@ impl<'c, 'a> Inside<'c, 'a> {
     /// The first element is copied to the others.
     fn fill_array(&mut self, a: &Operand, it: &Object) -> Option<Command> {
         let total = self.program.size(it.ty)?;
-        let View::Array(ty, count) = self.program.types.view(it.ty) else {
+        let Some(View::Array(ty, count)) = self.program.types.try_view(it.ty) else {
             return None;
         };
         if total == 0 {

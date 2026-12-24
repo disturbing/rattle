@@ -102,18 +102,18 @@ impl<'a> Program<'a> {
         for item in items {
             let it = self.datum_of(listed, item)?;
             let at = self.places.find(item).ok_or(Error::TooLarge)?;
-            if (IMAGE + at) % it.align.max(1) != 0 {
+            if IMAGE.saturating_add(at).checked_rem(it.align.max(1)) != Some(0) {
                 return Err(Error::Alignment);
             }
             found.resize(at as usize, 0);
             for chunk in &it.chunks {
                 match chunk {
                     Chunk::Literal(bytes) => found.extend_from_slice(bytes),
-                    Chunk::Zeros(size) => found.resize(found.len() + *size as usize, 0),
+                    Chunk::Zeros(size) => found.resize(found.len().saturating_add(*size as usize), 0),
                     Chunk::Pointer(target, addend) => {
                         let place = self.places.find(target);
                         let offset = place.ok_or_else(|| Error::Datum(describe(target)))?;
-                        found.extend_from_slice(&(IMAGE + offset + *addend).to_le_bytes());
+                        found.extend_from_slice(&IMAGE.saturating_add(offset).saturating_add(*addend).to_le_bytes());
                     }
                 }
             }
@@ -149,12 +149,12 @@ impl<'a> Program<'a> {
         let mut index = 0;
         for callee in &layout.callees {
             places.insert(Item::Function(callee.clone()), index);
-            index += 1;
+            index = index.saturating_add(1);
         }
         self.places = Places::survey();
         let end = self.laid(&listed, &layout.datums, &mut places)?;
         self.places = places;
-        if IMAGE.saturating_add(end).saturating_add(index + 8) >= 1 << 31 {
+        if IMAGE.saturating_add(end).saturating_add(index).saturating_add(8) >= 1 << 31 {
             return Err(Error::TooLarge);
         }
         if !self.main_is_first(&layout.callees) {
@@ -174,7 +174,7 @@ impl<'a> Program<'a> {
             let number = table.len() as u64;
             let found = self.function_code(callee);
             if found.is_none() {
-                stubs.push(number as u32);
+                stubs.push(u32::try_from(number).map_err(|_| Error::TooLarge)?);
             }
             functions.push(or_stub(found));
             table.push(FIRST_OWN + number);

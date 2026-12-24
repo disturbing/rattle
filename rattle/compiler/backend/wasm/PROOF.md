@@ -38,11 +38,10 @@ gives the claim for the module, and a verdict can write one.
 Each step needs only those before it. "Same" in step 1 to 9 means: for all arguments, the Rattle function gives what the
 AnTT function gives, or `None` where that gives `none`.
 
-- [ ] 0. **`codegen` never panics, and ends.** `#![never_panics]` on the crate, and no `#[partial]` left where the proof
-      needs a value. Until then a mistake in it can stop the compiler with a panic.
-      **The verdict of the compiler itself waits for this too:** `write_executable` in `build/whole.rt` is
-      `#[never_panics]`, and calls this crate through `build/wasm.rt`. If that verdict must pass sooner, the target
-      has to move to a program of its own, as `compiler/cli/link_windows` is.
+- [ ] 0. **`codegen` never panics, and ends.** The first is done: the crate is `#![never_panics]`, as `arm64_macos` is,
+      and all its goals are proved. So `write_executable` in `build/whole.rt`, which is `#[never_panics]` and calls this
+      crate through `build/wasm.rt`, promises what it did before, and says nothing about what a module does. Left: the
+      `#[partial]` where the proof needs a value.
 - [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else.
 - [ ] 2. `helpers.rt`: the same three functions. Closed terms, so by computing.
 - [ ] 3. `mini/words.rt`, `mini/terms.rt`, `mini/arithmetic.rt`: the same words, on numbers below their bounds.
@@ -71,6 +70,8 @@ These need a lemma of their own, not just an induction along both functions.
 | `checks.rt` keeps facts as a set, and what a body changes as a set | lists, looked through for each fact | Only membership is ever asked |
 | `sinking.rt` goes on after a window | starts over without it | If the rest fails, both fail |
 | `mini/data.rt` `scalar_bytes`, `is_within` | `by_semantics` encodes a value by the semantics | One case for each scalar type |
+| `survey.rt` makes a type's steps of `mix` into one | goes through them all | Each step is `so_far * a + b` modulo a number. It only picks a layout |
+| All of `codegen` adds and multiplies with `saturating_…` | natural numbers | A module's sizes are far below 2^64, and `module_of` refuses 2^31 |
 | `encoder.rt`, `words.rt`, `bodies.rt` append to one buffer | append lists | `◌++◌` is associative |
 
 ## Each function, and what it has to equal
@@ -97,16 +98,17 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `WasmBackend.Bodies`: `call_number`
 - [ ] **`checks.rt`**
   - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_statement`, `check_function`
-  - otherwise: `mentions` (`ignores`, negated); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
+  - otherwise: `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
 - [ ] **`encoder.rt`**
-  - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `is_signed`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `code_names`, `block_type`, `code`, `instr`, `function_body`, `vector`, `section`
-  - otherwise: `add` (`type_index`); `with_number` (cases of `instr`); `name` (`code_names`); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
+  - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `code_names`, `block_type`, `code`, `instr`, `function_body`, `vector`, `section`
+  - otherwise: `by_sign` (`is_signed`, added); `add` (`type_index`); `with_number` (cases of `instr`); `name` (`code_names`); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
 - [ ] **`helpers.rt`**
   - as in `WasmBackend.Helpers`: `get`, `put`, `k`, `op`, `division_round`, `division_choice`, `compare_round`, `compare_next`, `compare_answer`, `multiply_high_helper`, `long_division_helper`, `compare_bytes_helper`, `helpers`
   - as in `Wasm.Syntax`: `compare`
   - otherwise: `helper` (the record of a function); `multiply_high_body` (`multiply_high_helper`)
 - [ ] **`leb.rt`**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
+  - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**
   - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `with_layout` (`bytes_of` of `source_of … (with_inputs …)`)
 - [ ] **`listing.rt`**
@@ -126,7 +128,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`mini/data.rt`**
   - as in `RattleMini.Chunks`: `size_of`, `total`, `is_zero`, `repeated`, `lay`, `needs_in`
   - as in `RattleMini.Data`: `digits`, `word`, `points`, `scalar_chunks`, `chunks_of`, `elements_of`, `fields_of`, `static_datum`, `rows`, `table_datum`
-  - otherwise: `push_gap` (`lay`); `is_closed` (`closed` gives a value); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
+  - otherwise: `is_over` (`n < 2 ^ (8 * size)`, negated); `push_gap` (`lay`); `is_closed` (`closed` gives a value); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
 - [ ] **`mini/frames.rt`**
   - as in `RattleMini.Frames`: `spare_depth`, `home`
   - as in `WasmBackend.Bodies`: `padded`
@@ -145,7 +147,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `RattleMini.Data`: `as_elements`
   - as in `RattleMini.Objects`: `size`, `alignment`
   - as in `RattleMini.Layouts`: `find_field`
-  - otherwise: `new` (a constructor); `survey` (none: places while surveying); `insert` (`numbered`, `laid`: how places are added); `note` (none: only the survey uses it); `take_noted` (none: only the survey uses it); `scalar` (the pattern `scalar ty`); `impl_of` (`impl_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`)
+  - otherwise: `new` (a constructor); `survey` (none: places while surveying); `insert` (`numbered`, `laid`: how places are added); `note` (none: only the survey uses it); `take_noted` (none: only the survey uses it); `scalar` (the pattern `scalar ty`); `layout_of` (`layout_of` of `RattleLanguage`); `part_of` (`part_of` there); `argument_of` (`argument_of` there); `arguments_of` (the pattern `instance_of _ arguments`); `environment_of` (`Context` of a function's terms); `impl_of` (`impl_of` of `RattleLanguage.Types`); `concrete` (`concrete` of `RattleDenotation.Context`)
 - [ ] **`mini/scalars.rt`**
   - as in `RattleMini.Statements.Scalars`: `by_sign`, `without_sign`, `negated`, `absolute`, `apply_unary`, `apply_binary`, `as_int`, `resized`, `on_words`, `funneled`, `computed_intrinsic`, `computed`
   - as in `RattleMini.Statements.Vectors`: `as_bits`, `lane_of`, `top_bit`, `lane_number`, `convert`, `vector`
@@ -161,7 +163,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `RattleMini.Words`: `load`, `unary`, `binary`, `choose`
   - as in `RattleMini.Arithmetic.Terms`: `both`
   - as in `RattleMini.Numbers`: `literal`, `of_word`
-  - otherwise: `byte_count` (`bytes`)
+  - otherwise: `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `module_of`, `entry`
   - otherwise: `fmt` (a message); `describe` (a message)
@@ -174,9 +176,9 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `prefixed`, `window`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
   - otherwise: `has` (the predicate `dead`)
 - [ ] **`survey.rt`**
-  - as in `RattleMini.Linker.Directory`: `mix`, `scalar_number`, `mix_type`, `mix_arguments`, `mix_types`, `hash`
+  - as in `RattleMini.Linker.Directory`: `scalar_number`, `mix_type`, `mix_types`, `hash`
   - as in `RattleMini.Survey`: `survey`
-  - otherwise: `needs_of` (`needs`, in the text that `survey` gives); `reached_from` (none: it only decides what is refused)
+  - otherwise: `and` (`mix`); `then` (two steps of `mix`); `from` (steps of `mix`); `times_plus` (a step of `mix`); `needs_of` (`needs`, in the text that `survey` gives); `reached_from` (none: it only decides what is refused)
 - [ ] **`syntax.rt`**
   - as in `Wasm.Syntax`: `plain`
   - as in `RattleMini.Words`: `then`

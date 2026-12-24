@@ -48,9 +48,11 @@ impl Counts {
     fn add(&mut self, local: u64) {
         let index = local as usize;
         if index >= self.counts.len() {
-            self.counts.resize(index + 1, 0);
+            self.counts.resize(index.saturating_add(1), 0);
         }
-        self.counts[index] += 1;
+        if let Some(count) = self.counts.get_mut(index) {
+            *count = count.saturating_add(1);
+        }
     }
 
     #[partial]
@@ -75,7 +77,7 @@ fn home_slots(program: &Program<'_>, found: &mut Vec<Promoted>, split: bool, it:
         found.push(Promoted { depth: it.depth, index: 0, width, float: is_f64(program, it.ty) });
     } else if split && 9 <= it.size && it.size <= 16 {
         found.push(Promoted { depth: it.depth, index: 0, width: Width::Bits64, float: false });
-        found.push(Promoted { depth: it.depth - 8, index: 0, width: Width::Bits8, float: false });
+        found.push(Promoted { depth: it.depth.saturating_sub(8), index: 0, width: Width::Bits8, float: false });
     }
 }
 
@@ -84,7 +86,7 @@ fn home_slots(program: &Program<'_>, found: &mut Vec<Promoted>, split: bool, it:
 fn number_apart(index: u64, slots: Vec<Promoted>) -> Vec<Promoted> {
     let mut found: Vec<Promoted> = Vec::new();
     for p in slots {
-        let q = Promoted { index: index + found.len() as u64, ..p };
+        let q = Promoted { index: index.saturating_add(found.len() as u64), ..p };
         // Homes go deeper and deeper, so the last ones say whether this is apart from all.
         let near = found.len().saturating_sub(2);
         if apart_all(&q, &found[near..]) {
@@ -106,7 +108,7 @@ fn depth_body(body: &Body<'_>) -> u64 {
     for statement in body.clone() {
         found = found.max(match &statement {
             Statement::WithStorage(_, _, body) | Statement::Block(body) => depth_body(body),
-            Statement::Loop(body) => depth_body(body) + 1,
+            Statement::Loop(body) => depth_body(body).saturating_add(1),
             Statement::Cond(_, on_true, on_false) => depth_body(on_true).max(depth_body(on_false)),
             Statement::Switch(_, arms, otherwise) => {
                 let mut deepest = depth_body(otherwise);
@@ -240,7 +242,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         every: bool,
         found: &[Promoted],
     ) -> Vec<Promoted> {
-        let h = Homes { promoted: found, temporary: FIRST_TEMPORARY + found.len() as u64 };
+        let h = Homes { promoted: found, temporary: (found.len() as u64).saturating_add(FIRST_TEMPORARY) };
         if self.is_costly(h, Part::Deepest(deepest), body) {
             return Vec::new();
         }
@@ -271,7 +273,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         if deep.len() <= FEW {
             return deep;
         }
-        let h = Homes { promoted: &found, temporary: FIRST_TEMPORARY + found.len() as u64 };
+        let h = Homes { promoted: &found, temporary: (found.len() as u64).saturating_add(FIRST_TEMPORARY) };
         let mut counts = Counts::new();
         self.part_locals(&mut counts, h, Part::Deepest(deepest), body);
         let fewer = self.kept_among(deepest, body, true, &hottest(&counts, &found));
@@ -282,7 +284,7 @@ impl<'c, 'a> Inside<'c, 'a> {
     pub fn promoted_for(&self, found: Vec<Promoted>) -> Vec<Promoted> {
         if valid(&found)
             && inside_homes(self.plan.homes_end, &found)
-            && indexed_below(FIRST_TEMPORARY + found.len() as u64, &found)
+            && indexed_below((found.len() as u64).saturating_add(FIRST_TEMPORARY), &found)
         {
             found
         } else {
@@ -294,7 +296,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         if own.is_empty() {
             return false;
         }
-        let h = Homes { promoted: own, temporary: FIRST_TEMPORARY + own.len() as u64 };
+        let h = Homes { promoted: own, temporary: (own.len() as u64).saturating_add(FIRST_TEMPORARY) };
         let (mut code, mut exits) = (Vec::new(), Vec::new());
         let top = self.plan.homes_end;
         self.run_body(&mut code, h, result, body, top, 0, &mut exits).is_some()
@@ -359,7 +361,7 @@ impl<'c, 'a> Inside<'c, 'a> {
             return false;
         }
         let homes = with_address(true, own);
-        let h = Homes { promoted: &homes, temporary: FIRST_TEMPORARY + own.len() as u64 };
+        let h = Homes { promoted: &homes, temporary: (own.len() as u64).saturating_add(FIRST_TEMPORARY) };
         !self.is_costly(h, Part::All, body)
     }
 }
@@ -398,7 +400,7 @@ fn hottest(counts: &Counts, found: &[Promoted]) -> Vec<Promoted> {
     let mut index = FIRST_TEMPORARY;
     for p in order.iter_mut() {
         p.index = index;
-        index += 1;
+        index = index.saturating_add(1);
     }
     order
 }

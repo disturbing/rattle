@@ -18,14 +18,20 @@ fn unsigned_leb(out: &mut Vec<u8>, fuel: u32, mut n: u64) {
     }
 }
 
+fn power(n: u32) -> u128 {
+    if n < 128 { 1 << n } else { 0 }
+}
+
 /// Of the number that `bits` is in two's complement over `width` bits.
 #[partial]
 fn signed_leb(out: &mut Vec<u8>, fuel: u32, width: u32, bits: u64) {
     let (mut left, mut width, mut bits) = (fuel, width, bits as u128);
     while left != 0 {
-        if (1u128 << (width - 1)) <= bits {
-            if (1u128 << width) <= bits + 64 {
-                out.push((bits + 128 - (1u128 << width)) as u8);
+        // How far below 2^width it is, if the number is negative.
+        let below = power(width).saturating_sub(bits);
+        if power(width.saturating_sub(1)) <= bits {
+            if below <= 64 {
+                out.push(128u128.saturating_sub(below) as u8);
                 return;
             }
         } else if bits < 64 {

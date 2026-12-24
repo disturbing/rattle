@@ -7,6 +7,7 @@
 
 #![targets("x86_64-linux")]
 #![total(derives)]
+#![never_panics]
 
 mod bodies;
 mod calls;
@@ -153,8 +154,8 @@ fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Resu
         own.push(rewritten(*it, rewrites));
     }
     let mut functions = HashMap::new();
-    for (index, (id, it)) in source.functions.iter().enumerate().rev() {
-        functions.insert(*id, own[index].as_ref().unwrap_or(*it));
+    for ((id, it), own) in source.functions.iter().zip(&own).rev() {
+        functions.insert(*id, own.as_ref().unwrap_or(*it));
     }
 
     let types = Types::new(&items);
@@ -170,9 +171,14 @@ fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Resu
         starting_threads: Vec::new(),
         functions: layout.callees.len(),
     };
-    let reached = needs.reached_from(Item::Function(layout.callees[0].clone()));
+    let Some(first) = layout.callees.first() else {
+        return Err(Error::Main);
+    };
+    let reached = needs.reached_from(Item::Function(first.clone()));
     for index in stubs {
-        let callee = layout.callees[index as usize].clone();
+        let Some(callee) = layout.callees.get(index as usize).cloned() else {
+            return Err(Error::Main);
+        };
         let id = callee.id;
         if reached.contains(&Item::Function(callee)) {
             compiled.reachable_stubs.push(id);

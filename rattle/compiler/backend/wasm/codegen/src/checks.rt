@@ -24,12 +24,13 @@ enum Fact {
 }
 
 impl Fact {
-    fn mentions(self, is_it: &impl Fn(Local) -> bool) -> bool {
+    /// The locals that it says something of, one of them maybe more than once.
+    fn locals(self) -> [Local; 3] {
         match self {
-            Fact::Small(z) | Fact::Positive(z) | Fact::Holds(z, _) => is_it(z),
-            Fact::Ordered(a, b) => is_it(a) || is_it(b),
-            Fact::GivenOrdered(c, _, a, b) => is_it(c) || is_it(a) || is_it(b),
-            Fact::GivenPositive(c, _, z) => is_it(c) || is_it(z),
+            Fact::Small(z) | Fact::Positive(z) | Fact::Holds(z, _) => [z, z, z],
+            Fact::Ordered(a, b) => [a, b, b],
+            Fact::GivenOrdered(c, _, a, b) => [c, a, b],
+            Fact::GivenPositive(c, _, z) => [c, z, z],
         }
     }
 }
@@ -43,7 +44,7 @@ fn learn(facts: &mut Facts, it: Fact) {
 }
 
 fn kill(facts: &mut Facts, x: Local) {
-    facts.retain(|it| !it.mentions(&|z| z == x));
+    facts.retain(|it| !it.locals().contains(&x));
 }
 
 /// The locals that a body changes.
@@ -88,7 +89,7 @@ fn keep(facts: &Facts, bodies: &[&Body<'_>]) -> Facts {
         changed_in(*body, &mut changed);
     }
     let mut kept = facts.clone();
-    kept.retain(|it| !it.mentions(&|z| changed.contains(&z)));
+    kept.retain(|it| !it.locals().iter().any(|z| changed.contains(z)));
     kept
 }
 

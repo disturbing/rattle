@@ -47,18 +47,21 @@ fn scalar_text(ty: Ty) -> String {
 impl<'a> Program<'a> {
     #[partial]
     fn type_text(&self, ty: Concrete) -> String {
-        match self.types.view(ty) {
+        let Some(view) = self.types.try_view(ty) else {
+            return String::from("(C.a_const 0)");
+        };
+        match view {
             View::Scalar(own) => format!("(C.scalar {})", scalar_text(own)),
             View::Array(element, count) => format!("(C.array_of {} {count})", self.type_text(element)),
             View::Simd(lane, count) => format!("(C.simd_of {} {count})", self.type_text(lane)),
             View::MaybeUninit(inner) => format!("(C.maybe_uninit_of {})", self.type_text(inner)),
             View::Const(n) => format!("(C.a_const {n})"),
             View::Instance(id) => {
-                let arguments = self.arguments_text(&self.types.arguments_of(ty));
+                let arguments = self.arguments_text(&self.arguments_of(ty));
                 format!("(C.instance_of {} {arguments})", id.to_bits())
             }
             View::Witness(id) => {
-                let arguments = self.arguments_text(&self.types.arguments_of(ty));
+                let arguments = self.arguments_text(&self.arguments_of(ty));
                 format!("(C.witness_of {} {arguments})", id.to_bits())
             }
         }
