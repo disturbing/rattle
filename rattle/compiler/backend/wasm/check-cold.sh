@@ -1,8 +1,9 @@
 #!/bin/bash
 # check-cold.sh: checks both libraries and everything they use without the cache, and says how long
+# Modified by d-rattle: Rattle is this tree, not a checkout beside it.
 # it takes and how much memory. No axioms are allowed, since none is named.
 cd "$(dirname "$0")" && mkdir -p out
-antt=${ANTT:-${RATTLE:-$(cd .. && pwd)/ext/rattle/rattle}/build/cargo/release/antt}
+antt=${ANTT:-${RATTLE:-$(cd ../../.. && pwd)}/build/cargo/release/antt}
 for library in model compiler processor; do
   start=$(date +%s.%N)
   (cd $library && nice -n 15 timeout 300 python3 -c '
