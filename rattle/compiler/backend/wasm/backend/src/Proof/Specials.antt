@@ -1,3 +1,5 @@
+-- Modified by d-rattle: the casts of `Casts`.
+
 -- What a function's frame still assumes, and the rest of `Functions.Rest` from the proved pieces.
 --
 -- `Rest` asks for every rvalue that `B.special` compiles and for the statements `Simple.Apart`
@@ -113,12 +115,14 @@ from WasmBackend.Proof.Claims use Evaluates, IsSimple
 from WasmBackend.Proof.Atomics use follows_fence, follows_spawn, follows_wait, follows_wake
 from WasmBackend.Proof.AtomicOps use atomic_done
 from WasmBackend.Proof.Statements use done_by, done_unplaced, done_when_placed
-from WasmBackend.Proof.FloatOps use follows_binary, follows_binary_in, follows_rounding_cast, follows_rounding_cast_in
+from WasmBackend.Proof.FloatOps use follows_binary, follows_binary_in
+from WasmBackend.Proof.Casts use exactly, follows_cast, follows_cast_in, rounding, saturates, truncating
+from RattleLanguage.Operators use cast_value, rounded_value, saturated_value, truncated_value
 from WasmBackend.Proof.Vectors use simple_vector
 use WasmBackend.Proof.Functions as F
 from WasmBackend.Words use command_code
 from RattleMini.Words use Command
-from RattleLanguage.Syntax use Intrinsic, Operand, binary, intrinsic, map_pages, remap_pages, rounding_cast, system_call, thread_local_pointer, unmap_pages
+from RattleLanguage.Syntax use Intrinsic, Operand, binary, cast, intrinsic, map_pages, remap_pages, rounding_cast, saturating_cast, strict, system_call, thread_local_pointer, truncating_cast, unmap_pages
 
 -- An `elim` over an option that is `some`.
 pub elim_some : {A B : Type 0} (x : Option A) (f : A → Option B) (b : B)
@@ -227,10 +231,22 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
         follows_binary h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
           touched this t depth result scope labels to bop ty a b code found
+    specials scope labels to (cast old new a) code found =
+        follows_cast h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result cast_value strict exactly scope labels to old new a code found
+    specials scope labels to (truncating_cast old new a) code found =
+        follows_cast h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result truncated_value strict truncating scope labels to old new a code found
+    specials scope labels to (saturating_cast old new a) code found =
+        follows_cast h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result saturated_value strict saturates scope labels to old new a code found
     specials scope labels to (rounding_cast mode old new a) code found =
-        follows_rounding_cast h wasm helps stops target setting image places thread stack_limit low_limit
-          small_limit small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86
-          target_is touched this t depth result scope labels to mode old new a code found
+        follows_cast h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result (rounded_value mode) mode (rounding mode) scope labels to old new a code found
     specials _ _ _ _ _ never = absurd (cc only never)
 
     -- Each rvalue that `B.float_code` compiles, with any promoted homes.
@@ -245,10 +261,22 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
         follows_binary_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
           touched this t depth result promoted ok scope labels to bop ty a b code found
+    floats promoted ok scope labels to (cast old new a) code found =
+        follows_cast_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result cast_value strict exactly promoted ok scope labels to old new a code found
+    floats promoted ok scope labels to (truncating_cast old new a) code found =
+        follows_cast_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result truncated_value strict truncating promoted ok scope labels to old new a code found
+    floats promoted ok scope labels to (saturating_cast old new a) code found =
+        follows_cast_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result saturated_value strict saturates promoted ok scope labels to old new a code found
     floats promoted ok scope labels to (rounding_cast mode old new a) code found =
-        follows_rounding_cast_in h wasm helps stops target setting image places thread stack_limit low_limit
-          small_limit small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86
-          target_is touched this t depth result promoted ok scope labels to mode old new a code found
+        follows_cast_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result (rounded_value mode) mode (rounding mode) promoted ok scope labels to old new a code found
     floats _ _ _ _ _ _ _ never = absurd (cc only never)
 
     -- `Rest`, from what is proved.
