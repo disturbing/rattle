@@ -88,14 +88,10 @@ options:
                             (default: 100 KiB)
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
-  --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux
-                            (or arm64-linux), x86_64-windows, or wasm-js. wasm-js is unproved
-                            WebAssembly from source crates. No machine-code theorem covers ARM64 yet:
-                            a verdict for these targets is about MIR only. For Windows, NAME.windows.rt
-                            takes the place of NAME.rt; a step that makes or checks a proof refuses
-                            `--target x86_64-windows`
-  --wasm-export NAME        with `--target wasm-js`, export a public root function by name; repeat
-                            for each export
+  --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
+                            or x86_64-windows. No machine-code theorem covers ARM64 yet: a verdict for these targets
+                            is about MIR only. For Windows, NAME.windows.rt takes the place of NAME.rt; a step that
+                            makes or checks a proof refuses `--target x86_64-windows`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -200,8 +196,6 @@ pub enum Target {
     X86_64Linux,
     /// Unverified. `NAME.windows.rt` replaces `NAME.rt`; proof steps refuse it.
     X86_64Windows,
-    /// Unproved wasm32 module. Only `build --unproved` accepts it.
-    WasmJs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -221,7 +215,6 @@ pub enum Level {
 #[derive(Drop)]
 pub struct Arguments<'a> {
     pub step: Step,
-    pub wasm_exports: Vec<&'a str>,
     pub crate_name: &'a str,
     pub library_crates: Vec<&'a str>,
     /// Each with its crate's name first.
@@ -286,7 +279,6 @@ impl<'a> Arguments<'a> {
         let mut words = words.iter();
         let mut arguments = Arguments {
             step: parse_step(words.next().map_or("", |word| word.as_str()))?,
-            wasm_exports: Vec::new(),
             crate_name: "",
             library_crates: Vec::new(),
             features: Vec::new(),
@@ -344,7 +336,6 @@ impl<'a> Arguments<'a> {
         };
 
         let mut allows_unproved = false;
-        let mut native_option = None;
         while let Some(word) = words.next() {
             if word.starts_with("-O") || word.as_str() == "--baseline" {
                 arguments.set_level(word.as_str())?;
@@ -378,17 +369,6 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
             } else if let Some(value) = words.next() {
-                if matches!(
-                    word.as_str(),
-                    "--processor"
-                        | "--foreign-stack"
-                        | "--stack-size"
-                        | "--table-space"
-                        | "--cpu"
-                        | "--dynamic-linker"
-                ) {
-                    native_option = Some(word.as_str());
-                }
                 arguments.set(word.as_str(), value.as_str())?;
             } else {
                 return Err(format!("error: `{word}` needs a value"));
@@ -402,26 +382,6 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only -O3 takes a `--profile`"));
         }
         check_unproved(arguments.step, allows_unproved)?;
-        if arguments.target == Target::WasmJs {
-            if !matches!(arguments.step, Step::Build) {
-                return Err(String::from("error: only `build --unproved` takes `--target wasm-js`"));
-            }
-            if let Some(option) = native_option {
-                return Err(format!("error: wasm-js doesn't take `{option}`"));
-            }
-            if arguments.level.is_some()
-                || arguments.fuel.is_some()
-                || arguments.is_whole_program
-                || !arguments.if_io_tests.is_empty()
-                || !arguments.axioms.is_empty()
-                || arguments.refuses_fallback
-                || arguments.asks_for_notes
-            {
-                return Err(String::from("error: wasm-js doesn't support native build options"));
-            }
-        } else if !arguments.wasm_exports.is_empty() {
-            return Err(String::from("error: `--wasm-export` needs `--target wasm-js`"));
-        }
         arguments.check_incremental()?;
         if arguments.json_diagnostics
             && (!matches!(arguments.step, Step::Build) || arguments.is_incremental)
@@ -603,10 +563,7 @@ impl<'a> Arguments<'a> {
         if self.cpu.is_none() {
             return Ok(());
         }
-        if matches!(
-            self.target,
-            Target::X86_64Linux | Target::X86_64Windows | Target::WasmJs
-        ) {
+        if matches!(self.target, Target::X86_64Linux | Target::X86_64Windows) {
             return Err(String::from(
                 "error: `--cpu` is only supported on ARM64 targets (`arm64-macos` and `aarch64-linux`)",
             ));
@@ -779,7 +736,6 @@ impl<'a> Arguments<'a> {
                     _ => return Err(String::from("error: --diagnostic-format takes text or json")),
                 };
             }
-            "--wasm-export" => self.wasm_exports.push(value),
             "--crate-name" => self.crate_name = parse_name(value)?,
             "--library-crates" => self.library_crates = parse_names(value)?,
             "--feature" => self.features.push(parse_feature(value)?),
@@ -1045,9 +1001,8 @@ fn parse_target(word: &str) -> Result<Target, String> {
         "aarch64-linux" | "arm64-linux" => Ok(Target::Arm64Linux),
         "x86_64-linux" => Ok(Target::X86_64Linux),
         "x86_64-windows" => Ok(Target::X86_64Windows),
-        "wasm-js" => Ok(Target::WasmJs),
         _ => Err(format!(
-            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, `x86_64-linux`, `x86_64-windows`, or `wasm-js`)"
+            "error: unknown target `{word}` (expected `arm64-macos`, `aarch64-linux`, `arm64-linux`, `x86_64-linux`, or `x86_64-windows`)"
         )),
     }
 }

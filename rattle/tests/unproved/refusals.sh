@@ -40,12 +40,7 @@ needs_flag link {core,app}.object
 # Only the build says which crates are the library's.
 echo '#[lang = "prelude"] mod prelude {}' > prelude.rt
 refuses 'only a crate in `--library-crates`' interface prelude.rt
-
-echo '#![targets("x86_64-linux", "wasm-js")] fn main() -> u8 { 7 }' > portable.rt
-[[ -x app.build ]]
-refuses 'dependency path: app -> core' build --unproved "core=$core" app=portable.rt,core
-grep -qF 'wasm-js' errors
-
+rm app.build
 for name in core os access heap global alloc std; do
     refuses 'only a crate in `--library-crates`' build --unproved --library-crates other "$name=app.rt" app=app.rt,$name
     refuses 'only a crate in `--library-crates`' interface --library-crates other --crate-name $name app.rt
