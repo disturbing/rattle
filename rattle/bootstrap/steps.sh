@@ -156,8 +156,11 @@ step() {
 }
 
 # source_step COMPILER FOLDER CRATE STEP
+# These steps prove nothing, so an `as` has to keep the low bits of a number that doesn't fit, as in `rattle build`.
+# A compiler that is older than --lossy-casts refuses it, so the caller then sets WITHOUT_LOSSY_CASTS.
 source_step() {
   local dependency options=()
+  [ "${WITHOUT_LOSSY_CASTS:-}" ] || options+=(--lossy-casts "$(name "$3")")
   for dependency in $(dependencies "$3"); do
     dependency=$2/$(name "$dependency")
     options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")

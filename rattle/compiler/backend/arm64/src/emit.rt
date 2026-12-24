@@ -16,6 +16,7 @@ use mir::{
     Statement, Ty, UnaryOp, VectorOp,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Why a function, or one statement of it, has no code.
 #[derive(Drop)]
@@ -95,6 +96,11 @@ struct Home {
     is_word: bool,
 }
 
+/// The low 64 bits. An `as` alone must fit.
+fn low_half(bits: u128) -> u64 {
+    (bits & 0xFFFF_FFFF_FFFF_FFFF) as u64
+}
+
 fn neg_off(d: u64) -> i64 {
     0i64.wrapping_sub(d as i64)
 }
@@ -109,21 +115,96 @@ fn align_up(v: u64, align: u64) -> u64 {
     }
 }
 
+/// What `measure_body` still has to look at. An environment is `None` for the function's own.
+#[derive(Drop)]
+enum Measuring<'a> {
+    Body {
+        rest: Body<'a>,
+        env: Option<Arc<Environment>>,
+        depth: u64,
+    },
+    /// The body of an opening, for each witness from the one at `at`.
+    Opening {
+        witnesses: Vec<Concrete>,
+        at: usize,
+        terms: mir::List<'a, mir::Term<'a>>,
+        variables: mir::List<'a, Ty>,
+        inner: Body<'a>,
+        env: Option<Arc<Environment>>,
+        depth: u64,
+    },
+}
+
 /// Measure peak `WithStorage` stack usage and maximum outgoing call stack args in a MIR body.
+///
+/// Bodies nest as deep as the source does, so this keeps its own stack.
 #[partial]
-fn measure_body(
+fn measure_body<'a>(
     types: &mut Types<'_>,
-    env: &Environment,
+    function_env: &Environment,
     interner: &Interner,
-    body: &Body<'_>,
+    body: &Body<'a>,
     cur_depth: u64,
     max_depth: &mut u64,
     max_call_extra: &mut u64,
 ) {
-    for stmt in body.clone() {
+    let mut waiting = Vec::new();
+    waiting.push(Measuring::Body { rest: body.clone(), env: None, depth: cur_depth });
+    while let Some(next) = waiting.pop() {
+        match next {
+            Measuring::Body { rest, env, depth } => {
+                measure_to_nested(types, function_env, interner, rest, env, depth, max_depth, max_call_extra, &mut waiting);
+            }
+            Measuring::Opening { witnesses, at, terms, variables, inner, env, depth } => {
+                let Some(&witness) = witnesses.get(at) else {
+                    continue;
+                };
+                let opened = open_environment(types, env.as_deref().unwrap_or(function_env), witness, &terms);
+                let (body, of_variables) = (inner.clone(), variables.clone());
+                waiting.push(Measuring::Opening {
+                    witnesses,
+                    at: at.wrapping_add(1),
+                    terms,
+                    variables,
+                    inner,
+                    env,
+                    depth,
+                });
+                let Ok(opened) = opened else {
+                    continue;
+                };
+                let (mut below, mut homes) = (depth, Vec::new());
+                if add_homes(types, &opened, &of_variables, &mut homes, &mut below).is_err() {
+                    continue;
+                }
+                if below > *max_depth {
+                    *max_depth = below;
+                }
+                waiting.push(Measuring::Body { rest: body, env: Some(Arc::new(opened)), depth: below });
+            }
+        }
+    }
+}
+
+/// Measures the statements up to one that holds others. What it holds comes next, and then the rest.
+#[partial]
+fn measure_to_nested<'a>(
+    types: &mut Types<'_>,
+    function_env: &Environment,
+    interner: &Interner,
+    mut rest: Body<'a>,
+    env: Option<Arc<Environment>>,
+    cur_depth: u64,
+    max_depth: &mut u64,
+    max_call_extra: &mut u64,
+    waiting: &mut Vec<Measuring<'a>>,
+) {
+    let below = waiting.len();
+    while let Some(stmt) = rest.next() {
+        let known = env.as_deref().unwrap_or(function_env);
         match stmt {
             Statement::WithStorage(_, ty, inner) => {
-                let (sz, al) = match env.resolve(ty).ok().and_then(|c| types.layout(c).ok()) {
+                let (sz, al) = match known.resolve(ty).ok().and_then(|c| types.layout(c).ok()) {
                     Some(l) => (l.size(), l.align().max(8)),
                     None => (8, 8),
                 };
@@ -136,7 +217,7 @@ fn measure_body(
                 if next_depth > *max_depth {
                     *max_depth = next_depth;
                 }
-                measure_body(types, env, interner, &inner, next_depth, max_depth, max_call_extra);
+                waiting.push(Measuring::Body { rest: inner, env: env.clone(), depth: next_depth });
             }
             Statement::Call(_, _, args) => {
                 let n = args.len() as u64;
@@ -150,7 +231,7 @@ fn measure_body(
                 let mut const_room: u64 = 0;
                 for arg in args.clone() {
                     if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = arg {
-                        if let Ok(c) = env.resolve(ty) {
+                        if let Ok(c) = known.resolve(ty) {
                             if !is_word_type(types, c) {
                                 let sz = types.layout(c).map(|l| l.size()).unwrap_or(16);
                                 const_room = const_room.wrapping_add(align_up(sz.max(8), 16));
@@ -164,37 +245,97 @@ fn measure_body(
                 }
             }
             Statement::Cond(_, t, f) => {
-                measure_body(types, env, interner, &t, cur_depth, max_depth, max_call_extra);
-                measure_body(types, env, interner, &f, cur_depth, max_depth, max_call_extra);
+                waiting.push(Measuring::Body { rest: f, env: env.clone(), depth: cur_depth });
+                waiting.push(Measuring::Body { rest: t, env: env.clone(), depth: cur_depth });
             }
             Statement::Switch(_, arms, otherwise) => {
-                for arm in arms.clone() {
-                    measure_body(types, env, interner, &arm.body, cur_depth, max_depth, max_call_extra);
+                waiting.push(Measuring::Body { rest: otherwise, env: env.clone(), depth: cur_depth });
+                let first = waiting.len();
+                for arm in arms {
+                    waiting.push(Measuring::Body { rest: arm.body, env: env.clone(), depth: cur_depth });
                 }
-                measure_body(types, env, interner, &otherwise, cur_depth, max_depth, max_call_extra);
+                if let Some(of_arms) = waiting.get_mut(first..) {
+                    of_arms.reverse();
+                }
             }
             Statement::WithWitness(_, trait_id, terms, variables, inner) => {
-                for witness in interner.witnesses_of(trait_id) {
-                    let Ok(opened) = open_environment(types, env, witness, &terms) else {
-                        continue;
-                    };
-                    let mut depth = cur_depth;
-                    let mut homes = Vec::new();
-                    if add_homes(types, &opened, &variables, &mut homes, &mut depth).is_err() {
-                        continue;
-                    }
-                    if depth > *max_depth {
-                        *max_depth = depth;
-                    }
-                    measure_body(types, &opened, interner, &inner, depth, max_depth, max_call_extra);
-                }
+                waiting.push(Measuring::Opening {
+                    witnesses: interner.witnesses_of(trait_id),
+                    at: 0,
+                    terms,
+                    variables,
+                    inner,
+                    env: env.clone(),
+                    depth: cur_depth,
+                });
             }
             Statement::Block(inner) | Statement::Loop(inner) => {
-                measure_body(types, env, interner, &inner, cur_depth, max_depth, max_call_extra);
+                waiting.push(Measuring::Body { rest: inner, env: env.clone(), depth: cur_depth });
             }
             _ => {}
         }
+        if waiting.len() > below {
+            waiting.insert(below, Measuring::Body { rest, env, depth: cur_depth });
+            return;
+        }
     }
+}
+
+/// What `emit_body` still has to emit.
+#[derive(Drop)]
+enum Emitting<'a> {
+    Body {
+        rest: Body<'a>,
+        depth: u64,
+    },
+    /// After the first body of a `Cond` with two: the other one, at its label.
+    Else {
+        end: usize,
+        other: usize,
+        body: Body<'a>,
+        depth: u64,
+    },
+    /// After `otherwise` or an arm: the arm at `at`, if there is one.
+    Arms {
+        arms: mir::List<'a, mir::Arm<'a>>,
+        labels: Vec<usize>,
+        at: usize,
+        end: usize,
+        depth: u64,
+    },
+    EndCond {
+        end: usize,
+    },
+    EndBlock {
+        end: usize,
+    },
+    EndLoop {
+        top: usize,
+    },
+    /// The body of an opening, for each witness from the one at `at`.
+    Opening {
+        witnesses: Vec<Concrete>,
+        at: usize,
+        terms: mir::List<'a, mir::Term<'a>>,
+        variables: mir::List<'a, Ty>,
+        inner: Body<'a>,
+        depth: u64,
+        done: usize,
+    },
+    /// After the body for one witness.
+    EndArm(OpenedArm),
+}
+
+/// The state before the arm of an opening, which its end puts back.
+#[derive(Drop)]
+struct OpenedArm {
+    mark: Mark,
+    exits: usize,
+    homes: usize,
+    /// That of the code around it, unless the witness couldn't be opened.
+    env: Option<Environment>,
+    next: usize,
+    done: usize,
 }
 
 /// Compiler state for one monomorphized function body.
@@ -383,7 +524,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.b.load_imm(rd, bits);
             }
             Operand::WideConstant(_, bits) => {
-                self.b.load_imm(rd, bits as u64);
+                self.b.load_imm(rd, low_half(bits));
             }
         }
     }
@@ -402,7 +543,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.b.emit(movz(hi, 0, 0));
             }
             Operand::WideConstant(_, bits) => {
-                self.b.load_imm(lo, bits as u64);
+                self.b.load_imm(lo, low_half(bits));
                 self.b.load_imm(hi, (bits >> 64) as u64);
             }
         }
@@ -470,7 +611,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             Operand::WideConstant(_, bits) => {
-                self.b.load_imm(X9, bits as u64);
+                self.b.load_imm(X9, low_half(bits));
                 self.b.store_at(Width::B64, X9, dst_reg, dst_off);
                 self.b.load_imm(X9, (bits >> 64) as u64);
                 self.b.store_at(Width::B64, X9, dst_reg, dst_off.wrapping_add(8));
@@ -802,73 +943,73 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     fn emit_read_constant(
         &mut self,
         to: Local,
-        witness: Concrete,
-        idx: u32,
-        depth: u32,
+        mut witness: Concrete,
+        mut idx: u32,
     ) -> Result<(), Stop> {
-        if depth > 64 {
-            return Err(unsupported("arm64: cyclic ReadConstant"));
-        }
-        let View::Witness(impl_id) = self.types.view(witness) else {
-            return Err(unsupported("arm64: ReadConstant on non-witness"));
-        };
-        let Some(Declaration::Impl(imp)) = self.types.declaration(impl_id) else {
-            return Err(unsupported("arm64: missing impl for ReadConstant"));
-        };
-        let mut found_const: Option<ImplConstant> = None;
-        let mut ci: u32 = 0;
-        for c in imp.constants.clone() {
-            if ci == idx {
-                found_const = Some(c);
-                break;
-            }
-            ci = ci.wrapping_add(1);
-        }
-        let Some(ic) = found_const else {
-            return Err(unsupported("arm64: ReadConstant index out of bounds"));
-        };
-        match ic {
-            ImplConstant::InStatic(sid) => {
-                let key = if sid == ItemId::input_bounds() {
-                    rt_key(RT_BOUNDS)
-                } else {
-                    self.interner.note_static(sid)
-                };
-                let h = self.home(to);
-                if h.size > 0 {
-                    self.b.load_item_addr(X11, key, 0);
-                    self.b.copy_fixed(FP, neg_off(h.depth), X11, 0, h.size);
+        // An impl can forward to another's constant.
+        for _ in 0..=64u32 {
+            let View::Witness(impl_id) = self.types.view(witness) else {
+                return Err(unsupported("arm64: ReadConstant on non-witness"));
+            };
+            let Some(Declaration::Impl(imp)) = self.types.declaration(impl_id) else {
+                return Err(unsupported("arm64: missing impl for ReadConstant"));
+            };
+            let mut found_const: Option<ImplConstant> = None;
+            let mut ci: u32 = 0;
+            for c in imp.constants.clone() {
+                if ci == idx {
+                    found_const = Some(c);
+                    break;
                 }
-                Ok(())
+                ci = ci.wrapping_add(1);
             }
-            ImplConstant::ConstParameter(tidx) => {
-                let wargs = self.types.arguments_of(witness);
-                let imp_env = self
-                    .types
-                    .instantiate(&imp.generics, &wargs)
-                    .map_err(|error| stopped(error, "arm64: ReadConstant impl instantiate failed"))?;
-                let val_c = imp_env
-                    .lookup(tidx)
-                    .map_err(|error| stopped(error, "arm64: ReadConstant ConstParameter lookup failed"))?;
-                let View::Const(n) = self.types.view(val_c) else {
-                    return Err(unsupported("arm64: ConstParameter not a Const"));
-                };
-                self.b.load_imm(X0, n);
-                self.store_word(to, X0);
-                Ok(())
-            }
-            ImplConstant::Forwarded(tidx, _, inner_idx) => {
-                let wargs = self.types.arguments_of(witness);
-                let imp_env = self
-                    .types
-                    .instantiate(&imp.generics, &wargs)
-                    .map_err(|error| stopped(error, "arm64: ReadConstant fwd instantiate failed"))?;
-                let inner_w = imp_env
-                    .lookup(tidx)
-                    .map_err(|error| stopped(error, "arm64: ReadConstant fwd lookup failed"))?;
-                self.emit_read_constant(to, inner_w, inner_idx, depth.wrapping_add(1))
+            let Some(ic) = found_const else {
+                return Err(unsupported("arm64: ReadConstant index out of bounds"));
+            };
+            match ic {
+                ImplConstant::InStatic(sid) => {
+                    let key = if sid == ItemId::input_bounds() {
+                        rt_key(RT_BOUNDS)
+                    } else {
+                        self.interner.note_static(sid)
+                    };
+                    let h = self.home(to);
+                    if h.size > 0 {
+                        self.b.load_item_addr(X11, key, 0);
+                        self.b.copy_fixed(FP, neg_off(h.depth), X11, 0, h.size);
+                    }
+                    return Ok(());
+                }
+                ImplConstant::ConstParameter(tidx) => {
+                    let wargs = self.types.arguments_of(witness);
+                    let imp_env = self
+                        .types
+                        .instantiate(&imp.generics, &wargs)
+                        .map_err(|error| stopped(error, "arm64: ReadConstant impl instantiate failed"))?;
+                    let val_c = imp_env
+                        .lookup(tidx)
+                        .map_err(|error| stopped(error, "arm64: ReadConstant ConstParameter lookup failed"))?;
+                    let View::Const(n) = self.types.view(val_c) else {
+                        return Err(unsupported("arm64: ConstParameter not a Const"));
+                    };
+                    self.b.load_imm(X0, n);
+                    self.store_word(to, X0);
+                    return Ok(());
+                }
+                ImplConstant::Forwarded(tidx, _, inner_idx) => {
+                    let wargs = self.types.arguments_of(witness);
+                    let imp_env = self
+                        .types
+                        .instantiate(&imp.generics, &wargs)
+                        .map_err(|error| stopped(error, "arm64: ReadConstant fwd instantiate failed"))?;
+                    let inner_w = imp_env
+                        .lookup(tidx)
+                        .map_err(|error| stopped(error, "arm64: ReadConstant fwd lookup failed"))?;
+                    (witness, idx) = (inner_w, inner_idx);
+                }
             }
         }
+        Err(unsupported("arm64: cyclic ReadConstant"))
     }
 
     #[partial]
@@ -2388,26 +2529,162 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    /// Scopes nest thousands deep in a long function, so this keeps its own stack.
     #[partial]
-    fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), Stop> {
-        for stmt in body.clone() {
+    fn emit_body<'m>(&mut self, body: &Body<'m>, cur_depth: u64) -> Result<(), Stop> {
+        let mut waiting = Vec::new();
+        waiting.push(Emitting::Body { rest: body.clone(), depth: cur_depth });
+        while let Some(next) = waiting.pop() {
+            if let Err(error) = self.emit_next(next, &mut waiting) {
+                // The arm of an opening can end early. No other statement can.
+                let arm = loop {
+                    match waiting.pop() {
+                        Some(Emitting::EndArm(arm)) => break arm,
+                        Some(_) => {}
+                        None => return Err(error),
+                    }
+                };
+                self.end_opened(Err(error), arm)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    fn emit_next<'m>(&mut self, next: Emitting<'m>, waiting: &mut Vec<Emitting<'m>>) -> Result<(), Stop> {
+        match next {
+            Emitting::Body { rest, depth } => self.emit_to_nested(rest, depth, waiting)?,
+            Emitting::Else { end, other, body, depth } => {
+                self.b.b(end);
+                self.b.bind(other);
+                waiting.push(Emitting::EndCond { end });
+                waiting.push(Emitting::Body { rest: body, depth });
+            }
+            Emitting::Arms { mut arms, labels, at, end, depth } => {
+                self.b.b(end);
+                match (arms.next(), labels.get(at)) {
+                    (Some(arm), Some(&label)) => {
+                        self.b.bind(label);
+                        waiting.push(Emitting::Arms { arms, labels, at: at.wrapping_add(1), end, depth });
+                        waiting.push(Emitting::Body { rest: arm.body, depth });
+                    }
+                    _ => self.b.bind(end),
+                }
+            }
+            Emitting::EndCond { end } => self.b.bind(end),
+            Emitting::EndBlock { end } => {
+                let _ = self.exits.pop();
+                self.b.bind(end);
+            }
+            Emitting::EndLoop { top } => {
+                let _ = self.exits.pop();
+                self.b.b(top);
+            }
+            Emitting::Opening { witnesses, at, terms, variables, inner, depth, done } => {
+                let Some(&witness) = witnesses.get(at) else {
+                    self.b.emit(brk(3));
+                    self.b.bind(done);
+                    return Ok(());
+                };
+                let next = self.b.new_label();
+                self.unless_table(X9, witness, X10, next);
+                let mut arm = OpenedArm {
+                    mark: self.b.mark(),
+                    exits: self.exits.len(),
+                    homes: self.homes.len(),
+                    env: None,
+                    next,
+                    done,
+                };
+                let mut below = depth;
+                let opened = self.open_arm(witness, &terms, &variables, &mut below);
+                let body = inner.clone();
+                waiting.push(Emitting::Opening {
+                    witnesses,
+                    at: at.wrapping_add(1),
+                    terms,
+                    variables,
+                    inner,
+                    depth,
+                    done,
+                });
+                match opened {
+                    Ok(env) => {
+                        arm.env = Some(std::mem::replace(&mut self.env, env));
+                        waiting.push(Emitting::EndArm(arm));
+                        waiting.push(Emitting::Body { rest: body, depth: below });
+                    }
+                    Err(error) => self.end_opened(Err(error), arm)?,
+                }
+            }
+            Emitting::EndArm(arm) => self.end_opened(Ok(()), arm)?,
+        }
+        Ok(())
+    }
+
+    /// Emits the statements up to one that holds others, and that one's start. What it holds comes next, and
+    /// then the rest.
+    #[partial]
+    fn emit_to_nested<'m>(
+        &mut self,
+        mut rest: Body<'m>,
+        cur_depth: u64,
+        waiting: &mut Vec<Emitting<'m>>,
+    ) -> Result<(), Stop> {
+        let below = waiting.len();
+        while let Some(stmt) = rest.next() {
             let mark = self.b.mark();
-            // Scopes nest thousands deep in a long function, so what recurses has a small frame, and
-            // `emit_statement`, whose frame is large, has only the others.
             let outcome = match stmt {
                 Statement::WithStorage(to, ty, inner) => match self.make_storage(to, ty, cur_depth) {
-                    Ok(depth) => self.emit_body(&inner, depth),
+                    Ok(depth) => {
+                        waiting.push(Emitting::Body { rest: inner, depth });
+                        Ok(())
+                    }
                     Err(error) => Err(error),
                 },
                 Statement::WithWitness(table, trait_id, terms, variables, inner) => {
-                    self.emit_opening(table, trait_id, &terms, &variables, &inner, cur_depth)
+                    let done = self.b.new_label();
+                    self.load_word(table, X9);
+                    waiting.push(Emitting::Opening {
+                        witnesses: self.witnesses_of(trait_id),
+                        at: 0,
+                        terms,
+                        variables,
+                        inner,
+                        depth: cur_depth,
+                        done,
+                    });
+                    Ok(())
                 }
-                Statement::Cond(test, t_body, f_body) => self.emit_cond(test, &t_body, &f_body, cur_depth),
-                Statement::Switch(scrut, arms, otherwise) => {
-                    self.emit_switch(scrut, &arms, &otherwise, cur_depth)
+                Statement::Cond(test, t_body, f_body) => {
+                    self.start_cond(test, t_body, f_body, cur_depth, waiting);
+                    Ok(())
                 }
-                Statement::Block(inner) => self.emit_block(&inner, cur_depth),
-                Statement::Loop(inner) => self.emit_loop(&inner, cur_depth),
+                Statement::Switch(scrut, arms, otherwise) => match self.emit_switch_tests(scrut, &arms) {
+                    Ok(labels) => {
+                        let end = self.b.new_label();
+                        waiting.push(Emitting::Arms { arms, labels, at: 0, end, depth: cur_depth });
+                        // Fall through to `otherwise`
+                        waiting.push(Emitting::Body { rest: otherwise, depth: cur_depth });
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
+                Statement::Block(inner) => {
+                    let end = self.b.new_label();
+                    self.exits.push(end);
+                    waiting.push(Emitting::EndBlock { end });
+                    waiting.push(Emitting::Body { rest: inner, depth: cur_depth });
+                    Ok(())
+                }
+                Statement::Loop(inner) => {
+                    let top = self.b.new_label();
+                    self.b.bind(top);
+                    self.exits.push(top);
+                    waiting.push(Emitting::EndLoop { top });
+                    waiting.push(Emitting::Body { rest: inner, depth: cur_depth });
+                    Ok(())
+                }
                 other => self.emit_statement(other, cur_depth),
             };
             match outcome {
@@ -2421,51 +2698,37 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 Err(error) => return Err(error),
             }
+            if waiting.len() > below {
+                waiting.insert(below, Emitting::Body { rest, depth: cur_depth });
+                return Ok(());
+            }
         }
         Ok(())
     }
 
-    /// Emits the body of a `WithWitness` once for each witness its table can have.
+    /// The environment of an opening's body for this witness. Its locals get homes, below `depth`.
     #[partial]
-    fn emit_opening(
+    fn open_arm(
         &mut self,
-        table: Operand,
-        trait_id: ItemId,
+        witness: Concrete,
         terms: &mir::List<'_, mir::Term<'_>>,
         variables: &mir::List<'_, Ty>,
-        inner: &Body<'_>,
-        cur_depth: u64,
-    ) -> Result<(), Stop> {
-        let done = self.b.new_label();
-        self.load_word(table, X9);
-        for witness in self.witnesses_of(trait_id) {
-            let next = self.b.new_label();
-            self.unless_table(X9, witness, X10, next);
-            let (mark, exits) = (self.b.mark(), self.exits.len());
-            let outer_homes = self.homes.len();
-            let mut depth = cur_depth;
-            let opened = open_environment(self.types, &self.env, witness, terms)
-                .map_err(|error| stopped(error, "arm64: opening a table failed"));
-            let outcome = match opened {
-                Ok(env) => {
-                    match add_homes(self.types, &env, variables, &mut self.homes, &mut depth) {
-                        Ok(()) => {
-                            let outer = std::mem::replace(&mut self.env, env);
-                            let outcome = self.emit_body(inner, depth);
-                            self.env = outer;
-                            outcome
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            self.homes.truncate(outer_homes);
-            self.end_arm(outcome, mark, exits, done)?;
-            self.b.bind(next);
+        depth: &mut u64,
+    ) -> Result<Environment, Stop> {
+        let env = open_environment(self.types, &self.env, witness, terms)
+            .map_err(|error| stopped(error, "arm64: opening a table failed"))?;
+        add_homes(self.types, &env, variables, &mut self.homes, depth)?;
+        Ok(env)
+    }
+
+    fn end_opened(&mut self, outcome: Result<(), Stop>, arm: OpenedArm) -> Result<(), Stop> {
+        let OpenedArm { mark, exits, homes, env, next, done } = arm;
+        if let Some(outer) = env {
+            self.env = outer;
         }
-        self.b.emit(brk(3));
-        self.b.bind(done);
+        self.homes.truncate(homes);
+        self.end_arm(outcome, mark, exits, done)?;
+        self.b.bind(next);
         Ok(())
     }
 
@@ -2492,54 +2755,30 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(next_depth)
     }
 
-    #[partial]
-    fn emit_cond(&mut self, test: Operand, t_body: &Body<'_>, f_body: &Body<'_>, cur_depth: u64) -> Result<(), Stop> {
+    fn start_cond<'m>(
+        &mut self,
+        test: Operand,
+        t_body: Body<'m>,
+        f_body: Body<'m>,
+        depth: u64,
+        waiting: &mut Vec<Emitting<'m>>,
+    ) {
         let end = self.b.new_label();
         self.load_word(test, X0);
         if f_body.is_empty() {
             self.b.test(false, end);
-            self.emit_body(t_body, cur_depth)?;
+            waiting.push(Emitting::EndCond { end });
+            waiting.push(Emitting::Body { rest: t_body, depth });
         } else if t_body.is_empty() {
             self.b.test(true, end);
-            self.emit_body(f_body, cur_depth)?;
+            waiting.push(Emitting::EndCond { end });
+            waiting.push(Emitting::Body { rest: f_body, depth });
         } else {
             let other = self.b.new_label();
             self.b.test(false, other);
-            self.emit_body(t_body, cur_depth)?;
-            self.b.b(end);
-            self.b.bind(other);
-            self.emit_body(f_body, cur_depth)?;
+            waiting.push(Emitting::Else { end, other, body: f_body, depth });
+            waiting.push(Emitting::Body { rest: t_body, depth });
         }
-        self.b.bind(end);
-        Ok(())
-    }
-
-    #[partial]
-    fn emit_switch(
-        &mut self,
-        scrut: Operand,
-        arms: &mir::List<'_, mir::Arm<'_>>,
-        otherwise: &Body<'_>,
-        cur_depth: u64,
-    ) -> Result<(), Stop> {
-        let arm_labels = self.emit_switch_tests(scrut, arms)?;
-        let l_end = self.b.new_label();
-
-        // Fall through to `otherwise`
-        self.emit_body(otherwise, cur_depth)?;
-        self.b.b(l_end);
-
-        let mut ai: usize = 0;
-        for arm in arms.clone() {
-            if let Some(&albl) = arm_labels.get(ai) {
-                self.b.bind(albl);
-                self.emit_body(&arm.body, cur_depth)?;
-                self.b.b(l_end);
-            }
-            ai = ai.wrapping_add(1);
-        }
-        self.b.bind(l_end);
-        Ok(())
     }
 
     /// Jumps to the arm that has the value, or goes on. Gives the arms' labels.
@@ -2566,7 +2805,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 for key in arm.keys.clone() {
                     if is_128 {
                         let skip = self.b.new_label();
-                        self.b.load_imm(X9, key as u64);
+                        self.b.load_imm(X9, low_half(key));
                         self.b.emit(cmp_reg(X0, X9));
                         self.b.b_cond(Cond::Ne, skip);
                         self.b.load_imm(X9, (key >> 64) as u64);
@@ -2574,7 +2813,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.b_cond(Cond::Eq, albl);
                         self.b.bind(skip);
                     } else {
-                        self.b.load_imm(X9, key as u64);
+                        self.b.load_imm(X9, low_half(key));
                         self.b.emit(cmp_reg(X0, X9));
                         self.b.b_cond(Cond::Eq, albl);
                     }
@@ -2583,27 +2822,6 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             ai = ai.wrapping_add(1);
         }
         Ok(arm_labels)
-    }
-
-    #[partial]
-    fn emit_block(&mut self, inner: &Body<'_>, cur_depth: u64) -> Result<(), Stop> {
-        let l_end = self.b.new_label();
-        self.exits.push(l_end);
-        self.emit_body(inner, cur_depth)?;
-        let _ = self.exits.pop();
-        self.b.bind(l_end);
-        Ok(())
-    }
-
-    #[partial]
-    fn emit_loop(&mut self, inner: &Body<'_>, cur_depth: u64) -> Result<(), Stop> {
-        let l_top = self.b.new_label();
-        self.b.bind(l_top);
-        self.exits.push(l_top);
-        self.emit_body(inner, cur_depth)?;
-        let _ = self.exits.pop();
-        self.b.b(l_top);
-        Ok(())
     }
 
     /// Emits a statement that holds no others.
@@ -2762,7 +2980,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             .env
                             .lookup(widx)
                             .map_err(|error| stopped(error, "arm64: ReadConstant witness lookup failed"))?;
-                        self.emit_read_constant(to, witness, idx, 0)?;
+                        self.emit_read_constant(to, witness, idx)?;
                     } else {
                         let done = self.b.new_label();
                         self.load_generic_table(warg, X9)?;
@@ -2770,7 +2988,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             let next = self.b.new_label();
                             self.unless_table(X9, witness, X10, next);
                             let (mark, exits) = (self.b.mark(), self.exits.len());
-                            let outcome = self.emit_read_constant(to, witness, idx, 0);
+                            let outcome = self.emit_read_constant(to, witness, idx);
                             self.end_arm(outcome, mark, exits, done)?;
                             self.b.bind(next);
                         }
@@ -2778,7 +2996,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.bind(done);
                     }
                 }
-                // `emit_body` has these.
+                // `emit_to_nested` has these.
                 Statement::WithStorage(..)
                 | Statement::WithWitness(..)
                 | Statement::Cond(..)
@@ -2855,29 +3073,35 @@ fn nests_past(types: &Types<'_>, arguments: &[Concrete], most: usize) -> bool {
     false
 }
 
-/// The most copies that `emit_opening` makes of any statement in the body.
-fn copies_of(interner: &Interner, body: &Body<'_>) -> u64 {
-    let mut most = 1u64;
-    for stmt in body.clone() {
-        let copies = match stmt {
-            Statement::WithWitness(_, trait_id, _, _, inner) => {
-                let witnesses = interner.witnesses_of(trait_id).len() as u64;
-                copies_of(interner, &inner).saturating_mul(witnesses)
-            }
-            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
-                copies_of(interner, &inner)
-            }
-            Statement::Cond(_, t, f) => copies_of(interner, &t).max(copies_of(interner, &f)),
-            Statement::Switch(_, arms, otherwise) => {
-                let mut of_arms = copies_of(interner, &otherwise);
-                for arm in arms.clone() {
-                    of_arms = of_arms.max(copies_of(interner, &arm.body));
+/// The most copies that `emit_body` makes of any statement in the body, one for each witness of the openings
+/// around it.
+fn copies_of<'a>(interner: &Interner, body: &Body<'a>) -> u64 {
+    let (mut most, mut waiting) = (1u64, Vec::new());
+    waiting.push((body.clone(), 1u64));
+    while let Some((inside, copies)) = waiting.pop() {
+        for stmt in inside {
+            match stmt {
+                Statement::WithWitness(_, trait_id, _, _, inner) => {
+                    let of_inner = copies.saturating_mul(interner.witnesses_of(trait_id).len() as u64);
+                    most = most.max(of_inner);
+                    waiting.push((inner, of_inner));
                 }
-                of_arms
+                Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                    waiting.push((inner, copies));
+                }
+                Statement::Cond(_, t, f) => {
+                    waiting.push((t, copies));
+                    waiting.push((f, copies));
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    waiting.push((otherwise, copies));
+                    for arm in arms {
+                        waiting.push((arm.body, copies));
+                    }
+                }
+                _ => {}
             }
-            _ => 1,
-        };
-        most = most.max(copies);
+        }
     }
     most
 }

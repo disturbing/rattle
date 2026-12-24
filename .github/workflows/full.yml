@@ -1,0 +1,690 @@
+# Everything, on main: the compiler from the pinned seed to its fixed point, every test and every proof.
+#
+# It starts every hour. It does nothing if this commit has passed already, or has failed twice: the same sources
+# give the same result, so a third try waits for a new commit, or for someone who starts it by hand.
+# One run is under way at a time. Without a compiler change it takes minutes, as in ci.yml. With one, nothing is
+# in the cache for the new compiler, and it takes about three hours. Then the next run takes all that landed since.
+#
+# It is the only writer of the two things that pull requests take from main (see ci.yml's header):
+# - the shared Bazel cache, which job check fills as it goes. Bazel stores only what passed.
+# - the published compiler, if its sources differ from every one published before. Its tag is `compiler-` and the start
+#   of the hash of those sources. It is a prerelease from the moment that its last two stages are the same bytes, so
+#   that a pull request can start from it while a test on main fails. It stays a prerelease, so releases/latest, which
+#   install.sh is fetched from, stays what it is. Its notes say what passed with it.
+#
+# A run is good if nothing failed but what .github/known-failures.json lists (known_failures.py). Main has failures that
+# take long to fix, and a new one has to show beside them. That list may only get shorter.
+# Each new failure gets one issue, with the commits that it came between. Later runs update and close it (issues.py).
+#
+# The first run needs no published compiler: build-rattle.sh starts from a seed that it pins by SHA-256. That stays
+# so for every later one, so a bad compiler that got published can't hand itself on.
+
+name: full
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      from_antt:
+        description: Also build the compiler from AnTT, with no seed (rattle/bootstrap.sh; hours)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    name: decide
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
+      attestations: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      same: ${{ steps.find.outputs.same }}
+      tag: ${{ steps.find.outputs.tag }}
+      manifest_sha256: ${{ steps.find.outputs.manifest_sha256 }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Has this commit been judged?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?filter=all&per_page=100" \
+            --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.name) \(.conclusion)"' > "$RUNNER_TEMP/checks"
+          passed=$(grep -cx 'full-good success' "$RUNNER_TEMP/checks" || true)
+          failed=$(grep -cxE '(build-compiler|full-check|wasm-check) (failure|timed_out)' "$RUNNER_TEMP/checks" || true)
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "Started by hand."
+          elif [ "$passed" -gt 0 ]; then
+            echo "$GITHUB_SHA has passed, and nothing has landed since." | tee -a "$GITHUB_STEP_SUMMARY"
+            run=false
+          elif [ "$failed" -ge 2 ]; then
+            echo "::warning::$GITHUB_SHA has failed $failed times. This waits for a new commit, or for a start by hand."
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Is its compiler published?
+        id: find
+        if: steps.decide.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py find "$GITHUB_REPOSITORY" "$RUNNER_TEMP/published" --may-be-missing > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found" >> "$GITHUB_OUTPUT"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  build:
+    name: build-compiler
+    needs: decide
+    if: github.ref == 'refs/heads/main' && needs.decide.outputs.run == 'true' && needs.decide.outputs.same != 'true'
+    runs-on: battleship-16core
+    # It took 45 minutes.
+    timeout-minutes: 120
+    outputs:
+      sums: ${{ steps.pack.outputs.sums }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build the compiler from the pinned seed, to its fixed point
+        run: |
+          set -euo pipefail
+          nproc; free -g; df -h .
+          .github/scripts/build-rattle.sh
+
+      # A compiler that was itself miscompiled wrote such code, while x86-64 programs were right. This runs none of it.
+      # The condition is there until the script is.
+      - name: Check the ARM64 code that it makes
+        if: hashFiles('rattle/bootstrap/macos/check_frames.py') != ''
+        run: python3 -B rattle/bootstrap/macos/check_frames.py rattle/build/rattle
+
+      - name: Pack what a release has
+        id: pack
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py pack "$GITHUB_SHA" "$RUNNER_TEMP/release"
+          echo "sums=$(sha256sum < "$RUNNER_TEMP/release/SHA256SUMS" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          rm -rf rattle/build/stage{1..5} rattle/build/cargo
+
+      - name: Hand the release to job publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle"
+
+  publish:
+    name: publish-compiler
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      manifest_sha256: ${{ steps.publish.outputs.manifest_sha256 }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Fetch what job build packed
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Check its sums
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          set -euo pipefail
+          cd release
+          echo "$SUMS  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+
+      # Before the release, so that nobody finds one that has none.
+      - name: Attest that this workflow made it on main
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/manifest.json
+
+      - name: Publish it, as a prerelease
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          key=$(jq --raw-output .compiler_key release/manifest.json)
+          tag=compiler-${key:0:16}
+          {
+            echo "The x86-64 Linux compiler of $GITHUB_SHA. It was built from the seed in \`.github/scripts/build-rattle.sh\`, its last"
+            echo "two stages are the same bytes. It is from"
+            echo "[this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            echo
+            echo "CI takes it for each commit whose compiler has these sources. To install Rattle, use the"
+            echo "[latest release]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/latest) instead."
+            echo
+            echo '```'
+            cat release/SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Compiler of ${GITHUB_SHA:0:9} (x86-64 Linux)" --notes-file notes.md release/*
+          echo "Published as $tag." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "tag=$tag"
+            echo "manifest_sha256=$(sha256sum < release/manifest.json | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  check:
+    name: full-check
+    needs: [decide, build, publish]
+    # The two others are skipped if the compiler is published already.
+    if: >-
+      github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: battleship-16core
+    # All tests and proofs took 130 minutes with nothing in the cache.
+    timeout-minutes: 300
+    # It has the secret, and GitHub gives it only to runs on main.
+    environment: main-cache
+    outputs:
+      sha256: ${{ steps.compiler.outputs.sha256 }}
+      # Empty or `skipped` if an earlier step failed, so that there is no report.
+      judged: ${{ steps.tests.outcome }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # First, so that a missing cache fails in a minute and not in an hour.
+      - name: Use the shared Bazel cache, and add to it
+        env:
+          BATTLESHIP_BAZEL_CACHE: ${{ vars.BATTLESHIP_BAZEL_CACHE }}
+          BATTLESHIP_BAZEL_CACHE_WRITER: ${{ secrets.BATTLESHIP_BAZEL_CACHE_WRITER }}
+        run: .github/scripts/bazel-cache.sh write
+
+      - name: Take the published compiler, as a pull request does
+        env:
+          TAG: ${{ needs.publish.outputs.tag || needs.decide.outputs.tag }}
+          SHA256: ${{ needs.publish.outputs.manifest_sha256 || needs.decide.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
+          install rattle/build/seed/rattle rattle/build/rattle
+          # bootstrap.sh runs this too, and it reads specs/, which don't count as the compiler's sources.
+          (cd rattle && bootstrap/mounts/generate.sh)
+
+      - name: Name the compiler
+        id: compiler
+        run: |
+          set -euo pipefail
+          sha256=$(sha256sum < rattle/build/rattle | cut -d ' ' -f 1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Compiler: \`$sha256\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Every test and proof
+        id: tests
+        run: |
+          .github/scripts/run-bazel.sh --all "Tests and proofs" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
+            --define checked=off //... //compiler:proved //compiler:verdicts
+
+      - name: Collect what failed tests and actions printed
+        if: ${{ !cancelled() }}
+        run: |
+          job="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          python3 -I .github/scripts/keep-failures.py "${job}/events.json" "${job}/failures"
+          cp "${job}/report.json" "${job}/profile.gz" "${job}/failures" || true
+
+      - name: Keep it for a week
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failures-full
+          path: ${{ runner.temp }}/d-rattle/${{ github.run_id }}/${{ github.job }}/failures
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        # Bazel leaves its outputs read-only.
+        run: |
+          rm -f rattle/user.bazelrc
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle"
+
+  # The wasm32 backend's own AnTT project, which Bazel doesn't know (wasm-check.sh).
+  wasm:
+    name: wasm-check
+    needs: [decide, build, publish]
+    if: >-
+      github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      judged: ${{ steps.checks.outcome }}
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the published compiler, as a pull request does
+        env:
+          TAG: ${{ needs.publish.outputs.tag || needs.decide.outputs.tag }}
+          SHA256: ${{ needs.publish.outputs.manifest_sha256 || needs.decide.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
+          install rattle/build/seed/rattle rattle/build/rattle
+          # bootstrap.sh runs this too, and it reads specs/, which don't count as the compiler's sources.
+          (cd rattle && bootstrap/mounts/generate.sh)
+
+      - name: Check its libraries, and compare the bytes that both backends write
+        id: checks
+        run: .github/scripts/wasm-check.sh all "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/checks"
+
+      - name: Keep what they printed for a week
+        if: ${{ !cancelled() && steps.checks.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failures-wasm
+          path: |
+            ${{ runner.temp }}/d-rattle/${{ github.run_id }}/${{ github.job }}/checks/*.log
+            ${{ runner.temp }}/d-rattle/${{ github.run_id }}/${{ github.job }}/checks/report.json
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  # What the next run, the train and a release read: was main good at this commit?
+  good:
+    name: full-good
+    needs: [check, wasm]
+    if: >-
+      github.ref == 'refs/heads/main' && !cancelled() &&
+      contains(fromJSON('["success", "failure"]'), needs.check.outputs.judged) &&
+      contains(fromJSON('["success", "failure"]'), needs.wasm.outputs.judged)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Both parts have to be
+        env:
+          CHECK: ${{ needs.check.result }}
+          WASM: ${{ needs.wasm.result }}
+        run: |
+          echo "full-check: $CHECK, wasm-check: $WASM"
+          [ "$CHECK" = success ] && [ "$WASM" = success ]
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  # One issue for each new failure. It has no right to anything else, since it handles what the tests printed.
+  report:
+    name: report-failures
+    needs: [decide, build, publish, check, wasm]
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # For the commits since the last full run.
+          fetch-depth: 0
+
+      - name: Fetch the report of job check
+        if: contains(fromJSON('["success", "failure"]'), needs.check.outputs.judged)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: failures-full
+          path: ${{ runner.temp }}/full
+
+      - name: Fetch the report of job wasm
+        if: contains(fromJSON('["success", "failure"]'), needs.wasm.outputs.judged)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: failures-wasm
+          path: ${{ runner.temp }}/wasm
+
+      - name: Open, update and close the issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Until a person has set this to `on`, the log and the summary have what it would open.
+          SWITCH: ${{ vars.FULL_RUN_ISSUES }}
+        run: |
+          set -euo pipefail
+          report=()
+          # Without both, the run says nothing about main as a whole.
+          if [ -f "$RUNNER_TEMP/full/report.json" ] && [ -f "$RUNNER_TEMP/wasm/report.json" ]; then
+            report=("$RUNNER_TEMP/full/report.json" "$RUNNER_TEMP/wasm/report.json")
+          fi
+          python3 -I .github/scripts/issues.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "${report[@]}" \
+            "$([ "$SWITCH" = on ] && echo --live || echo --dry)" | tee "$RUNNER_TEMP/issues.log"
+          head --bytes 500000 "$RUNNER_TEMP/issues.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  record:
+    name: record-what-passed
+    needs: [decide, publish, check]
+    if: github.ref == 'refs/heads/main' && !cancelled() && contains(fromJSON('["success", "failure"]'), needs.check.outputs.judged)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            # The same path in every run, in case a tool writes it into an output that the shared cache gets.
+            echo "BAZEL_OUTPUT_USER_ROOT=${RUNNER_TEMP}/d-rattle/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Fetch the report of job check
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: failures-full
+          path: ${{ runner.temp }}/full
+
+      - name: Write into the compiler's notes what passed with it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag || needs.decide.outputs.tag }}
+        run: |
+          set -euo pipefail
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/before.md"
+          python3 -I .github/scripts/known_failures.py notes "$RUNNER_TEMP/full/report.json" "$GITHUB_SHA" "$run" \
+            < "$RUNNER_TEMP/before.md" > "$RUNNER_TEMP/after.md"
+          # It stays a prerelease: a compiler for CI is nothing to install.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/after.md"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  bootstrap:
+    name: bootstrap
+    # It doesn't use what job check built. It only compares the two.
+    needs: check
+    # Without a status check of its own, a job is skipped if one before job check was.
+    if: github.ref == 'refs/heads/main' && !cancelled() && needs.check.result == 'success' && inputs.from_antt
+    runs-on: battleship-16core
+    # README says four to six hours on 12 cores. The runner has 16, and its own limit is 6 hours.
+    timeout-minutes: 360
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk" \
+            "${JOB_CACHE_ROOT}/bazel"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+            echo "BAZEL_OUTPUT_USER_ROOT=${JOB_CACHE_ROOT}/bazel"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+          # bootstrap.sh overwrites ANTT_CACHE_DIR to rattle/build/stage1/antt-cache.
+          # That path is inside the checkout, not a shared runner cache.
+          # XDG_CACHE_HOME stays isolated under RUNNER_TEMP.
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: musl target for AnTT
+        working-directory: antt
+        run: |
+          set -euo pipefail
+          command -v rustup >/dev/null || { echo "rustup is required on battleship-16core"; exit 1; }
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: rattle/bootstrap.sh
+        working-directory: rattle
+        run: |
+          set -euo pipefail
+          ./bootstrap.sh
+          mkdir -p build/from-antt
+          gzip --best --no-name --stdout build/rattle > build/from-antt/rattle-linux-x86_64.gz
+          (cd build && sha256sum rattle) > build/from-antt/SHA256SUMS
+          (cd build/from-antt && sha256sum rattle-linux-x86_64.gz) >> build/from-antt/SHA256SUMS
+          { echo "From AnTT, at $GITHUB_SHA:"; echo '```'; cat build/from-antt/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The next seed, as build-rattle.sh says.
+      - name: Keep the compiler that no other compiler built
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-from-antt
+          path: rattle/build/from-antt
+          if-no-files-found: error
+          retention-days: 30
+
+      # Each ends with this tree's compiler built by itself, so an honest seed leaves no trace.
+      - name: Compare it with the one from the seed
+        env:
+          SHA256: ${{ needs.check.outputs.sha256 }}
+        run: echo "$SHA256  rattle/build/rattle" | sha256sum --check --strict
+
+      - name: Discard job caches
+        if: always()
+        run: |
+          chmod -R u+w "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}" || true
+          rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          rm -rf rattle/build/stage1/antt-cache

@@ -16,6 +16,7 @@ pub(crate) mod findings;
 mod included;
 mod paths;
 pub(crate) mod rs_files;
+mod written;
 
 use crate::Session;
 use crate::error::Error;
@@ -24,6 +25,7 @@ use base::{ItemId, SourceFile, Span};
 use expansion::{Conditions, Configuration, ErasedFile};
 use files::Files;
 pub(crate) use paths::Asked;
+pub use written::Written;
 use paths::{Declared, children_of};
 use pool::Pool;
 use resolve::{Extension, Surroundings};
@@ -324,6 +326,11 @@ impl Session {
     }
 
     /// And here.
+    pub fn set_lossy_casts(&mut self, are_on: bool) {
+        self.configuration.has_lossy_casts = are_on;
+    }
+
+    /// And here.
     pub fn set_edition(&mut self, year: Option<u16>) {
         if let Some(year) = year {
             self.configuration.edition = year;
@@ -339,6 +346,11 @@ impl Session {
     /// first [`Self::load`].
     pub fn set_windows(&mut self, is_windows: bool) {
         self.is_windows = is_windows;
+    }
+
+    /// How the program has the files' paths: `None` if as they are. Call this before the first [`Self::load`].
+    pub fn set_written(&mut self, written: Option<Written>) {
+        self.written = written;
     }
 
     /// Reads the root and every file that it leads to. An error comes with its file's path, and leaves
@@ -362,7 +374,7 @@ impl Session {
             is_certain: true,
         }];
         let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
-        let is_windows = self.is_windows;
+        let (is_windows, written) = (self.is_windows, &self.written);
         let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
         let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
 
@@ -380,7 +392,7 @@ impl Session {
             for outcome in pool.map(&next, |place| {
                 excused(
                     place.is_certain,
-                    read(files, folder, place, &configuration, &old),
+                    read(files, folder, place, &configuration, written.as_ref(), &old),
                 )
             }) {
                 let Some((module, is_new)) = outcome? else {
@@ -582,13 +594,17 @@ fn read<F: Files>(
     top: &str,
     place: &Place,
     configuration: &Configuration,
+    written: Option<&Written>,
     old: &HashMap<ItemId, Contents>,
 ) -> Result<(Module, bool), (String, LoadError)> {
     let source = match read_source(files, place.path.as_str()) {
         Ok(source) => source,
         Err(error) => return Err((place.path.clone(), error)),
     };
-    let surroundings = included::surroundings(files, top, place.path.as_str(), source.as_str());
+    let mut surroundings = included::surroundings(files, top, place.path.as_str(), source.as_str());
+    if let Some(written) = written {
+        surroundings.path = written.path(place.path.as_str());
+    }
     let extension = place.extension();
     let (contents, is_new) = match old.get(&place.id) {
         Some(old) if old.extension == extension && old.is_from(&source) => (old.clone(), false),
