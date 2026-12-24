@@ -38,6 +38,10 @@ The compiled library is kept between builds in `$RATTLE_CACHE`, or else in `$XDG
 `$HOME/.cache/rattle`. An entry is found by the compiler, the library's sources and the options that made it, and is
 checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever removed, so delete the folder when it is large.
 
+With `--incremental` or `--watch` it keeps running, and an edit remakes only the MIR of the crates that it reaches: less than
+a millisecond for a program of 100 lines. The backend still makes the whole module again, which is nearly all of the
+time. It gives the same bytes as a fresh build. A session takes the library as it was at its start.
+
 ### Write programs for it in the Rust dialect
 
 No build for this target checks a proof. In Rattle's own dialect, overflow and an index that is out of bounds are
