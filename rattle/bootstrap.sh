@@ -44,16 +44,21 @@ fi
 
 echo "Stage 2"
 compile_with_prover build/stage1/bootstrap build/stage2
-build_image
-link build/stage1/bootstrap build/stage2 rattle --image $image
+# Stages 2 to 4 only compile here, which runs nothing of antt, so they don't wait for the optimized image.
+build_image &
+building_image=$!
+build_quick_image
+link build/stage1/bootstrap build/stage2 rattle --image $quick_image
 
 echo "Stage 3"
 optimize build/stage2/rattle build/stage3
-link build/stage2/rattle build/stage3 rattle --image $image
+link build/stage2/rattle build/stage3 rattle --image $quick_image
 
 for stage in 4 5; do
   echo "Stage $stage"
   optimize build/stage$((stage - 1))/rattle build/stage$stage -O3 --profile compiler/cli/rattle/profile.txt
+  # Both have the optimized image, so stage 5 is built by just what it has to equal.
+  [ $stage = 5 ] || wait $building_image
   link build/stage$((stage - 1))/rattle build/stage$stage rattle --image $image
 done
 

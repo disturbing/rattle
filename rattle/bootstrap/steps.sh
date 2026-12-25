@@ -221,8 +221,8 @@ lay_out_image() {
   ln -sfn ../../../compiler/antt-facade $workspace/facade
 }
 
-# From stage 2 on they share one image. So that everyone's is the same, it gets none of the caller's
-# variables. Cargo still reads its configuration files.
+# build_image OPTION... From stage 2 on they share one image. So that everyone's is the same, it gets none of the
+# caller's variables. Cargo still reads its configuration files.
 build_image() {
   lay_out_image
   require_plain_files build/stage2/{antt.shims,rattle.imports}
@@ -230,8 +230,16 @@ build_image() {
   env -i -C ../antt PATH="$PATH" HOME="$HOME" ${CARGO_HOME:+"CARGO_HOME=$CARGO_HOME"} ${RUSTUP_HOME:+"RUSTUP_HOME=$RUSTUP_HOME"} \
     RUSTFLAGS="$RUSTFLAGS" RUSTC_WRAPPER="$RUSTC_WRAPPER" \
     cargo rustc --release --offline --target $musl --target-dir "$CARGO_TARGET_DIR" \
-    --manifest-path "$PWD/$workspace/Cargo.toml" --bin image -- -Lnative=. -Clink-arg=--build-id=sha1 -Clink-arg=--entry=rattle_entry
+    --manifest-path "$PWD/$workspace/Cargo.toml" --bin image "$@" -- -Lnative=. -Clink-arg=--build-id=sha1 -Clink-arg=--entry=rattle_entry
   require_same_crates $workspace/Cargo.lock
+}
+
+# The same image from the same sources, hardly optimized: a minute or two instead of twelve, and its antt is slow.
+# It is for compilers that only compile, beside build_image, which waits for one core most of the time.
+quick_image=build/cargo/quick/$musl/release/image
+build_quick_image() {
+  local workspace=build/cargo/quick-image CARGO_TARGET_DIR=$PWD/build/cargo/quick
+  build_image --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16'
 }
 
 # link COMPILER FOLDER NAME OPTION..
