@@ -20,6 +20,7 @@ mod emit;
 mod incremental;
 mod linux_elf;
 mod linux_runtime;
+mod lookups;
 mod macho;
 mod ops;
 mod runtime;
@@ -55,7 +56,7 @@ impl Arm64Os {
     }
 }
 
-use crate::arm64::{b_rel, bl_rel, movk, movz};
+use crate::arm64::{b_rel, bl_rel, low_word, movk, movz};
 use crate::buf::*;
 use crate::c_entry::ThreadSlots;
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
@@ -246,7 +247,7 @@ pub(crate) fn slot_of_import(
         if let Some(&slot) = foreign_got_by_sym.get(&linux_sym) {
             slot
         } else {
-            let slot = linux_imports.len() as u32;
+            let slot = low_word(linux_imports.len() as u64);
             linux_imports.push(linux_sym.clone());
             foreign_got_by_sym.insert(linux_sym, slot);
             slot
@@ -270,7 +271,7 @@ pub(crate) fn slot_of_import(
             } else {
                 1
             };
-            let slot = imports.len() as u32;
+            let slot = low_word(imports.len() as u64);
             imports.push(DylibImport {
                 symbol: darwin_sym.clone(),
                 ordinal,

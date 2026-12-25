@@ -237,7 +237,7 @@ impl CodeBuf {
         while i < self.patches.len() {
             if let Some(patch) = self.patches.get(i).copied() {
                 if let Some(Some(target_idx)) = self.labels.get(patch.label).copied() {
-                    let delta_words = (target_idx as i64).wrapping_sub(patch.word_idx as i64);
+                    let delta_words = as_signed(target_idx as u64).wrapping_sub(as_signed(patch.word_idx as u64));
                     let encoded = match patch.kind {
                         BranchKind::B => b_rel(delta_words),
                         BranchKind::Cond(c) => b_cond(c, delta_words),
@@ -403,8 +403,9 @@ impl CodeBuf {
             return None;
         }
         let from_sp = self.frame.wrapping_add(off.cast_unsigned());
-        if (from_sp & w.bytes().wrapping_sub(1)) == 0 && (from_sp >> w.bits()) < 4096 {
-            Some((from_sp >> w.bits()) as u32)
+        let scaled = from_sp >> w.bits();
+        if (from_sp & w.bytes().wrapping_sub(1)) == 0 && scaled < 4096 {
+            Some(scaled as u32)
         } else {
             None
         }
@@ -449,7 +450,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(ldr_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.sub_const(X15, base, 0i64.wrapping_sub(off).cast_unsigned());
             self.emit(ldr_uoff(w, rt, X15, 0));
         }
     }
@@ -470,7 +471,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(str_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.sub_const(X15, base, 0i64.wrapping_sub(off).cast_unsigned());
             self.emit(str_uoff(w, rt, X15, 0));
         }
     }
@@ -511,12 +512,12 @@ impl CodeBuf {
         if dst_off >= 0 {
             self.add_const(X10, dst, dst_off as u64);
         } else {
-            self.sub_const(X10, dst, (0i64.wrapping_sub(dst_off)) as u64);
+            self.sub_const(X10, dst, 0i64.wrapping_sub(dst_off).cast_unsigned());
         }
         if src_off >= 0 {
             self.add_const(X11, src_reg, src_off as u64);
         } else {
-            self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
+            self.sub_const(X11, src_reg, 0i64.wrapping_sub(src_off).cast_unsigned());
         }
         self.load_imm(X12, size);
         self.emit_memcpy_up(X10, X11, X12);

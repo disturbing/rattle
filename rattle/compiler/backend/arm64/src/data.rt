@@ -3,7 +3,9 @@
 
 //! Statics, descriptors, vtables (dyn tables), thread locals, interning, and pointer relocations.
 
+use crate::arm64::low_word;
 use crate::buf::*;
+use crate::lookups::{layout_of, method_of, part_of, view_of};
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{Constant, Constants, Declaration, Generics, Repeated, Static, Ty};
@@ -365,8 +367,7 @@ fn encode_outside<'a>(
 ) -> Result<(), String> {
     match constant {
         Constant::Scalar(_, bits) => {
-            let layout = types
-                .layout(ty)
+            let layout = layout_of(types, ty)
                 .map_err(|_| String::from("arm64: static scalar layout failed"))?;
             let sz = layout.size() as usize;
             if sz > 0 && sz <= 16 {
@@ -420,12 +421,11 @@ fn encode_outside<'a>(
             Ok(())
         }
         Constant::Repeat(_, count, elem) => {
-            let elem_ty = match types.view(ty) {
-                View::Array(e, _) | View::Simd(e, _) => e,
+            let elem_ty = match view_of(types, ty) {
+                Ok(View::Array(e, _) | View::Simd(e, _)) => e,
                 _ => return Err(String::from("arm64: repeat constant on non-array/simd")),
             };
-            let elem_layout = types
-                .layout(elem_ty)
+            let elem_layout = layout_of(types, elem_ty)
                 .map_err(|_| String::from("arm64: repeat elem layout failed"))?;
             let step = elem_layout.size() as usize;
             if *count > 0 {
@@ -444,7 +444,7 @@ fn encode_outside<'a>(
         }
         Constant::Aggregate(_, variant, fields) => {
             if let Some(raw_bytes) = fields.as_bytes() {
-                if !raw_bytes.is_empty() && matches!(types.view(ty), View::Array(_, _)) {
+                if !raw_bytes.is_empty() && matches!(view_of(types, ty), Ok(View::Array(_, _))) {
                     let mut i: usize = 0;
                     while i < raw_bytes.len() {
                         if let (Some(&b), Some(slot)) =
@@ -457,10 +457,9 @@ fn encode_outside<'a>(
                     return Ok(());
                 }
             }
-            let _ = types
-                .layout(ty)
+            let _ = layout_of(types, ty)
                 .map_err(|_| String::from("arm64: aggregate layout failed"))?;
-            if let View::MaybeUninit(inner) = types.view(ty) {
+            if let Ok(View::MaybeUninit(inner)) = view_of(types, ty) {
                 if let Some(constant) = fields.clone().next() {
                     waiting.push(Encoding::One { ty: inner, constant, base });
                 }
@@ -523,8 +522,7 @@ pub fn encode_static(
     let ty = env
         .resolve(item.ty)
         .map_err(|_| String::from("arm64: static ty resolve failed"))?;
-    let layout = types
-        .layout(ty)
+    let layout = layout_of(types, ty)
         .map_err(|_| String::from("arm64: static layout failed"))?;
     let size = layout.size() as usize;
     let align = layout.align().max(1);
@@ -560,6 +558,9 @@ pub fn encode_descriptor(callee_id: u64) -> EncodedData {
 /// The trait of a table that code can open: one of an impl with all its arguments.
 #[partial]
 pub fn trait_of(types: &Types<'_>, target: Concrete) -> Option<u64> {
+    if !types.owns(target) {
+        return None;
+    }
     let View::Witness(impl_id) = types.view(target) else {
         return None;
     };
@@ -581,7 +582,8 @@ pub fn encode_table(
     target: Concrete,
     interner: &mut Interner,
 ) -> Result<EncodedData, String> {
-    if let View::Witness(impl_id) = types.view(target) {
+    let view = view_of(types, target).map_err(|_| String::from("arm64: a table for a type of another table"))?;
+    if let View::Witness(impl_id) = view {
         if let Some(Declaration::Impl(imp)) = types.declaration(impl_id) {
             let trait_id = imp.trait_id;
             let mcount = imp.methods.len();
@@ -595,7 +597,7 @@ pub fn encode_table(
             while i < rows {
                 let row_off = (i as u64).wrapping_mul(16);
                 if i < mcount {
-                    let method = types.method(target, trait_id, i as u32);
+                    let method = method_of(types, target, trait_id, low_word(i as u64));
                     if method.is_err() {
                         // Its arguments are too deep: a call of it aborts. Its descriptor is
                         // the word after the rows.
@@ -624,7 +626,7 @@ pub fn encode_table(
                     }
                 }
                 if i < pcount {
-                    if let Ok(part_c) = types.part(target, i as u32) {
+                    if let Ok(part_c) = part_of(types, target, low_word(i as u64)) {
                         let tid = interner.intern_table(part_c);
                         relocs.push(PtrReloc {
                             offset: row_off.wrapping_add(8),
@@ -657,7 +659,7 @@ pub fn encode_table(
     }
 
     let mut bytes = vec![0u8; 16];
-    if let Ok(layout) = types.layout(target) {
+    if let Ok(layout) = layout_of(types, target) {
         write_le(&mut bytes, 0, 8, layout.size() as u128);
         write_le(&mut bytes, 8, 8, layout.align() as u128);
     }

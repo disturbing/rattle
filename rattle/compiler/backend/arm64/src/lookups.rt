@@ -1,0 +1,48 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `Types` knows of a handle, after a check that the handle is its own.
+//!
+//! `Types` answers only for its own handles. The compiler gives this backend no others, but no contract here says so.
+//! A foreign handle is malformed, so it ends in an error and never in wrong code.
+
+use base::ItemId;
+use layout::{Concrete, Environment, Error, Layout, Types, View};
+use mir::Generics;
+
+pub fn layout_of(types: &mut Types<'_>, ty: Concrete) -> Result<Layout, Error> {
+    if types.owns(ty) { types.layout(ty) } else { Err(Error::Malformed) }
+}
+
+pub fn view_of(types: &Types<'_>, handle: Concrete) -> Result<View, Error> {
+    if types.owns(handle) { Ok(types.view(handle)) } else { Err(Error::Malformed) }
+}
+
+#[partial]
+pub fn arguments_of(types: &Types<'_>, handle: Concrete) -> Result<Vec<Concrete>, Error> {
+    if types.owns(handle) { Ok(types.arguments_of(handle)) } else { Err(Error::Malformed) }
+}
+
+#[partial]
+pub fn instantiate(
+    types: &mut Types<'_>,
+    generics: &Generics<'_>,
+    arguments: &[Concrete],
+) -> Result<Environment, Error> {
+    if types.owns_all(arguments) { types.instantiate(generics, arguments) } else { Err(Error::Malformed) }
+}
+
+#[partial]
+pub fn method_of(
+    types: &mut Types<'_>,
+    witness: Concrete,
+    trait_id: ItemId,
+    index: u32,
+) -> Result<(ItemId, Vec<Concrete>), Error> {
+    if types.owns(witness) { types.method(witness, trait_id, index) } else { Err(Error::Malformed) }
+}
+
+#[partial]
+pub fn part_of(types: &mut Types<'_>, witness: Concrete, index: u32) -> Result<Concrete, Error> {
+    if types.owns(witness) { types.part(witness, index) } else { Err(Error::Malformed) }
+}

@@ -14,7 +14,7 @@
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
 
-use crate::arm64::{b_rel, bl_rel, movk, movz};
+use crate::arm64::{b_rel, bl_rel, low_word, movk, movz};
 use crate::buf::*;
 use crate::c_entry::{self, ThreadSlots};
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
@@ -77,7 +77,7 @@ impl CanonTypes {
         if let Some(&id) = self.map.get(&node) {
             return id;
         }
-        let id = self.nodes.len() as u32;
+        let id = low_word(self.nodes.len() as u64);
         self.nodes.push(node.clone());
         self.map.insert(node, id);
         id
@@ -90,7 +90,7 @@ impl CanonTypes {
         types: &Types<'_>,
         c: Concrete,
         memo: &mut HashMap<Concrete, u32>,
-    ) -> u32 {
+    ) -> Result<u32, String> {
         let mut waiting = Vec::new();
         waiting.push(c);
         let mut last = 0;
@@ -99,6 +99,9 @@ impl CanonTypes {
                 last = id;
                 waiting.pop();
                 continue;
+            }
+            if !types.owns(top) {
+                return Err(String::from("arm64: a type of another table"));
             }
             let view = types.view(top);
             let parts = match view {
@@ -131,7 +134,7 @@ impl CanonTypes {
             let id = self.intern(node);
             memo.insert(top, id);
         }
-        last
+        Ok(last)
     }
 
     #[partial]
@@ -270,7 +273,7 @@ impl CanonCallees {
         if let Some(&ccid) = self.map.get(&key) {
             return ccid;
         }
-        let ccid = self.items.len() as u32;
+        let ccid = low_word(self.items.len() as u64);
         self.items.push(key.clone());
         self.map.insert(key, ccid);
         ccid
@@ -301,7 +304,7 @@ impl CanonSyscalls {
         if let Some(&sid) = self.map.get(&s) {
             return sid;
         }
-        let sid = self.names.len() as u32;
+        let sid = low_word(self.names.len() as u64);
         self.names.push(s.clone());
         self.map.insert(s, sid);
         sid
@@ -650,7 +653,7 @@ fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
                 CanonTarget::Runtime(fix.target.id)
             };
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: low_word(fix.word_idx as u64).wrapping_mul(4),
                 target,
                 kind: fix.kind,
             });
@@ -673,7 +676,7 @@ fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
     while i < buf.fixups.len() {
         if let Some(fix) = buf.fixups.get(i).copied() {
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: low_word(fix.word_idx as u64).wrapping_mul(4),
                 target: CanonTarget::Runtime(fix.target.id),
                 kind: fix.kind,
             });
@@ -703,7 +706,7 @@ fn translate_item_key(
         };
         let mut cargs = Vec::with_capacity(callee.args.len());
         for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
+            cargs.push(canon_types.from_concrete(types, a, c2canon)?);
         }
         let ccid = canon_callees.intern(callee.id, cargs);
         Ok(CanonTarget::Function(ccid))
@@ -713,7 +716,7 @@ fn translate_item_key(
         };
         let mut cargs = Vec::with_capacity(callee.args.len());
         for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
+            cargs.push(canon_types.from_concrete(types, a, c2canon)?);
         }
         let ccid = canon_callees.intern(callee.id, cargs);
         Ok(CanonTarget::Descriptor(ccid))
@@ -721,7 +724,7 @@ fn translate_item_key(
         let Some(&concrete) = tmp.tables.get(key.id as usize) else {
             return Err(String::from("arm64: internal missing table in tmp interner"));
         };
-        let ctid = canon_types.from_concrete(types, concrete, c2canon);
+        let ctid = canon_types.from_concrete(types, concrete, c2canon)?;
         Ok(CanonTarget::Table(ctid))
     } else if key.kind == KIND_STATIC {
         Ok(CanonTarget::Static(key.id))
@@ -774,7 +777,7 @@ fn translate_code_buf(
             )?;
             seen_targets.insert(target);
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: low_word(fix.word_idx as u64).wrapping_mul(4),
                 target,
                 kind: fix.kind,
             });

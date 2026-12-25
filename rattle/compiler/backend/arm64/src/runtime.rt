@@ -8,6 +8,7 @@ use crate::arm64::*;
 use crate::buf::*;
 use crate::c_entry::{self, ThreadSlots};
 use crate::darwin::*;
+use crate::lookups::{instantiate, layout_of, view_of};
 use foreign::{Abi, Crossing, Role};
 use layout::{Concrete, Types, View};
 use mir::{Declaration, Format, IntTy, Ty};
@@ -21,12 +22,12 @@ pub fn rt_key(id: u64) -> ItemKey {
 }
 
 pub fn is_word_type(types: &mut Types<'_>, c: Concrete) -> bool {
-    match types.view(c) {
-        View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128)) => false,
-        View::Scalar(_) => true,
+    match view_of(types, c) {
+        Ok(View::Scalar(Ty::Int(IntTy::U128 | IntTy::I128))) => false,
+        Ok(View::Scalar(_)) => true,
         // The internal ABI can carry a one-word wrapper in the same register
         // as its contents. Do not read past a packed or zero-sized object.
-        _ => match types.layout(c) {
+        _ => match layout_of(types, c) {
             Ok(layout) => matches!(layout.size(), 1 | 2 | 4 | 8),
             Err(_) => false,
         },
@@ -1822,15 +1823,15 @@ pub(crate) fn align_up_u64(v: u64, align: u64) -> u64 {
 }
 
 fn scalar_float_format(types: &Types<'_>, c: Concrete) -> Option<bool> {
-    match types.view(c) {
-        View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32)) => Some(false),
-        View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)) => Some(true),
+    match view_of(types, c) {
+        Ok(View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32))) => Some(false),
+        Ok(View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64))) => Some(true),
         _ => None,
     }
 }
 
 /// Detect an AAPCS64 Homogeneous Floating-Point Aggregate (1..=4 fields all of `f32` or all of `f64`,
-/// packed without non-float fields or padding). Assumes `types.layout(root)` has already succeeded.
+/// packed without non-float fields or padding). Assumes `layout_of(types, root)` has already succeeded.
 #[partial]
 fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<(bool, usize)> {
     if total_size == 0 || total_size > 32 {
@@ -1845,15 +1846,16 @@ fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<
     let mut count: usize = 0;
 
     while let Some((off, ty)) = stack.pop() {
-        let sz = match types.layout(ty) {
+        let sz = match layout_of(types, ty) {
             Ok(l) => l.size(),
             Err(_) => return None,
         };
         if sz == 0 {
             continue;
         }
-        match types.view(ty) {
-            View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32)) => {
+        match view_of(types, ty) {
+            Err(_) => return None,
+            Ok(View::Scalar(Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32))) => {
                 if let Some(d) = is_double_opt {
                     if d {
                         return None;
@@ -1866,7 +1868,7 @@ fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<
                     return None;
                 }
             }
-            View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)) => {
+            Ok(View::Scalar(Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64))) => {
                 if let Some(d) = is_double_opt {
                     if !d {
                         return None;
@@ -1879,17 +1881,17 @@ fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<
                     return None;
                 }
             }
-            View::Scalar(_) | View::Simd(..) | View::Const(_) | View::Witness(_) => {
+            Ok(View::Scalar(_) | View::Simd(..) | View::Const(_) | View::Witness(_)) => {
                 return None;
             }
-            View::MaybeUninit(inner) => {
+            Ok(View::MaybeUninit(inner)) => {
                 stack.push((off, inner));
             }
-            View::Array(elem, len) => {
+            Ok(View::Array(elem, len)) => {
                 if len > 4 {
                     return None;
                 }
-                let elem_sz = match types.layout(elem) {
+                let elem_sz = match layout_of(types, elem) {
                     Ok(l) => l.size(),
                     Err(_) => return None,
                 };
@@ -1899,7 +1901,7 @@ fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<
                     stack.push((off.wrapping_add(k.wrapping_mul(elem_sz)), elem));
                 }
             }
-            View::Instance(_) => {
+            Ok(View::Instance(_)) => {
                 let Some(shape) = types.try_shape(ty) else {
                     return None;
                 };
@@ -1934,7 +1936,7 @@ fn rattle_param_fp_off(r_idx: usize) -> i64 {
     if r_idx < 6 {
         (-16i64).wrapping_sub((r_idx as i64).wrapping_mul(8))
     } else {
-        16i64.wrapping_add(((r_idx.wrapping_sub(6)) as i64).wrapping_mul(8))
+        16i64.wrapping_add(as_signed(r_idx.wrapping_sub(6) as u64).wrapping_mul(8))
     }
 }
 
@@ -1943,18 +1945,18 @@ fn rattle_param_fp_off(r_idx: usize) -> i64 {
 #[partial]
 pub(crate) fn emit_load_nbytes(b: &mut CodeBuf, dst: u32, base: u32, off: u64, size: u64) {
     if size == 8 {
-        b.load_at(Width::B64, dst, base, off as i64);
+        b.load_at(Width::B64, dst, base, as_signed(off));
     } else if size == 4 {
-        b.load_at(Width::B32, dst, base, off as i64);
+        b.load_at(Width::B32, dst, base, as_signed(off));
     } else if size == 2 {
-        b.load_at(Width::B16, dst, base, off as i64);
+        b.load_at(Width::B16, dst, base, as_signed(off));
     } else if size == 1 {
-        b.load_at(Width::B8, dst, base, off as i64);
+        b.load_at(Width::B8, dst, base, as_signed(off));
     } else {
         b.emit(movz(dst, 0, 0));
         let mut bi: u64 = 0;
         while bi < size && bi < 8 {
-            b.load_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+            b.load_at(Width::B8, X11, base, as_signed(off.wrapping_add(bi)));
             if bi > 0 {
                 b.emit(lsl_imm(X11, X11, bi.wrapping_mul(8) as u32));
             }
@@ -1968,21 +1970,21 @@ pub(crate) fn emit_load_nbytes(b: &mut CodeBuf, dst: u32, base: u32, off: u64, s
 #[partial]
 pub(crate) fn emit_store_nbytes(b: &mut CodeBuf, src: u32, base: u32, off: u64, size: u64) {
     if size == 8 {
-        b.store_at(Width::B64, src, base, off as i64);
+        b.store_at(Width::B64, src, base, as_signed(off));
     } else if size == 4 {
-        b.store_at(Width::B32, src, base, off as i64);
+        b.store_at(Width::B32, src, base, as_signed(off));
     } else if size == 2 {
-        b.store_at(Width::B16, src, base, off as i64);
+        b.store_at(Width::B16, src, base, as_signed(off));
     } else if size == 1 {
-        b.store_at(Width::B8, src, base, off as i64);
+        b.store_at(Width::B8, src, base, as_signed(off));
     } else {
         let mut bi: u64 = 0;
         while bi < size && bi < 8 {
             if bi == 0 {
-                b.store_at(Width::B8, src, base, off as i64);
+                b.store_at(Width::B8, src, base, as_signed(off));
             } else {
                 b.emit(lsr_imm(X11, src, bi.wrapping_mul(8) as u32));
-                b.store_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+                b.store_at(Width::B8, X11, base, as_signed(off.wrapping_add(bi)));
             }
             bi = bi.wrapping_add(1);
         }
@@ -1994,13 +1996,13 @@ pub(crate) fn emit_store_nbytes(b: &mut CodeBuf, src: u32, base: u32, off: u64, 
 pub(crate) fn emit_memcpy_const(b: &mut CodeBuf, dst_base: u32, dst_off: u64, src_base: u32, size: u64) {
     let mut off: u64 = 0;
     while off.wrapping_add(8) <= size {
-        b.load_at(Width::B64, X11, src_base, off as i64);
-        b.store_at(Width::B64, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        b.load_at(Width::B64, X11, src_base, as_signed(off));
+        b.store_at(Width::B64, X11, dst_base, as_signed(dst_off.wrapping_add(off)));
         off = off.wrapping_add(8);
     }
     while off < size {
-        b.load_at(Width::B8, X11, src_base, off as i64);
-        b.store_at(Width::B8, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        b.load_at(Width::B8, X11, src_base, as_signed(off));
+        b.store_at(Width::B8, X11, dst_base, as_signed(dst_off.wrapping_add(off)));
         off = off.wrapping_add(1);
     }
 }
@@ -2055,9 +2057,9 @@ pub(crate) struct CallPlan {
 
 /// Whether C has the type as a number or a pointer, and not as a struct. An enum without fields is one.
 fn is_c_scalar(types: &mut Types<'_>, c: Concrete, size: u64) -> bool {
-    match types.view(c) {
-        View::Scalar(_) => true,
-        View::Instance(_) => match types.try_shape(c) {
+    match view_of(types, c) {
+        Ok(View::Scalar(_)) => true,
+        Ok(View::Instance(_)) => match types.try_shape(c) {
             Some(shape) => size > 0 && shape.tag().size() == size,
             None => false,
         },
@@ -2070,9 +2072,9 @@ fn is_short_signed(types: &mut Types<'_>, c: Concrete, size: u64) -> bool {
     if size > 2 || !is_c_scalar(types, c, size) {
         return false;
     }
-    let int = match types.view(c) {
-        View::Scalar(Ty::Int(int)) => Some(int),
-        View::Instance(id) => match types.declaration(id) {
+    let int = match view_of(types, c) {
+        Ok(View::Scalar(Ty::Int(int))) => Some(int),
+        Ok(View::Instance(id)) => match types.declaration(id) {
             Some(Declaration::Type(definition)) => definition.repr.tag,
             _ => None,
         },
@@ -2100,8 +2102,7 @@ pub(crate) fn plan_call(
         g_args.push(Concrete::scalar(Ty::Unit));
         g = g.wrapping_add(1);
     }
-    let env = types
-        .instantiate(&header.generics, &g_args)
+    let env = instantiate(types, &header.generics, &g_args)
         .map_err(|_| String::from("arm64: foreign adapter instantiate failed"))?;
 
     let calls_pointer = matches!(crossing.role(), Role::CallOfPointer);
@@ -2121,8 +2122,7 @@ pub(crate) fn plan_call(
             env.resolve(pty)
                 .map_err(|_| String::from("arm64: foreign adapter param resolve failed"))?
         };
-        let layout = types
-            .layout(concrete)
+        let layout = layout_of(types, concrete)
             .map_err(|_| String::from("arm64: foreign adapter param layout failed"))?;
         let sz = layout.size();
         let nat_align = layout.align().max(1);
@@ -2130,7 +2130,7 @@ pub(crate) fn plan_call(
         parameters.push(ParameterPlan {
             size: sz,
             is_word: param_is_word,
-            is_bool: matches!(types.view(concrete), View::Scalar(Ty::Bool)),
+            is_bool: matches!(view_of(types, concrete), Ok(View::Scalar(Ty::Bool))),
         });
 
         if r_idx == 0 && calls_pointer {
@@ -2183,7 +2183,7 @@ pub(crate) fn plan_call(
         } else if let Some((is_double, count)) = detect_hfa(types, concrete, sz) {
             let elem_sz: u64 = if is_double { 8 } else { 4 };
             let elem_w = if is_double { Width::B64 } else { Width::B32 };
-            if nsrn.wrapping_add(count as u32) <= 8 {
+            if nsrn.wrapping_add(low_word(count as u64)) <= 8 {
                 let mut k: usize = 0;
                 while k < count {
                     let src = if param_is_word {
@@ -2203,13 +2203,13 @@ pub(crate) fn plan_call(
                         }
                     };
                     actions.push(CArgAction::FpReg {
-                        dst_v: nsrn.wrapping_add(k as u32),
+                        dst_v: nsrn.wrapping_add(low_word(k as u64)),
                         is_double,
                         src,
                     });
                     k = k.wrapping_add(1);
                 }
-                nsrn = nsrn.wrapping_add(count as u32);
+                nsrn = nsrn.wrapping_add(low_word(count as u64));
             } else {
                 nsrn = 8;
                 let align = if is_linux { elem_sz.max(8) } else { elem_sz };
@@ -2334,13 +2334,12 @@ pub(crate) fn plan_call(
     let ret_concrete = env
         .resolve(header.result)
         .map_err(|_| String::from("arm64: foreign adapter result resolve failed"))?;
-    let ret_layout = types
-        .layout(ret_concrete)
+    let ret_layout = layout_of(types, ret_concrete)
         .map_err(|_| String::from("arm64: foreign adapter result layout failed"))?;
     let ret_sz = ret_layout.size();
     let ret_is_short_signed = is_short_signed(types, ret_concrete, ret_sz);
     let ret_is_word = is_word_type(types, ret_concrete);
-    let ret_is_bool = matches!(types.view(ret_concrete), View::Scalar(Ty::Bool));
+    let ret_is_bool = matches!(view_of(types, ret_concrete), Ok(View::Scalar(Ty::Bool)));
     let ret_float = scalar_float_format(types, ret_concrete);
     let ret_hfa = if ret_float.is_none() {
         detect_hfa(types, ret_concrete, ret_sz)
@@ -2435,7 +2434,7 @@ pub fn emit_foreign_adapter(
                     b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
                     emit_memcpy_const(&mut b, SP, sp_copy, X9, size);
                     b.add_const(X10, SP, sp_copy);
-                    b.store_at(Width::B64, X10, SP, off as i64);
+                    b.store_at(Width::B64, X10, SP, as_signed(off));
                 }
                 CArgAction::GprReg { .. } | CArgAction::FpReg { .. } => {}
             }
@@ -2499,8 +2498,8 @@ pub fn emit_foreign_adapter(
                 b.load_at(Width::B64, X9, FP, -8);
                 let mut k: usize = 0;
                 while k < count {
-                    b.emit(fmov_to_gpr(is_double, X10, k as u32));
-                    b.store_at(elem_w, X10, X9, (k as i64).wrapping_mul(elem_sz as i64));
+                    b.emit(fmov_to_gpr(is_double, X10, low_word(k as u64)));
+                    b.store_at(elem_w, X10, X9, as_signed(k as u64).wrapping_mul(as_signed(elem_sz)));
                     k = k.wrapping_add(1);
                 }
             }
