@@ -10,8 +10,8 @@ wasm32` needs `--unproved`, and no step that makes or checks a proof takes the t
 
 ## What is trusted until then
 
-- **All of `codegen`**, since only tests compare it with `backend`. `tests/compare.py` computes `backend` with
-  `antt nf` on a program and compares the bytes. A match says nothing about another program.
+- **All of `codegen`** but its encoder (step 1), since only tests compare it with `backend`. `tests/compare.py`
+  computes `backend` with `antt nf` on a program and compares the bytes. A match says nothing about another program.
 - **`input` and `compiler/cli/rattle/src/build/wasm.rt`**, which pick the passes that run before, and refuse programs.
 - **The compiler itself,** as in any `--unproved` build: the front end, and the passes as they were run.
 - **What by77er's proof trusts too:** the model of WebAssembly, the runtime that runs the module, and the host
@@ -42,9 +42,9 @@ AnTT function gives, or `None` where that gives `none`.
       and all its goals are proved. So `write_executable` in `build/whole.rt`, which is `#[never_panics]` and calls this
       crate through `build/wasm.rt`, promises what it did before, and says nothing about what a module does. Left: the
       `#[partial]` where the proof needs a value.
-- [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else. Done: `leb.rt`,
-      and in `encoder.rt` a function's code, from its instructions to its bytes in the module (see "What the encoder's
-      proof says, and leaves"). Left: `Types::of`, the sections, and `encoded_as_importing`.
+- [x] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else. What this
+      says, what it asks of later steps, and what it can't say of library modules is under "What the encoder's proof
+      says, and leaves".
 - [ ] 2. `helpers.rt`: the same three functions. Closed terms, so by computing.
 - [ ] 3. `mini/words.rt`, `mini/terms.rt`, `mini/arithmetic.rt`: the same words, on numbers below their bounds.
 - [ ] 4. `mini/program.rt`, `mini/operands.rt`, `mini/objects.rt`, `mini/scalars.rt`, `mini/simple.rt`: the same
@@ -86,7 +86,14 @@ These need a lemma of their own, not just an induction along both functions.
 `Encoded::of` gives code with holes: for all addresses and numbers that the module may choose, the bytes with the holes
 filled are those of `Wasm.Encoder` for the same instructions. `close` appends just those bytes, for the module's own
 choice, after their length. `nested` in `codegen/proofs/Flat.antt` then says that they are the bytes of the nested code
-that AnTT's encoder takes, if both have the same tokens.
+that AnTT's encoder takes, if both have the same tokens. `codegen/proofs/Joining.antt` says the same of what `syntax.rt`
+puts around code.
+
+`encoded_as_importing` gives the whole file: for every AnTT module `it` that is the same as `m`, if the file has less
+than 2^32 bytes, it is `encoded_as true it`. "The same" is `IsModule` in `codegen/specs/Whole.antt`. `gives` and
+`all_given` in `codegen/proofs/Gives.antt` show that what `Encoded::of` ensures is what `IsModule` asks of each
+function. `meets` in `codegen/proofs/Example.antt` is a small module that has all of it, with a hole of each kind, and
+`file` there computes its bytes.
 
 Each contract has premises, and whoever calls it owes them:
 
@@ -94,20 +101,46 @@ Each contract has premises, and whoever calls it owes them:
   a type with no number, as the code does. The bytes are then equal, and wrong in both. `HasAllNumbers` there says that
   nothing is missing: each item of a hole is one of the piece's names, each name has a place, and each of the code's
   types is in the module's list. No contract of `encoder.rt` asks for it, since none needs it to be equal.
-  **`program.rt` (step 8) has to prove it for every piece**, and the theorem about `compile` has to use it.
+  **`program.rt` (step 8) has to prove the first two for every piece**, and the theorem about `compile` has to use
+  them. Nobody owes the third: `have_numbers` in `codegen/proofs/Functions.antt` proves it of every list that
+  `Types::of` gives.
+- **The module is the same** (`IsModule`). Step 8 owes that the imports, the table, the pages and the data are those of
+  the module that `module_of` gives, that no global is there, and that each piece's code is what `Encoded::of` gave for
+  a function with the same types, locals and tokens.
+- **The file has less than 2^32 bytes.** Nothing in `codegen` tests this yet. It is a premise about the result, so that
+  the caller can: **`program.rt` has to look at the length of what `encoded_as_importing` gives, and
+  refuse the module** if it isn't below 2^32. From it follow the bounds on the number of types, on the table and on the
+  size of each section.
+- **Data begins below 2^32** (`DataFit`). `module_of` bounds the data by 2^31, so step 8 can show it.
 - **The constants of an `i32` are below 2^32** (`Fits`). `selecting.rt` and `words.rt` (step 6) owe that.
-- **Sizes.** A function's code names fewer than 2^32 types (`TypesFit`). The module has fewer than 2^32 types, and a
-  filled function less than 2^64 bytes. `module_of` doesn't give these: it bounds the data and the places by 2^31, and
-  not the size of the code. So `codegen` has to test them, or show them from the size of what it wrote.
+- **Sizes.** A function's code names fewer than 2^32 types (`TypesFit`). `module_of` doesn't give this: it bounds the
+  data and the places by 2^31, and not the size of the code. So `codegen` has to test it, or show it from the size of
+  what it wrote.
 - **Sums that stop.** `names_in` adds a place to the image's start, and to the first own function's number, and stops
   at 2^64 - 1, as the code does. AnTT's encoder adds natural numbers. Step 8 has to show that no sum reaches that.
+
+**A library module has no counterpart in AnTT**, whose encoder writes programs only. So `encoded_library` can't be
+shown to be the same as anything. Its contract has the premises above about holes, data and the file's length, which
+`library.rt` owes, and says what can be said without a counterpart: the file begins as every module does, with the list
+of types that `distinct` gives; it ends with the code section and the data section, which are the same as in a program;
+and between them are only whole sections, with ascending numbers from 2 to 9. **It doesn't say what those hold**: the
+imports, the functions' types, the table, the memory, the global `frame`, the exports and the table's elements. Of
+those, only tests say something, and they are `tests/library.mjs`, which someone has to run: neither `tests/all.sh` nor
+the repository's CI does. It has Node make an instance of each module, and looks at:
+
+- the import (`rattle.panic`, and no other), the names of the exports in two of its crates, that the memory can't grow,
+  and in one crate how many pages it has;
+- the types, the numbers behind the exports and the table by what they do: calls give the answers that the same
+  functions give in a program, also through pointers;
+- the address in `frame` by reading and writing there.
+
+`tests/unproved/wasm32.sh` builds library modules too, but only compares them with each other.
 
 ## Each function, and what it has to equal
 
 `tests/proof_list.py` checks that each function of `codegen` is here. A name with nothing after it is that of the
-AnTT function too. Tick a file when all in it are proved. Of `encoder.rt`, these are: all that write a function's code or
-a type, that is, all but `add`, `of` of `Types`, `closed`, `vector`, `section`, `name`, `data_entry`, `decimal`,
-`first_section`, `code_and_data`, `encoded_as_importing`, and those that only a library module uses.
+AnTT function too. Tick a file when all in it that equal something are proved. Of the three in `encoder.rt` that equal
+nothing, `encoded_library` has the contract above, and `own_calls` and `calls_by_table` have none.
 
 - [ ] **`bodies.rt`**
   - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_whole`, `float_unary_op`, `just_below_half`, `float_steps`, `operand_pushed`, `nan_constant`, `comparison`, `compared_in`, `reads_home`, `store_flag`, `float_change`, `sign_of`, `whole_code`, `int_to_float`, `float_to_int`, `cast_code`, `number_form`, `passed_word`, `number_cast`, `number_cast_in`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`
@@ -129,7 +162,7 @@ a type, that is, all but `add`, `of` of `Types`, `closed`, `vector`, `section`, 
 - [ ] **`checks.rt`**
   - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_function`
   - otherwise: `check_to_nested` (`check_body` up to a statement with others in it); `next_arm` (`check_statement` of a `Switch`); `resume_after` (the rest of `check_body`); `unreached` (`check_body` with nothing known); `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
-- [ ] **`encoder.rt`**
+- [x] **`encoder.rt`**
   - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_unary_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `runs_of`, `block_type`, `code`, `instr`, `vector`, `section`
   - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `of` (`function_body`, before its numbers are known); `type_number` (`code_names`, for one function); `hole` (`instr`, for a number that isn't known yet); `place_of` (the number that `instr` has); `close` (the rest of `function_body`); `closed` (`function_body`, for some functions); `decimal` (a number's digits, in the export section); `name` (as in the import and export sections); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`); `first_section` (the first section of `encoded_as`); `code_and_data` (the last two sections of `encoded_as`); `own_calls` (none: only a library module uses it); `calls_by_table` (none: only a library module uses it); `encoded_library` (none: only a library module uses it)
 - [ ] **`helpers.rt`**
@@ -216,10 +249,10 @@ a type, that is, all but `add`, `of` of `Types`, `closed`, `vector`, `section`, 
 - [ ] **`survey.rt`**
   - as in `RattleMini.Survey`: `survey`
   - otherwise: `function_at` (a lookup in the program); `function_of` (`function_code`, with its items by number); `datum_made` (`datum_of`, likewise); `batch_of` (some of both); `renumber` (none: from one table's numbers to another's); `items_of` (the program's `types` and `impls`); `is_good` (none: whether an earlier build's item will do); `new` (a constructor); `made` (a lookup); `put` (an insertion); `is_full` (none: `survey` then refuses the program); `make` (`function_code` and `datum_of`, on several threads); `reached_from` (none: it only decides what is refused); `mark` (an insertion in a set); `has` (a lookup)
-- [ ] **`syntax.rt`**
+- [x] **`syntax.rt`**
   - as in `Wasm.Syntax`: `plain`
   - as in `RattleMini.Words`: `then`
-  - otherwise: `push_if` (`W.if_else`); `push_block_loop` (`W.block` of a `W.loop`)
+  - otherwise: `push_if` (a `W.if`); `push_block_loop` (`W.block` of a `W.loop`)
 - [ ] **`table.rt`**
   - as in `RattleMini.Linker.Directory`: `scalar_number`, `hash`
   - otherwise: `and` (`mix`); `then` (two steps of `mix`); `from` (steps of `mix`); `times_plus` (a step of `mix`); `mix_of` (`mix_type`, looked up); `mix_all` (`mix_types`); `add_shape` (`mix_type`, a type at a time); `add_thing` (`hash`); `new` (a constructor); `shapes` (a field); `things` (a field); `shape` (a lookup); `thing` (a lookup); `is_full` (none: there are too many); `take_in` (none: from one table's numbers to another's); `renumbered` (none: the same); `all_renumbered` (none: the same); `arguments_of` (`layout`'s, and nothing for a foreign handle); `known_all` (none: the same); `number` (none: a type for its handle); `number_all` (none: the same); `value_of` (none: a handle for its type); `handle` (none: the same); `handles` (none: the same)
