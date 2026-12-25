@@ -187,6 +187,16 @@ jobs:
           name: release
           path: dist
 
+      # The script only runs the commit's compiler over the commit's library, so a later one can prove an earlier commit.
+      - name: Take the script that proves from this workflow's own commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          path: scripts
+          sparse-checkout: rattle/bootstrap/macos/prove_library.py
+          sparse-checkout-cone-mode: false
+
       - name: Prove the library, and pack the proofs
         run: |
           set -euo pipefail
@@ -197,8 +207,10 @@ jobs:
           mkdir -p rattle/build unpacked
           tar -xf tested-compiler.tar -C rattle/build
           tar -xJf dist/rattle-*-x86_64-linux.tar.xz -C unpacked --strip-components=1
+          cp scripts/rattle/bootstrap/macos/prove_library.py rattle/bootstrap/macos/
           python3 -u rattle/bootstrap/macos/prove_library.py --rattle "$PWD/rattle/build/rattle" --target x86_64-linux \
             --interfaces unpacked/lib/x86_64-linux --logic-cache "$PWD/logic" -j "$(nproc)" "$PWD/proofs"
+          git checkout -- rattle/bootstrap/macos/prove_library.py  # package.py wants the commit's own files.
           python3 rattle/bootstrap/release/package.py pack-proofs --system x86_64-linux --proofs proofs \
             --checked logic/checked_linux_logic dist
           python3 rattle/bootstrap/release/package.py finish dist
