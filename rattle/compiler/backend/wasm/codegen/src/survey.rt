@@ -233,6 +233,10 @@ impl Things {
     }
 
     fn put(&mut self, thing: u32, made: Made) {
+        // Of an item that has no number. `survey` then gives up.
+        if thing == u32::MAX {
+            return;
+        }
         while self.made.len() <= thing as usize {
             self.made.push(None);
         }
@@ -297,6 +301,11 @@ impl Things {
         self.sources.note_shapes(&self.table);
     }
 
+    /// Whether something may be missing, as there are too many.
+    fn is_full(&self) -> bool {
+        self.table.is_full() || self.sources.is_full()
+    }
+
     /// Everything that the first functions and the statics need, in the order that the module has it.
     pub fn survey(
         &mut self,
@@ -318,6 +327,9 @@ impl Things {
             if shared.source.stop.is_some_and(|it| it.load(Ordering::Relaxed)) {
                 return Err(Error::Stopped);
             }
+            if self.is_full() {
+                return Err(Error::TooLarge);
+            }
             wave.retain(|it| seen.mark(*it));
             self.make(shared, &mut items, &wave, pool);
             let mut next = Vec::new();
@@ -328,6 +340,9 @@ impl Things {
             }
             found.append(&mut wave);
             wave = next;
+        }
+        if self.is_full() {
+            return Err(Error::TooLarge);
         }
 
         let mut order: Vec<(u64, u32)> = Vec::new();
