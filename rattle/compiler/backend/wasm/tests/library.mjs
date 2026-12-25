@@ -9,7 +9,7 @@
 // each crate is also built as a program, with a `main` that calls the same functions with the same arguments. The answers
 // and the panics' texts have to be the same.
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -39,15 +39,16 @@ function has(what, got, part) {
   console.log(`FAILED ${what}\n  got          ${text(got)}\n  doesn't have ${text(part)}`);
 }
 
-const words = (crate, source, output, options) => [
+const words = (crate, source, output, options, below = []) => [
   'build', '--unproved', '--target', 'wasm32', '--library-crates', names.join(','), '--crate-name', crate,
   '--output', output, ...(crate.endsWith('_program') ? [] : ['--wasm-library']), ...options,
   ...names.map((it, index) => `${it}=${library}/${it}/src/lib.rt${names.slice(0, index).map((x) => `,${x}`).join('')}`),
-  `${crate}=${source},${names.join(',')}`,
+  ...below.map((it) => `${it}=${here}/library/${it}/lib.rt,${names.join(',')}`),
+  `${crate}=${source},${[...names, ...below].join(',')}`,
 ];
-function build(crate, source, output, options) {
+function build(crate, source, output, options, below) {
   rmSync(output, { force: true });
-  const made = spawnSync(rattle, words(crate, source, output, options), { encoding: 'utf8', env: environment });
+  const made = spawnSync(rattle, words(crate, source, output, options, below), { encoding: 'utf8', env: environment });
   return { ok: made.status === 0, notes: made.stderr, json: made.stdout, bytes: made.status === 0 ? readFileSync(output) : null };
 }
 
@@ -67,10 +68,10 @@ function load(bytes) {
 const attempt = (f) => { try { return f(); } catch (e) { return e instanceof WebAssembly.RuntimeError ? `trap: ${e.message}` : e.message; } };
 
 /** What the same functions give in a program: `main`'s output, and its panic's text. */
-async function asProgram(crate, main, level) {
+async function asProgram(crate, main, level, below) {
   const source = `${crate}_program.rt`;
   writeFileSync(source, `${readFileSync(join(here, 'library', crate, 'lib.rt'), 'utf8')}\n#[unconfined]\nfn main() {\n${main}\n}\n`);
-  const made = build(`${crate}_program`, source, `${crate}_program.wasm`, level);
+  const made = build(`${crate}_program`, source, `${crate}_program.wasm`, level, below);
   if (!made.ok) throw new Error(made.notes);
   return (stdin) => run(made.bytes, { stdin: new TextEncoder().encode(stdin ?? '') });
 }
@@ -207,6 +208,45 @@ const tests = {
     same('heap: after that and a reset', it.grow(1000n), 499500n);
   },
 
+  /** No optimizer may drop a check, even if nothing uses what it guards. */
+  async checks(level) {
+    const source = join(here, 'library/checks/lib.rt');
+    copyFileSync(source, 'checks.rt');
+    const made = build('checks', 'checks.rt', 'checks.wasm', [...level, '--wasm-frame', '4096'], ['below']);
+    same('checks: notes', made.notes, CLEAN);
+    const it = load(made.bytes), at = BigInt(it.frame.value);
+    same('checks: the exports of this crate only', Object.keys(it).sort(), ['check', 'frame', 'memory', 'step', 'valid']);
+    const program = await asProgram('checks', `
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    println!("{}", check(&mut [0; 4], line.trim().parse().unwrap(), std::hint::black_box(4000000000), std::hint::black_box(0)));`, level, ['below']);
+    const below = (what, text) => {
+      const line = readFileSync(join(here, 'library/below/lib.rt'), 'utf8').split('\n').findIndex((x) => x.endsWith(`// below: ${what}`)) + 1;
+      return [`below/lib.rt:${line}:`, `\n${text}\n`];
+    };
+    const wanted = { 21: below('sum', 'attempt to add with overflow'), 22: below('at', 'index out of bounds: the len is 4 but the index is 7') };
+    readFileSync(source, 'utf8').split('\n').forEach((line, index) => {
+      const found = /^ +(\d+) => .*?\/\/ (.*)$/.exec(line);
+      if (!found) return;
+      const bare = found[2].replace('without a place: ', '');
+      wanted[found[1]] = bare === found[2] ? [`panicked at checks.rt:${index + 1}:`, `\n${bare}\n`] : ['panicked: ', bare];
+    });
+    same('checks: all are marked', Object.keys(wanted).length, 25);
+    for (const [which, [place, text]] of Object.entries(wanted)) {
+      const got = attempt(() => load(made.bytes).check(at, 4n, +which, 4000000000, 0));
+      has(`checks: ${which} has its place`, got, place);
+      has(`checks: ${which} has its text`, got, text);
+      same(`checks: ${which} as in a program`, got, decoded((await program(`${which}\n`)).stderr).replace('checks_program.rt', 'checks.rt'));
+    }
+    same('checks: none', it.check(at, 4n, 99, 1, 1), 1n);
+    const state = new DataView(it.memory.buffer, it.frame.value, 64);
+    state.setBigUint64(0, 4n, true); state.setBigUint64(32, 3n, true); state.setBigUint64(40, 30n, true);
+    same('checks: a step gives nothing', it.step(at, 4n, at + 32n, 2n), undefined);
+    same('checks: a step', [state.getBigUint64(0, true), state.getFloat64(8, true), it.valid(at, 4n)], [7n, 0.5, 1]);
+    state.setFloat64(8, Infinity, true);
+    same('checks: a state that is not valid', it.valid(at, 4n), 0);
+  },
+
   async tables(level) {
     const source = join(here, 'library/tables/lib.rt');
     copyFileSync(source, 'tables.rt');
@@ -320,6 +360,8 @@ pub extern "C" fn step(control: u64) -> u64 { ${body} }
       return build('refused', 'refused.rt', 'refused.wasm', [...level, ...more]);
     };
     same('refused: nothing', errors('control + 1').notes, CLEAN);
+    // The compiled library is kept, whatever the options of the module.
+    same('refused: the library is kept', readdirSync(environment.RATTLE_CACHE).length > 0, true);
     const print = errors('picture::show(control); 0');
     same('refused: a print', print.ok, false);
     has('refused: a print', print.notes, '`refused::picture::show` uses `');

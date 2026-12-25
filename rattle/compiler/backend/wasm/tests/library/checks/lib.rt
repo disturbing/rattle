@@ -1,0 +1,53 @@
+//! Checks that fail where nothing uses the result, or where the optimizer knows the numbers. Each has to stay a panic with a
+//! place, unless `core` itself does the arithmetic. `library.mjs` finds the lines by their marks.
+#![dialect(Rust)]
+
+struct Cell {
+    weight: i32,
+}
+
+/// `big` is 4,000,000,000, and `small` is 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn check(state: &mut [u64], which: u32, big: u32, small: u32) -> u64 {
+    match which {
+        0 => { let _ = big + big; } // attempt to add with overflow
+        1 => { let _unused = small - 1; } // attempt to subtract with overflow
+        2 => { let _ = big * 2; } // attempt to multiply with overflow
+        3 => { let _ = 7 / small; } // attempt to divide by zero
+        4 => { let _ = 7 % small; } // attempt to calculate the remainder with a divisor of zero
+        5 => { let _ = 1u32 << (small + 32); } // attempt to shift left with overflow
+        6 => { let _ = 1u32 >> (small + 32); } // attempt to shift right with overflow
+        7 => { let _ = -(i32::MIN + small as i32); } // attempt to negate with overflow
+        8 => { let _ = (i32::MIN + small as i32) / (small as i32 - 1); } // attempt to divide with overflow
+        9 => { let _ = state[state.len() + small as usize]; } // index out of bounds: the len is 4 but the index is 4
+        10 => { let _ = &state[3..small as usize + 9]; } // range out of bounds, or not on a char boundary
+        11 => { let _ = u8::try_from(big).unwrap(); } // called `Result::unwrap()` on an `Err` value: TryFromIntError(PosOverflow)
+        12 => { let _ = state.get(9).unwrap(); } // called `Option::unwrap()` on a `None` value
+        13 => { let _ = i16::try_from(big as i32 as i64 - 40000).expect("a small one"); } // a small one: TryFromIntError(NegOverflow)
+        14 => { let _ = 255u8 + state.len() as u8; } // attempt to add with overflow
+        15 => { let _ = u32::MAX + 1 + small; } // attempt to add with overflow
+        16 => { let _ = [1, 2, 3][small as usize + 3]; } // index out of bounds: the len is 3 but the index is 3
+        17 => { for i in 0..9 { let _ = state[i]; } } // index out of bounds: the len is 4 but the index is 4
+        18 => { let mut n = 250u8; loop { n += 1; if n == 3 { break; } } } // attempt to add with overflow
+        19 => { let _ = (i64::MIN + small as i64).abs(); } // without a place: attempt to negate with overflow
+        20 => { let cells = [Cell { weight: i32::MAX }]; let _ = cells[small as usize].weight + 1; } // attempt to add with overflow
+        21 => { below::sum(big, big); }
+        22 => { below::at(state, 7); }
+        23 => { let _ = usize::MAX + state.len(); } // attempt to add with overflow
+        24 => { state[1] = 5; let _ = state[0] - 1; } // attempt to subtract with overflow
+        _ => return 1,
+    }
+    0
+}
+
+/// The shape of a game: a state that changes, and what a player sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn step(state: &mut [u64], input: &[u64]) {
+    state[0] += input[0];
+    state[1] = (f64::from_bits(state[1]) + input[1] as f64 / 60.0).to_bits();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn valid(state: &[u64]) -> bool {
+    f64::from_bits(state[1]).is_finite()
+}

@@ -87,7 +87,7 @@ constants and statics, the frame, and the rest for the heap.
 
 | Option | Default | |
 |---|---|---|
-| `--stack-size BYTES` | 65,536 | A multiple of 16, at least 1,024 |
+| `--stack-size BYTES` | 65,536 | A multiple of 16, at least 1,024. A game wants 16,384 or more, for its panics |
 | `--wasm-frame BYTES` | 0 | Room for all slices that the host passes at one time. It takes nothing in the file |
 | `--wasm-memory BYTES` | the least that fits | A multiple of 65,536. What is left is the heap's |
 
@@ -102,11 +102,12 @@ to what it was after loading makes each call start afresh, with first statics an
 **NaNs.** WebAssembly lets each engine choose the bits of a NaN that arithmetic makes. `--wasm-canonical-nans` gives each the
 canonical bits, by six more instructions after each operation whose NaN could be seen. In a test that does little but
 arithmetic on floats, that was a fifth more instructions and about a tenth more time. A copy or a change of sign keeps the bits that it gets.
-There is never a fused multiply-add: `mul_add` is computed in software.
+There is never a fused multiply-add: `mul_add` is computed in software (Floats, above).
 
 **Panics.** The only import is `"rattle" "panic" (address: i32, bytes: i32)`. It gets the text that a program prints, in UTF-8,
 at most 1,024 bytes: `panicked at src/step.rt:12:9:`, a new line and the message. It must not return normally: if it does, the
-module stops with `unreachable`. A full stack, a full memory and a wrong slice give a text without a place. After any of these the host should make a new instance.
+module stops with `unreachable`. To make a text takes up to about 10 KB of the
+stack, so with less a bad index can say that the stack is full. A full stack, a full memory and a wrong slice give a text without a place. After any of these the host should make a new instance.
 
 **What the module can't do.** A program that can reach a system call from an export is refused: printing, the clock, files,
 random numbers and threads. The error names the function, the system call and the calls that lead there. Panic hooks

@@ -216,3 +216,52 @@ same 'a library with one more file' 4
 # With nowhere to keep them, the build goes on.
 RATTLE_CACHE=$PWD/app.rt/none build --unproved
 cmp app.wasm expected.wasm
+
+# ---- A library module, whose host calls the crate's exports
+
+listed=()
+below=
+for name in core os access heap global alloc std; do
+    listed+=("$name=$library/$name/src/lib.rt$below")
+    below+=",$name"
+done
+cat > app.rt << 'END'
+#![dialect(Rust)]
+#[unsafe(no_mangle)]
+pub extern "C" fn step(state: &mut [u64], input: &[u64]) {
+    state[0] += input[0];
+}
+END
+refuses 'must be defined in the crate' --unproved
+for option in "--wasm-frame 64" "--wasm-memory 65536" --wasm-canonical-nans; do
+    # shellcheck disable=SC2086
+    refuses 'need `--wasm-library`' --unproved $option
+done
+RATTLE_CACHE='' build --unproved --wasm-library --wasm-frame 64
+mv app.wasm expected.wasm
+
+# The library's units are kept for it too. No later build changes them, whatever its options, so each takes them.
+rm -r kept
+build --unproved --wasm-library --wasm-frame 64
+cmp app.wasm expected.wasm
+[[ $(find kept -name sums | wc -l) -eq 1 ]]
+state() { find kept -type f -exec ls -li {} + | sort; }
+state > before
+for options in "--wasm-frame 64" --wasm-names \
+    "-O3 --wasm-frame 4096 --stack-size 16384 --wasm-memory 131072 --wasm-canonical-nans"; do
+    # shellcheck disable=SC2086
+    build --unproved --wasm-library $options
+    if ! cmp <(state) before; then
+        echo "a library module with $options should take the kept units"
+        exit 1
+    fi
+done
+# A folder that stays the same could also be one that nothing reads. A build repairs what it reads.
+rm "$(find kept -name std.rtb)"
+build --unproved --wasm-library --wasm-frame 64
+cmp app.wasm expected.wasm
+[[ $(find kept -name std.rtb | wc -l) -eq 1 ]]
+# A program's library has other files, so it is another entry.
+echo 'fn main() { }' > app.rt
+build --unproved
+[[ $(find kept -name sums | wc -l) -eq 2 ]]
