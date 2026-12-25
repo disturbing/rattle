@@ -14,7 +14,8 @@
 //! | `-a` | Integers of up to 64 bits | `0 - a` |
 //! | `a as T` | Integers and `char` | `truncating_cast(a)` or `rounding_cast(a)` |
 //! | `a as T` | Floats | `FloatCast::<T>::cast(a)` |
-//! | The same | In a constant or a static | `saturating_cast(a)` or `rounding_cast(a)` |
+//! | `a as T` | Integers, if the settings check casts | Three casts, and `core::panicking::check_cast`, or one beside it |
+//! | `a as T` | Floats in a constant or a static | `saturating_cast(a)` or `rounding_cast(a)` |
 //! | `a[i]` | Arrays and slices | `check_bound(i, a.len())`, and then the element in place |
 
 ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, Settles };
@@ -36,6 +37,7 @@ use crate::walk::tasks::{Tasks, then};
 use crate::walk::{Delivery, Need, Walk};
 use base::{ItemId, SmallVec, Span};
 use typeck::{BinaryOp, Expr, ExprKind, UnaryOp};
+use types::location::CastChecks;
 use types::{Access, Head, IntTy, LangItem, Scalar, Ty};
 
 /// A call whose arguments have been evaluated.
@@ -285,6 +287,47 @@ impl<'a> Walk<'a> {
         Some((wide, Value::Move(narrowed)))
     }
 
+    /// Which cast between integers panics if the number doesn't fit, with whether that takes 128 bits. What is computed
+    /// while compiling keeps the low bits.
+    fn cast_check(&self, from: Ty, to: Ty) -> Option<(ItemId, bool)>
+        requires known { IsReady self.now × HasTy self.now from × HasTy self.now to }
+    {
+        if !self.tree.settings().checked_casts || !self.is_run_time {
+            return None;
+        }
+        let (Head::Scalar(source), Head::Scalar(Scalar::Int(target))) = (
+            self.cx.types.head(from),
+            self.cx.types.head(to),
+        ) else {
+            return None;
+        };
+        let (check, is_wide) = check_of(self.cx.memory.cast_checks, source, target)?;
+        self.cx.types.find(check).is_some().then_some((check, is_wide))
+    }
+
+    /// The value after the cast, if it needs the check. As a `u64`, or a `u128`, a negative number is a large one.
+    pub(crate) fn checked_cast(&mut self, span: Span, from: Ty, to: Ty, value: Value) -> Option<Value>
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasTy self.old from × HasTy self.old to }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasValue self.new) }
+    {
+        let (check, is_wide) = self.cast_check(from, to)?;
+        let int = if is_wide { IntTy::U128 } else { IntTy::U64 };
+        let wide = self.cx.types.leaf(Head::Scalar(Scalar::Int(int)));
+        let callee = self.library_function(span, LangItem::TruncatingCast, &[from, wide])?;
+        let whole = self.call_into_temporary(span, wide, callee, &[value]);
+        let callee = self.library_function(span, LangItem::TruncatingCast, &[wide, to])?;
+        let cast = self.call_into_temporary(span, to, callee, &[Value::Copy(whole)]);
+        let callee = self.library_function(span, LangItem::TruncatingCast, &[to, wide])?;
+        let back = self.call_into_temporary(span, wide, callee, &[Value::Copy(cast)]);
+        let callee = Callee::Item(check, self.type_list(&[]));
+        let unit = self.cx.types.unit();
+        self.call_into_temporary(span, unit, callee, &[Value::Copy(whole), Value::Copy(back)]);
+        Some(Value::Copy(cast))
+    }
+
+    /// None too for one that `deliver_cast` checks.
     fn cast_callee(&mut self, span: Span, from: Ty, to: Ty) -> Option<Callee>
         requires known { IsReady self.old × HasTy self.old from × HasTy self.old to }
         ensures keeps { Keeps self.old self.new }
@@ -296,6 +339,9 @@ impl<'a> Walk<'a> {
         ) else {
             return None;
         };
+        if self.cast_check(from, to).is_some() {
+            return None;
+        }
         match (source, target) {
             (Scalar::Int(_) | Scalar::Char, Scalar::Int(_) | Scalar::Char) => self.library_function(
                 span,
@@ -636,4 +682,34 @@ fn is_called(op: body::BinaryOp, on: Number) -> bool {
         Number::Int(int) => int.is_wide(),
         Number::Float(_) => matches!(op, body::BinaryOp::Rem),
     }
+}
+
+/// The cheapest check that finds each number which doesn't fit, with whether it takes 128 bits. None if each one fits.
+fn check_of(all: CastChecks, from: Scalar, to: IntTy) -> Option<(ItemId, bool)> {
+    let from = match from {
+        Scalar::Int(from) => from,
+        // It has 21 bits.
+        Scalar::Char => return (to.mask() < u32::MAX as u128).then_some((all.narrow, false)),
+        _ => return None,
+    };
+    let always_fits = match (from.is_signed(), to.is_signed()) {
+        (false, false) | (true, true) => from.mask() <= to.mask(),
+        (false, true) => from.mask() < to.mask(),
+        (true, false) => false,
+    };
+    if always_fits {
+        return None;
+    }
+
+    let is_wide = from.is_wide() || to.is_wide();
+    let widest = if is_wide { u128::MAX } else { u64::MAX as u128 };
+    let unsigned = if from.is_signed() { to } else { from };
+    let is_of_sign = from.is_signed() != to.is_signed() && unsigned.mask() == widest;
+    let check = match (is_wide, is_of_sign) {
+        (false, false) => all.narrow,
+        (false, true) => all.of_sign,
+        (true, false) => all.wide,
+        (true, true) => all.wide_of_sign,
+    };
+    Some((check, is_wide))
 }

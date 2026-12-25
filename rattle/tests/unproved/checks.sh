@@ -91,6 +91,54 @@ pub fn rest(a: i32, by: i32) -> i32
     a % by // 10: attempt to calculate the remainder with a divisor of zero
 }
 
+pub fn low(a: u32) -> u8
+    requires { a < 256 }
+{
+    a as u8 // 11: the number doesn't fit in the type that `as` gives it
+}
+
+pub fn natural(a: i64) -> usize
+    requires { 0 ≤ a }
+{
+    a as usize // 12: the number doesn't fit in the type that `as` gives it
+}
+
+pub fn signed(a: u64) -> i64
+    requires { a < 2 ^ 63 }
+{
+    a as i64 // 13: the number doesn't fit in the type that `as` gives it
+}
+
+pub fn letter(a: char) -> u8 {
+    a as u8 // 14: the number doesn't fit in the type that `as` gives it
+}
+
+pub fn wide(a: i32) -> u128
+    requires { 0 ≤ a }
+{
+    a as u128 // 15: the number doesn't fit in the type that `as` gives it
+}
+
+pub fn lower(a: u128) -> i64
+    requires { a < 2 ^ 63 }
+{
+    a as i64 // 16: the number doesn't fit in the type that `as` gives it
+}
+
+/// All of these fit.
+pub fn casts() -> u64 {
+    let (a, b, c) = (hint(-5i8), hint(200u8), hint(4_000_000_000u32));
+    let same = a as i64 == -5 && a as i128 == -5 && (a as i32) as i8 == a && b as i16 == 200 && c as i64 == 4_000_000_000
+        && c as usize as u32 == c && b as char as u32 == 200 && hint(i64::MAX) as u64 as i64 == i64::MAX
+        && hint(-1i64) as i8 == -1 && hint(u64::MAX) as u128 as u64 == u64::MAX && hint(127u128) as i8 == 127
+        && hint(-7i128) as i64 == -7 && hint(7i64) as u128 as i32 == 7 && hint(i64::MIN) as i128 as i64 == i64::MIN;
+    if same { 1 } else { 0 }
+}
+
+fn hint<T>(it: T) -> T {
+    core::hint::black_box(it)
+}
+
 /// It needs nothing.
 pub fn wrapped(a: u32) -> u32 {
     a.wrapping_add(1)
@@ -115,7 +163,14 @@ fn main() {
         8 => rules::first(&all[black_box(3)..]),
         9 => rules::small(black_box(256)) as u64,
         10 => rules::rest(black_box(1), black_box(0)) as u64,
-        _ => rules::at(&all, 2) + rules::sum(1, 2) as u64 + rules::wrapped(black_box(u32::MAX)) as u64,
+        11 => rules::low(black_box(300)) as u64,
+        12 => rules::natural(black_box(-1)) as u64,
+        13 => rules::signed(black_box(u64::MAX)) as u64,
+        14 => rules::letter(black_box('\u{141}')) as u64,
+        15 => rules::wide(black_box(-1)) as u64,
+        16 => rules::lower(black_box(u128::MAX)) as u64,
+        _ if black_box(300u32) as u8 != 44 => 0, // The dialect of Rust keeps the low bits, whatever `--checks` says.
+        _ => rules::casts() - 1 + rules::at(&all, 2) + rules::sum(1, 2) as u64 + rules::wrapped(black_box(u32::MAX)) as u64,
     };
     println!("{shown}");
 }
@@ -124,7 +179,7 @@ END
 # stops PROGRAM: it does for each mark.
 stops() {
     [[ $("./$1" 99) == 6 ]] || { echo "$1 has another answer where nothing is wrong"; exit 1; }
-    for which in 0 1 2 3 4 5 6 7 8 9 10; do
+    for which in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
         if "./$1" $which > /dev/null 2> said; then echo "$1 goes on after $which"; exit 1; fi
         mark=$(grep -n "// $which: " rules/lib.rt)
         for part in "rules/lib.rt:${mark%%:*}:" "${mark#*// "$which": }"; do

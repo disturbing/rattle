@@ -224,3 +224,60 @@ const fn report(bytes: &[u8]) -> !
     unsafe { report_bytes(intrinsics::retype(bytes.start), bytes.len) };
     intrinsics::abort()
 }
+
+/// What `as` between integers calls, or from a `char`, where a number that doesn't fit has to panic. Only a build that
+/// proves nothing calls these four: see `--checks`. `whole` has the number's bits, with those of its sign, and `back` has
+/// what is left of them after a cast to the type and back. This one is for a pair of types of at most 64 bits, where the
+/// two always differ if the number doesn't fit.
+#[inline]
+#[track_caller]
+pub const fn check_cast(whole: u64, back: u64)
+    panics_only_if { ⊤ }
+{
+    if whole != back {
+        inexact_cast()
+    }
+}
+
+/// Between a signed type and `u64` or `usize`, in either direction. No number with the highest bit fits there.
+#[inline]
+#[track_caller]
+pub const fn check_cast_of_sign(whole: u64, back: u64)
+    panics_only_if { ⊤ }
+{
+    if whole >> 63 != 0 || whole != back {
+        inexact_cast()
+    }
+}
+
+/// The first, from or to 128 bits.
+#[inline]
+#[track_caller]
+pub const fn check_wide_cast(whole: u128, back: u128)
+    panics_only_if { ⊤ }
+{
+    if whole != back {
+        inexact_cast()
+    }
+}
+
+/// The second, between a signed type and `u128`.
+#[inline]
+#[track_caller]
+pub const fn check_wide_cast_of_sign(whole: u128, back: u128)
+    panics_only_if { ⊤ }
+{
+    if whole >> 127 != 0 || whole != back {
+        inexact_cast()
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+const fn inexact_cast() -> !
+    ensures { ⊥ }
+    panics_only_if { ⊤ }
+{
+    abort("the number doesn't fit in the type that `as` gives it")
+}
