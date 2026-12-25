@@ -1,0 +1,57 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Square roots, whole numbers and signs of floats, near each place where the result changes. Its output is what
+//! `rustc` gives too. A NaN that is computed is only printed as one, since its bits may be any.
+
+#![dialect(Rust)]
+
+use std::hint::black_box as b;
+
+macro_rules! ops { ($($t:ident: $first_whole:literal $least:literal $($more:literal)*;)*) => { $(
+    let mut all = vec![0.0, 0.25, 0.49, 0.5, 0.51, 0.75, 1.0, 1.5, 2.0, 2.5, 3.5, 4.0, 1e10, 1e30, $least, $t::MIN_POSITIVE,
+        $t::MAX, $t::INFINITY, $t::EPSILON, $first_whole, $first_whole - 0.5, $first_whole / 2.0 + 0.5, $first_whole + 1.0, $($more),*];
+    for i in 0..all.len() {
+        let x: $t = all[i];
+        all.push(-x);
+    }
+    all.push($t::NAN);
+    for x in all.iter() {
+        let x = b(*x);
+        println!("{} {}: {} {} {} {} {} {}", stringify!($t), x, x.sqrt(), x.floor(), x.ceil(), x.trunc(),
+            x.round_ties_even(), x.fract());
+        for y in [0.0, -0.0, 7.5, $t::NEG_INFINITY] {
+            print!(" {:x}", x.copysign(b(y)).to_bits());
+        }
+        println!();
+    }
+    // A sign goes to and from a NaN, and leaves its other bits.
+    let odd = $t::from_bits($t::NAN.to_bits() | 5);
+    println!("{:x} {:x} {:x}", b(odd).copysign(b(-1.0)).to_bits(), b(-odd).copysign(b(1.0)).to_bits(),
+        b(3.0 as $t).copysign(b(-odd)).to_bits());
+)* } }
+
+/// Floats that stay in locals.
+fn norm(n: u32) -> f64 {
+    let (mut sum, mut down) = (0.0f64, 0.0f64);
+    for i in 0..n {
+        let x = i as f64 * 0.37 - 20.0;
+        sum += (x * x + 1.0).sqrt() - x.floor().copysign(down - 3.0);
+        down = sum.fract() + x.ceil() - x.trunc() + (x * 0.5).round_ties_even();
+    }
+    sum + down
+}
+
+fn norm32(n: u32) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let x = i as f32 * 0.37 - 20.0;
+        sum += (x * x + 1.0).sqrt() - x.floor().copysign(sum - 30.0) + sum.fract() + x.ceil() * x.trunc() - (x * 0.5).round_ties_even();
+    }
+    sum
+}
+
+fn main() {
+    ops!(f32: 8388608.0 1e-45 8388609.0 16777216.0; f64: 4503599627370496.0 5e-324 4503599627370497.0 9007199254740992.0;);
+    println!("{} {}", norm(b(1000)), norm32(b(1000)));
+}

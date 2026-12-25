@@ -11,7 +11,8 @@ use cli::arguments::{Arguments, Level};
 use cli::{disk, messages};
 use codegen::Unit;
 use pool::Pool;
-use wasm32::{Error, Rewrites, Source};
+use std::collections::HashMap;
+use wasm32::{Error, Rewrites, Source, name_section};
 
 /// How many functions a message names.
 const MOST_NAMED: usize = 10;
@@ -81,5 +82,21 @@ pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> R
         ))?;
     }
     disk::note("no theorem covers the WebAssembly that this backend writes")?;
-    Ok(built.module)
+    let mut module = built.module;
+    if arguments.keeps_wasm_names {
+        let mut texts = HashMap::new();
+        for unit in &units {
+            for it in unit.functions() {
+                texts.insert(it.id(), it.name().as_str());
+            }
+        }
+        let mut names = Vec::new();
+        for (index, id) in &built.numbers {
+            if let Some(text) = texts.get(id) {
+                names.push((*index, *text));
+            }
+        }
+        module.extend_from_slice(&name_section(&names));
+    }
+    Ok(module)
 }

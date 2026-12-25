@@ -63,6 +63,28 @@ pub initial_bytes : (m : Module) (start : ℕ) (contents : List ℕ)
 unfolding initial with_segments
 initial_bytes m start contents one a = ap (λ segments. with_segments (λ _. 0) segments a) one
 
+-- With any number of segments: each is written over what the ones before it left, and the first over zeros.
+pub initial_with :
+    (m : Module) (a : ℕ) → (initial m).memory.bytes a ≡ with_segments (λ _. 0) m.data_segments a
+unfolding initial
+initial_with _ _ = refl
+
+pub with_none : (bytes : ℕ → ℕ) → with_segments bytes [] ≡ bytes
+unfolding with_segments
+with_none _ = refl
+
+pub with_first : (bytes : ℕ → ℕ) (it : Segment) (rest : List Segment)
+    → with_segments bytes (it ∷ rest)
+      ≡ with_segments
+          (λ at.
+            cond
+              (leb it.start at && ltb at (it.start + length it.contents))
+              (get_or it.contents (at - it.start) 0)
+              (bytes at))
+          rest
+unfolding with_segments
+with_first _ _ _ = refl
+
 pub initial_pages : (m : Module) → (initial m).memory.pages ≡ m.pages
 unfolding initial
 initial_pages _ = refl

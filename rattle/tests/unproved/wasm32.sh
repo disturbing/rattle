@@ -52,10 +52,25 @@ for option in "--image x.dylib" "--stack-size 1048576" "--fuel 3"; do
 done
 refuses 'is only supported on ARM64' --unproved --cpu armv8.0-a
 
-# No other step takes the target, and least of all one about proofs.
-for step in interface codegen-interface mir bodies logic contracts theorem typing verdict object export; do
+# The names go after the module, which stays as it is, and no other target takes them.
+build --unproved
+mv app.wasm plain.wasm
+build --unproved --wasm-names
+size=$(wc -c < plain.wasm)
+[[ $(wc -c < app.wasm) -gt $size ]]
+cmp <(head -c $((size)) app.wasm) plain.wasm
+grep -qF 'app::main' app.wasm
+if "$rattle" build --unproved --wasm-names --crate-name app --output app.elf app.rt 2> errors ||
+    ! grep -qF 'only `--target wasm32` takes `--wasm-names`' errors; then
+    echo 'another target should refuse --wasm-names'
+    cat errors
+    exit 1
+fi
+
+# No step about proofs or other code takes the target.
+for step in logic contracts theorem typing verdict object export; do
     if "$rattle" $step --target wasm32 --crate-name app --output app.$step app.rt 2> errors ||
-        ! grep -qF 'only `build --unproved` takes `--target wasm32`' errors || [[ -e app.$step ]]; then
+        ! grep -qF 'only `build --unproved` writes code for it' errors || [[ -e app.$step ]]; then
         echo "$step should refuse the target"
         cat errors
         exit 1
@@ -71,11 +86,25 @@ fn main() {
 END
 refuses 'has no threads' --unproved
 
+# A file for this target stands in for the usual one, and only here.
+mkdir -p twin
+echo 'mod which; fn main() -> u8 { which::NUMBER }' > twin/main.rt
+echo 'pub const NUMBER: u8 = 1;' > twin/which.rt
+echo 'pub const NUMBER: u8 = 2 + this_is_not_there;' > twin/which.wasm32.rt
+"$rattle" interface --crate-name twin --output twin.interface --library-crates core,std twin/main.rt 2> errors || :
+if grep -q 'this_is_not_there' errors; then echo 'which.wasm32.rt was read for another target'; exit 1; fi
+if "$rattle" interface --target wasm32 --crate-name twin --output twin.interface twin/main.rt 2> errors ||
+    ! grep -q 'this_is_not_there' errors; then
+    echo 'which.wasm32.rt should stand in for which.rt'
+    cat errors
+    exit 1
+fi
+
 # A function that the backend can't compile is an error if `main` reaches it.
 cat > app.rt << 'END'
 #[unconfined]
 fn main() {
-    println!("{}", std::hint::black_box(2.0f64).mul_add(3.0, 4.0));
+    println!("{}", std::hint::black_box(2.5f64).round());
 }
 END
 refuses "can't compile yet" --unproved

@@ -5,8 +5,8 @@
 
 use crate::leb::{s32, s33, s64, u32 as number};
 use crate::syntax::{
-    BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, Function, FunctionType,
-    Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
+    BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
+    FunctionType, Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
 };
 
 fn ty_code(ty: ValueTy) -> u8 {
@@ -104,6 +104,18 @@ fn store_code(ty: Ty, width: Width) -> u8 {
     }
 }
 
+fn float_unary_code(op: FloatUnaryOp) -> u8 {
+    match op {
+        FloatUnaryOp::Abs => 0,
+        FloatUnaryOp::Neg => 1,
+        FloatUnaryOp::Ceil => 2,
+        FloatUnaryOp::Floor => 3,
+        FloatUnaryOp::Trunc => 4,
+        FloatUnaryOp::Nearest => 5,
+        FloatUnaryOp::Sqrt => 6,
+    }
+}
+
 fn float_binary_code(op: FloatBinaryOp) -> u8 {
     match op {
         FloatBinaryOp::Plus => 7,
@@ -112,6 +124,7 @@ fn float_binary_code(op: FloatBinaryOp) -> u8 {
         FloatBinaryOp::Over => 10,
         FloatBinaryOp::Minimum => 11,
         FloatBinaryOp::Maximum => 12,
+        FloatBinaryOp::CopySign => 13,
     }
 }
 
@@ -178,30 +191,31 @@ fn constant(out: &mut Vec<u8>, value: Value) {
     }
 }
 
-/// The types that a module names, each with the number of its first use. `type_index` there looks through the
-/// whole list, in which most are repeated.
+/// The types that a module names, each once, in the order of their first uses: `distinct` there.
 #[derive(Drop)]
 struct Types {
-    count: u64,
-    first: Vec<(FunctionType, u64)>,
+    found: Vec<FunctionType>,
     bytes: Vec<u8>,
 }
 
 impl Types {
     fn add(&mut self, ty: &FunctionType) {
-        function_type(&mut self.bytes, ty);
-        if self.first.iter().all(|it| it.0 != *ty) {
-            self.first.push((ty.clone(), self.count));
+        if self.found.iter().all(|it| *it != *ty) {
+            function_type(&mut self.bytes, ty);
+            self.found.push(ty.clone());
         }
-        self.count = self.count.saturating_add(1);
     }
 
     /// Every type is there, since `encoded_as` adds them all.
     fn type_index(&self, ty: &FunctionType) -> u64 {
-        match self.first.iter().find(|it| it.0 == *ty) {
-            Some(it) => it.1,
-            None => self.count,
+        let mut index = 0;
+        for it in &self.found {
+            if *it == *ty {
+                return index;
+            }
+            index = index.saturating_add(1);
         }
+        index
     }
 
     #[partial]
@@ -294,6 +308,9 @@ impl Types {
             Instr::Compare(ty, op) => out.push(base(*ty, 0x45, 0x50).saturating_add(compare_code(*op))),
             Instr::Unary(ty, op) => out.push(base(*ty, 0x67, 0x79).saturating_add(unary_code(*op))),
             Instr::Binary(ty, op) => out.push(base(*ty, 0x67, 0x79).saturating_add(binary_code(*op))),
+            Instr::FloatUnary(ty, op) => {
+                out.push(float_base(*ty, 0x8b, 0x99).saturating_add(float_unary_code(*op)))
+            }
             Instr::FloatBinary(ty, op) => {
                 out.push(float_base(*ty, 0x8b, 0x99).saturating_add(float_binary_code(*op)))
             }
@@ -352,8 +369,7 @@ fn data_entry(out: &mut Vec<u8>, it: &Segment) {
 pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
     let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
     let mut types = Types {
-        count: 0,
-        first: Vec::new(),
+        found: Vec::new(),
         bytes: Vec::new(),
     };
     for ty in &m.imports {
@@ -367,13 +383,15 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
     }
 
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    section(&mut out, 1, types.count, &types.bytes);
+    section(&mut out, 1, types.found.len() as u64, &types.bytes);
 
     let mut imports = Vec::new();
-    for index in 0..first {
+    let mut index = 0u64;
+    for ty in &m.imports {
         name(&mut imports, "host");
         name(&mut imports, &format!("{index}"));
-        with_number(&mut imports, 0x00, index);
+        with_number(&mut imports, 0x00, types.type_index(ty));
+        index = index.saturating_add(1);
     }
     name(&mut imports, "host");
     name(&mut imports, "m");
@@ -383,8 +401,8 @@ pub fn encoded_as_importing(m: &Module) -> Vec<u8> {
     section(&mut out, 2, first + 1, &imports);
 
     let mut indices = Vec::new();
-    for index in 0..count {
-        number(&mut indices, first + index);
+    for f in &m.functions {
+        number(&mut indices, types.type_index(&f.ty));
     }
     section(&mut out, 3, count, &indices);
 

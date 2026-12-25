@@ -75,6 +75,7 @@ from WasmBackend.Proof.Frame use Activation, Described, Scope, Stands, StandsP, 
 use WasmBackend.Proof.Functions as F
 from WasmBackend.Proof.Image use HasTables
 from WasmBackend.Proof.Moves use At, arrives, if_found
+from WasmBackend.Proof.Passing use IsInWord, pushes_operand
 from WasmBackend.Proof.Passing use IsInside, context_is_for_x86, pushes_passed, pushes_passed_in, word_for, word_found
 from WasmBackend.Proof.Reaches use Answers, Platform
 from WasmBackend.Proof.Returning use passed_is_small
@@ -980,7 +981,7 @@ abbrev pushed : B.Form → ℕ → W.Value
 pushed B.as_a_word w = i64_of w
 pushed (B.as_a_float f) w = float_of f (low f w)
 
-abbrev left : B.Form → ℕ → W.Value
+abbrev pub left : B.Form → ℕ → W.Value
 left B.as_a_word w = i64_of w
 left (B.as_a_float f) w = float_of f w
 
@@ -1204,27 +1205,36 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
 mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
     (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
     (limit stack_limit : ℕ) (promoted : List Promoted) (ok : valid promoted ≡ true) where
-  abbrev cfq : WasmBackend.Words.Frame
+  abbrev pub cfq : WasmBackend.Words.Frame
   cfq = code_frame_in promoted (the_frame this)
 
-  abbrev keeper : Bool → Home → Option Code
+  abbrev pub keeper : Bool → Home → Option Code
   keeper = keep_any h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok
 
-  -- The code for an operand pushes it in its form.
+  -- What the code for an operand pushes in its form: as `Passing.OperandPushed`.
+  record FormPushed (enter : B.Form) (memory : Memory) (v : V.Value) (s : State) (c : Code) : Type 0 where
+    word : ℕ
+    small : word < 2 ^ 64
+    holds : IsInWord this memory v word
+    leads : (vs : Stack) → Leads h wasm s vs c s (pushed enter word ∷ vs)
+
   pushes_form_in : {before : Memory} {locals : Locals} {s : State}
-      (st : StandsP this promoted scope touched t before locals s) (enter : B.Form) (it : Passed) (c : Code)
-      → B.cast_pushed cfq stack_limit this.context this.plan t enter it ≡ some c
-      → IsInside this it → (vs : Stack)
-      → Leads h wasm s vs c s (pushed enter (word_for this st.bytes it) ∷ vs)
-  pushes_form_in {s = s} st B.as_a_word it c found inside vs =
-      pushes_passed_in h wasm this helps st stack_limit it c found inside s (view_in promoted st.shows)
-        (held_in promoted st.shows) (small_in promoted st.shows) vs
-  pushes_form_in st (B.as_a_float f) it c found inside vs =
-      pushes_float_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st f it c
-        found inside vs
+      (st : StandsP this promoted scope touched t before locals s) (enter : B.Form)
+      (a : Operand) (v : V.Value) → Mir.read this.context locals a ≡ some v
+      → (it : Passed) → as_word this.context this.plan a ≡ some it
+      → (c : Code) → B.cast_pushed cfq stack_limit this.context this.plan t enter a it ≡ some c
+      → FormPushed enter before v s c
+  pushes_form_in st B.as_a_word a v is_read it is_it c found =
+      let own = pushes_operand h wasm this helps st stack_limit a v is_read it is_it c found in
+      record { word = own.word; small = own.small; holds = own.holds; leads = own.leads; }
+  pushes_form_in st (B.as_a_float f) a v is_read it is_it c found =
+      let own =
+        pushes_float_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st f a v
+          is_read it is_it c found in
+      record { word = own.word; small = own.small; holds = own.holds; leads = own.leads; }
 
   -- After a cast: the result's word or float, and where it goes.
-  cast_kept : (leave : B.Form) (home : Home) (kept : Code)
+  pub cast_kept : (leave : B.Form) (home : Home) (kept : Code)
       → B.cast_keep cfq stack_limit this.context this.plan t leave home ≡ some kept
       → (g : Bool) × (k0 : Code) × (keeper g home ≡ some k0)
         × ((s s' : State) (n : ℕ) (vs : Stack) → Leads h wasm s (held_value g n ∷ vs) k0 s' vs
@@ -1254,12 +1264,11 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       let (opcode, is_op, found6) = bind_found (B.cast_code own into) _ found5 in
       let (it, is_it, found7) = bind_found (as_word this.context this.plan a) _ found6 in
       let (it', is_it', found8) =
-        bind_found (B.cast_pushed cfq stack_limit this.context this.plan t enter it) _ found7 in
+        bind_found (B.cast_pushed cfq stack_limit this.context this.plan t enter a it) _ found7 in
       let (kept, is_kept, found9) =
         bind_found (B.cast_keep cfq stack_limit this.context this.plan t leave home) _ found8 in
       let (g, k0, is_k0, joins_k) = cast_kept leave home kept is_kept in
       let next = finish_with this.context (local_types this.f) locals to in
-      let wa = word_for this st.bytes it in
       let at : At platform.target
             (EndsIn h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok before locals
               s vs to g k0 code)
@@ -1273,19 +1282,18 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
             let same_cto : cto ≡ into = some-injective _ _ (sym is_cto ∙ is_into) in
             let (k, into_k, gives) = to_scalar into (subst
               (λ c. elim c [ scalar ty ↦ conv ty va | _ ↦ none ] ≡ some r) same_cto conv_found) in
-            let (inside_a, holds_a, _) =
-              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+            let pushed_a = pushes_form_in st enter a va (read_a ∙ ap some same_a) it is_it it' is_it' in
             let does =
               cast_does this.context.declarations (context_is_for_x86 this) (Described this) before h wasm conv mode
-                is_cast own into enter leave opcode is_op is_enter is_leave k into_k wa
-                (passed_is_small this st.bytes it) va
+                is_cast own into enter leave opcode is_op is_enter is_leave k into_k pushed_a.word
+                pushed_a.small va
                 (is_of_type this.context va old own is_own
                   (subst (λ u. has_type this.context u old ≡ true) same_a typed_a))
-                holds_a r gives in
+                pushed_a.holds r gives in
             delivers platform.target next mode r does.word does.rep λ v rep_v.
               arrives (refl, v, does.word, does.small, rep_v, refl, λ s' keeps.
                 subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found9)
-                  (leads_then h wasm (pushes_form_in st enter it it' is_it' inside_a vs)
+                  (leads_then h wasm (pushed_a.leads vs)
                     (leads_then h wasm (does.leads s vs) (joins_k s s' does.word vs keeps)))) in
       finish_at_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st heard rest
         fuel within to home is_home g k0 is_k0 code _ at

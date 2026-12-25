@@ -6,8 +6,9 @@
 -- word of `Words`, so `Commands.words_run` runs it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Instructions use Bits64
-from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use byte_count, load
 from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
 from Rattle.x64_refinement.specs.Lemmas.Values use
     holds_bits, holds_moves, holds_of_represents, holds_unit, word_bytes-load
@@ -32,7 +33,7 @@ from RattleMini.Words use load as load_word
 from RattleMiniProof.Control.Passing use same_kind, word_is_small
 from RattleMiniProof.Objects.Claims use IsOf
 from RattleMiniProof.Objects.Typing use address_is_word, is_of_type, size_of_value
-from WasmBackend.Bodies use passed_code, passed_word
+from WasmBackend.Bodies use either, operand_pushed, own_word, passed_code, passed_word
 from WasmBackend.Proof.Frame use
     Activation, Described, HasValue, IsFrame, Scope, Stands, StandsP, encoding_in, frame_pointer, rights_in, scene_of,
     the_frame
@@ -42,7 +43,8 @@ from WasmBackend.Proof.Commands use Pushes, words_run
 from WasmBackend.Proof.Homes use frame_is_readable, is_ordered
 from WasmBackend.Proof.Runs use Leads
 from WasmBackend.Proof.Statements use from_some
-from WasmBackend.Proof.WordCode use Held, Helps, Small, View, code_frame, code_frame_in, memory_when_empty
+from WasmBackend.Proof.WordCode use Held, Helps, Small, View, code_frame, code_frame_in, held_in, memory_when_empty,
+    small_in, view_in
 from RattleMiniProof.Invariant use Heap
 from RattleMiniProof.Machine.Meaning use CanCompute, value
 use RattleMachine.History
@@ -52,7 +54,7 @@ from Wasm.Syntax use Code, Module, i64_of
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
 from WasmBackend.Proof.Homes use home_facts, value_is_of
-from WasmBackend.Words use Frame, word_code
+from WasmBackend.Words use Frame, width_for, word_code
 from native.Bool use eqb
 from std.Bool use true
 from std.Option use Option, none, some, some-injective
@@ -346,3 +348,106 @@ mod _ (h : Host) (m : Module) (this : Activation) (helps : Helps h m) where
           (words_run_in h m (the_frame this) this.fits rights helps promoted (word_of it) (passed_framed it)) in
       let computes = passed_computes st it inside in
       rw (← computes.1) (pushes st.bytes st.well_formed.has_bytes s' view held small computes.0 vs)
+
+-- ---- An operand's word, from its home's own bytes
+
+-- (As `Returning.passed_is_small`, which comes after this.)
+word_small : (this : Activation) (bytes : ℕ → ℕ) (it : Passed) → word_for this bytes it < 2 ^ 64
+word_small this bytes (word_at depth) = omega only (load-lt 8 (frame_pointer this - depth) bytes)
+word_small this _ (address_at _) = omega only this.fits.pointer
+word_small _ _ (a_number _) = omega
+
+width_counts : (n : ℕ) (w : Width) → width_for n ≡ some w → byte_count w ≡ n
+width_counts (suc zero) w found = rw (← some-injective _ _ found) refl
+width_counts (suc (suc zero)) w found = rw (← some-injective _ _ found) refl
+width_counts (suc (suc (suc (suc zero)))) w found = rw (← some-injective _ _ found) refl
+width_counts (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) w found = rw (← some-injective _ _ found) refl
+width_counts _ _ never = absurd (cc only never)
+
+own_small : (w : Width) (address : ℕ) (bytes : ℕ → ℕ) → load (byte_count w) address bytes < 2 ^ 64
+own_small Bits8 address bytes = omega only (load-lt 1 address bytes)
+own_small Bits16 address bytes = omega only (load-lt 2 address bytes)
+own_small Bits32 address bytes = omega only (load-lt 4 address bytes)
+own_small Bits64 address bytes = omega only (load-lt 8 address bytes)
+
+mod _ (h : Host) (m : Module) (this : Activation) (helps : Helps h m) where
+  -- What the code for an operand pushes: some word that holds its value. Its bytes past the value's are any.
+  pub record OperandPushed (memory : Memory) (v : Value) (s : State) (code : Code) : Type 0 where
+    pub word : ℕ
+    pub small : word < 2 ^ 64
+    pub holds : IsInWord this memory v word
+    pub leads : (vs : Stack) → Leads h m s vs code s (i64_of word ∷ vs)
+
+  mod _ {promoted : List Promoted} {scope : Scope this} {touched : List History.Access} {t : ℕ} {memory : Memory}
+      {locals : Locals} {s : State} (st : StandsP this promoted scope touched t memory locals s) (stack_limit : ℕ) where
+    own_pushed : (local : Local) (v : Value) → read this.context locals (copy local) ≡ some v
+        → {it : Passed} → as_word this.context this.plan (copy local) ≡ some it
+        → (c : Code)
+        → bind (own_word (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t (copy local))
+            (word_code (code_frame_in promoted (the_frame this))) ≡ some c
+        → OperandPushed memory v s c
+    unfolding as_word CanCompute value
+    own_pushed local v is_read {it} is_it c found =
+        let has = st.frame.has_values local v is_read in
+        let (is, _) = only_if_found _ _ (rw has.is_home at is_it) in
+        let (from, is_from, is_code) =
+          bind_found (own_word (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t (copy local)) _
+            found in
+        let (w, is_w, same) = bind_found (width_for has.home.size) _ (rw has.is_home at is_from) in
+        let is_c : word_code (code_frame_in promoted (the_frame this)) (load_word w (below has.home.depth)) ≡ some c =
+          ap (word_code (code_frame_in promoted (the_frame this))) (some-injective _ _ same) ∙ is_code in
+        let counts : byte_count w ≡ has.home.size = width_counts _ w is_w in
+        let facts = home_facts this local has.home has.is_home in
+        let sized = size_of_value this.context.declarations v _ _ (value_is_of this has) facts.has_size in
+        let order = is_ordered this in
+        let hp : Heap = record { memory = memory; touched = touched } in
+        let rights = rights_in this hp in
+        let address = frame_pointer this - has.home.depth in
+        let pushes =
+          from_some {P = PushesIn h m (the_frame this) this.fits rights helps promoted (load_word w (below has.home.depth))}
+            (word_code (code_frame_in promoted (the_frame this)) (load_word w (below has.home.depth))) is_c
+            (words_run_in h m (the_frame this) this.fits rights helps promoted (load_word w (below has.home.depth)) refl) in
+        record {
+          word = value (the_frame this) st.bytes (load_word w (below has.home.depth));
+          small = own_small w address st.bytes;
+          holds = holds_moves _ has.holds λ i inside.
+            omega only (word_bytes-load (byte_count w) address i st.bytes (omega only (inside, sized, counts)),
+              st.well_formed.has_bytes (address + i));
+          leads = λ vs. pushes st.bytes st.well_formed.has_bytes s (view_in promoted st.shows)
+            (held_in promoted st.shows) (small_in promoted st.shows)
+            (omega only (facts.is_inside, order.has_frame, order.has_plan),
+              frame_is_readable st.frame.is_laid_out st.well_formed hp refl _ (byte_count w)
+                λ a low high. inl (inl (omega only (facts.is_inside, counts, low, high, order.has_frame, order.has_plan))))
+            vs;
+        }
+
+    pub pushes_operand : (a : Operand) (v : Value) → read this.context locals a ≡ some v
+        → (it : Passed) → as_word this.context this.plan a ≡ some it
+        → (c : Code)
+        → operand_pushed (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t a it ≡ some c
+        → OperandPushed memory v s c
+    pushes_operand a v is_read it is_it c found =
+        by_passed (passed_word (code_frame_in promoted (the_frame this)) stack_limit it) refl found
+      where
+        by_passed : (o : Option Code) → passed_word (code_frame_in promoted (the_frame this)) stack_limit it ≡ o
+            → either (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t o
+                (λ _. bind (own_word (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t a)
+                  (word_code (code_frame_in promoted (the_frame this)))) ≡ some c
+            → OperandPushed memory v s c
+        by_passed (some _) is same =
+            let (inside, holds, _) = word_found this a it v is_it is_read st.frame st.well_formed.has_bytes in
+            record {
+              word = word_for this st.bytes it;
+              small = word_small this st.bytes it;
+              holds = holds;
+              leads = pushes_passed_in h m this helps st stack_limit it c (is ∙ same) inside s
+                (view_in promoted st.shows) (held_in promoted st.shows) (small_in promoted st.shows);
+            }
+        by_passed none _ own = by_operand a is_read is_it own
+          where
+            by_operand : (a : Operand) → read this.context locals a ≡ some v → as_word this.context this.plan a ≡ some it
+                → bind (own_word (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t a)
+                    (word_code (code_frame_in promoted (the_frame this))) ≡ some c
+                → OperandPushed memory v s c
+            by_operand (copy local) is_read is_it own = own_pushed local v is_read is_it c own
+            by_operand (constant _ _) _ _ never = absurd (cc only never)

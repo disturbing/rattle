@@ -1,4 +1,4 @@
--- Modified by d-rattle: the statements of casts are in `Casts`, which uses more of this.
+-- Modified by d-rattle: the statements of casts are in `Casts`, which uses more of this; `copy_sign`.
 
 -- The float operations that `Bodies.special` compiles. `Casts` has the casts.
 --
@@ -13,7 +13,7 @@
 -- what MIR's operators give, and
 -- keeps a result's word in its home as `Returned.after_return` does.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleMini.Words use below
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.assembler.specs.Machine use bit_count, byte_count, load, stored
@@ -28,12 +28,13 @@ from WasmBackend.Proof.Promoting use
     AddressesIn, addresses_run_in, found_inside, held_kept, held_set, held_temporary, home_range, index_not_pointer, local_set_shows,
     low_home, low_replaced, low_runs, low_small, low_store_runs, missed, powers, read_low_stored, read_small, read_stored,
     width_size
+from WasmBackend.Proof.Passing use IsInWord, pushes_operand
 from WasmBackend.Proof.Passing use at_word, pushes_passed_in
 from WasmBackend.Words use
     Access, Promoted, address_code, as_address, home_access, in_local, in_low, in_memory, indexed_below, number_code, one,
     refused, valid, low_part, low_store, width_for, held_value, of_word, to_word
 from WasmBackend.Words use frame_pointer as fp_local
-from native.Bool use eqb, leb-eq-true_iff
+from native.Bool use eqb, leb, leb-eq-true_iff
 from native.Nat use mod-eq_of_lt
 from native.List use length
 from Rattle.x64_refinement.specs.Convention use Holds, padded, type_of, word_bytes
@@ -49,11 +50,14 @@ from RattleDenotation.Expressions use Locals, gives_in, update, with_bits
 from RattleFunction.Agreement use Encodes, IsPublic, is_private
 from RattleFunction.Processor use Setting
 use RattleIeee.Arithmetic as A
-from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Bits use hid, nan_bits, of_bits, of_fields, ones, to_bits, top
+from RattleIeee.Round use odd
 use RattleIeee.Compare as C
 from RattleIeee.Convert use rounded
 from RattleIeee.Float use
-    Float, Format, binary32, binary64, canonical_nan, canonicalize, fin, inf, is_nan, nan
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, fin, inf, is_nan, is_sign_negative, nan,
+    neg, prec, with_sign
+from RattleIeee.Float use low as low_exponent
 use RattleLanguage.Floats as LF
 from RattleLanguage.Operators use binary_mode, binary_value
 from RattleLanguage.Options use bind, is_some, only_if
@@ -90,6 +94,7 @@ from Wasm.Step use Stack, State
 use Wasm.Syntax as W
 from Wasm.Syntax use Code, Instr, Module, done, float_of, i32_of, i64_of, ◌then◌, ◌⨾◌
 from Wasm.Floats use canonical_bits, chosen, float_binary_of, float_compare_of, format, settled
+from Wasm.Floats use is_minus, signed_as
 from WasmBackend.Proof.Assigning use stays_well_formed
 from WasmBackend.Proof.Commands use get_set_other, get_set_same, inside_of, room_kept, set_temporary, sets_local, writes_stored
 from WasmBackend.Proof.HostHistory use Seen, heard_after
@@ -297,6 +302,12 @@ pub agrees_in : (f : W.FloatTy) (w : ℕ) {fmt : Format} {x : Float} → fmt ≡
 agrees_in f w {x = x} same it =
     rw (← extend_low f w) (subst (λ g. Agrees (of_bits g (extend (a_float g) w)) x) same it)
 
+pub exact_in : (f : W.FloatTy) (w : ℕ) {fmt : Format} {x : Float} → fmt ≡ format f
+    → of_bits fmt (extend (a_float fmt) w) ≡ x
+    → of_bits (format f) (low f w) ≡ x
+exact_in f w {x = x} same it =
+    ap (of_bits (format f)) (sym (extend_low f w)) ∙ subst (λ g. of_bits g (extend (a_float g) w) ≡ x) same it
+
 pub pattern_in : (f : W.FloatTy) (w : ℕ) {fmt : Format} → fmt ≡ format f
     → LF.is_pattern fmt (extend (a_float fmt) w) ≡ true
     → LF.is_pattern (format f) (low f w) ≡ true
@@ -325,11 +336,92 @@ canonical_keeps (nan _ _ _) never = absurd (cc only never)
 canonical_keeps (inf _) _ = refl
 canonical_keeps (fin _ _ _) _ = refl
 
+-- ---- A sign from another float, which keeps every other bit
+
+sign_of-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → is_sign_negative (odd d s q k l) ≡ s
+sign_of-odd _ _ zero _ _ = refl
+sign_of-odd _ _ (suc _) _ _ = refl
+
+turned-odd : (d : ℕ) (t s : Bool) (q k l : ℕ) → with_sign t (odd d s q k l) ≡ odd d t q k l
+turned-odd _ _ _ zero _ _ = refl
+turned-odd _ _ _ (suc _) _ _ = refl
+
+-- The sign that a pattern's first bit gives.
+sign_of-fields : (g : Format) (s : Bool) (x n : ℕ) → is_sign_negative (of_fields g s x n) ≡ s
+sign_of-fields g s zero n = sign_of-odd _ s n 0 _
+sign_of-fields g s (suc x) n = grind_qf only (sign_of-odd (prec g) s (hid g + n) x (low_exponent g))
+
+turned-fields : (g : Format) (t s : Bool) (x n : ℕ) → with_sign t (of_fields g s x n) ≡ of_fields g t x n
+turned-fields g t s zero n = turned-odd _ t s n 0 _
+turned-fields g t s (suc x) n = grind_qf only (turned-odd (prec g) t s (hid g + n) x (low_exponent g))
+
+sign_of-bits : (f : W.FloatTy) (b : ℕ) → is_sign_negative (of_bits (format f) b) ≡ is_minus f b
+sign_of-bits f b = sign_of-fields (format f) (leb (top (format f)) b) (b % top (format f) / hid (format f)) (b % hid (format f))
+
+-- `copysign` changes only the first bit.
+signed_parts : (f : W.FloatTy) (s : Bool) (a : ℕ)
+    → (leb (top (format f)) (signed_as f s a) ≡ s)
+      × (signed_as f s a % top (format f) ≡ a % top (format f))
+      × (signed_as f s a % hid (format f) ≡ a % hid (format f))
+      × (signed_as f s a < 2 * top (format f))
+signed_parts W.f32 true a = (grind, omega, omega, omega)
+signed_parts W.f32 false a = (grind, omega, omega, omega)
+signed_parts W.f64 true a = (grind, omega, omega, omega)
+signed_parts W.f64 false a = (grind, omega, omega, omega)
+
+turned-bits : (f : W.FloatTy) (s : Bool) (a : ℕ)
+    → with_sign s (of_bits (format f) a) ≡ of_bits (format f) (signed_as f s a)
+turned-bits f s a =
+    let (sign, rest, low_part, _) = signed_parts f s a in
+    turned-fields (format f) s (leb (top (format f)) a) (a % top (format f) / hid (format f)) (a % hid (format f))
+    ∙ ap (λ t. of_fields (format f) t (a % top (format f) / hid (format f)) (a % hid (format f))) (sym sign)
+    ∙ ap (λ m. of_fields (format f) (leb (top (format f)) (signed_as f s a)) (m / hid (format f)) (a % hid (format f)))
+      (sym rest)
+    ∙ ap (of_fields (format f) (leb (top (format f)) (signed_as f s a))
+        (signed_as f s a % top (format f) / hid (format f))) (sym low_part)
+
+lt_pattern : (f : W.FloatTy) (a : ℕ) → a < 2 * top (format f) → LF.is_pattern (format f) a ≡ true
+lt_pattern W.f32 a small = (ltb-eq-true_iff a 4294967296).1 small
+lt_pattern W.f64 a small = (ltb-eq-true_iff a 18446744073709551616).1 small
+
+pub signed_is_pattern : (f : W.FloatTy) (s : Bool) (a : ℕ) → LF.is_pattern (format f) (signed_as f s a) ≡ true
+signed_is_pattern f s a = lt_pattern f (signed_as f s a) (signed_parts f s a).3
+
+-- The bits of a float with another sign, also where it is a NaN.
+turned_back : (f : W.FloatTy) (s : Bool) (a : ℕ)
+    → to_bits (format f) (with_sign s (of_bits (format f) a)) ≡ signed_as f s a
+turned_back f s a =
+    ap (to_bits (format f)) (turned-bits f s a)
+    ∙ to_bits-of_bits (format f) (signed_as f s a) (signed_parts f s a).3
+
+turned_keeps_nan : (s : Bool) (x : Float) → is_nan (with_sign s x) ≡ is_nan x
+turned_keeps_nan _ (nan _ _ _) = refl
+turned_keeps_nan _ (inf _) = refl
+turned_keeps_nan _ (fin _ _ _) = refl
+
 -- A result's bits: a pattern, a NaN's exactly where the result is one, and the result's own
 -- bits where it is a number.
 abbrev pub Settles : Format → Float → ℕ → Type 0
 Settles fmt z w =
     (LF.is_pattern fmt w ≡ true) × (nan_bits fmt w ≡ is_nan z) × (is_nan z ≡ false → to_bits fmt z ≡ w)
+
+turned_settles : (f : W.FloatTy) (s : Bool) (a : ℕ) (x : Float) → Agrees (of_bits (format f) a) x
+    → Settles (format f) (with_sign s x) (signed_as f s a)
+turned_settles f s a x agrees = (signed_is_pattern f s a, same_nan ∙ sym (nan_of agrees), same_bits agrees)
+  where
+    same_nan : nan_bits (format f) (signed_as f s a) ≡ is_nan (of_bits (format f) a)
+    same_nan = nan_bits_is (format f) (signed_as f s a) ∙ ap is_nan (sym (turned-bits f s a))
+      ∙ turned_keeps_nan s (of_bits (format f) a)
+
+    nan_of : Agrees (of_bits (format f) a) x → is_nan (with_sign s x) ≡ is_nan (of_bits (format f) a)
+    nan_of (inl same) = turned_keeps_nan s x ∙ ap is_nan (sym same)
+    nan_of (inr (is, canonical)) = turned_keeps_nan s x ∙ ap is_nan canonical ∙ sym is
+
+    same_bits : Agrees (of_bits (format f) a) x → is_nan (with_sign s x) ≡ false
+        → to_bits (format f) (with_sign s x) ≡ signed_as f s a
+    same_bits (inl same) _ = ap (λ y. to_bits (format f) (with_sign s y)) (sym same) ∙ turned_back f s a
+    same_bits (inr (_, canonical)) never =
+        absurd (cc only (sym never ∙ turned_keeps_nan s x ∙ ap is_nan canonical))
 
 pub settled_settles : (f : W.FloatTy) (z : Float)
     → LF.is_pattern (format f) (to_bits (format f) z) ≡ true
@@ -384,7 +476,7 @@ cast_settles W.f32 W.f32 a x agrees pattern = same_format_settles binary32 a x a
 cast_settles W.f64 W.f64 a x agrees pattern = same_format_settles binary64 a x agrees pattern
 
 mod _ {P : Provenance → Type 0} where
-  maybe_represents : (fmt : Format) (z : Float) (w : ℕ) → Settles fmt z w
+  pub maybe_represents : (fmt : Format) (z : Float) (w : ℕ) → Settles fmt z w
       → Represents P w (V.maybe_nan fmt (only_if (not (is_nan z)) (to_bits fmt z)))
   maybe_represents fmt z w (pattern, same_nan, same_bits) = (pattern, by_nan (is_nan z) refl)
     where
@@ -460,6 +552,10 @@ mod _ (target : Target) {Goal : Memory → Computation → Type 0} {m : Memory}
 
 -- ---- Operands
 
+-- A `float`, which has all its bits, is the word's own float, even where that is a NaN.
+abbrev pub Exact : LF.FloatTy → ℕ → Float → Type 0
+Exact ty w x = ty.is_maybe_nan ≡ false → of_bits ty.format (extend (a_float ty.format) w) ≡ x
+
 -- A float operand: what it denotes, and its word's bits.
 pub record FloatOperand (w : ℕ) (v : V.Value) : Type 0 where
   pub ty : LF.FloatTy
@@ -467,6 +563,7 @@ pub record FloatOperand (w : ℕ) (v : V.Value) : Type 0 where
   pub denotes : Denotes ty v x
   pub pattern : LF.is_pattern ty.format (extend (a_float ty.format) w) ≡ true
   pub agrees : Agrees (of_bits ty.format (extend (a_float ty.format) w)) x
+  pub exact : Exact ty w x
 
 pub operand_format : {w : ℕ} {v : V.Value} {p : LF.FloatTy × Float} {fmt : Format} (it : FloatOperand w v)
     → LF.as_float v ≡ some p → p.0.format ≡ fmt → it.ty.format ≡ fmt
@@ -514,6 +611,7 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
         denotes = a_pattern fmt bits;
         pattern = rw same pattern;
         agrees = inl (ap (of_bits fmt) same);
+        exact = λ _. ap (of_bits fmt) same;
       }
   operand_of w (V.maybe_nan fmt (some bits)) small holds _ =
       let (pattern, same) =
@@ -526,6 +624,7 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
         denotes = a_number fmt bits;
         pattern = pattern;
         agrees = inl (ap (of_bits fmt) (sym is_bits));
+        exact = λ never. absurd (cc only never);
       }
   operand_of w (V.maybe_nan fmt none) small holds _ =
       let (pattern, same) =
@@ -539,6 +638,7 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
         agrees =
             inr (sym (nan_bits_is fmt _) ∙ none_of_only_if (nan_bits fmt (extend (a_float fmt) w)) _ same,
               refl);
+        exact = λ never. absurd (cc only never);
       }
   operand_of _ _ _ _ never = absurd (cc only never)
 
@@ -609,6 +709,65 @@ pub cond_small : (b : Bool) → cond b 1 0 < 2 ^ 64
 cond_small true = omega
 cond_small false = omega
 
+-- An operand's word with another sign holds its value with that sign, even where it is a NaN.
+pub sign_gives : {P : Provenance → Type 0} (f : W.FloatTy) (left : LF.FloatTy) (x : Float) (wa : ℕ)
+    → left.format ≡ format f
+    → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+    → Exact left wa x
+    → (s : Bool) → Represents P (signed_as f s (low f wa)) (LF.float_value left (with_sign s x))
+sign_gives {P} f left x wa is_f first exact_a s = by_left left.is_maybe_nan refl s
+  where
+    by_left : (m : Bool) → left.is_maybe_nan ≡ m → (s : Bool)
+        → Represents P (signed_as f s (low f wa)) (LF.float_value left (with_sign s x))
+    by_left true e s =
+        subst (λ m. Represents P (signed_as f s (low f wa))
+            (LF.float_value (record left { is_maybe_nan = m }) (with_sign s x))) (sym e)
+          (maybe_represents {P = P} left.format (with_sign s x) (signed_as f s (low f wa))
+            (subst (λ g. Settles g (with_sign s x) (signed_as f s (low f wa))) (sym is_f)
+              (turned_settles f s (low f wa) x (agrees_in f wa is_f first))))
+    by_left false e s =
+        let same : of_bits (format f) (low f wa) ≡ x = exact_in f wa is_f (exact_a e) in
+        let bits : to_bits left.format (with_sign s x) ≡ signed_as f s (low f wa) =
+          ap (λ g. to_bits g (with_sign s x)) is_f
+          ∙ ap (λ y. to_bits (format f) (with_sign s y)) (sym same) ∙ turned_back f s (low f wa) in
+        subst (λ m. Represents P (signed_as f s (low f wa))
+            (LF.float_value (record left { is_maybe_nan = m }) (with_sign s x))) (sym e)
+          (ap (LF.is_pattern left.format) bits
+            ∙ ap (λ g. LF.is_pattern g (signed_as f s (low f wa))) is_f ∙ signed_is_pattern f s (low f wa),
+            sym bits)
+
+neg_turns : (x : Float) → neg x ≡ with_sign (not (is_sign_negative x)) x
+neg_turns (nan _ _ _) = refl
+neg_turns (inf _) = refl
+neg_turns (fin _ _ _) = refl
+
+-- And with the opposite sign, its negation. Where MIR has a NaN without bits, its sign is any.
+pub neg_gives : {P : Provenance → Type 0} (f : W.FloatTy) (left : LF.FloatTy) (x : Float) (wa : ℕ)
+    → left.format ≡ format f
+    → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+    → Exact left wa x
+    → Represents P (signed_as f (not (is_minus f (low f wa))) (low f wa)) (LF.float_value left (neg x))
+neg_gives {P} f left x wa is_f first exact_a = by_bits left.is_maybe_nan refl (agrees_in f wa is_f first)
+  where
+    s : Bool
+    s = not (is_minus f (low f wa))
+
+    same_value : LF.float_value left (with_sign s x) ≡ LF.float_value left (neg x)
+        → Represents P (signed_as f s (low f wa)) (LF.float_value left (neg x))
+    same_value same =
+        subst (Represents P (signed_as f s (low f wa))) same (sign_gives {P = P} f left x wa is_f first exact_a s)
+
+    by_sign : of_bits (format f) (low f wa) ≡ x → LF.float_value left (with_sign s x) ≡ LF.float_value left (neg x)
+    by_sign same =
+        ap (λ n. LF.float_value left (with_sign (not n) x)) (sym (sign_of-bits f (low f wa)) ∙ ap is_sign_negative same)
+        ∙ ap (LF.float_value left) (sym (neg_turns x))
+
+    by_bits : (m : Bool) → left.is_maybe_nan ≡ m → Agrees (of_bits (format f) (low f wa)) x
+        → Represents P (signed_as f s (low f wa)) (LF.float_value left (neg x))
+    by_bits _ _ (inl same) = same_value (by_sign same)
+    by_bits false e (inr _) = same_value (by_sign (exact_in f wa is_f (exact_a e)))
+    by_bits true e (inr (_, canonical)) = same_value (rw (e, canonical) refl)
+
 mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
   -- What the code for an operation leaves, and that MIR's result is held by it.
   pub record OpSpec (op : BinaryOp) (f : W.FloatTy) (code : Code) : Type 0 where
@@ -623,6 +782,7 @@ mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
         → left.format ≡ format f
         → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
         → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+        → Exact left wa x → Exact right wb y
         → on_floats op left right x y ≡ some r
         → Represents P (word (low f wa) (low f wb)) r
 
@@ -695,7 +855,7 @@ mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
             (float_of f (settled f (OP (format f) (of_bits (format f) a) (of_bits (format f) b))) ∷ vs))
           (sym (only wop' is))
           (leads_as h wasm refl (ap (λ n. float_of f n ∷ vs) (is_chosen a b)) (binary_leads h wasm s f wop a b vs));
-    gives = gives;
+    gives = λ left right x y wa wb r is_f first second _ _. gives left right x y wa wb r is_f first second;
   }
 
   cmp_spec : (CMP : Float → Float → Bool) (c : W.FloatComparison) (op : BinaryOp) (f : W.FloatTy)
@@ -713,7 +873,7 @@ mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
     leads = λ s a b vs. rw (← is_compared a b) (test_leads h wasm s f c a b vs);
     small = λ a b. cond_small _;
     direct = λ wop is. absurd (cc only (sym no_arith ∙ is));
-    gives = gives;
+    gives = λ left right x y wa wb r is_f first second _ _. gives left right x y wa wb r is_f first second;
   }
 
   -- Only an `f64`'s operation stays a float.
@@ -722,6 +882,50 @@ mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
       → (f : W.FloatTy) (wop' : W.FloatBinaryOp) → B.float_arith op f ≡ some wop' → wop' ≡ wop
   f64_only _ _ _ is64 W.f64 _ is = some-injective _ _ (sym is ∙ is64)
   f64_only _ _ is32 _ W.f32 _ is = absurd (cc only (sym is32 ∙ is))
+
+  copy_gives : (f : W.FloatTy) (left right : LF.FloatTy) (x y : Float) (wa wb : ℕ) (r : V.Value)
+      → left.format ≡ format f
+      → Agrees (of_bits left.format (extend (a_float left.format) wa)) x
+      → Agrees (of_bits right.format (extend (a_float right.format) wb)) y
+      → Exact left wa x → Exact right wb y
+      → on_floats copy_sign left right x y ≡ some r
+      → Represents P (signed_as f (is_minus f (low f wb)) (low f wa)) r
+  copy_gives f left right x y wa wb r is_f first second exact_a exact_b found =
+      by_right right.is_maybe_nan refl
+    where
+      by_right : (m : Bool) → right.is_maybe_nan ≡ m
+          → Represents P (signed_as f (is_minus f (low f wb)) (low f wa)) r
+      by_right true e =
+          let (_, _, never) = bind_found (LF.common_type left right) (λ _. none)
+            (subst (λ m. cond m (bind (LF.common_type left right) λ _. none) (
+              only_if (V.eqb_Format left.format right.format)
+                (LF.float_value left (with_sign (is_sign_negative y) x))) ≡ some r) e found) in
+          absurd (cc only never)
+      by_right false e =
+          let (same_format, gives) = only_if_found _ _
+            (subst (λ m. cond m (bind (LF.common_type left right) λ _. none) (
+              only_if (V.eqb_Format left.format right.format)
+                (LF.float_value left (with_sign (is_sign_negative y) x))) ≡ some r) e found) in
+          let right_f : right.format ≡ format f = sym (eq_of_eqb_Format _ _ same_format) ∙ is_f in
+          let sign : is_sign_negative y ≡ is_minus f (low f wb) =
+            ap is_sign_negative (sym (exact_in f wb right_f (exact_b e))) ∙ sign_of-bits f (low f wb) in
+          subst (Represents P (signed_as f (is_minus f (low f wb)) (low f wa)))
+            (ap (λ s. LF.float_value left (with_sign s x)) (sym sign) ∙ gives)
+            (sign_gives {P = P} f left x wa is_f first exact_a (is_minus f (low f wb)))
+
+  copy_spec : (f : W.FloatTy) → OpSpec copy_sign f (W.float_binary f W.copysign ⨾ B.from_float f)
+  copy_spec f = record {
+    word = λ a b. signed_as f (is_minus f b) a;
+    leads = λ s a b vs.
+        leads_then h wasm {a = W.float_binary f W.copysign ⨾ done} (binary_leads h wasm s f W.copysign a b vs)
+          (from_float_leads h wasm s f (signed_as f (is_minus f b) a) vs);
+    small = λ a b. small_of_pattern f (signed_as f (is_minus f b) a) (signed_is_pattern f (is_minus f b) a);
+    direct = λ wop is s a b vs.
+        subst (λ o. Leads h wasm s (float_of f b ∷ float_of f a ∷ vs) (W.float_binary f o ⨾ done) s
+            (float_of f (signed_as f (is_minus f b) a) ∷ vs))
+          (sym (f64_only copy_sign W.copysign refl refl f wop is)) (binary_leads h wasm s f W.copysign a b vs);
+    gives = copy_gives f;
+  }
 
   pub op_spec : (op : BinaryOp) (f : W.FloatTy) (code : Code) → B.float_operation op f ≡ some code
       → OpSpec op f code
@@ -773,6 +977,7 @@ mod _ (h : Host) (wasm : Module) (P : Provenance → Type 0) where
       rw (← some-injective _ _ found)
         (cmp_spec (λ u v. C.le v u) W.at_least Syn.ge f (λ _ _. refl)
           (cmp_gives (λ u v. C.le v u) (λ s q p y. le_right y s q p) (λ _ _ _ _. refl) f) refl)
+  op_spec copy_sign f code found = rw (← some-injective _ _ found) (copy_spec f)
   op_spec _ _ _ never = absurd (cc only never)
 
 -- ---- Keeping the result
@@ -1009,7 +1214,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
               let (pb, as_b) = needs_float op vb oa.denotes is_r in
               let ob = operand_of decl x86 (Described this) before wb vb (passed_is_small this st.bytes second) holds_b as_b in
               let rep =
-                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees
+                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees oa.exact ob.exact
                   (sym (binary_on op oa.denotes ob.denotes) ∙ is_r) in
               let word = spec.word (low f wa) (low f wb) in
               delivers target next (binary_mode op) r word rep λ v rep_v.
@@ -1696,19 +1901,27 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
               rest fuel within to home is_home g kept is_kept code v word small_word rep joins))
 
   -- The code for an operand pushes it as a float: from its `f64` local, or from its word.
+  -- What the code for a float operand pushes: as `Passing.OperandPushed`, with the float of the word's bits.
+  pub record FloatPushed (f : W.FloatTy) (memory : Memory) (v : V.Value) (s : State) (c : Code) : Type 0 where
+    pub word : ℕ
+    pub small : word < 2 ^ 64
+    pub holds : IsInWord this memory v word
+    pub leads : (vs : Stack) → Leads h wasm s vs c s (float_of f (low f word) ∷ vs)
+
   pub pushes_float_in : {before : Memory} {locals : Locals} {s : State}
-      (st : StandsP this promoted scope touched t before locals s) (f : W.FloatTy) (it : Passed) (c : Code)
-      → B.float_pushed cfq stack_limit this.context this.plan t f it ≡ some c
-      → IsInside this it → (vs : Stack)
-      → Leads h wasm s vs c s (float_of f (low f (word_for this st.bytes it)) ∷ vs)
+      (st : StandsP this promoted scope touched t before locals s) (f : W.FloatTy)
+      (a : Operand) (v : V.Value) → Mir.read this.context locals a ≡ some v
+      → (it : Passed) → as_word this.context this.plan a ≡ some it
+      → (c : Code) → B.float_pushed cfq stack_limit this.context this.plan t f a it ≡ some c
+      → FloatPushed f before v s c
   unfolding compute
-  pushes_float_in {before} {locals} {s} st f it c found inside vs =
+  pushes_float_in {before} {locals} {s} st f a v is_read it is_it c found =
       by_local (B.float_local cfq stack_limit this.context this.plan t f it) refl found
     where
-      from_local : (f' : W.FloatTy) (it' : Passed) (i : ℕ)
+      from_local : (vs : Stack) (f' : W.FloatTy) (it' : Passed) (i : ℕ)
           → B.float_local cfq stack_limit this.context this.plan t f' it' ≡ some i
           → Leads h wasm s vs (one (W.local_get i)) s (float_of f' (low f' (word_for this st.bytes it')) ∷ vs)
-      from_local W.f64 (word_at depth) i is = by_access (home_access promoted depth Bits64) refl is
+      from_local vs W.f64 (word_at depth) i is = by_access (home_access promoted depth Bits64) refl is
         where
           by_access : (x : Access) → home_access promoted depth Bits64 ≡ x
               → elim x [
@@ -1731,24 +1944,33 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
           by_access (in_low _) _ never = absurd (cc only never)
           by_access in_memory _ never = absurd (cc only never)
           by_access refused _ never = absurd (cc only never)
-      from_local _ _ _ never = absurd (cc only never)
+      from_local _ _ _ _ never = absurd (cc only never)
 
       by_local : (o : Option ℕ) → B.float_local cfq stack_limit this.context this.plan t f it ≡ o
           → elim o [
               | some index ↦ some (one (W.local_get index))
-              | none ↦ bind (B.passed_word cfq stack_limit it) λ code. some (code then B.to_float f)
+              | none ↦ bind (B.operand_pushed cfq stack_limit this.context this.plan t a it) λ code. some (code then B.to_float f)
             ] ≡ some c
-          → Leads h wasm s vs c s (float_of f (low f (word_for this st.bytes it)) ∷ vs)
+          → FloatPushed f before v s c
       by_local (some i) is found' =
-          subst (λ code. Leads h wasm s vs code s (float_of f (low f (word_for this st.bytes it)) ∷ vs))
-            (some-injective _ _ found') (from_local f it i is)
+          let (_, holds, _) = word_found this a it v is_it is_read st.frame st.well_formed.has_bytes in
+          record {
+            word = word_for this st.bytes it;
+            small = passed_is_small this st.bytes it;
+            holds = holds;
+            leads = λ vs. subst (λ code. Leads h wasm s vs code s (float_of f (low f (word_for this st.bytes it)) ∷ vs))
+              (some-injective _ _ found') (from_local vs f it i is);
+          }
       by_local none _ found' =
-          let (c', is_c', same) = bind_found (B.passed_word cfq stack_limit it) _ found' in
-          subst (λ code. Leads h wasm s vs code s (float_of f (low f (word_for this st.bytes it)) ∷ vs))
-            (some-injective _ _ same)
-            (leads_then h wasm (pushes_passed_in h wasm this helps st stack_limit it c' is_c' inside s
-                (view_in promoted st.shows) (held_in promoted st.shows) (small_in promoted st.shows) vs)
-              (to_float_leads h wasm s f (word_for this st.bytes it) vs))
+          let (c', is_c', same) = bind_found (B.operand_pushed cfq stack_limit this.context this.plan t a it) _ found' in
+          let own = pushes_operand h wasm this helps st stack_limit a v is_read it is_it c' is_c' in
+          record {
+            word = own.word;
+            small = own.small;
+            holds = own.holds;
+            leads = λ vs. subst (λ code. Leads h wasm s vs code s (float_of f (low f own.word) ∷ vs)) (some-injective _ _ same)
+              (leads_then h wasm (own.leads vs) (to_float_leads h wasm s f own.word vs));
+          }
 
   -- An `f32`'s operation is never kept as a float.
   arith_f32 : (op : BinaryOp) → B.float_arith op W.f32 ≡ none
@@ -1791,9 +2013,9 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       let (opcode, is_op, found3) = bind_found (B.float_operation op f) _ found2 in
       let (first, is_first, found4) = bind_found (as_word this.context this.plan a) _ found3 in
       let (second, is_second, found5) = bind_found (as_word this.context this.plan b) _ found4 in
-      let (first', is_first', found6) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f first) _ found5 in
+      let (first', is_first', found6) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f a first) _ found5 in
       let (second', is_second', found7) =
-        bind_found (B.float_pushed cfq stack_limit this.context this.plan t f second) _ found6 in
+        bind_found (B.float_pushed cfq stack_limit this.context this.plan t f b second) _ found6 in
       let (kept, is_kept, found8) =
         bind_found (B.binary_keep cfq stack_limit this.context this.plan t (B.float_arith op f) f opcode home) _ found7 in
       let spec = op_spec h wasm (IsPublic (Described this) before) op f opcode is_op in
@@ -1801,8 +2023,6 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       let next = finish_with this.context (local_types this.f) locals to in
       let decl = this.context.declarations in
       let x86 = context_is_for_x86 this in
-      let wa = word_for this st.bytes first in
-      let wb = word_for this st.bytes second in
       let view = view_in promoted st.shows in
       let held = held_in promoted st.shows in
       let at : At target_in (EndsIn before locals s vs to g k0 code) before
@@ -1812,25 +2032,25 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
           let (typed_a, same_a) = only_if_found _ _ ok_a in
           if_found target_in next (Mir.read this.context locals b) _ λ vb read_b.
             if_found target_in next (binary_value op va vb) (gives_in (binary_mode op)) λ r is_r.
-              let (inside_a, holds_a, _) =
-                word_found this a first va is_first (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
-              let (inside_b, holds_b, _) =
-                word_found this b second vb is_second read_b st.frame st.well_formed.has_bytes in
+              let pushed_a = pushes_float_in st f a va (read_a ∙ ap some same_a) first is_first first' is_first' in
+              let pushed_b = pushes_float_in st f b vb read_b second is_second second' is_second' in
+              let wa = pushed_a.word in
+              let wb = pushed_b.word in
               let (pa, as_a, fmt_a) =
                 typed_format decl x86 (Described this) before own f va own_f
                   (is_of_type this.context va ty own is_own (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a)) in
-              let oa = operand_of decl x86 (Described this) before wa va (passed_is_small this st.bytes first) holds_a as_a in
+              let oa = operand_of decl x86 (Described this) before wa va pushed_a.small pushed_a.holds as_a in
               let (pb, as_b) = needs_float op vb oa.denotes is_r in
-              let ob = operand_of decl x86 (Described this) before wb vb (passed_is_small this st.bytes second) holds_b as_b in
+              let ob = operand_of decl x86 (Described this) before wb vb pushed_b.small pushed_b.holds as_b in
               let rep =
-                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees
+                spec.gives oa.ty ob.ty oa.x ob.x wa wb r (operand_format oa as_a fmt_a) oa.agrees ob.agrees oa.exact ob.exact
                   (sym (binary_on op oa.denotes ob.denotes) ∙ is_r) in
               let word = spec.word (low f wa) (low f wb) in
               delivers target_in next (binary_mode op) r word rep λ v rep_v.
                 arrives (refl, v, word, spec.small (low f wa) (low f wb), rep_v, refl, λ s' keeps.
                   subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found8)
-                    (leads_then h wasm (pushes_float_in st f first first' is_first' inside_a vs)
-                      (leads_then h wasm (pushes_float_in st f second second' is_second' inside_b (float_of f (low f wa) ∷ vs))
+                    (leads_then h wasm (pushed_a.leads vs)
+                      (leads_then h wasm (pushed_b.leads (float_of f (low f wa) ∷ vs))
                         (joins_k s s' (low f wa) (low f wb) vs keeps)))) in
       finish_at_in st heard rest fuel within to home is_home g k0 is_k0 code _ at
 

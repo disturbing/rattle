@@ -1,8 +1,13 @@
+// Modified by d-rattle: it also reads the encoder's bytes back, and runs them in the engine.
+//
 // official.mjs NAME...: runs files of the official test suite (ext/testsuite) in the model.
 //
 // wabt turns a .wast file into binary modules and a list of commands. This script reads the modules
 // into the model's syntax, and the model runs the commands. What the model has no words for is
 // counted under its reason, never dropped silently.
+//
+// The model's encoder then writes each module. This script reads those bytes back, and what they say must be
+// the module that the model was given. Node's engine runs them too, and must give what the suite expects.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
@@ -158,10 +163,10 @@ function read(bytes) {
     else if (id === 2) many(() => {
       const from = name(), what = name(), kind = byte();
       if (from === CUT) no('modules that wabt cannot read');
-      if (kind === 0) { const t = u(); if (from !== 'spectest') no('linked modules'); m.imports.push(typeAt(t)); }
-      else if (kind === 1) { tableType(); if (from !== 'spectest') no('linked modules'); if (m.table) no('several tables'); m.table = Array(10).fill('none'); }
-      else if (kind === 2) { limits(); if (from !== 'spectest') no('linked modules'); if (m.memory) no('several memories'); m.memory = { least: 1, most: 2 }; }
-      else if (kind === 3) { type(); if (!byte()) m.fixed = true; if (from !== 'spectest') no('linked modules'); m.globals.push(SPECTEST[what] ?? no('linked modules')); }
+      if (kind === 0) { const t = u(); if (!['spectest', 'host'].includes(from)) no('linked modules'); m.imports.push(typeAt(t)); }
+      else if (kind === 1) { tableType(); if (!['spectest', 'host'].includes(from)) no('linked modules'); if (m.table) no('several tables'); m.table = Array(10).fill('none'); }
+      else if (kind === 2) { limits(); if (!['spectest', 'host'].includes(from)) no('linked modules'); if (m.memory) no('several memories'); m.memory = { least: 1, most: 2 }; }
+      else if (kind === 3) { type(); if (!byte()) m.fixed = true; if (!['spectest', 'host'].includes(from)) no('linked modules'); m.globals.push(SPECTEST[what] ?? no('linked modules')); }
       else no('exceptions');
     });
     else if (id === 3) m.own = many(u);
@@ -317,6 +322,33 @@ const agrees = ({ type, value: v }, n) => {
   return v === 'nan:canonical' ? plain === quiet : (plain & quiet) === quiet;
 };
 
+// The encoder's bytes in the engine, against what the suite expects.
+const view = new DataView(new ArrayBuffer(8));
+const toJs = (t, v) => { const n = BigInt(v); if (t === 'i32') return Number(BigInt.asIntN(32, n)); if (t === 'i64') return BigInt.asIntN(64, n);
+  if (t === 'f32') { view.setUint32(0, Number(n)); return view.getFloat32(0); } view.setBigUint64(0, n); return view.getFloat64(0); };
+const fromJs = (t, x) => { if (t === 'i32') return BigInt.asUintN(32, BigInt(x)); if (t === 'i64') return BigInt.asUintN(64, x);
+  if (t === 'f32') { view.setFloat32(0, x); return BigInt(view.getUint32(0)); } view.setFloat64(0, x); return view.getBigUint64(0); };
+const isNan = (t, v) => `${v}`.startsWith('nan:') || (t[0] === 'f' && Number.isNaN(toJs(t, v)));
+// JavaScript makes a signaling NaN quiet, so an action that takes one can't be asked for from here.
+const isSignaling = (t, v) => t[0] === 'f' && Number.isNaN(toJs(t, v)) && !(BigInt(v) & (t === 'f32' ? 0x400000n : 0x8000000000000n));
+function inEngine(m, u8, check, skip) {
+  const host = Object.fromEntries(m.imports.map((_, i) => [`${i}`, () => {}]));
+  let e; try { e = new WebAssembly.Instance(new WebAssembly.Module(u8), { host }).exports; } catch (x) { check(false, 'engine: instance', m.line, `${x}`); return; }
+  for (const a of m.actions) {
+    const { get, index, args } = a.raw ?? { index: m.start, args: [] };
+    if (!get && index < m.imports.length) continue;
+    if (args.some((v) => isSignaling(v.type, v.value))) { skip('engine: a signaling NaN'); continue; }
+    let ending = 'returned', out;
+    try { out = get ? e[`g${index}`].value : e[`f${index - m.imports.length}`](...args.map((v) => toJs(v.type, v.value))); }
+    catch (x) { ending = x instanceof RangeError ? 'exhaustion' : x instanceof WebAssembly.RuntimeError ? 'trap' : `${x}`; }
+    const values = out === undefined ? [] : Array.isArray(out) ? out : [out];
+    const ok = a.expected === null ? ending === 'returned' : typeof a.expected === 'string' ? ending === a.expected
+      : ending === 'returned' && values.length === a.expected.length
+        && a.expected.every(({ type: t, value: v }, i) => (isNan(t, v) ? Number.isNaN(values[i]) : fromJs(t, values[i]) === BigInt(v)));
+    check(ok, `engine: ${typeof a.expected === 'string' ? a.expected : 'result'}`, a.line, `${a.text.slice(0, 80)} ${ending} ${values}; expected ${JSON.stringify(a.expected)}`);
+  }
+}
+
 function run(name) {
   const directory = `${process.env.OUT ?? `${root}out`}/official/${name}`;
   rmSync(directory, { recursive: true, force: true }); mkdirSync(`${directory}/src`, { recursive: true });
@@ -345,7 +377,7 @@ function run(name) {
         const text = c.action.type === 'get' ? `look ${e.index}` : `invoke ${e.index} ${list(c.action.args.map(value).reverse())}`;
         const expected = c.type === 'assert_return' ? c.expected : c.type === 'action' ? null : c.type === 'assert_trap' ? 'trap' : 'exhaustion';
         if (Array.isArray(expected)) expected.forEach(value);
-        target.actions.push({ text, line: c.line, expected, message: c.text });
+        target.actions.push({ text, line: c.line, expected, message: c.text, raw: { get: c.action.type === 'get', index: e.index, args: c.action.args ?? [] } });
       } catch (e) { if (!(e instanceof Unsupported)) throw e; skip(e.message); }
     } else if (c.type === 'assert_invalid') {
       if (c.module_type === 'text') { skip('invalid module: given as text that wabt refuses'); continue; }
@@ -378,7 +410,12 @@ function run(name) {
   modules.forEach((m) => {
     const [valid, ...bytes] = lists[next++];
     check(valid === 1n, 'valid module', m.line, 'the model calls it invalid');
-    check(WebAssembly.validate(new Uint8Array(bytes.map(Number))), 'encoded module', m.line, 'the engine refuses its encoding');
+    const u8 = new Uint8Array(bytes.map(Number));
+    check(WebAssembly.validate(u8), 'encoded module', m.line, 'the engine refuses its encoding');
+    let back; try { back = read(u8); } catch (e) { back = { text: `${e}` }; }
+    check(back.text === m.text, 'encoding read back', m.line, `differs: ${back.text.slice(0, 400)} from ${m.text.slice(0, 400)}`);
+    const different = new Set(back.types?.map((t) => JSON.stringify(t))); check(different.size === back.types?.length, 'each type once', m.line, 'a type is there twice');
+    inEngine(m, u8, check, skip);
   });
   invalid.forEach((m) => check(lists[next++][0] === 0n, 'invalid module', m.line, `the model calls it valid (${m.message})`));
   modules.forEach((m) => m.actions.forEach((a) => {

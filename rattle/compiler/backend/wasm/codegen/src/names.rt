@@ -1,0 +1,29 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The custom section `name`, which tools read and no engine runs. It isn't a counterpart of anything in the AnTT
+//! backend: it goes after a finished module, and leaves the bytes before it as they are.
+
+use crate::leb::u32 as number;
+
+fn vector(out: &mut Vec<u8>, bytes: &[u8]) {
+    number(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// The section, with functions' names by their numbers in the module, which have to go up.
+pub fn name_section(names: &[(u64, &str)]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    number(&mut entries, names.len() as u64);
+    for (index, text) in names {
+        number(&mut entries, *index);
+        vector(&mut entries, text.as_bytes());
+    }
+    let mut body = Vec::new();
+    vector(&mut body, "name".as_bytes());
+    body.push(0x01);
+    vector(&mut body, &entries);
+    let mut out = vec![0x00];
+    vector(&mut out, &body);
+    out
+}

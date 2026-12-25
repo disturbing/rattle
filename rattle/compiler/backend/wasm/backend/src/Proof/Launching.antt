@@ -21,7 +21,7 @@ from RattleFunction.Agreement use
     own_part
 from RattleFunction.Processor use Image, Setting
 from RattleInstances.Program use no_instances
-from Wasm.Observed use initial, initial_bytes, initial_pages
+from Wasm.Observed use initial, initial_pages
 from Wasm.Syntax use Module
 from RattleLanguage.Value use BlockId, uninit
 from RattleMiniProof.Data.Chunks use byte_at
@@ -33,9 +33,11 @@ from RattleMini.Chunks use Datum, total
 from RattleMini.Item use Item, descriptor_item, static_item, table_item
 from RattleMini.Program use are_distinct, statics_with
 from RattleMini.Source use Source
-from WasmBackend.Program use Tree, data_bytes, datum_of, image, page, places_in, stack_bottom, stack_size
+from WasmBackend.Program use
+    Tree, data_bytes, datum_of, image, page, pieces_of, places_in, stack_bottom, stack_size
 from WasmBackend.Proof.Emitted use
     AllKept, Described, IsKept, Laid, address, distinct, each_is_kept, is_at, is_emitted, placement, program
+from WasmBackend.Proof.Pieces use pieces_bytes
 from WasmBackend.Proof.Segment use data_small, in_data, in_order
 from WasmBackend.Proof.Starting use AreApart, IsEmitted, blocks_of, block_of, first_memory, place_of
 from native.Bool use eqb, leb, ltb
@@ -426,7 +428,7 @@ mod _ (source : Source) (statics : List StaticId) (tree : Tree)
 
   -- ---- The module's store, and the setting
 
-  mod _ (m : Module) (has_segments : m.data_segments ≡ [ record { start = image; contents = bytes } ])
+  mod _ (m : Module) (has_segments : m.data_segments ≡ pieces_of image bytes)
       (has_pages : m.pages ≡ (image + length bytes) / page + 2) where
     abbrev pub store_bytes : ℕ → ℕ
     store_bytes = (initial m).memory.bytes
@@ -434,7 +436,7 @@ mod _ (source : Source) (statics : List StaticId) (tree : Tree)
     pub store_at : (a : ℕ)
         → store_bytes a
           ≡ cond (leb image a && ltb a (image + length bytes)) (get_or bytes (a - image) 0) 0
-    store_at a = initial_bytes m image bytes has_segments a
+    store_at a = pieces_bytes m image bytes has_segments a
 
     pub store_small : (a : ℕ) → store_bytes a < 256
     store_small a =

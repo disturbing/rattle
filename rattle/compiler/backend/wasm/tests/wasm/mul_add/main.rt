@@ -1,0 +1,96 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `mul_add` on numbers that are hard to round: few bits set, a term that nearly cancels the product, and exponents at
+//! both ends. The interpreter's is exact.
+#![dialect(Rust)]
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    /// Bits that are random, or nearly all 0 or 1.
+    fn sparse(&mut self) -> u64 {
+        let (x, way) = (self.next(), self.next() % 4);
+        match way {
+            0 => x,
+            1 => x & 0xffffffff00000000,
+            2 => (1u64 << (x % 52)).wrapping_sub(1) ^ (x >> 60),
+            _ => 1u64 << (x % 52),
+        }
+    }
+
+    /// The exponent is one of `count` from `least` on.
+    fn double(&mut self, least: u64, count: u64) -> f64 {
+        let (sign, exponent) = (self.next() >> 63, least + self.next() % count);
+        f64::from_bits((sign << 63) | (exponent << 52) | self.sparse() & 0xfffffffffffff)
+    }
+
+    fn single(&mut self, least: u64, count: u64) -> f32 {
+        let (sign, exponent) = ((self.next() >> 63) as u32, (least + self.next() % count) as u32);
+        f32::from_bits((sign << 31) | (exponent << 23) | (self.sparse() >> 29) as u32 & 0x7fffff)
+    }
+}
+
+/// A NaN's bits can differ.
+fn mix(all: u64, bits: u64, is_nan: bool) -> u64 {
+    all.rotate_left(7).wrapping_mul(1099511628211).wrapping_add(if is_nan { 1 } else { bits })
+}
+
+fn doubles(name: &str, random: &mut Random, pick: impl Fn(&mut Random) -> (f64, f64, f64)) {
+    let mut all = 0;
+    for _ in 0..1500 {
+        let (a, b, c) = pick(random);
+        let it = a.mul_add(b, c);
+        all = mix(all, it.to_bits(), it.is_nan());
+    }
+    println!("f64 {name}: {all:016x}");
+}
+
+fn singles(name: &str, random: &mut Random, pick: impl Fn(&mut Random) -> (f32, f32, f32)) {
+    let mut all = 0;
+    for _ in 0..1500 {
+        let (a, b, c) = pick(random);
+        let it = a.mul_add(b, c);
+        all = mix(all, it.to_bits() as u64, it.is_nan());
+    }
+    println!("f32 {name}: {all:016x}");
+}
+
+fn main() {
+    let ends = [0.0, -0.0, 1.0, -1.0, 5e-324, 2.2250738585072014e-308, f64::MAX, f64::INFINITY, -f64::INFINITY, f64::NAN];
+    let mut all = 0;
+    for a in ends {
+        for b in ends {
+            for c in ends {
+                let (it, small) = (a.mul_add(b, c), (a as f32).mul_add(b as f32, c as f32));
+                all = mix(all, it.to_bits(), it.is_nan());
+                all = mix(all, small.to_bits() as u64, small.is_nan());
+            }
+        }
+    }
+    println!("ends: {all:016x}");
+
+    let random = &mut Random(0x9e3779b97f4a7c15);
+    doubles("any", random, |it| (it.double(0, 2048), it.double(0, 2048), it.double(0, 2048)));
+    doubles("near", random, |it| (it.double(1003, 40), it.double(1003, 40), it.double(983, 100)));
+    doubles("cancelling", random, |it| {
+        let (a, b) = (it.double(900, 200), it.double(900, 200));
+        (a, b, f64::from_bits((-(a * b)).to_bits().wrapping_add(it.next() % 5).wrapping_sub(2)))
+    });
+    doubles("tiny", random, |it| (it.double(0, 600), it.double(400, 700), it.double(0, 60)));
+    doubles("huge", random, |it| (it.double(1500, 540), it.double(1000, 600), it.double(1900, 147)));
+    singles("any", random, |it| (it.single(0, 256), it.single(0, 256), it.single(0, 256)));
+    singles("near", random, |it| (it.single(117, 20), it.single(117, 20), it.single(107, 50)));
+    singles("cancelling", random, |it| {
+        let (a, b) = (it.single(100, 50), it.single(100, 50));
+        (a, b, f32::from_bits((-(a * b)).to_bits() ^ (it.next() % 2) as u32))
+    });
+    singles("tiny", random, |it| (it.single(0, 90), it.single(40, 60), it.single(0, 30)));
+}

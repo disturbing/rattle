@@ -1,0 +1,163 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `left * right + term`, rounded once, for WebAssembly, which has no instruction for it that gives the same everywhere.
+//!
+//! **Not proved.** `compiler/backend/wasm/tests/mul_add` compares it with a processor's instruction. The usual path is that
+//! of Boldo and Melquiond, "Emulation of FMA and Correctly Rounded Sums: Proved Algorithms Using Rounding to Odd"
+//! (IEEE Transactions on Computers 57(4), 2008). It needs exponents far from both ends, and `slowly` does the rest with
+//! whole numbers. Change `tests/mul_add/fused.rs` with this file.
+
+use super::MaybeNan;
+use crate::intrinsics::{choose_bits, rounding_cast};
+
+type Real = MaybeNan<f64>;
+
+const EXPONENT: u64 = 2047;
+const FRACTION: u64 = 0xfffffffffffff;
+const INFINITY: u64 = 0x7ff0000000000000;
+const LEAST: i64 = -1074;
+
+/// 2^27 + 1. The product of a number and this gives the number's upper half.
+const SPLITTER: Real = 134217729.0;
+
+const fn bits_of(x: Real) -> u64 {
+    let float: f64 = choose_bits(x);
+    float.to_bits()
+}
+
+const fn from_bits(bits: u64) -> Real {
+    MaybeNan::<f64>::new(f64::from_bits(bits))
+}
+
+const fn exponent(bits: u64) -> u64 {
+    (bits >> 52) & EXPONENT
+}
+
+/// The product is exact as an `f64`.
+#[inline]
+pub(super) const fn single(left: MaybeNan<f32>, right: MaybeNan<f32>, term: MaybeNan<f32>) -> MaybeNan<f32> {
+    let (a, b, c): (Real, Real, Real) = (rounding_cast(left), rounding_cast(right), rounding_cast(term));
+    rounding_cast(to_odd(a * b, c))
+}
+
+/// It isn't `inline`, since it is long and `sin` has many.
+pub(super) const fn double(a: Real, b: Real, c: Real) -> Real {
+    let (i, j, k) = (exponent(bits_of(a)), exponent(bits_of(b)), exponent(bits_of(c)));
+    // From 2^-300 to 2^300, and the term from 2^-600 to 2^600.
+    if !(723 <= i && i <= 1323 && 723 <= j && j <= 1323 && 423 <= k && k <= 1623) {
+        return slowly(a, b, c);
+    }
+
+    // The product is `product + rest`.
+    let product = a * b;
+    let (x, y) = (a * SPLITTER, b * SPLITTER);
+    let (a_high, b_high) = (x - (x - a), y - (y - b));
+    let (a_low, b_low) = (a - a_high, b - b_high);
+    let rest = a_low * b_low - (((product - a_high * b_high) - a_low * b_high) - a_high * b_low);
+
+    let (low, low_error) = sum(c, rest);
+    let (high, high_error) = sum(product, low);
+    high + to_odd(low_error, high_error)
+}
+
+/// The rounded sum, and what rounding lost.
+#[inline]
+const fn sum(x: Real, y: Real) -> (Real, Real) {
+    let rounded = x + y;
+    let taken = rounded - x;
+    (rounded, (x - (rounded - taken)) + (y - taken))
+}
+
+/// The sum if it is exact, and else the one of the two floats around it whose last bit is 1.
+#[inline]
+const fn to_odd(x: Real, y: Real) -> Real {
+    let (rounded, error) = sum(x, y);
+    let bits = bits_of(rounded);
+    // An error that is a NaN is that of an infinite sum.
+    if bits & 1 == 1 || !(error < 0.0 || error > 0.0) {
+        return rounded;
+    }
+    if (error > 0.0) == (rounded > 0.0) {
+        from_bits(bits + 1)
+    } else {
+        from_bits(bits - 1)
+    }
+}
+
+/// The whole number and the power of 2 of a finite float.
+const fn split(bits: u64) -> (u64, i64) {
+    if exponent(bits) == 0 {
+        (bits & FRACTION, LEAST)
+    } else {
+        ((bits & FRACTION) + (1 << 52), exponent(bits) as i64 - 1075)
+    }
+}
+
+/// The same number, with its first 1 at bit 125.
+const fn raised(number: u128, power: i64) -> (u128, i64) {
+    let by = number.leading_zeros() - 2;
+    (number << by, power - by as i64)
+}
+
+#[inline(never)]
+const fn slowly(a: Real, b: Real, c: Real) -> Real {
+    let (x, y, z) = (bits_of(a), bits_of(b), bits_of(c));
+    let is_plain = (x << 1) != 0 && (y << 1) != 0 && exponent(x) != EXPONENT && exponent(y) != EXPONENT;
+    if !is_plain {
+        // The product is exact, infinite or a NaN.
+        return a * b + c;
+    }
+    if exponent(z) == EXPONENT {
+        return c + c;
+    }
+    let ((a_number, a_power), (b_number, b_power)) = (split(x), split(y));
+    let product = raised(a_number as u128 * b_number as u128, a_power + b_power);
+    let sign = (x ^ y) >> 63;
+    if (z << 1) == 0 {
+        return rounded(sign, product.0, product.1);
+    }
+    let (c_number, c_power) = split(z);
+    let term = raised(c_number as u128, c_power);
+
+    let is_first = product.1 > term.1 || (product.1 == term.1 && product.0 >= term.0);
+    let (more, more_sign) = if is_first { (product, sign) } else { (term, z >> 63) };
+    let (less, less_sign) = if is_first { (term, z >> 63) } else { (product, sign) };
+    let less = shifted(less.0, more.1 - less.1);
+    if more_sign == less_sign {
+        rounded(more_sign, more.0 + less, more.1)
+    } else if more.0 == less {
+        0.0
+    } else {
+        rounded(more_sign, more.0 - less, more.1)
+    }
+}
+
+/// Without its last `by` bits. If one of those was 1, then so is the last that stays.
+const fn shifted(number: u128, by: i64) -> u128 {
+    if by >= 127 {
+        return 1;
+    }
+    let cut = number >> by as u32;
+    if cut << by as u32 == number { cut } else { cut | 1 }
+}
+
+const fn rounded(sign: u64, number: u128, power: i64) -> Real {
+    let first = 127 - number.leading_zeros() as i64 + power;
+    // The power of the result's last bit.
+    let last = if first - 52 > LEAST { first - 52 } else { LEAST };
+    let by = last - power;
+    let whole = if by <= 0 {
+        (number << (0 - by) as u32) as u64
+    } else if by > 127 {
+        0
+    } else {
+        let cut = number >> by as u32;
+        let (lost, half) = (number - (cut << by as u32), 1u128 << (by - 1) as u32);
+        let goes_up = lost > half || (lost == half && cut & 1 == 1);
+        cut as u64 + if goes_up { 1 } else { 0 }
+    };
+    // A whole number of 2^53 goes on into the exponent.
+    let bits = if last > 971 { INFINITY } else { ((last - LEAST) as u64 * (1 << 52)) + whole };
+    from_bits((if bits > INFINITY { INFINITY } else { bits }) + (sign << 63))
+}

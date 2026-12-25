@@ -3,6 +3,7 @@
 
 //! A copy of Rattle's `compiler/cli/listing` (Apache-2.0, Anthropic PBC), with one more step, `ids`, that
 //! writes the ids of every item of a file of MIR, one crate to a line, as `file` and `terms` read them.
+//! Modified by d-rattle: `names` writes the id and the name of every function, one to a line.
 //!
 //! `bootstrap`'s steps, and three for rechecking a verdict. `bootstrap/recheck/listing.sh` builds it with antt.
 //!
@@ -42,6 +43,7 @@ fn run(words: &[String]) -> Result<(), String> {
         "mir" => mir()?,
         "file" | "terms" => cut(words)?,
         "ids" => ids()?,
+        "names" => names()?,
         "optimize" => optimized(words)?,
         _ => {
             let arguments = Arguments::parse(words)?;
@@ -138,6 +140,22 @@ fn ids() -> Result<Vec<u8>, String> {
             out.push_str(&format!("{} ", it.id().to_bits()));
         }
         out.push('\n');
+    }
+    Ok(out.into_bytes())
+}
+
+#[unconfined]
+fn names() -> Result<Vec<u8>, String> {
+    let input = read_input()?;
+    let Ok(file) = encoding::from_bytes::<MirFile>(input.as_slice()) else {
+        return Err(String::from("error: the input isn't a file of MIR"));
+    };
+    let (_, (crates, _)) = file;
+    let mut out = String::new();
+    for unit in crates.as_slice() {
+        for it in unit.functions() {
+            out.push_str(&format!("{} {}\n", it.id().to_bits(), it.name().as_str()));
+        }
     }
     Ok(out.into_bytes())
 }

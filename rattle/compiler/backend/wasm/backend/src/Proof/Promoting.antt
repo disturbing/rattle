@@ -1,3 +1,5 @@
+-- Modified by d-rattle: `spread` copies whole parts, doubling.
+
 -- Commands where some homes are promoted to WebAssembly locals (`Words.Frame.promoted`): the code
 -- changes the memory and the homes' locals as `RattleMiniProof.Machine.Meaning`'s `after` says.
 --
@@ -31,10 +33,10 @@ from WasmBackend.Proof.WordCode use
     clear_empty, code_frame_in, counts, float_of_access, framed_misses, framed_placed, held_home, home_memory, home_runs, local_of,
     low_of, low_part_runs, of_word_runs, outside, placed_empty, same_width_is, sizes, small_empty, to_word_runs, word_runs
 from WasmBackend.Proof.Commands use
-    Does, Room, SpreadAt, get_set_other, get_set_same, inside_of, low_byte, pieces_span, room_kept, sets_local, span,
-    spread_again, spread_body, spread_out, start_byte, stored_joined, stored_state, stores, writes_stored, written_none
+    Does, Room, Spread, doubled_runs, get_set_other, get_set_same, inside_of, low_byte, pieces_span, room_kept, sets_local, span,
+    start_byte, stored_joined, stored_state, stores, with_bytes, writes_stored, written_none
 from WasmBackend.Words use
-    Access, Promoted, access, indexed_below, address_code, as_address, command_code, fill_code, flush_code, fits_side,
+    Access, Promoted, access, indexed_below, address_code, as_address, command_code, doubled, fill_code, flush_code, fits_side,
     frame_pointer, home_address, keeps_side, number_code, one, own_width, part_address, part_load, part_loads,
     part_store, part_stores, put_code, split_copy, store_code, temporaries, under_code, unless_none, width_of,
     apart_all, home_access, in_local, in_low, in_memory, low_part, low_store, misses, refused, same_width, valid,
@@ -1965,9 +1967,7 @@ mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Righ
   -- The first `size` bytes, repeated.
   spread_placed : (promoted : List Promoted) (t : ℕ) (to : Word) (size count : ℕ) → indexed_below t promoted ≡ true
       → whole_side (frame_in promoted) to (size * count) ≡ true
-      → IfSome (word_code (frame_in promoted) to >> some (W.local_set t ⨾ number_code size then W.local_set (t + 1)
-            ⨾ number_code (size * count) then W.local_set (t + 2) ⨾ W.block W.plain (W.loop W.plain (spread_body t size) ⨾ done)
-            ⨾ done))
+      → IfSome (word_code (frame_in promoted) to >> some (W.local_set t ⨾ doubled (size * count) t (size * count) size))
           (DoesPlaced promoted (spread to size count) t)
   unfolding after CanRun compute
   spread_placed promoted t to size count indexed whole =
@@ -1984,76 +1984,35 @@ mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Righ
       let clear = side_clear promoted bytes to total whole can.0 placed.1 in
       let last : vt + total - 1 < s.store.memory.pages * page_size =
         view.writable _ (can.3 (vt + total - 1) (omega only (at_least, positive)) (omega only (at_least, positive))) in
-      let small_total : total % 2 ^ 64 ≡ total = mod-eq_of_lt (omega only (last, view.small)) in
-      let small_size : size % 2 ^ 64 ≡ size = mod-eq_of_lt (omega only (last, view.small, at_least)) in
       let s1 : State = record s { locals = set s.locals t (i64_of vt) } in
-      let s2 : State = record s1 { locals = set s1.locals (t + 1) (i64_of size) } in
-      let s3 : State = record s2 { locals = set s2.locals (t + 2) (i64_of total) } in
       let shown1 : Shown promoted t bytes are s1 = shown_temporary t (i64_of vt) indexed (omega only) it in
-      let shown2 : Shown promoted t bytes are s2 = shown_temporary (t + 1) (i64_of size) indexed (omega only) shown1 in
-      let shown3 : Shown promoted t bytes are s3 = shown_temporary (t + 2) (i64_of total) indexed (omega only) shown2 in
       let fits0 : t + 3 ≤ length s.locals = room.fits in
-      let fits1 : t + 3 ≤ length s1.locals = shown1.room.fits in
-      let fits2 : t + 3 ≤ length s2.locals = shown2.room.fits in
       let source : (q : ℕ) → vt ≤ q → q < vt + total → mem q ≡ bytes q = part_shown it vt total clear can.4 in
-      let pre_code : Code = W.local_set t ⨾ number_code size then W.local_set (t + 1) ⨾ number_code total
-        then W.local_set (t + 2) ⨾ done in
-      let pre : execute pre_code s (i64_of vt ∷ vs) ≡ some (s3, vs) =
-        let set0 : ltb t (length s.locals) ≡ true = grind_qf only fits0 in
-        let set1 : ltb (t + 1) (length s1.locals) ≡ true = grind_qf only fits1 in
-        let set2 : ltb (t + 2) (length s2.locals) ≡ true = grind_qf only fits2 in
-        rw (set0, small_size, set1, small_total, set2) refl in
-      let start : SpreadAt mem t vt size total s3 (total - size) s3 = record {
-        at = size;
-        sum = omega only at_least;
-        from = omega only;
-        to =
-            get_set_other s2.locals (t + 2) t _ (λ same. omega only same)
-            ∙ get_set_other s1.locals (t + 1) t _ (λ same. omega only same)
-            ∙ get_set_same s.locals t _ (omega only fits0);
-        index =
-            get_set_other s2.locals (t + 2) (t + 1) _ (λ same. omega only same)
-            ∙ get_set_same s1.locals (t + 1) _ (omega only fits1);
-        last = get_set_same s2.locals (t + 2) _ (omega only fits2);
-        others = λ _ _. refl;
-        long = refl;
-        whole = refl;
-        has_bytes = λ address. sym (start_byte mem vt size address);
-      } in
-      let again =
-        spread_again h m mem t vt size total s3
-          (λ j below. subst (λ v. v < 256) (sym (source (vt + j) (omega only) (omega only (below, at_least)))) (are (vt + j)))
-          positive shown3.room.fits (omega only (last, positive, at_least)) view.small in
-      let out = spread_out h m mem t vt size total s3 in
-      let ended = loops h m (spread_body t size) (SpreadAt mem t vt size total s3) (SpreadAt mem t vt size total s3 0) again out
-        (total - size) s3 start in
-      let fin : SpreadAt mem t vt size total s3 0 ended.state = ended.final in
-      let all : fin.at ≡ total = omega only fin.sum in
-      let mine : ℕ → ℕ = ended.state.store.memory.bytes in
+      let pre : execute (W.local_set t ⨾ done) s (i64_of vt ∷ vs) ≡ some (s1, vs) =
+        let set0 : ltb t (length s.locals) ≡ true = grind_qf only fits0 in rw set0 refl in
+      let one_element : size ≡ size * 1 = omega only in
+      let does : Spread h m mem vt size total (doubled total t total size) s1 mem vs =
+        doubled_runs h m mem s1 t vt size total vs (get_set_same s.locals t _ (omega only fits0))
+          (omega only (last, positive, at_least)) view.small total size positive at_least (omega only)
+          (inl (1, one_element)) mem (λ address. sym (start_byte mem vt size address)) in
       let new : ℕ → ℕ = written vt total (λ i. bytes (vt + i % size)) bytes in
-      let has : (q : ℕ) → mine q ≡ written vt total (λ i. mem (vt + i % size)) mem q = λ q.
-        fin.has_bytes q ∙ ap (λ n. written vt n (λ i. mem (vt + i % size)) mem q) all in
-      let shown_l : Shown promoted t bytes are (record s3 { locals = ended.state.locals }) =
-        shown_locals ended.state.locals indexed (λ j below. fin.others j (λ same. omega only (below, same))) fin.long shown3 in
       let shown_m =
-        shown_part vt total new (after_has_bytes frame (spread to size count) bytes are) mine clear
+        shown_part vt total new (after_has_bytes frame (spread to size count) bytes are) does.mine clear
           (λ q apart.
             let outside_it : (leb vt q && ltb q (vt + total)) ≡ false = outside_part vt total q apart in
-            (has q ∙ rw outside_it refl, rw outside_it refl))
+            (does.has_bytes q ∙ rw outside_it refl, rw outside_it refl))
           (λ q low high.
             let within : (leb vt q && ltb q (vt + total)) ≡ true = grind_qf only (low, high) in
             let index : (q - vt) % size < size = mod-lt (q - vt) positive in
-            has q ∙ rw within (source (vt + (q - vt) % size) (omega only) (omega only (index, at_least))))
-          shown_l in
-      reaching ended.state
-        (subst (λ c. Leads h m s vs c ended.state vs) (ap (λ r. x then r) (some-injective _ _ is_last) ∙ joined)
+            does.has_bytes q ∙ rw within (source (vt + (q - vt) % size) (omega only) (omega only (index, at_least))))
+          shown1 in
+      reaching (with_bytes s1 does.mine)
+        (subst (λ c. Leads h m s vs c (with_bytes s1 does.mine) vs) (ap (λ r. x then r) (some-injective _ _ is_last) ∙ joined)
           (leads_then h m
             (from_some {P = PushesPlaced promoted to} (word_code (frame_in promoted) to) is_x (words_run_placed promoted to)
               bytes are s it.view it.held can.0 placed.0 vs)
-            (leads_then h m {a = pre_code} (leads_straight h m _ pre)
-              (leads_loop h m (spread_body t size) (SpreadAt mem t vt size total s3) (SpreadAt mem t vt size total s3 0)
-                again out (total - size) s3 start {vs = vs}))))
-        (subst (Shown promoted t new (after_has_bytes frame (spread to size count) bytes are)) (sym fin.whole) shown_m)
+            (leads_then h m {a = W.local_set t ⨾ done} (leads_straight h m _ pre) does.leads)))
+        shown_m
 
   -- ---- Every command
 

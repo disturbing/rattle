@@ -41,6 +41,16 @@ checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever remov
 With `--incremental` or `--watch` it keeps running, and an edit remakes only the MIR of the crates that it reaches. The
 backend still makes the whole module again, which is nearly all of the time. It gives the same bytes as a fresh build. A session takes the library as it was at its start.
 
+`--wasm-names` adds a `name` section after the module, with the functions' names for profilers and stack traces. The rest
+of the module stays the same, byte for byte. A generic function's instances all have its one name.
+
+### Floats
+
+`mul_add`, and `sin`, `cos`, `exp`, `ln`, `powf` and the other elementary functions built on it, give the same bits as on every
+other target. WebAssembly has no fused multiply-add with one defined result, so `library/core/src/num/fused.wasm32.rt` does it
+in software. That is exact but not proved, and makes these functions 5 to 30 times slower than native ones.
+`tests/native/elementary.rt` prints hashes of their results, to compare a module with a native program.
+
 ### Write programs for it in the Rust dialect
 
 No build for this target checks a proof. In Rattle's own dialect, overflow and an index that is out of bounds are
@@ -57,8 +67,7 @@ program is most likely to meet. That order is a judgement, not a count.
 | What | For example | Where |
 |---|---|---|
 | Printing through `dyn Display` or `dyn Error` | `Box<dyn Error>` anywhere, even if only `{:?}` prints it. `dyn Debug` works | AnTT |
-| Square roots, rounding and remainders of floats | `sqrt`, `floor`, `ceil`, `trunc`, `round`, `round_ties_even`, `fract`, `%`, `rem_euclid`, `div_euclid`, `copysign`, `mul_add` | AnTT |
-| The functions built on those | `sin`, `cos`, `tan`, `tanh`, `atan2`, `exp`, `ln`, `log2`, `log10`, `powf`, `cbrt`, `hypot` | AnTT |
+| Rounding a float with ties away from zero | `round`. `round_ties_even`, `floor`, `ceil` and `trunc` work | AnTT |
 | Threads | `thread::spawn`. `backend/` compiles it, and the start fails as the program runs | Ours |
 | 128-bit integers to floats | `n as f64` for `u128` and `i128`. Floats to 128 bits work | AnTT |
 | Vectors of floats | `f32x4` sums, `sqrt`, `reduce_sum`. Conversion from integers works | AnTT |
@@ -183,6 +192,12 @@ which every claim allows, so you still need to run a program to know that it mak
 
   *(Modified by d-rattle: the paragraph above differs from the source, by77er/rattle-wasm at 3964cfd04,
   which says that such a host provably meets the contract, without the conditions.)*
+- **A new memory is zero.** The model makes the module's memory all zeros and then writes the module's data
+  (`Wasm.Observed.initial`), as WebAssembly does for a memory that it makes. The host makes this one, so the
+  host must give a new memory, or one that it has set back to zeros. The backend leaves long runs of zeros
+  out of the data (`Program.pieces_of`, proved in `Proof/Pieces.antt`), so a host that gave a used memory
+  would also break the program's statics. `test/zeroed.mjs` tests this of `portable/host.mjs` in Node and
+  `workerd`; nothing proves it. *(Added by d-rattle.)*
 - **`AreIndices`**: the build's indices are the crates', with the statics that Linux's loader adds.
   Every build checks this by computing (`Checked.are_indices`), so in practice it isn't trusted.
 - **No arguments and no environment**: the host gives none, so the claim is the one for `no_inputs`.
@@ -203,7 +218,9 @@ which every claim allows, so you still need to run a program to know that it mak
 - **The engine**: the guarantee ends at the module. Node, Wasmtime, `workerd` and browsers are trusted to
   run WebAssembly as its specification says, and the model in `model/` to say what the specification
   says. The model passes 27,920 assertions of the official test suite (from 94 of its 259 files; the rest
-  use features that it leaves out), and agrees with V8 on random programs.
+  use features that it leaves out), and agrees with V8 on random programs. `test/official.mjs` also
+  reads back what the encoder writes for the 1,063 modules of those files, and each says what the model was
+  given. Node's engine runs those bytes and agrees with the suite on 22,731 assertions. *(Added by d-rattle.)*
 
 ## What is not claimed
 
@@ -217,6 +234,14 @@ which every claim allows, so you still need to run a program to know that it mak
   no one, as MIR allows. Programs that need a second thread won't work.
 - **Casts between 128-bit integers and floats.** The backend refuses a program that has one. The integers
   of 8 to 64 bits are covered. *(Added by d-rattle, with the proof in `Proof/Casts.antt`.)*
+- **Some operations on floats.** The backend refuses a program whose MIR has `rem`, `min`, `max`, `minimum`,
+  `maximum`, `mul_add`, `is_nan` or `canonical` on floats, or rounds one to a whole number with ties away from
+  zero (`f64::round`). `sqrt`, `floor`, `ceil`, `trunc`, `round_ties_even`, `fract` and `copysign` are covered.
+  *(Added by d-rattle, with the proofs in `Proof/FloatUnary.antt` and `Proof/FloatOps.antt`.)*
+- **What `tools/wasm.sh` finds.** Its survey (`RattleMini.Survey`) asks Rattle's bootstrap x86-64 backend, not
+  this one, whether a function has code. That backend has none for casts between integers and floats, `sqrt`,
+  whole numbers or `copysign`. So the functions that such a function calls may be left out, and then it gets no
+  code here either. The script stops with that function's name. *(Added by d-rattle.)*
 - Time, memory use and side channels, as in Rattle.
 
 ## Testing
@@ -238,7 +263,12 @@ errors planted in each clause of the host's contract. Of 24 errors planted in th
 catch 20 and the official test suite the other four.
 
 *(Added by d-rattle:)* `tools/plant-casts.sh` plants twelve errors in the casts between integers and
-floats, in signedness, rounding, saturation and widths. The proof refuses each.
+floats, in signedness, rounding, saturation and widths. The proof refuses each. `tools/plant-floats.sh` plants
+eighteen in the square root, the whole numbers, the sign, `copy_sign` and constants, with a control that has none.
+`tools/plant-pieces.sh` does the same with ten errors in how the data is cut into pieces.
+`tools/plant-fill.sh` does so with ten in the copies that fill an array, and `tools/plant-tests.sh` with twelve in
+the tests that take a comparison.
+`tools/plant-narrow.sh` does so with seven in how an operand of fewer than 8 bytes is read.
 
 ## Speed
 

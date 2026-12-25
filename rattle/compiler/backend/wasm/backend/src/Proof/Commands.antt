@@ -1,3 +1,5 @@
+-- Modified by d-rattle: `spread` copies whole parts, doubling.
+
 -- The code for a command changes the memory as `RattleMiniProof.Machine.Meaning`'s `after` says,
 -- wherever the command can run, and leaves the stack and the frame pointer as they were.
 
@@ -10,24 +12,25 @@ from RattleMiniProof.Machine.Meaning use written, AllIn, CanCompute, CanRun, Fra
 from RattleMiniProof.Machine.Scene use Fits, Scene
 from RattleMiniProof.Machine.Words use after_has_bytes
 from Wasm.Interpreter use Host, compute
-from Wasm.Memory use is_inside, page_size, write_number
+from Wasm.Memory use copied, is_inside, page_size, write_number
 from Wasm.Step use Stack, State, with_memory
 use Wasm.Syntax as W
 from Wasm.Syntax use Code, Module, done, i32_of, i64_of, ◌then◌, ◌⨾◌
 from WasmBackend.Proof.Runs use
-    Exits, Leads, exits_after, exits_before, exits_br, exits_br_if, leads_br_if, leads_straight, leads_then
+    Leads, leads_done, leads_straight, leads_then
 from WasmBackend.Proof.WordCode use Helps, Runs, Shows, after_some, code_frame, placed_empty, sizes, word_runs
 from WasmBackend.Words use as_address, number_code, address_code, temporaries, width_of, word_code
-from WasmBackend.Words use own_width, pieces
+from WasmBackend.Words use copy_on, doubled, next_part, own_width, pieces
 from WasmCompiler.Correct use IfSome
 from WasmCompiler.Straight use execute
 from native.Bool use eqb, leb, leb-eq-true_iff, ltb
 from native.List use get_elem?, length, length-set, set
 from native.Nat use
     add-mul-div_left, add-mul-mod_self_left, div-div-eq-div-mul, div-eq_of_lt, div-one, mod-eq_of_lt, add-mod_right,
-    mod-add-div, mod-lt, mul_assoc, mul_comm, one-le-pow, pow-add, pow-suc
+    mod-add-div, mul-add, mul_assoc, mul_comm, one-le-pow, pow-add, pow-suc
 from std.Bool use cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -178,44 +181,7 @@ get_set_other (_ ∷ _) zero (suc _) _ _ = refl
 get_set_other (_ ∷ _) (suc _) zero _ _ = refl
 get_set_other (_ ∷ rest) (suc i) (suc j) a other = get_set_other rest i j a λ same. other (ap suc same)
 
--- One turn of the byte loop keeps the pattern below the index, one byte further.
-pub turn_byte : (c bytes : ℕ → ℕ) (vt i size a : ℕ) → bytes (vt + i % size) < 256 → 0 < size → size ≤ i
-    → c (vt + i - size) ≡ written vt i (λ j. bytes (vt + j % size)) bytes (vt + i - size)
-    → c a ≡ written vt i (λ j. bytes (vt + j % size)) bytes a
-    → write_number c (vt + i) 1 (c (vt + i - size) + 256 * 0) a ≡ written vt (i + 1) (λ j. bytes (vt + j % size)) bytes a
-turn_byte c bytes vt i size a small positive above from_src from_a =
-    let in_src : (leb vt (vt + i - size) && ltb (vt + i - size) (vt + i)) ≡ true = grind_qf only (positive, above) in
-    let off_src : vt + i - size - vt ≡ i - size = omega only above in
-    let parts : i - size + size ≡ i = omega only above in
-    let same_mod : (i - size) % size ≡ i % size = sym (add-mod_right (i - size) size) ∙ ap (λ n. n % size) parts in
-    let w_src : written vt i (λ j. bytes (vt + j % size)) bytes (vt + i - size) ≡ bytes (vt + i % size) =
-      rw (in_src, off_src, same_mod) refl in
-    let src : c (vt + i - size) ≡ bytes (vt + i % size) = from_src ∙ w_src in
-    by_test (leb (vt + i) a && ltb a (vt + i + 1))
-      (λ inside.
-        let here : a ≡ vt + i = grind_qf only inside in
-        let in_dst : (leb (vt + i) (vt + i) && ltb (vt + i) (vt + i + 1)) ≡ true = grind_qf only in
-        let zero_off : vt + i - (vt + i) ≡ 0 = omega only in
-        let in_new : (leb vt (vt + i) && ltb (vt + i) (vt + (i + 1))) ≡ true = grind_qf only in
-        let off_new : vt + i - vt ≡ i = omega only in
-        let plain : bytes (vt + i % size) + 0 ≡ bytes (vt + i % size) = omega only in
-        let at_dst : write_number c (vt + i) 1 (c (vt + i - size) + 256 * 0) (vt + i)
-            ≡ written vt (i + 1) (λ j. bytes (vt + j % size)) bytes (vt + i) =
-          rw (in_dst, zero_off, src, in_new, off_new)
-            (ap (λ n. n / 1 % 256) plain
-              ∙ ap (λ n. n % 256) (div-one (bytes (vt + i % size))) ∙ mod-eq_of_lt small) in
-        subst (λ x. write_number c (vt + i) 1 (c (vt + i - size) + 256 * 0) x
-            ≡ written vt (i + 1) (λ j. bytes (vt + j % size)) bytes x) (sym here) at_dst)
-      λ outside.
-        by_test (leb vt a && ltb a (vt + i))
-          (λ low.
-            let low2 : (leb vt a && ltb a (vt + (i + 1))) ≡ true = grind_qf only low in
-            rw (outside, from_a, low, low2) refl)
-          λ high.
-            let high2 : (leb vt a && ltb a (vt + (i + 1))) ≡ false = grind_qf only (high, outside) in
-            rw (outside, from_a, high, high2) refl
-
--- Before the loop, the pattern is the bytes themselves.
+-- At first, the pattern is the bytes themselves.
 pub start_byte : (bytes : ℕ → ℕ) (vt size a : ℕ) → written vt size (λ j. bytes (vt + j % size)) bytes a ≡ bytes a
 start_byte bytes vt size a =
     by_test (leb vt a && ltb a (vt + size))
@@ -226,134 +192,148 @@ start_byte bytes vt size a =
         rw (inside, back) refl)
       λ outside. rw outside refl
 
--- ---- The byte loop of `spread`
-
--- One turn of the loop's work, at index `i`: the byte `size` before is copied, and the index grows.
-abbrev pub turn_code : (t size : ℕ) → Code
-turn_code t size =
-    W.local_get t ⨾ W.local_get (t + 1) ⨾ W.binary W.i64 W.add ⨾ as_address
-    then W.local_get t ⨾ W.local_get (t + 1) ⨾ W.binary W.i64 W.add ⨾ number_code size
-    then W.binary W.i64 W.sub ⨾ as_address
-    then W.load W.i32 W.bits8 W.unsigned 0 ⨾ W.store W.i32 W.bits8 0
-    ⨾ W.local_get (t + 1) ⨾ number_code 1 then W.binary W.i64 W.add ⨾ W.local_set (t + 1) ⨾ done
-
-abbrev pub turned : State → (t vt i size : ℕ) → State
-turned st t vt i size =
-    record (with_memory st (record st.store.memory {
-      bytes = write_number st.store.memory.bytes (vt + i) 1 (st.store.memory.bytes (vt + i - size) + 256 * 0);
-    })) { locals = set st.locals (t + 1) (i64_of (i + 1)) }
-
-turn_runs : (st : State) (t vt i size : ℕ)
-    → get_elem? st.locals t ≡ some (i64_of vt)
-    → get_elem? st.locals (t + 1) ≡ some (i64_of i)
-    → t + 1 < length st.locals
-    → size ≤ i → vt + i < st.store.memory.pages * page_size
-    → st.store.memory.pages * page_size < 2 ^ 32
-    → execute (turn_code t size) st [] ≡ some (turned st t vt i size, [])
-unfolding compute
-turn_runs st t vt i size get_to get_index inside_locals above inside small =
-    let sum64 : (vt + i) % 2 ^ 64 ≡ vt + i = mod-eq_of_lt (omega only (inside, small)) in
-    let sum32 : (vt + i) % 2 ^ 32 ≡ vt + i = mod-eq_of_lt (omega only (inside, small)) in
-    let size64 : size % 2 ^ 64 ≡ size = mod-eq_of_lt (omega only (above, inside, small)) in
-    let diff64 : (vt + i + (2 ^ 64 - size)) % 2 ^ 64 ≡ vt + i - size =
-      let parts : vt + i + (2 ^ 64 - size) ≡ (vt + i - size) + 2 ^ 64 = omega only (above, inside, small) in
-      ap (λ n. n % 2 ^ 64) parts ∙ add-mod_right (vt + i - size) (2 ^ 64)
-      ∙ mod-eq_of_lt (omega only (inside, small)) in
-    let diff32 : (vt + i - size) % 2 ^ 32 ≡ vt + i - size = mod-eq_of_lt (omega only (inside, small)) in
-    let src0 : vt + i - size + 0 ≡ vt + i - size = omega only in
-    let dst0 : vt + i + 0 ≡ vt + i = omega only in
-    let inside_src : is_inside st.store.memory (vt + i - size) 1 ≡ true =
-      (leb-eq-true_iff (vt + i - size + 1) (st.store.memory.pages * page_size)).1 (omega only (inside, above)) in
-    let inside_dst : is_inside st.store.memory (vt + i) 1 ≡ true =
-      (leb-eq-true_iff (vt + i + 1) (st.store.memory.pages * page_size)).1 (omega only inside) in
-    let next64 : (i + 1) % 2 ^ 64 ≡ i + 1 = mod-eq_of_lt (omega only (inside, small)) in
-    let set_ok : ltb (t + 1) (length st.locals) ≡ true = grind_qf only inside_locals in
-    rw (get_to, get_index, sum64, sum32, size64) (rw get_to (rw (get_index, sum64, diff64, diff32, src0, inside_src, dst0, inside_dst, get_index, next64, set_ok) refl))
+-- ---- The copies of `spread`
 
 -- The bytes of `spread`'s pattern, repeated.
 abbrev pub pattern : (bytes : ℕ → ℕ) (vt size : ℕ) → ℕ → ℕ
 pattern bytes vt size j = bytes (vt + j % size)
 
--- Where the byte loop, which starts at the state `first`, is with `k` turns to go: the bytes below index
--- `at` hold the pattern, and nothing else has changed but the index.
-pub record SpreadAt (bytes : ℕ → ℕ) (t vt size total : ℕ) (first : State) (k : ℕ) (st : State) : Type 0 where
-  pub at : ℕ
-  pub sum : at + k ≡ total
-  pub from : size ≤ at
-  pub to : get_elem? st.locals t ≡ some (i64_of vt)
-  pub index : get_elem? st.locals (t + 1) ≡ some (i64_of at)
-  pub last : get_elem? st.locals (t + 2) ≡ some (i64_of total)
-  pub others : (j : ℕ) → ¬ (t + 1 ≡ j) → get_elem? st.locals j ≡ get_elem? first.locals j
-  pub long : length st.locals ≡ length first.locals
-  pub whole : st ≡ with_memory (record first { locals = st.locals })
-      (record first.store.memory { bytes = st.store.memory.bytes })
-  pub has_bytes : (address : ℕ)
-      → st.store.memory.bytes address ≡ written vt at (pattern bytes vt size) bytes address
+-- What a copy reads ends where what it writes starts, or before.
+pub never_overlap : (vt total have : ℕ) → vt + next_part total have ≤ vt + have
+never_overlap vt total have =
+    by_test (leb have (total - have))
+      (λ whole. rw whole (omega only))
+      λ rest. let less : total - have < have = grind_qf only rest in rw rest (omega only less)
 
-abbrev pub test_code : ℕ → Code
-test_code t = W.local_get (t + 1) ⨾ W.local_get (t + 2) ⨾ W.compare W.i64 (W.ge W.unsigned) ⨾ done
+-- The next part ends within the bytes, and brings them nearer to their end.
+part_inside : (total have : ℕ) → have < total → have + next_part total have ≤ total
+part_inside total have more =
+    by_test (leb have (total - have))
+      (λ whole. let le : have ≤ total - have = grind_qf only whole in rw whole (omega only (le, more)))
+      λ rest. rw rest (omega only more)
 
-abbrev pub spread_body : ℕ → ℕ → Code
-spread_body t size = test_code t then ((W.br_if 1 ⨾ done) then (turn_code t size then (W.br 0 ⨾ done)))
+part_some : (total have : ℕ) → have < total → 0 < have → 0 < next_part total have
+part_some total have more positive =
+    by_test (leb have (total - have)) (λ whole. rw whole positive) λ rest. rw rest (omega only more)
 
-tests : (bytes : ℕ → ℕ) (t vt size total : ℕ) (first : State) (k : ℕ) (st : State)
-    (it : SpreadAt bytes t vt size total first k st)
-    → execute (test_code t) st [] ≡ some (st, i32_of (cond (leb total it.at) 1 0) ∷ [])
+-- The bytes that hold the pattern are whole elements, until all do.
+part_multiple : (total have size q : ℕ) → have ≡ size * q
+    → (have + next_part total have ≡ size * (q + q)) ⊎ (have + next_part total have ≡ total) ⊎ (total < have)
+part_multiple total have size q is =
+    by_test (leb have (total - have))
+      (λ whole. inl (rw whole (ap₂ (λ a b. a + b) is is ∙ sym (mul-add size q q))))
+      λ rest. inr (by_test (leb have total)
+        (λ le. let below : have ≤ total = grind_qf only le in inl (rw rest (omega only below)))
+        λ past. inr (grind_qf only past))
+
+-- One copy: whole elements come before what it writes, so a byte that it copies has the same place in the pattern.
+copy_byte : (c bytes : ℕ → ℕ) (vt size have q count a : ℕ) → have ≡ size * q → vt + count ≤ vt + have
+    → ((x : ℕ) → c x ≡ written vt have (pattern bytes vt size) bytes x)
+    → copied c (vt + have) vt count a ≡ written vt (have + count) (pattern bytes vt size) bytes a
+copy_byte c bytes vt size have q count a is apart has =
+    by_test (leb (vt + have) a && ltb a (vt + have + count))
+      (λ inside.
+        let i : ℕ = a - (vt + have) in
+        let lo : vt + have ≤ a = grind_qf only inside in
+        let hi : a < vt + have + count = grind_qf only inside in
+        let in_src : (leb vt (vt + i) && ltb (vt + i) (vt + have)) ≡ true =
+          let below : vt + i < vt + have = omega only (lo, hi, apart) in grind_qf only below in
+        let off_src : vt + i - vt ≡ i = omega only in
+        let in_dst : (leb vt a && ltb a (vt + (have + count))) ≡ true = grind_qf only (lo, hi) in
+        let off_dst : a - vt ≡ i + size * q = omega only (lo, is) in
+        let same : (a - vt) % size ≡ i % size = ap (λ n. n % size) off_dst ∙ add-mul-mod_self_left i size q in
+        rw inside (has (vt + i) ∙ rw (in_src, off_src) (sym (rw (in_dst, same) refl))))
+      λ outside.
+        by_test (leb vt a && ltb a (vt + have))
+          (λ low.
+            let low2 : (leb vt a && ltb a (vt + (have + count))) ≡ true = grind_qf only low in
+            rw outside (has a ∙ rw (low, low2) refl))
+          λ high.
+            let high2 : (leb vt a && ltb a (vt + (have + count))) ≡ false = grind_qf only (high, outside) in
+            rw outside (has a ∙ rw (high, high2) refl)
+
+-- The state with other bytes in its memory.
+abbrev pub with_bytes : State → (ℕ → ℕ) → State
+with_bytes s bytes = with_memory s (record s.store.memory { bytes = bytes })
+
+copy_runs : (s : State) (c : ℕ → ℕ) (t vt have count : ℕ) (vs : Stack)
+    → get_elem? s.locals t ≡ some (i64_of vt)
+    → 0 < count → vt + count ≤ vt + have → vt + have + count ≤ s.store.memory.pages * page_size
+    → s.store.memory.pages * page_size < 2 ^ 32
+    → execute (copy_on t have count) (with_bytes s c) vs ≡ some (with_bytes s (copied c (vt + have) vt count), vs)
 unfolding compute
-tests bytes t vt size total first k st it = rw (it.index, it.last) refl
+copy_runs s c t vt have count vs get positive apart inside small =
+    let have64 : have % 2 ^ 64 ≡ have = mod-eq_of_lt (omega only (inside, small)) in
+    let sum64 : (vt + have) % 2 ^ 64 ≡ vt + have = mod-eq_of_lt (omega only (inside, small)) in
+    let sum32 : (vt + have) % 2 ^ 32 ≡ vt + have = mod-eq_of_lt (omega only (positive, inside, small)) in
+    let vt32 : vt % 2 ^ 32 ≡ vt = mod-eq_of_lt (omega only (positive, inside, small)) in
+    let count32 : count % 2 ^ 32 ≡ count = mod-eq_of_lt (omega only (positive, apart, inside, small)) in
+    let inside_from : is_inside s.store.memory vt count ≡ true =
+      (leb-eq-true_iff (vt + count) (s.store.memory.pages * page_size)).1 (omega only (apart, inside)) in
+    let inside_to : is_inside s.store.memory (vt + have) count ≡ true =
+      (leb-eq-true_iff (vt + have + count) (s.store.memory.pages * page_size)).1 inside in
+    rw (get, have64, sum64, sum32) (rw get (rw (vt32, count32) (rw (inside_from, inside_to) refl)))
 
-mod _ (h : Host) (m : Module) where
-  -- Once more round the loop.
-  pub spread_again : (bytes : ℕ → ℕ) (t vt size total : ℕ) (first : State)
-      → ((j : ℕ) → j < size → bytes (vt + j) < 256) → 0 < size
-      → t + temporaries ≤ length first.locals
-      → vt + total ≤ first.store.memory.pages * page_size → first.store.memory.pages * page_size < 2 ^ 32
-      → (k : ℕ) (st : State) → SpreadAt bytes t vt size total first (suc k) st
-      → (s₁ : State) × Exits h m st [] (spread_body t size) 0 s₁ [] × SpreadAt bytes t vt size total first k s₁
-  spread_again bytes t vt size total first are positive room inside small k st it =
-      let i : ℕ = it.at in
-      let less : i < total = omega only it.sum in
-      let no : leb total i ≡ false = grind_qf only less in
-      let not_out : eqb (cond (leb total i) 1 0) 0 ≡ true = rw no refl in
-      let fits : t + 3 ≤ length st.locals = omega only (room, it.long) in
-      let same_pages : st.store.memory.pages ≡ first.store.memory.pages = ap (λ (q : State). q.store.memory.pages) it.whole in
-      let turn_ok : execute (turn_code t size) st [] ≡ some (turned st t vt i size, []) =
-        turn_runs st t vt i size it.to it.index (omega only fits) it.from
-          (rw same_pages (omega only (less, inside))) (rw same_pages small) in
-      let exits : Exits h m st [] (spread_body t size) 0 (turned st t vt i size) [] =
-        exits_after h m {a = test_code t} (leads_straight h m _ (tests bytes t vt size total first (suc k) st it))
-          (exits_after h m {a = W.br_if 1 ⨾ done} (leads_br_if h m 1 not_out)
-            (exits_after h m {a = turn_code t size} (leads_straight h m _ turn_ok) (exits_br h m 0))) in
-      let index : i % size < size = mod-lt i positive in
-      (turned st t vt i size, exits, record {
-        at = i + 1;
-        sum = omega only it.sum;
-        from = omega only it.from;
-        to = get_set_other st.locals (t + 1) t _ (λ same. omega only same) ∙ it.to;
-        index = get_set_same st.locals (t + 1) _ (omega only fits);
-        last = get_set_other st.locals (t + 1) (t + 2) _ (λ same. omega only same) ∙ it.last;
-        others = λ j differs. get_set_other st.locals (t + 1) j _ differs ∙ it.others j differs;
-        long = length-set st.locals (t + 1) (i64_of (i + 1)) ∙ it.long;
-        whole =
-            ap (λ (q : State). record (with_memory q (record q.store.memory {
-                bytes = write_number st.store.memory.bytes (vt + i) 1 (st.store.memory.bytes (vt + i - size) + 256 * 0);
-              })) { locals = set st.locals (t + 1) (i64_of (i + 1)) }) it.whole;
-        has_bytes = λ address.
-          turn_byte st.store.memory.bytes bytes vt i size address (are (i % size) index) positive it.from
-            (it.has_bytes _) (it.has_bytes address);
-      })
+-- What all the copies leave in memory: the pattern, over all `total` bytes.
+pub record Spread (h : Host) (m : Module) (bytes : ℕ → ℕ) (vt size total : ℕ) (code : Code) (s : State) (c : ℕ → ℕ)
+    (vs : Stack) : Type 0 where
+  pub mine : ℕ → ℕ
+  pub leads : Leads h m (with_bytes s c) vs code (with_bytes s mine) vs
+  pub has_bytes : (x : ℕ) → mine x ≡ written vt total (pattern bytes vt size) bytes x
 
-  -- Out of the loop.
-  pub spread_out : (bytes : ℕ → ℕ) (t vt size total : ℕ) (first st : State)
-      → SpreadAt bytes t vt size total first 0 st
-      → (s' : State) × Exits h m st [] (spread_body t size) 1 s' [] × SpreadAt bytes t vt size total first 0 s'
-  spread_out bytes t vt size total first st it =
-      let at_total : leb total it.at ≡ true = grind_qf only it.sum in
-      let taken : eqb (cond (leb total it.at) 1 0) 0 ≡ false = rw at_total refl in
-      (st,
-        exits_after h m {a = test_code t} (leads_straight h m _ (tests bytes t vt size total first 0 st it))
-          (exits_before h m {a = W.br_if 1 ⨾ done} (exits_br_if h m 1 taken)),
-        it)
+-- Whole elements hold the pattern, or all `total` bytes do.
+pub doubled_runs : (h : Host) (m : Module) (bytes : ℕ → ℕ) (s : State) (t vt size total : ℕ) (vs : Stack)
+    → get_elem? s.locals t ≡ some (i64_of vt)
+    → vt + total ≤ s.store.memory.pages * page_size → s.store.memory.pages * page_size < 2 ^ 32
+    → (fuel have : ℕ) → 0 < have → have ≤ total → total ≤ have + fuel
+    → ((q : ℕ) × (have ≡ size * q)) ⊎ (have ≡ total)
+    → (c : ℕ → ℕ) → ((x : ℕ) → c x ≡ written vt have (pattern bytes vt size) bytes x)
+    → Spread h m bytes vt size total (doubled fuel t total have) s c vs
+unfolding doubled
+doubled_runs h m bytes s t vt size total vs get inside small zero have positive below enough whole c has =
+    let all : have ≡ total = omega only (below, enough) in
+    record { mine = c; leads = leads_done h m;
+      has_bytes = λ x. has x ∙ ap (λ n. written vt n (pattern bytes vt size) bytes x) all; }
+doubled_runs h m bytes s t vt size total vs get inside small (suc fuel) have positive below enough whole c has =
+    by_test (leb total have)
+      (λ full.
+        let all : have ≡ total = let le : total ≤ have = grind_qf only full in omega only (below, le) in
+        rw full (record { mine = c; leads = leads_done h m;
+          has_bytes = λ x. has x ∙ ap (λ n. written vt n (pattern bytes vt size) bytes x) all; }))
+      λ less. rw less (more (doubled_runs h m bytes s t vt size total vs get inside small fuel (have + next_part total have))
+        (grind_qf only less) whole)
+  where
+    part : ℕ
+    part = next_part total have
+
+    more : (0 < have + part → have + part ≤ total → total ≤ have + part + fuel
+          → ((k : ℕ) × (have + part ≡ size * k)) ⊎ (have + part ≡ total)
+          → (d : ℕ → ℕ) → ((x : ℕ) → d x ≡ written vt (have + part) (pattern bytes vt size) bytes x)
+          → Spread h m bytes vt size total (doubled fuel t total (have + part)) s d vs)
+        → have < total → ((q : ℕ) × (have ≡ size * q)) ⊎ (have ≡ total)
+        → Spread h m bytes vt size total (copy_on t have part then doubled fuel t total (have + part)) s c vs
+    more _ less (inr all) = absurd (omega only (less, all))
+    more again less (inl (q, is)) =
+        let ends : have + part ≤ total = part_inside total have less in
+        let grows : 0 < part = part_some total have less positive in
+        let later = again
+          (omega only positive) ends (omega only (enough, grows)) (still (part_multiple total have size q is))
+          (copied c (vt + have) vt part)
+          (λ x. copy_byte c bytes vt size have q part x is (never_overlap vt total have) has) in
+        record {
+          mine = later.mine;
+          leads = leads_then h m {a = copy_on t have part}
+            (leads_straight h m _
+              (copy_runs s c t vt have part vs get grows (never_overlap vt total have) (omega only (ends, inside)) small))
+            later.leads;
+          has_bytes = later.has_bytes;
+        }
+      where
+        still : (have + part ≡ size * (q + q)) ⊎ (have + part ≡ total) ⊎ (total < have)
+            → ((k : ℕ) × (have + part ≡ size * k)) ⊎ (have + part ≡ total)
+        still (inl again) = inl (q + q, again)
+        still (inr (inl all)) = inr all
+        still (inr (inr past)) = absurd (omega only (less, past))
 
 -- ---- What a command's code needs and keeps
 

@@ -26,7 +26,7 @@ from WasmBackend.Bodies use calls_system, first_own, function_code, host_index, 
 from WasmBackend.Words use Frame, number_code
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length, replicate, take
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
@@ -137,6 +137,31 @@ mod _ (source : Source) (statics : List StaticId) where
       later ← data_bytes (at + total it.chunks) rest
       some (replicate (at - from) 0 ++ (bytes ++ later))
 
+-- ---- The data's segments
+
+-- A new memory is all zeros, so a long run of them is left out of the module: the data goes in pieces
+-- between such runs. A piece costs 8 bytes or more besides its contents, so a shorter run stays.
+abbrev pub shortest_gap : ℕ
+shortest_gap = 16
+
+-- A byte before the pieces that follow it: in the next one if that starts soon, or else in its own.
+unfoldable pub before : (start byte : ℕ) → List W.Segment → List W.Segment
+before start byte [] = [ record { start = start; contents = [ byte ] } ]
+before start byte (next ∷ later) =
+    cond (ltb (next.start - suc start) shortest_gap)
+      (record {
+        start = start;
+        contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+      }
+        ∷ later)
+      (record { start = start; contents = [ byte ] } ∷ next ∷ later)
+
+-- The pieces of some bytes from `start`. `Proof.Pieces` proves that a new memory with them has the bytes.
+unfoldable pub pieces_of : (start : ℕ) → List ℕ → List W.Segment
+pieces_of _ [] = []
+pieces_of start (byte ∷ rest) =
+    cond (eqb byte 0) (pieces_of (suc start) rest) (before start byte (pieces_of (suc start) rest))
+
 -- ---- The module
 
 -- The first callee is the source's `main`, as Rattle's runtime calls it: no generic arguments, no
@@ -206,7 +231,7 @@ mod _ (source : Source) where
       globals = [];
       pages = (image + length bytes) / page + 2;
       max_pages = page;
-      data_segments = [ record { start = image; contents = bytes } ];
+      data_segments = pieces_of image bytes;
     })
 
   abbrev pub bytes_of : Layout → List ℕ
