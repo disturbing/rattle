@@ -174,8 +174,7 @@ jobs:
       - name: Every test and proof
         id: tests
         run: |
-          .github/scripts/run-bazel.sh --all "Tests and proofs" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
-            --define checked=off //... //compiler:proved //compiler:verdicts
+          .github/scripts/run-full.sh "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
       - name: Hand on the compiler that passed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -185,13 +184,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
-
-      - name: Collect what failed tests and actions printed
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: |
-          job="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          python3 -I .github/scripts/keep-failures.py "${job}/events.json" "${job}/failures"
-          cp "${job}/report.json" "${job}/profile.gz" "${job}/failures" || true
 
       - name: Keep it for a month
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}

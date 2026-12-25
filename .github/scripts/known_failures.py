@@ -4,6 +4,7 @@
 known_failures.py judge EVENTS REPORT [--all]  writes what the run showed to REPORT, and fails if the run isn't good
 known_failures.py checks REPORT [TARGET STATUS LOG]..
                                                the same for checks outside Bazel, whose step is `wasm-check`
+known_failures.py combine REPORT PART..         one report for a run in parts, which had every test and proof together
 known_failures.py shorter OLD NEW              fails if the list NEW allows anything that OLD doesn't
 known_failures.py propose REPORT               prints the list without what is gone, and with errors in place of `unlisted`
 known_failures.py notes REPORT COMMIT RUN      puts what passed into a release's notes, from its input to its output
@@ -15,6 +16,9 @@ An entry of the list names a target, the step that fails and its errors. A step 
 `RattleTheorem`. An error is the text after `error: `, and a function with open goals is `goals: NAME`. A target that
 fails with another error isn't known, so a known failure can't hide a new one. `unlisted` in place of the errors allows
 any, for a target whose errors nobody has written down yet. `propose` writes them down after a run with --all.
+
+The compiler prints 100 errors at most, and then says how many there are. The list has that number as an error too. When
+a listed function is proved, one that was there before comes into view. It isn't new as long as the number falls too.
 
 A target that can't be built since a known failure is below it says nothing about itself. REPORT counts those.
 
@@ -52,6 +56,30 @@ def read_list(path):
     return known
 
 
+def counted(errors):
+    """The errors without the line about their number, and that number, or None."""
+    for it in errors:
+        found = re.fullmatch(r"it reports (\d+) errors, and \d+ could be read", it)
+        if found:
+            return errors - {it}, int(found[1])
+    return errors, None
+
+
+def beyond(errors, allowed):
+    """The errors that these don't allow. Behind a number of errors are functions that the list can't name."""
+    others = errors - allowed
+    listed, count = counted(allowed)
+    if not others or count is None:
+        return others
+    named, now = counted(errors)
+    now = len(named) if now is None else now
+    into_view, gone = named - listed, listed - named
+    # A function that is really new keeps the number from falling by all that is gone.
+    if all(it.startswith("goals: ") for it in into_view) and len(into_view) <= count - len(listed) and now <= count - len(gone):
+        return set()
+    return others
+
+
 def shorter(old, new):
     """What the list `new` allows and `old` doesn't."""
     for name, errors in sorted(new.items()):
@@ -61,7 +89,7 @@ def shorter(old, new):
             if errors is None:
                 yield f"{name[0]} ({name[1]}) allows any error now"
             else:
-                yield from (f"{name[0]} ({name[1]}) has a new error: {it}" for it in sorted(errors - old[name]))
+                yield from (f"{name[0]} ({name[1]}) has a new error: {it}" for it in sorted(beyond(errors, old[name])))
 
 
 def errors_in(text):
@@ -180,7 +208,7 @@ def compare(failed, unbuilt, passed, code, known, has_all):
     for (target, step), entry in sorted(failed.items()):
         name, errors = (target, step), entry["errors"]
         allowed = known.get(name, set())
-        others = set() if allowed is None else errors - allowed
+        others = set() if allowed is None else beyond(errors, allowed)
         # Without an error to read, all that counts is whether it is listed that way too.
         is_new = name not in known or bool(others) or (allowed is not None and bool(allowed) != bool(errors))
         new += is_new
@@ -190,20 +218,42 @@ def compare(failed, unbuilt, passed, code, known, has_all):
             "seen_by": target if step == "test" else seen_by(target, unbuilt),
         })
 
-    out_of_date = []
     # A few targets run again may all fail. A whole run in which nothing passed is broken.
     is_complete = code in ENDED and bool(passed or (failed and not has_all))
-    if is_complete:
-        for name, allowed in sorted(known.items()):
-            if name not in failed and name[1] != "wasm-check":
-                # Of an action, only a run that had everything can say that it would have run.
-                if has_all or (name[1] == "test" and name[0] in passed):
-                    out_of_date.append({"target": name[0], "step": name[1], "errors": sorted(allowed or [])})
-            elif allowed and name in failed and not failed[name]["errors"] - allowed and allowed - failed[name]["errors"]:
-                out_of_date.append({"target": name[0], "step": name[1], "errors": sorted(allowed - failed[name]["errors"])})
+    seen = {name: it["errors"] for name, it in failed.items()}
     return {
         "complete": is_complete, "good": is_complete and not new, "all": has_all, "bazel_status": code, "passed": len(passed),
-        "failures": failures, "blocked": sorted(set(unbuilt) - {it for it, _ in failed}), "out_of_date": out_of_date,
+        "failures": failures, "blocked": sorted(set(unbuilt) - {it for it, _ in failed}),
+        "out_of_date": list(gone_from(seen, passed, known, has_all)) if is_complete else [],
+    }
+
+
+def gone_from(failed, passed, known, has_all):
+    """What the list has and the run didn't show, though it would have."""
+    for name, allowed in sorted(known.items()):
+        if name not in failed and name[1] != "wasm-check":
+            # Of an action, only a run that had everything can say that it would have run.
+            if has_all or (name[1] == "test" and name[0] in passed):
+                yield {"target": name[0], "step": name[1], "errors": sorted(allowed or [])}
+        elif allowed and name in failed and not beyond(failed[name], allowed) and allowed - failed[name]:
+            yield {"target": name[0], "step": name[1], "errors": sorted(allowed - failed[name])}
+
+
+def combine(parts, known):
+    """One report for a run in parts. Only together can they say what the list has too much."""
+    failures = {}
+    for it in (it for part in parts for it in part["failures"]):
+        name = it["target"], it["step"]
+        both = [failures[name], it] if name in failures else [it]
+        failures[name] = both[0] | {"new": any(one["new"] for one in both)} | {
+            key: sorted({error for one in both for error in one[key]}) for key in ("errors", "new_errors")}
+    is_complete = bool(parts) and all(it["complete"] for it in parts)
+    seen = {name: set(it["errors"]) for name, it in failures.items()}
+    return {
+        "complete": is_complete, "good": is_complete and all(it["good"] for it in parts), "all": True,
+        "bazel_status": [it["bazel_status"] for it in parts], "passed": sum(it["passed"] for it in parts),
+        "failures": [failures[it] for it in sorted(failures)], "blocked": sorted({it for part in parts for it in part["blocked"]}),
+        "out_of_date": list(gone_from(seen, set(), known, True)) if is_complete else [],
     }
 
 
@@ -214,7 +264,8 @@ def propose(entries, report):
         errors = seen.get((entry["target"], entry["step"]))
         if errors is not None:
             listed = entry["errors"]
-            yield entry | {"errors": errors if listed == UNLISTED else [it for it in errors if it in listed]}
+            yield entry | {
+                "errors": errors if listed == UNLISTED or not beyond(set(errors), set(listed)) else [it for it in errors if it in listed]}
 
 
 def describe(report):
@@ -269,6 +320,9 @@ def main(words):
                 with open(events, encoding="utf-8", errors="replace") as lines:
                     found = list(lines)
             return finish(judge(found, read_list(LIST), bool(options)), report)
+        case ["combine", report, *parts] if parts:
+            read = [json.loads(Path(it).read_text(encoding="utf-8")) if Path(it).is_file() else judge([], {}) for it in parts]
+            return finish(combine(read, read_list(LIST)), report)
         case ["shorter", old, new]:
             longer = list(shorter(read_list(old), read_list(new)))
             for it in longer:

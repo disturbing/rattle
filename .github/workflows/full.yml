@@ -1,7 +1,8 @@
 # Everything, on main: the compiler from the pinned seed to its fixed point, every test and every proof.
 #
-# It starts every hour. It does nothing if this commit has passed already, or has failed twice: the same sources
-# give the same result, so a third try waits for a new commit, or for someone who starts it by hand.
+# It starts when something lands, and every hour, since GitHub's timers often don't fire and a run may get lost. It does
+# nothing if this commit has passed already, or has failed twice: the same sources give the same result, so a third try
+# waits for a new commit, or for someone who starts it by hand. What a workflow lands with its own token starts nothing.
 # Without a compiler change it takes minutes, as in ci.yml. With one, nothing is in the cache for the new compiler, and
 # it takes about three hours. One run builds a compiler at a time, and one tests. They don't wait for each other: until
 # main's compiler is published, every pull request has to build its own. If several wait to test, the newest does.
@@ -23,6 +24,8 @@
 name: full
 
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
@@ -350,15 +353,7 @@ jobs:
       - name: Every test and proof
         id: tests
         run: |
-          .github/scripts/run-bazel.sh --all "Tests and proofs" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
-            --define checked=off //... //compiler:proved //compiler:verdicts
-
-      - name: Collect what failed tests and actions printed
-        if: ${{ !cancelled() }}
-        run: |
-          job="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          python3 -I .github/scripts/keep-failures.py "${job}/events.json" "${job}/failures"
-          cp "${job}/report.json" "${job}/profile.gz" "${job}/failures" || true
+          .github/scripts/run-full.sh "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
 
       - name: Keep it for a week
         if: ${{ !cancelled() }}
@@ -493,7 +488,10 @@ jobs:
   report:
     name: report-failures
     needs: [decide, build, publish, check, wasm]
-    if: github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true'
+    # If a newer commit took this run's place in the queue, a job of it is cancelled, and that says nothing about main.
+    if: >-
+      github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true' &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

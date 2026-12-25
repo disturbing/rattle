@@ -103,8 +103,8 @@ def steps_of_full(job_id, job):
 
 def full(name, workflow):
     yield from common(name, workflow)
-    if events(workflow) != {"schedule", "workflow_dispatch"}:
-        yield "must start only by its schedule or by hand"
+    if events(workflow) != {"push", "schedule", "workflow_dispatch"} or workflow["on"]["push"] != {"branches": ["main"]}:
+        yield "must start only by a push to main, its schedule or by hand"
     for job_id, job in workflow["jobs"].items():
         yield from steps_of_full(job_id, job)
         if ON_MAIN not in str(job.get("if")) or "||" in str(job.get("if")):
