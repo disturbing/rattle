@@ -396,7 +396,8 @@ class Rules(unittest.TestCase):
 
     def test_full_runs_only_on_main_and_parts_its_rights(self):
         for message, change in [
-            ("only by its schedule", lambda it, _: it["on"].update(push=None)),
+            ("only by a push to main", lambda it, _: it["on"].update(push=None)),
+            ("only by a push to main", lambda it, _: it["on"].update(pull_request=None)),
             ("job check must need", lambda _, jobs: jobs["check"].update({"if": "always()"})),
             ("job check must need", lambda _, jobs: jobs["check"].update({"if": f"{rules.ON_MAIN} || true"})),
             ("job check must not have a right", lambda _, jobs: jobs["check"].update(permissions={"contents": "write"})),
@@ -491,6 +492,37 @@ class Judging(unittest.TestCase):
                          [("//a:a", ["goals: g"]), ("//b:b", []), ("//t:green", ["x"])])
         part = self.judge(self.proof(), listed=listed, has_all=False)
         self.assertEqual([it["target"] for it in part["out_of_date"]], ["//a:a", "//t:green"])
+
+    def test_a_proved_function_may_bring_another_into_view(self):
+        def shown(names, count=None):
+            return {f"goals: {it}" for it in names} | ({f"it reports {count} errors, and {len(names)} could be read"} if count else set())
+
+        allowed = shown("abc", 5)  # Two more, d and e, are there and not named.
+        for errors, is_known in [
+            (shown("abc", 5), True), (shown("abc", 4), True), (shown("bcd", 4), True), (shown("cde"), True), (shown("de"), True), (set(), True),
+            (shown("abc", 6), False), (shown("bcx", 5), False), (shown("abx", 5), False), (shown("wxyz"), False),
+            (shown("bc") | {"expected type `A`"}, False),
+        ]:
+            with self.subTest(sorted(errors)):
+                self.assertEqual(not known.beyond(errors, allowed), is_known)
+        self.assertEqual(known.beyond(shown("abcd"), shown("abc")), {"goals: d"}, "all are named, so any other is new")
+        self.assertEqual(list(known.shorter({self.PROOF: allowed}, {self.PROOF: shown("bcd", 4)})), [])
+        self.assertEqual(len(list(known.shorter({self.PROOF: allowed}, {self.PROOF: shown("bcx", 5)}))), 1)
+        entry = {"target": self.PROOF[0], "step": self.PROOF[1], "errors": sorted(allowed), "why": "w"}
+        report = {"failures": [{"target": self.PROOF[0], "step": self.PROOF[1], "errors": sorted(shown("bcd", 4))}]}
+        self.assertEqual(list(known.propose([entry], report))[0]["errors"], sorted(shown("bcd", 4)))
+
+    def test_a_run_in_parts_is_judged_as_one(self):
+        listed = {self.PROOF: {"goals: f"}, self.TEST: {"two"}, ("//b:b", "X"): {"goals: h"}}
+        proofs, tests = self.judge(self.proof(), listed=listed, has_all=False), self.judge(self.red(), listed=listed, has_all=False)
+        self.assertEqual(proofs["out_of_date"], [])
+        both = known.combine([proofs, tests], listed)
+        self.assertEqual((both["good"], both["all"], both["passed"], len(both["failures"])), (True, True, 2, 2))
+        self.assertEqual([it["target"] for it in both["out_of_date"]], ["//b:b"])
+        self.assertFalse(known.combine([proofs, self.judge(code=None)], listed)["complete"])
+        self.assertFalse(known.combine([proofs, self.judge(self.red("error: three\n"), listed=listed)], listed)["good"])
+        twice = known.combine([proofs, self.judge(self.proof("error: `g` has goals that\n"), listed=listed)], listed)
+        self.assertEqual((twice["failures"][0]["errors"], twice["failures"][0]["new"]), (["goals: f", "goals: g"], True))
 
     def test_the_list_only_gets_shorter(self):
         old = {self.PROOF: {"goals: f", "goals: g"}, self.TEST: None}
@@ -931,6 +963,52 @@ class Releasing(unittest.TestCase):
                    "GITHUB_STEP_SUMMARY": os.devnull}
             done = subprocess.run(["bash", "-c", script], env=own, capture_output=True, check=False)
             self.assertEqual(done.returncode, wanted, (found, passed, check))
+
+
+class Whole(unittest.TestCase):
+    """run-full.sh, with stand-ins for Bazel and for the size of the disk."""
+
+    def run_it(self, free, red=False):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / ".github/scripts").mkdir(parents=True)
+            (root / "rattle").mkdir()
+            for name in ["run-full.sh", "run-bazel.sh", "known_failures.py", "keep-failures.py"]:
+                (root / ".github/scripts" / name).write_bytes((HERE / name).read_bytes())
+                (root / ".github/scripts" / name).chmod(0o755)
+            (root / ".github/known-failures.json").write_text('{"failures": []}')
+            (root / "rattle/user.bazelrc").write_text("")
+            (root / "tools").mkdir()
+            events = [{"id": {"testSummary": {"label": "//t:green"}}, "testSummary": {"overallStatus": "PASSED"}},
+                      {"id": {"buildFinished": {}}, "finished": {"exitCode": {}}}]
+            bad = [{"id": {"testSummary": {"label": "//t:red"}}, "testSummary": {"overallStatus": "FAILED"}}]
+            (root / "events").write_text("".join(json.dumps(it) + "\n" for it in events))
+            (root / "red").write_text("".join(json.dumps(it) + "\n" for it in bad))
+            for name, text in {
+                "bazel": f'echo "$*" >> {root}/asked\nfor it; do case $it in --build_event_json_file=*) to=${{it#*=}};; esac; done\n'
+                         f'[ -z "${{to:-}}" ] || cat {root}/events > "$to"\n'
+                         + (f'case "$*" in *//...) cat {root}/red >> "$to";; esac\n' if red else ""),
+                "df": f'echo Avail; echo " {free}"\n',
+            }.items():
+                (root / "tools" / name).write_text("#!/bin/bash\n" + text)
+                (root / "tools" / name).chmod(0o755)
+            own = {"PATH": f"{root}/tools:{os.environ['PATH']}", "RUNNER_TEMP": folder, "BAZEL_OUTPUT_USER_ROOT": folder,
+                   "GITHUB_STEP_SUMMARY": f"{root}/summary"}
+            done = subprocess.run([root / ".github/scripts/run-full.sh", root / "job"], env=own, capture_output=True, text=True, check=False)
+            report = json.loads((root / "job/failures/report.json").read_text())
+            return done.returncode, report, (root / "asked").read_text().splitlines()
+
+    def test_it_cleans_only_a_small_disk(self):
+        status, report, asked = self.run_it(280)
+        self.assertEqual((status, report["good"], report["passed"], len(asked)), (0, True, 2, 2))
+        self.assertTrue(asked[0].endswith("//compiler:proved //compiler:verdicts") and asked[1].endswith(" //..."))
+        status, _, asked = self.run_it(40)
+        self.assertEqual((status, len(asked)), (0, 3))
+        self.assertTrue(asked[1].endswith("clean --expunge"))
+
+    def test_a_failure_in_one_part_fails_the_run(self):
+        status, report, asked = self.run_it(280, red=True)
+        self.assertEqual((status, report["good"], [it["target"] for it in report["failures"]]), (1, False, ["//t:red"]))
 
 
 class Result(unittest.TestCase):

@@ -29,4 +29,4 @@ env -u TEST_TMPDIR bazel --output_user_root="$BAZEL_OUTPUT_USER_ROOT" \
   echo '```'
 } >> "$GITHUB_STEP_SUMMARY"
 # Bazel's status is among the events, and a run without them isn't good.
-exec python3 -I ../.github/scripts/known_failures.py judge "$events" "$(dirname "$events")/report.json" "${all[@]}"
+exec python3 -I ../.github/scripts/known_failures.py judge "$events" "$(dirname "$events")/report.json" ${all[@]+"${all[@]}"}
