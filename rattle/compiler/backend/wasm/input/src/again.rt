@@ -17,6 +17,11 @@ use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The number of the slot at an index. One that doesn't fit is the last, and no slot has that one.
+fn number_at(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
+}
+
 /// What the walks ask of an item, with other items by `T`.
 #[derive(Drop)]
 enum Facts<T> {
@@ -240,7 +245,7 @@ impl Kept {
         if let Some(number) = self.numbers.get(&id) {
             return *number;
         }
-        let number = self.slots.len() as u32;
+        let number = number_at(self.slots.len());
         self.slots.push(Slot { id, facts: Facts::Missing, place: None, version: 0, earlier: None });
         self.numbers.insert(id, number);
         number
@@ -395,7 +400,9 @@ impl Kept {
 
     /// `prune_from`, where some functions and statics have been replaced by empty ones: what `main` and the statics
     /// reach. The statics stay even if they aren't here.
-    fn reached(&self, main: u32, statics: &[u32], is_gone: &impl Fn(u32) -> bool) -> Marks {
+    fn reached<G: Fn(u32) -> bool>(&self, main: u32, statics: &[u32], is_gone: &G) -> Marks
+        requires { (it : _) → G-Fn.pre is_gone.now it }
+    {
         let mut marks = Marks::new(self.slots.len());
         let mut waiting = vec![main];
         for it in statics {
@@ -467,7 +474,9 @@ impl Kept {
     }
 
     /// `find_shown` of `vacate`.
-    fn shown(&self, main: u32, is_gone: &impl Fn(u32) -> bool) -> Marks {
+    fn shown<G: Fn(u32) -> bool>(&self, main: u32, is_gone: &G) -> Marks
+        requires { (it : _) → G-Fn.pre is_gone.now it }
+    {
         let mut marks = Marks::new(self.slots.len());
         let mut waiting = vec![main];
         while let Some(it) = waiting.pop() {
@@ -588,7 +597,7 @@ impl Kept {
         if hidden.iter().any(|it| !self.rooms.contains_key(it)) {
             let mut items = ItemMap::new(limits);
             for (number, slot) in self.slots.iter().enumerate() {
-                if !kept.has(number as u32) {
+                if !kept.has(number_at(number)) {
                     continue;
                 }
                 if let Some(it) = slot.place.and_then(|it| declaration_at(&self.crates, it)) {
