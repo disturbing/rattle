@@ -156,7 +156,21 @@ jobs:
       - name: Symlinks are symlinks
         run: test -L antt/crates/antt-bytes/src/hash.rs
 
+      # With --release each of its 30 test programs is optimized as a whole program again: two hours didn't build them.
+      # The dev profile is the one for tests (antt/Cargo.toml), and antt.yml uses it too. The tool runs a test again alone
+      # when it exceeded its time beside others, and that decides. It can't count the processors of Windows, hence --pool.
+      - name: Test antt-elab
+        if: matrix.crate == 'antt-elab'
+        working-directory: antt
+        env:
+          PYTHONUTF8: 1
+        run: |
+          list="$(cygpath -m "$RUNNER_TEMP")/tests.json"
+          python tools/par-tests/par_tests.py build "$list" -- --locked --package antt-elab
+          python tools/par-tests/par_tests.py run "$list" --pool 2
+
       - name: Test ${{ matrix.crate }}
+        if: matrix.crate != 'antt-elab'
         working-directory: antt
         env:
           CRATE: ${{ matrix.crate }}
