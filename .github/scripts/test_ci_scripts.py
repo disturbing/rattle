@@ -394,6 +394,8 @@ class Rules(unittest.TestCase):
             ("job land must need vars.TRAIN_LANDS", lambda _, jobs: jobs["land"].update({"runs-on": "battleship-16core"})),
             ("must run nothing of the pull requests", lambda _, jobs: jobs["land"]["steps"].append({"run": "train.py ride"})),
             ("only by its schedule", lambda it, _: it["on"].update(pull_request=None)),
+            ("after no workflow but ci", lambda it, _: it["on"]["workflow_run"].update(workflows=["ci", "antt"])),
+            ("must not read its event", lambda _, jobs: jobs["ride"]["steps"].append({"run": "echo ${{ github.event.workflow_run.head_branch }}"})),
             ("job board must need", lambda _, jobs: jobs["board"].pop("if")),
         ]:
             with self.subTest(message):
