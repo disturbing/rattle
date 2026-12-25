@@ -4,6 +4,7 @@
 //! Types and items by number, for a whole program. `layout`'s handles mean something only to one table, and each
 //! thread has its own while it compiles. A number here stays the same from one build to the next.
 
+use crate::number_at;
 use crate::mini::words::{Callee, Item};
 use base::ItemId;
 use layout::{Concrete, Types, View};
@@ -149,7 +150,7 @@ impl Table {
             Shape::Instance(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 5), all).and(7),
             Shape::Witness(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 6), all).and(7),
         };
-        let number = self.shapes.len() as u32;
+        let number = number_at(self.shapes.len());
         self.shapes.push(shape.clone());
         self.mixes.push(mix);
         self.shape_numbers.insert(shape, number);
@@ -169,7 +170,7 @@ impl Table {
             Thing::Static(id) => start.and(id.to_bits() as u128).from(4),
             Thing::Local(id) => start.and(id.to_bits() as u128).from(5),
         };
-        let number = self.things.len() as u32;
+        let number = number_at(self.things.len());
         self.things.push(thing.clone());
         self.hashes.push(hash);
         self.thing_numbers.insert(thing, number);
@@ -215,6 +216,11 @@ fn all_renumbered(numbers: &[u32], all: &[u32]) -> Vec<u32> {
         found.push(renumbered(numbers, *it));
     }
     found
+}
+
+/// A handle from another table has none.
+fn arguments_of(types: &Types<'_>, handle: Concrete) -> Vec<Concrete> {
+    if types.owns(handle) { types.arguments_of(handle) } else { Vec::new() }
 }
 
 /// What the handles of one `Types` stand for in a table.
@@ -266,11 +272,11 @@ impl Numbered {
                 }
                 Some(View::Const(n)) => Shape::Const(n),
                 Some(View::Instance(id)) => {
-                    let Some(all) = self.known_all(&types.arguments_of(it), &mut waiting) else { continue };
+                    let Some(all) = self.known_all(&arguments_of(types, it), &mut waiting) else { continue };
                     Shape::Instance(id, all)
                 }
                 Some(View::Witness(id)) => {
-                    let Some(all) = self.known_all(&types.arguments_of(it), &mut waiting) else { continue };
+                    let Some(all) = self.known_all(&arguments_of(types, it), &mut waiting) else { continue };
                     Shape::Witness(id, all)
                 }
                 Some(View::Scalar(own)) => Shape::Scalar(own),
@@ -318,7 +324,7 @@ pub struct Handles {
 fn value_of(types: &mut Types<'_>, arguments: &[Concrete], term: &Term<'_>) -> Option<Concrete> {
     let mut terms = TermBuf::new();
     terms.push(term);
-    let count = arguments.len() as u32;
+    let count = number_at(arguments.len());
     let generics = Generics { parameter_count: count, terms: terms.as_list() };
     if !types.owns_all(arguments) {
         return None;
@@ -363,13 +369,25 @@ impl Handles {
             let Some(all) = self.known_all(parts, &mut waiting) else { continue };
             let mut indices = Vec::with_capacity(all.len());
             for index in 0..all.len() {
-                indices.push(index as u32);
+                indices.push(number_at(index));
             }
             let own = mir::List::new(&indices);
             let found = match shape {
-                Shape::Scalar(ty) => Concrete::scalar(*ty),
-                Shape::Array(_, count) => types.array(all.first().copied()?, *count),
-                Shape::Simd(_, count) => types.simd(all.first().copied()?, *count),
+                Shape::Scalar(ty) => value_of(types, &all, &Term::Type(*ty))?,
+                Shape::Array(_, count) => {
+                    let element = all.first().copied()?;
+                    if !types.owns(element) {
+                        return None;
+                    }
+                    types.array(element, *count)
+                }
+                Shape::Simd(_, count) => {
+                    let lane = all.first().copied()?;
+                    if !types.owns(lane) {
+                        return None;
+                    }
+                    types.simd(lane, *count)
+                }
                 Shape::MaybeUninit(_) => value_of(types, &all, &Term::MaybeUninit(Ty::Term(0)))?,
                 Shape::Const(n) => value_of(types, &all, &Term::Const(*n))?,
                 Shape::Instance(id, _) => value_of(types, &all, &Term::Named(*id, own))?,
