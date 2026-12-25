@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The train: puts the pull requests that are ready together on main, tests them once as a group, and lands them.
 
-train.py board REPOSITORY PLAN       picks who rides, from the label `train`, into PLAN
+train.py board REPOSITORY PLAN       picks who rides, from the open pull requests, into PLAN
 train.py ride PLAN RESULT            tests the group and finds who breaks it. It runs their code, so it has no rights
 train.py show PLAN [RESULT]          says in Markdown what happened, and what would land
 train.py land REPOSITORY PLAN RESULT merges what passed, and tells the others why not
@@ -16,6 +16,10 @@ and the rest is tested again. So one that breaks only together with another leav
 A group that passes makes the next one bigger, and one that doesn't halves it. The last train's number is in the name of
 its job `next`, so this needs no store. If the last full run of main has a new failure, only pull requests with the label
 `fixes-main` ride.
+
+A pull request needs no label to ride. A person's OK is needed only if its title has a verdict that asks for one, or if it
+touches the trusted base (both in AI_REVIEWER_RULES.md). The label `reviewed` is that OK, and holds until the next push.
+Who had to leave rides again after a push.
 
 Pull requests that change CI itself don't ride. They would be tested by the rules that they change, and GitHub doesn't
 let a workflow's token merge a change of workflows. A person merges those.
@@ -32,7 +36,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-READY, FIXES = "train", "fixes-main"
+REVIEWED, FIXES = "reviewed", "fixes-main"
+RULES = HERE.parent / "AI_REVIEWER_RULES.md"
 FIRST, LEAST, MOST = 4, 1, 16
 LIST = ".github/known-failures.json"
 # With less time left than this, it starts no other trial: one of a whole group, or one of a few targets.
@@ -66,8 +71,26 @@ def window_of(names):
     return FIRST
 
 
-def why_not(pull, repository):
-    """Why a pull request with the label can't ride, or None."""
+def trusted_base(text):
+    """What matches the paths that the rules for reviewers list as the trusted base."""
+    found = re.search(r"^### Trusted base .*?^```\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+    globs = found[1].split() if found else []
+    if not globs:
+        raise Stop(f"{RULES.name} lists no trusted base")
+    parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}
+    return re.compile("|".join("".join(parts.get(it) or re.escape(it) for it in re.split(r"(\*\*/|\*\*|\*)", glob)) for glob in globs))
+
+
+def asks_for_a_person(title, files, trusted):
+    """Why a person has to say OK first, or None."""
+    if "NEEDS_TRUSTED_BASE_REVIEW" in title:
+        return "its title asks for a review of the trusted base"
+    touched = next((it for it in files if trusted.fullmatch(it)), None)
+    return f"it touches the trusted base ({touched})" if touched else None
+
+
+def why_not(pull, repository, trusted):
+    """Why a pull request can't ride, or None."""
     if pull["draft"]:
         return "it is a draft"
     if pull["base"] != "main":
@@ -79,14 +102,23 @@ def why_not(pull, repository):
         return f"it changes CI ({ci[0]}), so a person has to merge it"
     if pull["check"] != "success":
         return f"its check `ci` is {pull['check'] or 'missing'} at {pull['head'][:9]}"
+    if "REJECT_" in pull["title"]:
+        return "its title has a verdict against it"
+    asks = asks_for_a_person(pull["title"], pull["files"], trusted)
+    if asks and REVIEWED not in pull["labels"]:
+        return f"{asks}. A person has to put the label `{REVIEWED}` on it"
+    if asks and not pull["reviewed"]:
+        return f"{asks}, and was pushed to after it got the label `{REVIEWED}`. A person has to take it off and put it on again"
+    if pull["has_left"]:
+        return "an earlier train took it out. It rides again after a push"
     return None
 
 
-def board(pulls, repository, window, main_is_good):
+def board(pulls, repository, window, main_is_good, trusted):
     """The pull requests that ride, the oldest first, and why each other one waits."""
     riders, waiting = [], []
     for pull in sorted(pulls, key=lambda it: it["number"]):
-        reason = why_not(pull, repository)
+        reason = why_not(pull, repository, trusted)
         if not reason and not main_is_good and FIXES not in pull["labels"]:
             reason = f"main has a new failure. Until it is fixed, only pull requests with the label `{FIXES}` ride"
         if not reason and len(riders) >= window:
@@ -94,7 +126,8 @@ def board(pulls, repository, window, main_is_good):
         if reason:
             waiting.append({"number": pull["number"], "why": reason})
         else:
-            riders.append({it: pull[it] for it in ("number", "title", "head")})
+            asks = asks_for_a_person(pull["title"], pull["files"], trusted) is not None
+            riders.append({it: pull[it] for it in ("number", "title", "head")} | {"asks": asks})
     return riders, waiting
 
 
@@ -297,7 +330,12 @@ def reason(left):
     return f"With it{after}, these fail twice in a row, and without it they pass: {listed}."
 
 
-def letter(left, main, run):
+def mark(head):
+    """In what the train tells a pull request, so that the next trains know which commit had to leave."""
+    return f"<!-- the train took out {head} -->"
+
+
+def letter(left, head, main, run):
     """What a pull request is told that has to leave."""
     issues = load("issues")
     yield f"The train took this out. {reason(left)} It was tested on main {main[:9]}, in [this run]({run})."
@@ -305,7 +343,8 @@ def letter(left, main, run):
         shown = [issues.clean(it.removeprefix("goals: "))[:300] for it in errors[:40]]
         if any(shown):
             yield f"`{name}`:\n{issues.block(chr(10).join(shown))}"
-    yield f"Push a fix, and put the label `{READY}` on it again."
+    yield "Push a fix, and it rides again."
+    yield mark(head)
 
 
 # ---- GitHub
@@ -324,13 +363,20 @@ def lines(*words, run=gh):
 
 
 def ready(repository, run=gh):
-    pulls = lines(f"repos/{repository}/issues?state=open&labels={READY}&per_page=100", "--jq", ".[] | select(.pull_request) | .number", run=run)
+    pulls = lines(f"repos/{repository}/pulls?state=open&per_page=100", "--jq", ".[] | .number", run=run)
     for number in pulls:
         pull = json.loads(run(f"repos/{repository}/pulls/{number}"))
         head = pull["head"]["sha"]
-        checks = lines(f"repos/{repository}/commits/{head}/check-runs?check_name=ci&per_page=100", "--jq",
+        checks = lines(f"repos/{repository}/commits/{head}/check-runs?check_name=ci&filter=all&per_page=100", "--jq",
                        ".check_runs[] | select(.app.slug == \"github-actions\") | {at: .started_at, is: (.conclusion // .status)}", run=run)
+        labeled = lines(f"repos/{repository}/issues/{number}/events?per_page=100", "--jq",
+                        f".[] | select(.event == \"labeled\" and .label.name == \"{REVIEWED}\") | .created_at | @json", run=run)
+        # GitHub's own times. A commit's date is whatever its author says.
+        pushed = min((it["at"] for it in checks if it["at"]), default="")
+        told = lines(f"repos/{repository}/issues/{number}/comments?per_page=100", "--jq",
+                     ".[] | select(.user.login == \"github-actions[bot]\") | .body | @json", run=run)
         yield {
+            "reviewed": bool(pushed) and max(labeled, default="") > pushed, "has_left": any(mark(head) in it for it in told),
             "number": number, "title": pull["title"], "head": head, "draft": pull["draft"], "base": pull["base"]["ref"],
             "from": (pull["head"]["repo"] or {}).get("full_name"), "labels": [it["name"] for it in pull["labels"]],
             "files": lines(f"repos/{repository}/pulls/{number}/files?per_page=100", "--jq", ".[] | .filename, (.previous_filename // empty) | @json", run=run),
@@ -358,7 +404,7 @@ def is_main_good(repository, run=gh):
 
 def land(repository, plan, result, run_address, run=gh, root=None):
     """Merges one after the other. Each time, main has to be where the last one left it."""
-    done = []
+    done, trusted = [], trusted_base(RULES.read_text(encoding="utf-8"))
     if result["landing"]:
         by_number = {it["number"]: it for it in plan["riders"]}
         # The result comes from a machine that ran their code, so only the numbers and the hash are taken from it.
@@ -373,7 +419,10 @@ def land(repository, plan, result, run_address, run=gh, root=None):
             pull = json.loads(run(f"repos/{repository}/pulls/{rider['number']}"))
             if now != at:
                 raise Stop(f"main moved to {now[:9]}. Landed before that: {done or 'none'}")
-            if pull["head"]["sha"] != rider["head"] or pull["state"] != "open" or READY not in [it["name"] for it in pull["labels"]]:
+            asks = rider["asks"] or asks_for_a_person(pull["title"], [], trusted)
+            is_free = "REJECT_" not in pull["title"] and (not asks or REVIEWED in [it["name"] for it in pull["labels"]])
+            is_same = pull["head"]["sha"] == rider["head"] and pull["base"]["ref"] == "main" and pull["state"] == "open" and not pull["draft"]
+            if not is_same or not is_free:
                 raise Stop(f"#{rider['number']} changed since it was tested. Landed before that: {done or 'none'}")
             merged = json.loads(run("--method", "PUT", f"repos/{repository}/pulls/{rider['number']}/merge", body={
                 "merge_method": "squash", "sha": rider["head"], "commit_title": f"{pull['title']} (#{rider['number']})"}))
@@ -385,9 +434,8 @@ def land(repository, plan, result, run_address, run=gh, root=None):
     riding = {it["number"]: it for it in plan["riders"]}
     for left in result["left"]:
         if left["number"] in riding:
-            text = "\n\n".join(letter(left, plan["main"], run_address))
+            text = "\n\n".join(letter(left, riding[left["number"]]["head"], plan["main"], run_address))
             run("--method", "POST", f"repos/{repository}/issues/{left['number']}/comments", body={"body": text})
-            run("--method", "DELETE", f"repos/{repository}/issues/{left['number']}/labels/{READY}")
     return done
 
 
@@ -418,7 +466,8 @@ def main(words):
     match words:
         case ["board", repository, plan]:
             window = last_window(repository)
-            riders, waiting = board(list(ready(repository)), repository, window, is_main_good(repository))
+            riders, waiting = board(list(ready(repository)), repository, window, is_main_good(repository),
+                                    trusted_base(RULES.read_text(encoding="utf-8")))
             commit = git("rev-parse", "HEAD")
             fetch(riders)
             _, conflicts = combine(commit, riders)
