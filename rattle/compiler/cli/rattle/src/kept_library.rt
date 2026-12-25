@@ -19,7 +19,7 @@
 use crate::bodies;
 use crate::build::crates::{self, Crate};
 use cli::arguments::{Arguments, Step, Target, has_name};
-use cli::header;
+use cli::{disk, header};
 use pool::Pool;
 use std::hash::{DefaultHasher, Hasher};
 use std::os::unix::fs::MetadataExt;
@@ -42,13 +42,18 @@ const DEEPEST: usize = 64;
 #[never_panics]
 #[unconfined]
 pub fn words(words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>> {
-    words_in(folder(), words, arguments)
+    words_in(folder(), words, arguments, false)
 }
 
-/// The same, with the folder to keep them in.
+/// The same, with the folder to keep them in. `tells`: with a note if the library has to be compiled, which takes long.
 #[never_panics]
 #[unconfined]
-pub fn words_in(folder: Option<String>, words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>> {
+pub fn words_in(
+    folder: Option<String>,
+    words: &[String],
+    arguments: &Arguments<'_>,
+    tells: bool,
+) -> Option<Vec<String>> {
     if !matches!(arguments.step, Step::Build)
         || !matches!(arguments.target, Target::Wasm32)
         || !are_usual(words, arguments)
@@ -61,6 +66,9 @@ pub fn words_in(folder: Option<String>, words: &[String], arguments: &Arguments<
     let key = key_of(&library, arguments)?;
     let entry = format!("{folder}/{key}");
     if !is_whole(&entry, &library) {
+        if tells {
+            let _ = disk::note("compiling the standard library, which takes a while, once for each compiler and cache folder");
+        }
         make(&folder, &key, &library, arguments)?;
         if !is_whole(&entry, &library) {
             return None;

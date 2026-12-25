@@ -73,6 +73,7 @@ struct Fixed {
     given: Vec<String>,
     folder: String,
     limit: u64,
+    most_builds: u32,
     /// How many crates are among them.
     crates: usize,
     threads: usize,
@@ -87,6 +88,8 @@ struct Session {
     bases: Bases,
     scratches: Scratches,
     code: wasm::State,
+    /// How many dev builds these have made.
+    builds: u32,
     /// The hash of the last module at each output.
     written: HashMap<String, String>,
 }
@@ -101,6 +104,9 @@ struct Made {
     about: String,
     milliseconds: Vec<(&'static str, u64)>,
 }
+
+/// After this many dev builds, the next one starts everything over, unless `--session-builds` says otherwise.
+const MOST_BUILDS: u32 = 1000;
 
 const LARGEST_LINE: usize = 16 << 20;
 
@@ -129,6 +135,7 @@ pub fn run(words: &[String]) -> Result<(), String> {
         bases: Bases::new(),
         scratches: Scratches::new(),
         code: wasm::State::new(),
+        builds: 0,
         written: HashMap::new(),
     };
     loop {
@@ -175,7 +182,7 @@ fn milliseconds() -> u64 {
 #[unconfined]
 fn fixed(words: &[String]) -> Result<Fixed, String> {
     let (mut own, mut folder, mut rest) = (Vec::new(), None, words.iter());
-    let mut limit = MOST_CACHED;
+    let (mut limit, mut most_builds) = (MOST_CACHED, MOST_BUILDS);
     while let Some(word) = rest.next() {
         match word.as_str() {
             "--serve" => {}
@@ -185,6 +192,10 @@ fn fixed(words: &[String]) -> Result<Fixed, String> {
             "--cache-limit" => {
                 let value = rest.next().and_then(|it| it.parse::<u64>().ok());
                 limit = value.ok_or_else(|| String::from("error: `--cache-limit` needs a number of bytes"))?;
+            }
+            "--session-builds" => {
+                let value = rest.next().and_then(|it| it.parse::<u32>().ok()).filter(|it| *it > 0);
+                most_builds = value.ok_or_else(|| String::from("error: `--session-builds` needs a number above 0"))?;
             }
             "-O3" | "--crate-name" | "--output" | "--incremental" | "--watch" | "--diagnostic-format" => {
                 return Err(format!("error: `--serve` doesn't take `{word}`, since each request says what it wants"));
@@ -205,7 +216,7 @@ fn fixed(words: &[String]) -> Result<Fixed, String> {
     let processors = thread::available_parallelism().map_or(1, |it| it.get());
     let threads = arguments.threads.unwrap_or(processors);
     let crates = arguments.inputs.len().saturating_sub(1);
-    Ok(Fixed { program: None, library: None, given: own, folder, limit, crates, threads })
+    Ok(Fixed { program: None, library: None, given: own, folder, limit, most_builds, crates, threads })
 }
 
 /// An own crate of no request, since a command line needs one.
@@ -232,7 +243,7 @@ impl Fixed {
         }
         let own = with_last(&self.given, is_library);
         let arguments = Arguments::parse(&own)?;
-        let kept = kept_library::words_in(Some(self.folder.clone()), &own, &arguments);
+        let kept = kept_library::words_in(Some(self.folder.clone()), &own, &arguments, true);
         let mut words = kept.unwrap_or_else(|| own.clone());
         kept_library::trim(&self.folder, self.limit);
         words.truncate(words.len().saturating_sub(LAST.len()));
@@ -601,13 +612,20 @@ impl Session {
         for it in listed {
             shape.push(format!("{}={},{}", it.name, it.path, it.dependencies.join(",")));
         }
-        if self.shape == shape {
+        // What it keeps only grows, by the results that no build asks for any more.
+        let is_old = self.builds >= self.fixed.most_builds;
+        self.builds = if is_old { 1 } else { self.builds.saturating_add(1) };
+        if self.shape == shape && !is_old {
             return;
+        }
+        if is_old {
+            (self.code, self.scratches) = (wasm::State::new(), Scratches::new());
         }
         (self.shape, self.crates, self.bases) = (shape, Vec::new(), Bases::new());
         for it in listed {
             self.crates.push(Some(Kept::new(it, arguments, self.scratches.share())));
         }
+        std::alloc::release_kept();
     }
 
     /// Gives a whole file its name.

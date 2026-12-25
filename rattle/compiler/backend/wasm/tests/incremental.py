@@ -6,7 +6,8 @@
     incremental.py COMPILER [--seed N] [--edits N] [--watch] [--fresh OTHER_COMPILER] [--folder FOLDER]
 
 It changes, adds, removes and moves functions, constants, statics, types, impls and generic arguments, in the last crate
-and in those below it, and breaks and repairs the program. A failed build has to fail in both, and to leave no module.
+and in those below it, and breaks and repairs the program. Constants are lengths, const arguments, patterns and parts of
+statics and of other constants. A failed build has to fail in both, and to leave no module.
 With --fresh, another compiler makes the fresh builds. It needs no other tool, and keeps its files in FOLDER."""
 
 import argparse
@@ -33,12 +34,12 @@ class Model:
         self.rng, self.count = rng, 0
         self.crates = {"low": [], "mid": [], "app": []}
         for krate in self.crates:
-            for kind in ["type", "type", "enum", "static", "const", "table"] + ["fn"] * 6 + ["generic", "impl"]:
+            for kind in ["type", "type", "enum", "static", "const", "size", "size", "sum", "row", "table"] + ["fn"] * 7 + ["generic", "impl"]:
                 self.add(krate, kind)
 
     def add(self, krate, kind=None):
         rng = self.rng
-        kind = kind or rng.choice(["fn"] * 5 + ["type", "enum", "static", "const", "table", "generic", "impl"])
+        kind = kind or rng.choice(["fn"] * 6 + ["type", "enum", "static", "const", "size", "sum", "row", "table", "generic", "impl"])
         self.count += 1
         it = {"kind": kind, "name": f"{kind[0]}{self.count}", "n": rng.randrange(1000), "seed": rng.randrange(1 << 30),
               "extra": 0, "fields": [rng.choice(WORDS) for _ in range(rng.randrange(1, 4))], "inline": rng.randrange(3)}
@@ -52,6 +53,13 @@ class Model:
         krate = rng.choices(["low", "mid", "app"], [2, 2, 5])[0]
         items = self.crates[krate]
         what = rng.choice(["n", "n", "n", "seed", "seed", "extra", "fields", "add", "add", "remove", "move", "inline"])
+        if rng.random() < 0.25:
+            # A number that others may use as a length, in a pattern or in another constant.
+            numbers = [x for x in items if x["kind"] in ("const", "size", "sum")]
+            if numbers:
+                it = rng.choice(numbers)
+                it["n"] = rng.randrange(100000)
+                return f"the value of {krate}::{it['name']}"
         if what == "add":
             return f"add {krate}::{self.add(krate)['name']}"
         if not items:
@@ -97,6 +105,35 @@ class Model:
 
     def render_const(self, krate, it):
         return f"pub const {it['name'].upper()}: u64 = {it['n']} * {it['extra'] + 1};"
+
+    def before(self, krate, kinds, it):
+        """Constants that this one can use, as they were made before it."""
+        found = []
+        for kind in kinds:
+            for path, x in self.visible(krate, kind):
+                if int(x["name"][1:]) < int(it["name"][1:]):
+                    head, _, last = path.rpartition("::")
+                    found.append((head + "::" if head else "") + last.upper())
+        return sorted(found)
+
+    def render_size(self, krate, it):
+        """For lengths, const arguments and patterns."""
+        return f"pub const {it['name'].upper()}: usize = {it['n'] % 7 + 1};"
+
+    def render_sum(self, krate, it):
+        """A constant made of others."""
+        rng = random.Random(it["seed"])
+        of = self.before(krate, ["const", "sum"], it) + [f"{x} as u64" for x in self.before(krate, ["size"], it)]
+        parts = [rng.choice(of) for _ in range(rng.randrange(1, 4))] if of else []
+        return f"pub const {it['name'].upper()}: u64 = {' + '.join([str(it['n'])] + [f'({x}) % 1000' for x in parts])};"
+
+    def render_row(self, krate, it):
+        """A static whose length and contents are constants."""
+        rng = random.Random(it["seed"])
+        sizes, numbers = self.before(krate, ["size"], it), self.before(krate, ["const", "sum"], it)
+        size = rng.choice(sizes) if sizes else "3"
+        number = f"({rng.choice(numbers)} % 250) as u8" if numbers else str(it["n"] % 250)
+        return f"pub static {it['name'].upper()}: [u8; {size}] = [{number}; {size}];"
 
     def render_static(self, krate, it):
         values = ", ".join(str((it["n"] * (i + 1)) % 250) for i in range(it["extra"] + len(it["fields"])))
@@ -165,7 +202,7 @@ class Model:
         body += [f"t += b{i};" for i in range(it["extra"])]
         before = [(p, f) for p, f in self.visible(krate, "fn") if int(f["name"][1:]) < int(it["name"][1:])]
         for _ in range(rng.randrange(1, 5)):
-            pick = rng.randrange(10)
+            pick = rng.randrange(14)
             if pick < 3 and before:
                 p, f = rng.choice(before)
                 body.append(f"t = t.wrapping_add({p}(t % 50{', 2' * f['extra']}));")
@@ -186,6 +223,25 @@ class Model:
                 head, _, last = p.rpartition("::")
                 # The functions that it holds may call this one, so it isn't called.
                 body.append(f"t += {(head + '::' if head else '') + last.upper()}.len() as u64;")
+            elif pick in (9, 10) and (sizes := self.visible(krate, "size")):
+                p, _ = rng.choice(sizes)
+                head, _, last = p.rpartition("::")
+                p = (head + "::" if head else "") + last.upper()
+                generics = self.visible(krate, "generic")
+                how = rng.randrange(4)
+                if how == 0:
+                    body.append(f"{{ let v = [t as u8; {p}]; t += v.len() as u64 + v[0] as u64; }}")
+                elif how == 1:
+                    body.append(f"t += match (t % 9) as usize {{ {p} => {rng.randrange(1000)}, _ => 1 }};")
+                elif how == 2 and generics:
+                    body.append(f"t += {rng.choice(generics)[0]}::<u16, {{ {p} }}>(3, t).len() as u64;")
+                else:
+                    body.append(f"t += std::mem::size_of::<[u32; {p}]>() as u64;")
+            elif pick == 11 and (sums := self.visible(krate, "sum") + self.visible(krate, "row")):
+                p, x = rng.choice(sums)
+                head, _, last = p.rpartition("::")
+                p = (head + "::" if head else "") + last.upper()
+                body.append(f"t ^= {p}{'[0] as u64' if x['kind'] == 'row' else ''};")
             elif pick == 8:
                 body.append(f"let k = {rng.randrange(99)}u64; let f = move |x: u64| x ^ k ^ {rng.randrange(9)}; t = (0..5u64).map(f).sum::<u64>() + t;")
             else:
