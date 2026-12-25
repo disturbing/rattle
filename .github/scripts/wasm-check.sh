@@ -39,10 +39,10 @@ for library in model compiler processor backend; do
 done
 
 # The condition is there until the script is on main.
-if [ "$mode" = all ] && [ -f "$wasm/tests/build_dump.py" ]; then
+if [ "$mode" = all ] && [ -f "$wasm/tests/link_dump.sh" ]; then
   python3 rattle/bootstrap/macos/generate_sources.py "$antt"
   same_bytes() {
-    "$wasm/tests/build_dump.py" rattle/build/rattle "$work/dump" &&
+    "$wasm/tests/link_dump.sh" rattle/build/rattle rattle/build/seed/image "$work/dump" &&
       bash "$wasm/tests/all.sh" rattle/build/rattle "$work/dump" "$antt" "$work/programs" hello numbers fills float_ops
   }
   check "$wasm/tests" same_bytes
