@@ -1,11 +1,39 @@
-# Not for main. Follows a release's own instructions on a clean machine.
+# Not for main. Follows a release's own instructions on clean machines.
 name: try-install
 on:
   push:
     branches: [work/try-install]
 permissions:
   contents: read
+env:
+  TAG: 22a629a34
 jobs:
+  hello:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, folder: x86_64-linux, target: x86_64-linux }
+          - { os: ubuntu-24.04-arm, folder: arm64-linux, target: aarch64-linux }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Install, and build the two programs of the notes
+        env:
+          FOLDER: ${{ matrix.folder }}
+          T: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/disturbing/rattle/releases/download/toolchain-$TAG/install.sh" | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          R=~/.rattle/rattle-$TAG-$FOLDER
+          printf 'fn main() {\n    println!("hello");\n}\n' > hello.rt
+          for more in "" "-O3 --whole-program"; do
+            rattle build --unproved $more --crate-name hello --output hello $(cat $R/lib/$T/std.crates) hello=hello.rt,core,std
+            test "$(./hello)" = hello && echo "ok native $more"
+          done
+          rattle build --unproved --target wasm32 --crate-name hello --output hello.wasm $(cat $R/lib/wasm32/std.crates) hello=hello.rt,core,std
+          node $R/wasm/run.mjs hello.wasm < /dev/null | tee out; grep -q hello out && echo "ok wasm32"
   linux-proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -13,7 +41,7 @@ jobs:
       - name: Install with the proofs, and prove a program that prints
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/disturbing/rattle/releases/download/toolchain-f4088922c/install.sh | RATTLE_PROOFS=1 sh
+          curl -fsSL "https://github.com/disturbing/rattle/releases/download/toolchain-$TAG/install.sh" | RATTLE_PROOFS=1 sh
           folder=$(echo ~/.rattle/rattle-*)
           printf '#[unconfined]\nfn main() {\n    println!("hello");\n}\n' > hello.rt
           below=() theorems=()
