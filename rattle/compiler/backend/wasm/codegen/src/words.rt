@@ -372,10 +372,11 @@ impl<'f> Frame<'f> {
         Frame { places: self.places, promoted }
     }
 
-    fn address_for(&self, item: &Item) -> u64 {
+    /// The item's address, which stays open. `item_address` has noted the item.
+    fn address_of(&self, out: &mut Code, item: &Item) {
         match self.places.find(item) {
-            Some(offset) => offset.saturating_add(IMAGE),
-            None => 0,
+            Some(number) => out.push(Instr::Address(number)),
+            None => number_code(out, 0),
         }
     }
 
@@ -411,7 +412,7 @@ impl<'f> Frame<'f> {
                 number_code(out, *offset);
                 out.push(ADD);
             }
-            Word::AddressOf(item) => number_code(out, self.address_for(item)),
+            Word::AddressOf(item) => self.address_of(out, item),
             Word::ThreadPointer => number_code(out, 0),
             Word::Load(w, address) => {
                 if let Word::Below(depth) = &**address {

@@ -41,6 +41,7 @@ fn value_in(setting: &Setting, x: u64) -> Code {
 fn is_divisor(code: &Code) -> bool {
     match code.as_slice() {
         [Instr::Const(Value::I64Of(n))] => *n != 0,
+        [Instr::Address(_)] => true,
         _ => false,
     }
 }
@@ -89,7 +90,7 @@ fn effect(
     now: &mut Setting,
 ) -> Option<()> {
     match it {
-        Instr::Const(Value::I64Of(_)) => stack.push((WORD, vec![it.clone()])),
+        Instr::Const(Value::I64Of(_)) | Instr::Address(_) => stack.push((WORD, vec![it.clone()])),
         Instr::Const(Value::I32Of(_)) => stack.push((I32, vec![it.clone()])),
         Instr::LocalGet(x) => stack.push((local_type(promoted, *x)?, value_in(now, *x))),
         Instr::LocalSet(x) => {
@@ -132,7 +133,7 @@ fn all_set(setting: &Setting, seen: &mut Vec<u64>) {
 
 /// How many operations the code does. A constant or a local costs next to nothing.
 fn cost(code: &[Instr]) -> usize {
-    code.iter().filter(|it| !matches!(it, Instr::Const(_) | Instr::LocalGet(_))).count()
+    code.iter().filter(|it| !matches!(it, Instr::Const(_) | Instr::Address(_) | Instr::LocalGet(_))).count()
 }
 
 /// An arm with more instructions than this is not tried.

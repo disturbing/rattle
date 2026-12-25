@@ -45,7 +45,7 @@ pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Resu
         executable: Executable::new(arguments.output),
         edited: Vec::new(),
         arm64,
-        wasm32: WasmState { taken: Vec::new(), crates: Vec::new() },
+        wasm32: wasm::State::new(),
     };
     let scratches = Scratches::new();
     for it in listed {
@@ -227,31 +227,30 @@ impl Arm64State {
     }
 }
 
-/// The crates' MIR as the backend for WebAssembly takes it, copied again only for a crate that has changed.
-#[derive(Drop)]
-struct WasmState {
-    taken: Vec<Arc<Unit>>,
-    crates: Vec<Unit>,
-}
-
-impl WasmState {
-    #[never_panics]
-    fn take(&mut self, units: Vec<Arc<Unit>>) {
-        let mut crates = Vec::new();
-        let old = std::mem::replace(&mut self.crates, Vec::new());
-        for (position, own) in old.into_iter().enumerate() {
-            match (self.taken.get(position), units.get(position)) {
-                (Some(before), Some(now)) if Arc::ptr_eq(before, now) => crates.push(own),
-                (_, Some(now)) => crates.push(copy_of(now)),
-                _ => {}
-            }
-        }
-        for now in units.iter().skip(crates.len()) {
-            crates.push(copy_of(now));
-        }
-        self.taken = units;
-        self.crates = crates;
+/// The way of a fresh build, for a program that it may refuse.
+#[never_panics]
+#[unconfined]
+fn module_afresh(
+    arguments: &Arguments<'_>,
+    units: &[Arc<Unit>],
+    foreign: &[Name],
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let mut crates = Vec::new();
+    for unit in units {
+        crate::foreign::check_ids(unit, foreign)?;
+        crates.push(copy_of(unit));
     }
+    steps::check_ids(&crates, arguments.crate_name)?;
+    let program = Program {
+        crates: &crates,
+        hints: &[],
+        assembly: &[],
+        main: ItemId::root(arguments.crate_name).child("main"),
+        limits: arguments.limits,
+        runtime: arguments.runtime(),
+    };
+    wasm::module(arguments, program, pool)
 }
 
 #[never_panics]
@@ -272,7 +271,7 @@ struct Build {
     /// Present only for `--target arm64-macos | aarch64-linux`.
     arm64: Option<Arm64State>,
     /// Empty but for `--target wasm32`.
-    wasm32: WasmState,
+    wasm32: wasm::State,
 }
 
 impl Build {
@@ -447,8 +446,8 @@ impl Build {
         super::note_unproved()
     }
 
-    /// Only the MIR of the crates that the edits reach is made again. The module is made from all of it each time, by
-    /// the same function as a fresh build's, so it has the same bytes.
+    /// Only the MIR of the crates that the edits reach is made again, and only the functions that have changed are
+    /// compiled again. The module has the same bytes as a fresh build's.
     #[never_panics]
     #[unconfined]
     fn rebuild_wasm32(
@@ -465,25 +464,14 @@ impl Build {
             &mut self.bases,
             pool,
         )?;
-        self.wasm32.take(units);
         let mut foreign = Vec::new();
         for names in foreign_by_crate {
             foreign.extend(names.iter().cloned());
         }
-        for unit in &self.wasm32.crates {
-            crate::foreign::check_ids(unit, &foreign)?;
-        }
-        steps::check_ids(&self.wasm32.crates, arguments.crate_name)?;
-
-        let program = Program {
-            crates: &self.wasm32.crates,
-            hints: &[],
-            assembly: &[],
-            main: ItemId::root(arguments.crate_name).child("main"),
-            limits: arguments.limits,
-            runtime: arguments.runtime(),
+        let bytes = match self.wasm32.module(arguments, &units, &foreign, pool) {
+            Some(outcome) => outcome?,
+            None => module_afresh(arguments, &units, &foreign, pool)?,
         };
-        let bytes = wasm::module(arguments, program, pool)?;
         disk::write(arguments.output, &bytes)?;
         super::note_unproved()
     }

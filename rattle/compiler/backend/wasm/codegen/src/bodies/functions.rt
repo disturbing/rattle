@@ -7,11 +7,11 @@ use crate::bodies::choices::with_address;
 use crate::bodies::{FIRST_TEMPORARY, Homes, OVERFLOWS, fits_two_words, function_type, stops};
 use crate::mini::frames::spare_depth;
 use crate::mini::program::{Inside, Program, concrete};
-use crate::mini::words::{Callee, Width};
+use crate::mini::words::Width;
 use crate::syntax::{FloatTy, Function, Instr, ValueTy, WORD};
 use crate::words::{Promoted, TEMPORARIES, inside_homes, valid};
 use layout::{Concrete, Environment};
-use mir::Body;
+use mir::{Body, PackedFunction};
 
 /// How many of a call's words go as WebAssembly's arguments.
 const IN_ARGUMENTS: u64 = 4;
@@ -106,15 +106,17 @@ impl<'a> Program<'a> {
         inside.compiled_with(count, result, bytes, &f.body, &[], false)
     }
 
-    fn compiled(&mut self, callee: &Callee) -> Option<Function> {
-        let f = (*self.functions.get(&callee.id)?).get();
-        let environment = self.environment_of(&f.generics, &callee.generic_args)?;
+    fn compiled(&mut self, function: &PackedFunction, generic_args: &[Concrete]) -> Option<Function> {
+        let f = function.get();
+        let environment = self.environment_of(&f.generics, generic_args)?;
         self.compiled_in(&environment, &f)
     }
 
-    /// `None` stands for `stub`, so that the caller knows which functions can't be compiled.
-    pub fn function_code(&mut self, callee: &Callee) -> Option<Function> {
-        let found = self.compiled(callee);
+    /// `None` stands for `stub`, so that the caller knows which functions can't be compiled. `places` has the items
+    /// that the code names.
+    pub fn function_code(&mut self, function: &PackedFunction, generic_args: &[Concrete]) -> Option<Function> {
+        self.places.take_noted();
+        let found = self.compiled(function, generic_args);
         if found.is_none() {
             self.places.take_noted();
         }

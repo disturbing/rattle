@@ -1,0 +1,391 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Types and items by number, for a whole program. `layout`'s handles mean something only to one table, and each
+//! thread has its own while it compiles. A number here stays the same from one build to the next.
+
+use crate::mini::words::{Callee, Item};
+use base::ItemId;
+use layout::{Concrete, Types, View};
+use mir::{Format, Generics, Term, TermBuf, Ty};
+use std::collections::HashMap;
+
+/// A type, a witness or a constant. Its parts have lower numbers.
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+pub enum Shape {
+    Scalar(Ty),
+    Array(u32, u64),
+    Simd(u32, u64),
+    MaybeUninit(u32),
+    Const(u64),
+    Instance(ItemId, Vec<u32>),
+    Witness(ItemId, Vec<u32>),
+}
+
+/// An `Item`, with its types by number.
+#[derive(Clone, Drop, PartialEq, Eq, Hash)]
+pub enum Thing {
+    Function(ItemId, Vec<u32>),
+    Descriptor(ItemId, Vec<u32>),
+    Table(u32),
+    Static(ItemId),
+    Local(ItemId),
+}
+
+const MODULUS: u128 = 1_000_000_000_000_000_003;
+
+fn times_plus(a: u64, b: u64, c: u128) -> u64 {
+    ((a as u128 * b as u128).saturating_add(c) % MODULUS) as u64
+}
+
+/// Some steps of a hash, which make `so_far` into `so_far * times + plus`. A type can have exponentially many parts,
+/// so the steps of each are worked out once. `RattleMini.Linker.Directory` goes through them all.
+#[derive(Clone, Copy)]
+struct Mix {
+    times: u64,
+    plus: u64,
+}
+
+impl Mix {
+    const NONE: Mix = Mix { times: 1, plus: 0 };
+
+    /// `mix` there.
+    fn and(self, next: u128) -> Mix {
+        const FACTOR: u64 = (0x1e37_79b9_7f4a_7c15 % MODULUS) as u64;
+        self.then(Mix { times: FACTOR, plus: (next.saturating_add(1) % MODULUS) as u64 })
+    }
+
+    fn then(self, next: Mix) -> Mix {
+        Mix {
+            times: times_plus(self.times, next.times, 0),
+            plus: times_plus(self.plus, next.times, next.plus as u128),
+        }
+    }
+
+    fn from(self, so_far: u64) -> u64 {
+        times_plus(so_far, self.times, self.plus as u128)
+    }
+}
+
+fn scalar_number(ty: Ty) -> u128 {
+    match ty {
+        Ty::Int(own) => own.width() as u128 + if own.is_signed() { 1 } else { 0 },
+        Ty::Float(Format::Binary32) => 34,
+        Ty::Float(Format::Binary64) => 66,
+        Ty::MaybeNan(Format::Binary32) => 35,
+        Ty::MaybeNan(Format::Binary64) => 67,
+        Ty::Bool => 1,
+        Ty::RawPointer => 2,
+        Ty::NonNull => 3,
+        _ => 0,
+    }
+}
+
+#[derive(Drop)]
+pub struct Table {
+    shapes: Vec<Shape>,
+    mixes: Vec<Mix>,
+    shape_numbers: HashMap<Shape, u32>,
+    things: Vec<Thing>,
+    hashes: Vec<u64>,
+    thing_numbers: HashMap<Thing, u32>,
+}
+
+impl Table {
+    pub fn new() -> Self {
+        Table {
+            shapes: Vec::new(),
+            mixes: Vec::new(),
+            shape_numbers: HashMap::new(),
+            things: Vec::new(),
+            hashes: Vec::new(),
+            thing_numbers: HashMap::new(),
+        }
+    }
+
+    pub fn shapes(&self) -> &[Shape] {
+        &self.shapes
+    }
+
+    pub fn things(&self) -> &[Thing] {
+        &self.things
+    }
+
+    pub fn shape(&self, number: u32) -> Option<&Shape> {
+        self.shapes.get(number as usize)
+    }
+
+    pub fn thing(&self, number: u32) -> Option<&Thing> {
+        self.things.get(number as usize)
+    }
+
+    /// By which the module's items are ordered.
+    pub fn hash(&self, number: u32) -> u64 {
+        self.hashes.get(number as usize).copied().unwrap_or(0)
+    }
+
+    fn mix_of(&self, number: u32) -> Mix {
+        self.mixes.get(number as usize).copied().unwrap_or(Mix::NONE)
+    }
+
+    fn mix_all(&self, first: Mix, all: &[u32]) -> Mix {
+        let mut found = first;
+        for it in all {
+            found = found.then(self.mix_of(*it));
+        }
+        found
+    }
+
+    fn add_shape(&mut self, shape: Shape) -> u32 {
+        if let Some(number) = self.shape_numbers.get(&shape) {
+            return *number;
+        }
+        let mix = match &shape {
+            Shape::Scalar(ty) => Mix::NONE.and(scalar_number(*ty).saturating_mul(8)),
+            Shape::Array(element, count) => Mix::NONE.and(8 * *count as u128 + 1).then(self.mix_of(*element)),
+            Shape::Simd(lane, count) => Mix::NONE.and(8 * *count as u128 + 2).then(self.mix_of(*lane)),
+            Shape::MaybeUninit(inner) => Mix::NONE.and(3).then(self.mix_of(*inner)),
+            Shape::Const(n) => Mix::NONE.and(8 * (*n >> 32) as u128 + 4).and((*n & 0xffff_ffff) as u128),
+            Shape::Instance(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 5), all).and(7),
+            Shape::Witness(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 6), all).and(7),
+        };
+        let number = self.shapes.len() as u32;
+        self.shapes.push(shape.clone());
+        self.mixes.push(mix);
+        self.shape_numbers.insert(shape, number);
+        number
+    }
+
+    pub fn add_thing(&mut self, thing: Thing) -> u32 {
+        if let Some(number) = self.thing_numbers.get(&thing) {
+            return *number;
+        }
+        let start = Mix::NONE;
+        let hash = match &thing {
+            Thing::Function(id, all) => self.mix_all(start.and(id.to_bits() as u128), all).from(1),
+            Thing::Descriptor(id, all) => self.mix_all(start.and(id.to_bits() as u128), all).from(2),
+            Thing::Table(of) => self.mix_of(*of).from(3),
+            Thing::Static(id) if id.to_bits() == 2001 => 1,
+            Thing::Static(id) => start.and(id.to_bits() as u128).from(4),
+            Thing::Local(id) => start.and(id.to_bits() as u128).from(5),
+        };
+        let number = self.things.len() as u32;
+        self.things.push(thing.clone());
+        self.hashes.push(hash);
+        self.thing_numbers.insert(thing, number);
+        number
+    }
+
+    /// The numbers here of another table's things, by their numbers there.
+    pub fn take_in(&mut self, other: &Table) -> Vec<u32> {
+        let mut shapes: Vec<u32> = Vec::with_capacity(other.shapes.len());
+        for shape in &other.shapes {
+            let own = match shape {
+                Shape::Scalar(ty) => Shape::Scalar(*ty),
+                Shape::Array(element, count) => Shape::Array(renumbered(&shapes, *element), *count),
+                Shape::Simd(lane, count) => Shape::Simd(renumbered(&shapes, *lane), *count),
+                Shape::MaybeUninit(inner) => Shape::MaybeUninit(renumbered(&shapes, *inner)),
+                Shape::Const(n) => Shape::Const(*n),
+                Shape::Instance(id, all) => Shape::Instance(*id, all_renumbered(&shapes, all)),
+                Shape::Witness(id, all) => Shape::Witness(*id, all_renumbered(&shapes, all)),
+            };
+            shapes.push(self.add_shape(own));
+        }
+        let mut things = Vec::with_capacity(other.things.len());
+        for thing in &other.things {
+            things.push(self.add_thing(match thing {
+                Thing::Function(id, all) => Thing::Function(*id, all_renumbered(&shapes, all)),
+                Thing::Descriptor(id, all) => Thing::Descriptor(*id, all_renumbered(&shapes, all)),
+                Thing::Table(of) => Thing::Table(renumbered(&shapes, *of)),
+                Thing::Static(id) => Thing::Static(*id),
+                Thing::Local(id) => Thing::Local(*id),
+            }));
+        }
+        things
+    }
+}
+
+pub fn renumbered(numbers: &[u32], own: u32) -> u32 {
+    numbers.get(own as usize).copied().unwrap_or(u32::MAX)
+}
+
+fn all_renumbered(numbers: &[u32], all: &[u32]) -> Vec<u32> {
+    let mut found = Vec::with_capacity(all.len());
+    for it in all {
+        found.push(renumbered(numbers, *it));
+    }
+    found
+}
+
+/// What the handles of one `Types` stand for in a table.
+#[derive(Drop)]
+pub struct Numbered {
+    pub table: Table,
+    known: HashMap<Concrete, u32>,
+}
+
+impl Numbered {
+    pub fn new() -> Self {
+        Numbered { table: Table::new(), known: HashMap::new() }
+    }
+
+    fn known_all(&self, all: &[Concrete], waiting: &mut Vec<Concrete>) -> Option<Vec<u32>> {
+        let (mut found, before) = (Vec::with_capacity(all.len()), waiting.len());
+        for it in all {
+            match self.known.get(it) {
+                Some(number) => found.push(*number),
+                None => waiting.push(*it),
+            }
+        }
+        if waiting.len() == before { Some(found) } else { None }
+    }
+
+    /// The type's number. Its parts get theirs first.
+    pub fn number(&mut self, types: &Types<'_>, ty: Concrete) -> u32 {
+        if let Some(number) = self.known.get(&ty) {
+            return *number;
+        }
+        let mut waiting = vec![ty];
+        while let Some(it) = waiting.last().copied() {
+            if self.known.contains_key(&it) {
+                waiting.pop();
+                continue;
+            }
+            let shape = match types.try_view(it) {
+                Some(View::Array(element, count)) => {
+                    let Some(all) = self.known_all(&[element], &mut waiting) else { continue };
+                    Shape::Array(renumbered(&all, 0), count)
+                }
+                Some(View::Simd(lane, count)) => {
+                    let Some(all) = self.known_all(&[lane], &mut waiting) else { continue };
+                    Shape::Simd(renumbered(&all, 0), count)
+                }
+                Some(View::MaybeUninit(inner)) => {
+                    let Some(all) = self.known_all(&[inner], &mut waiting) else { continue };
+                    Shape::MaybeUninit(renumbered(&all, 0))
+                }
+                Some(View::Const(n)) => Shape::Const(n),
+                Some(View::Instance(id)) => {
+                    let Some(all) = self.known_all(&types.arguments_of(it), &mut waiting) else { continue };
+                    Shape::Instance(id, all)
+                }
+                Some(View::Witness(id)) => {
+                    let Some(all) = self.known_all(&types.arguments_of(it), &mut waiting) else { continue };
+                    Shape::Witness(id, all)
+                }
+                Some(View::Scalar(own)) => Shape::Scalar(own),
+                // A handle from another table stands for nothing.
+                None => Shape::Scalar(Ty::Unit),
+            };
+            let number = self.table.add_shape(shape);
+            self.known.insert(it, number);
+            waiting.pop();
+        }
+        self.known.get(&ty).copied().unwrap_or(u32::MAX)
+    }
+
+    fn number_all(&mut self, types: &Types<'_>, all: &[Concrete]) -> Vec<u32> {
+        let mut found = Vec::with_capacity(all.len());
+        for it in all {
+            found.push(self.number(types, *it));
+        }
+        found
+    }
+
+    pub fn thing(&mut self, types: &Types<'_>, item: &Item) -> u32 {
+        let thing = match item {
+            Item::Function(Callee { id, generic_args }) => {
+                Thing::Function(*id, self.number_all(types, generic_args))
+            }
+            Item::Descriptor(Callee { id, generic_args }) => {
+                Thing::Descriptor(*id, self.number_all(types, generic_args))
+            }
+            Item::Table(of) => Thing::Table(self.number(types, *of)),
+            Item::Static(id) => Thing::Static(*id),
+            Item::Local(id) => Thing::Local(*id),
+        };
+        self.table.add_thing(thing)
+    }
+}
+
+/// The handles that one `Types` has for a table's numbers.
+#[derive(Drop)]
+pub struct Handles {
+    known: HashMap<u32, Concrete>,
+}
+
+/// The value of this term, where the parameters before it are these.
+fn value_of(types: &mut Types<'_>, arguments: &[Concrete], term: &Term<'_>) -> Option<Concrete> {
+    let mut terms = TermBuf::new();
+    terms.push(term);
+    let count = arguments.len() as u32;
+    let generics = Generics { parameter_count: count, terms: terms.as_list() };
+    if !types.owns_all(arguments) {
+        return None;
+    }
+    types.instantiate(&generics, arguments).ok()?.lookup(count).ok()
+}
+
+impl Handles {
+    pub fn new() -> Self {
+        Handles { known: HashMap::new() }
+    }
+
+    /// Those that aren't known yet go on `waiting`.
+    fn known_all(&self, all: &[u32], waiting: &mut Vec<u32>) -> Option<Vec<Concrete>> {
+        let (mut found, before) = (Vec::with_capacity(all.len()), waiting.len());
+        for it in all {
+            match self.known.get(it) {
+                Some(handle) => found.push(*handle),
+                None => waiting.push(*it),
+            }
+        }
+        if waiting.len() == before { Some(found) } else { None }
+    }
+
+    pub fn handle(&mut self, table: &Table, types: &mut Types<'_>, number: u32) -> Option<Concrete> {
+        let mut waiting = vec![number];
+        while let Some(it) = waiting.last().copied() {
+            if self.known.contains_key(&it) {
+                waiting.pop();
+                continue;
+            }
+            let shape = table.shape(it)?;
+            let parts: &[u32] = match shape {
+                Shape::Array(inner, _) | Shape::Simd(inner, _) | Shape::MaybeUninit(inner) => &[*inner],
+                Shape::Instance(_, all) | Shape::Witness(_, all) => all.as_slice(),
+                Shape::Scalar(_) | Shape::Const(_) => &[],
+            };
+            // A part has a lower number, so this ends.
+            if parts.iter().any(|part| *part >= it) {
+                return None;
+            }
+            let Some(all) = self.known_all(parts, &mut waiting) else { continue };
+            let mut indices = Vec::with_capacity(all.len());
+            for index in 0..all.len() {
+                indices.push(index as u32);
+            }
+            let own = mir::List::new(&indices);
+            let found = match shape {
+                Shape::Scalar(ty) => Concrete::scalar(*ty),
+                Shape::Array(_, count) => types.array(all.first().copied()?, *count),
+                Shape::Simd(_, count) => types.simd(all.first().copied()?, *count),
+                Shape::MaybeUninit(_) => value_of(types, &all, &Term::MaybeUninit(Ty::Term(0)))?,
+                Shape::Const(n) => value_of(types, &all, &Term::Const(*n))?,
+                Shape::Instance(id, _) => value_of(types, &all, &Term::Named(*id, own))?,
+                Shape::Witness(id, _) => value_of(types, &all, &Term::Impl(*id, own))?,
+            };
+            self.known.insert(it, found);
+            waiting.pop();
+        }
+        self.known.get(&number).copied()
+    }
+
+    pub fn handles(&mut self, table: &Table, types: &mut Types<'_>, all: &[u32]) -> Option<Vec<Concrete>> {
+        let mut found = Vec::with_capacity(all.len());
+        for it in all {
+            found.push(self.handle(table, types, *it)?);
+        }
+        Some(found)
+    }
+}

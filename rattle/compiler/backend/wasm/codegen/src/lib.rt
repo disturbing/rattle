@@ -23,20 +23,22 @@ mod program;
 mod resume;
 mod selecting;
 mod sinking;
+mod sources;
 mod survey;
 mod syntax;
+mod table;
 mod words;
 
 pub use names::name_section;
 pub use program::Error;
 
 use base::ItemId;
-use layout::{ItemMap, Types};
 use limits::CompilationConfig;
-use mini::program::{Places, Program};
-use mini::words::Item;
 use mir::{Declaration, Intrinsic, PackedDeclaration, PackedFunction, Preorder, Rvalue, Statement};
+use pool::Pool;
 use std::collections::{HashMap, HashSet};
+use survey::{Contents, Made, Marks, Shared, Things};
+use table::Thing;
 
 /// A whole program: every crate's items, in the order of the crates.
 #[derive(Drop)]
@@ -121,31 +123,72 @@ fn builds_tables(function: &PackedFunction) -> bool {
     false
 }
 
-pub fn compile(source: &Source<'_>, rewrites: Rewrites) -> Result<Compiled, Error> {
-    Ok(with_layout(source, rewrites, false)?.0)
+/// What earlier builds of a program have made, for the next one.
+#[derive(Drop)]
+pub struct Kept {
+    setting: Option<(u32, Rewrites)>,
+    things: Things,
+}
+
+/// With more things than this for each that the module has, all is made again, since some may never be wanted again.
+const MOST_KEPT: usize = 4;
+
+const FEW_THINGS: usize = 50_000;
+
+impl Kept {
+    pub fn new() -> Self {
+        Kept { setting: None, things: Things::new() }
+    }
+}
+
+pub fn compile(source: &Source<'_>, rewrites: Rewrites, pool: &Pool) -> Result<Compiled, Error> {
+    compile_again(source, rewrites, &mut Kept::new(), pool)
+}
+
+/// The same bytes as `compile`, sooner if much of the program is as it was when `kept` was last used.
+pub fn compile_again(
+    source: &Source<'_>,
+    rewrites: Rewrites,
+    kept: &mut Kept,
+    pool: &Pool,
+) -> Result<Compiled, Error> {
+    let setting = Some((source.limits.max_type_depth(), rewrites));
+    if kept.setting != setting {
+        *kept = Kept { setting, things: Things::new() };
+    }
+    let (layout, compiled) = laid_out(source, rewrites, &mut kept.things, pool)?;
+    let wanted = layout.callees.len().saturating_add(layout.datums.len());
+    if kept.things.table.things().len() > wanted.saturating_mul(MOST_KEPT).max(FEW_THINGS) {
+        *kept = Kept::new();
+    }
+    Ok(compiled)
 }
 
 /// Also gives the layout as an AnTT term, for a comparison with the AnTT backend.
-pub fn compile_with_layout(source: &Source<'_>, rewrites: Rewrites) -> Result<(Compiled, String), Error> {
-    with_layout(source, rewrites, true)
+pub fn compile_with_layout(
+    source: &Source<'_>,
+    rewrites: Rewrites,
+    pool: &Pool,
+) -> Result<(Compiled, String), Error> {
+    let mut things = Things::new();
+    let (layout, compiled) = laid_out(source, rewrites, &mut things, pool)?;
+    Ok((compiled, listing::layout_text(&things.table, &layout)))
 }
 
-fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Result<(Compiled, String), Error> {
+fn laid_out(
+    source: &Source<'_>,
+    rewrites: Rewrites,
+    things: &mut Things,
+    pool: &Pool,
+) -> Result<(program::Layout, Compiled), Error> {
     let inputs = loading::input_statics();
-    let mut items = ItemMap::new(source.limits);
     let mut statics: HashMap<ItemId, &PackedDeclaration> = HashMap::new();
     let mut listed = Vec::new();
-    // The first item with an id is the one that counts.
-    for (id, it) in source.declarations.iter().rev() {
-        match it.get() {
-            Declaration::Static(_) => {
-                statics.insert(*id, *it);
-            }
-            own => items.insert(*id, &own),
-        }
-    }
     for (id, it) in &source.declarations {
         if let Declaration::Static(_) = it.get() {
+            if !statics.contains_key(id) {
+                statics.insert(*id, *it);
+            }
             listed.push(*id);
         }
     }
@@ -153,62 +196,58 @@ fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Resu
         statics.insert(*id, it);
         listed.push(*id);
     }
-    let mut own = Vec::new();
-    for (_, it) in &source.functions {
-        own.push(rewritten(*it, rewrites));
-    }
-    let mut functions = HashMap::new();
-    for ((id, it), own) in source.functions.iter().zip(&own).rev() {
-        functions.insert(*id, own.as_ref().unwrap_or(*it));
-    }
+    things.sources.take(source, &inputs, &things.table);
+    let shared = Shared { source, rewrites, statics, listed: listed.iter().copied().collect() };
+    let layout = things.survey(&shared, source.main, &listed, pool)?;
+    let module = program::module_of(&shared, things, source.main, &layout)?;
+    let compiled = answer(things, &layout, module)?;
+    Ok((layout, compiled))
+}
 
-    let types = Types::new(&items);
-    let places = Places::survey();
-    let mut program = Program { types, functions, statics, main: source.main, places };
-    let (layout, needs) = program.survey(&listed)?;
-    let (module, stubs) = program.module_of(&layout)?;
-
+fn answer(things: &Things, layout: &program::Layout, module: Vec<u8>) -> Result<Compiled, Error> {
     let mut compiled = Compiled {
-        module: encoder::encoded_as_importing(&module),
+        module,
         reachable_stubs: Vec::new(),
         other_stubs: Vec::new(),
         starting_threads: Vec::new(),
         functions: layout.callees.len(),
         numbers: Vec::new(),
     };
-    let mut number = bodies::FIRST_OWN;
-    for callee in &layout.callees {
-        compiled.numbers.push((number, callee.id));
-        number = number.saturating_add(1);
+    let first = layout.callees.first().ok_or(Error::Main)?;
+    let (reached, mut marks) = (things.reached_from(*first), Marks::new());
+    for it in &reached {
+        marks.mark(*it);
     }
-    let Some(first) = layout.callees.first() else {
-        return Err(Error::Main);
-    };
-    let reached = needs.reached_from(Item::Function(first.clone()));
-    for index in stubs {
-        let Some(callee) = layout.callees.get(index as usize).cloned() else {
+    let mut number = bodies::FIRST_OWN;
+    for it in &layout.callees {
+        let Some(Thing::Function(id, _)) = things.table.thing(*it) else {
             return Err(Error::Main);
         };
-        let id = callee.id;
-        if reached.contains(&Item::Function(callee)) {
-            compiled.reachable_stubs.push(id);
-        } else {
-            compiled.other_stubs.push(id);
+        compiled.numbers.push((number, *id));
+        number = number.saturating_add(1);
+        if let Some(Made { contents: Contents::Function { is_stub: true, .. }, .. }) = things.made(*it) {
+            if marks.has(*it) {
+                compiled.reachable_stubs.push(*id);
+            } else {
+                compiled.other_stubs.push(*id);
+            }
         }
     }
     let (mut starting, mut building) = (HashSet::new(), HashSet::new());
-    for item in &reached {
-        if let Item::Function(callee) = item {
-            let id = callee.id;
-            if program.functions.get(&id).is_some_and(|it| starts_thread(*it)) && starting.insert(id) {
-                compiled.starting_threads.push(id);
+    for it in &reached {
+        if let (
+            Some(Thing::Function(id, _)),
+            Some(Made { contents: Contents::Function { starts_thread, builds_tables, .. }, .. }),
+        ) = (things.table.thing(*it), things.made(*it))
+        {
+            if *starts_thread && starting.insert(*id) {
+                compiled.starting_threads.push(*id);
             }
-            if program.functions.get(&id).is_some_and(|it| builds_tables(*it)) && building.insert(id) {
-                compiled.reachable_stubs.push(id);
+            if *builds_tables && building.insert(*id) {
+                compiled.reachable_stubs.push(*id);
             }
         }
     }
     compiled.starting_threads.sort_by(|a, b| a.to_bits().cmp(&b.to_bits()));
-    let text = if is_wanted { program.layout_text(&layout) } else { String::new() };
-    Ok((compiled, text))
+    Ok(compiled)
 }

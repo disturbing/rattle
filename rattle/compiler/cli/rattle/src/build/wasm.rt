@@ -6,32 +6,59 @@
 
 use crate::proved::worded;
 use backend::Program;
-use base::ItemId;
+use base::{ItemId, Name};
 use cli::arguments::{Arguments, Level};
 use cli::{disk, messages};
 use codegen::Unit;
 use pool::Pool;
 use std::collections::HashMap;
+use std::sync::Arc;
 use wasm32::{Error, Rewrites, Source, name_section};
 
 /// How many functions a message names.
 const MOST_NAMED: usize = 10;
 
-/// The names of some functions, for a message.
-#[never_panics]
-fn named(units: &[Unit], ids: &[ItemId]) -> String {
-    let mut text = String::new();
-    for id in ids.iter().take(MOST_NAMED) {
-        text.push_str("\n  ");
-        let mut name = format!("the function {}", id.to_bits());
-        for unit in units {
-            for it in unit.functions() {
-                if it.id() == *id {
-                    name = String::from(it.name().as_str());
+/// Where the names of the functions are.
+#[derive(Clone, Copy)]
+enum Names<'a> {
+    In(&'a [Unit]),
+    Kept(&'a wasm32_input::Kept),
+}
+
+impl<'a> Names<'a> {
+    #[never_panics]
+    fn all_of(self, ids: &[ItemId]) -> HashMap<ItemId, &'a str> {
+        let mut texts = HashMap::new();
+        match self {
+            Names::In(units) => {
+                for unit in units {
+                    for it in unit.functions() {
+                        texts.insert(it.id(), it.name().as_str());
+                    }
+                }
+            }
+            Names::Kept(kept) => {
+                for id in ids {
+                    if let Some(text) = kept.name_of(*id) {
+                        texts.insert(*id, text);
+                    }
                 }
             }
         }
-        text.push_str(&name);
+        texts
+    }
+}
+
+/// The names of some functions, for a message.
+#[never_panics]
+fn named(names: Names<'_>, ids: &[ItemId]) -> String {
+    let (mut text, texts) = (String::new(), names.all_of(ids));
+    for id in ids.iter().take(MOST_NAMED) {
+        text.push_str("\n  ");
+        match texts.get(id) {
+            Some(name) => text.push_str(name),
+            None => text.push_str(&format!("the function {}", id.to_bits())),
+        }
     }
     if ids.len() > MOST_NAMED {
         text.push_str(&format!("\n  and {} more", ids.len().saturating_sub(MOST_NAMED)));
@@ -42,8 +69,7 @@ fn named(units: &[Unit], ids: &[ItemId]) -> String {
 #[never_panics]
 #[unconfined]
 pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Vec<u8>, String> {
-    let is_o3 = matches!(arguments.level(), Level::O3);
-    let units = worded(arguments, wasm32_input::units(program, is_o3, pool))?;
+    let units = worded(arguments, wasm32_input::units(program, is_o3(arguments), pool))?;
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for unit in &units {
         for it in unit.functions() {
@@ -54,8 +80,71 @@ pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> R
         }
     }
     let source = Source { limits: program.limits, main: program.main, functions, declarations };
-    let rewrites = if is_o3 { Rewrites::SinkingAndChecks } else { Rewrites::None };
-    let built = match wasm32::compile(&source, rewrites) {
+    finished(arguments, &source, Names::In(&units), &mut wasm32::Kept::new(), pool)
+}
+
+#[never_panics]
+fn is_o3(arguments: &Arguments<'_>) -> bool {
+    matches!(arguments.level(), Level::O3)
+}
+
+/// What an incremental build keeps for its next module.
+#[derive(Drop)]
+pub struct State {
+    input: wasm32_input::Kept,
+    code: wasm32::Kept,
+}
+
+impl State {
+    #[never_panics]
+    pub fn new() -> Self {
+        State { input: wasm32_input::Kept::new(), code: wasm32::Kept::new() }
+    }
+
+    /// The module that `module` would give for these crates, with its notes and errors. `None` if the program has to go
+    /// through all the checks of a fresh build, some of which will refuse it.
+    #[never_panics]
+    #[unconfined]
+    pub fn module(
+        &mut self,
+        arguments: &Arguments<'_>,
+        crates: &[Arc<Unit>],
+        foreign: &[Name],
+        pool: &Pool,
+    ) -> Option<Result<Vec<u8>, String>> {
+        let main = ItemId::root(arguments.crate_name).child("main");
+        if is_o3(arguments) || !self.input.take(crates, main, arguments.limits, pool) {
+            return None;
+        }
+        // No two items have one id, so what is left of `steps::check_ids` is the name that `main` has to have.
+        if matches!(self.input.name_of(main), Some(name) if name != format!("{}::main", arguments.crate_name))
+            || foreign.iter().any(|it| self.input.has(object::foreign_id(it.as_str())))
+        {
+            return None;
+        }
+        let items = self.input.items();
+        let source = Source {
+            limits: arguments.limits,
+            main,
+            functions: items.functions,
+            declarations: items.declarations,
+        };
+        Some(finished(arguments, &source, Names::Kept(&self.input), &mut self.code, pool))
+    }
+}
+
+/// Compiles what is left of the program, and refuses what a module can't do.
+#[never_panics]
+#[unconfined]
+fn finished(
+    arguments: &Arguments<'_>,
+    source: &Source<'_>,
+    texts: Names<'_>,
+    kept: &mut wasm32::Kept,
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let rewrites = if is_o3(arguments) { Rewrites::SinkingAndChecks } else { Rewrites::None };
+    let built = match wasm32::compile_again(source, rewrites, kept, pool) {
         Ok(built) => built,
         Err(Error::Main) => {
             let main = format!("{}::main", arguments.crate_name);
@@ -64,13 +153,13 @@ pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> R
         Err(error) => return Err(format!("error: no module of WebAssembly: {}", error.text())),
     };
     if !built.reachable_stubs.is_empty() {
-        let names = named(&units, &built.reachable_stubs);
+        let names = named(texts, &built.reachable_stubs);
         return Err(format!(
             "error: the program reaches functions that `--target wasm32` can't compile yet:{names}"
         ));
     }
     if !built.starting_threads.is_empty() {
-        let names = named(&units, &built.starting_threads);
+        let names = named(texts, &built.starting_threads);
         return Err(format!(
             "error: `--target wasm32` has no threads, and the program reaches code that starts one:{names}"
         ));
@@ -84,12 +173,11 @@ pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> R
     disk::note("no theorem covers the WebAssembly that this backend writes")?;
     let mut module = built.module;
     if arguments.keeps_wasm_names {
-        let mut texts = HashMap::new();
-        for unit in &units {
-            for it in unit.functions() {
-                texts.insert(it.id(), it.name().as_str());
-            }
+        let mut ids = Vec::new();
+        for (_, id) in &built.numbers {
+            ids.push(*id);
         }
+        let texts = texts.all_of(&ids);
         let mut names = Vec::new();
         for (index, id) in &built.numbers {
             if let Some(text) = texts.get(id) {

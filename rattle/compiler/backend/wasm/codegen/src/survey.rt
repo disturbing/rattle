@@ -1,209 +1,371 @@
 // Copyright 2026 d-rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a program needs, and in which order the module has it.
+//! What a program needs, made as it is found, and in which order the module has it.
 //!
-//! The AnTT backend takes this as a hint, that a build finds by rounds of `RattleMini.Survey`: its theorem holds
-//! for every layout that `module_of` takes. So nothing here has to be proved, but both sides order items by the
-//! same hash, so that their modules can be compared.
+//! The AnTT backend takes the order as a hint, that a build finds by rounds of `RattleMini.Survey`: its theorem holds
+//! for every layout that `module_of` takes. So nothing about the order has to be proved, but both sides order items
+//! by the same hash, so that their modules can be compared.
+//!
+//! Each function is compiled once, by itself, and leaves open where the items that it names are. So a later build
+//! can take it as it is (`sources.rt`).
 
-use crate::mini::data::needs_in;
+use crate::bodies::functions::or_stub;
+use crate::encoder::Encoded;
+use crate::mini::data::{Chunk, Datum};
 use crate::mini::program::{Places, Program};
-use crate::mini::words::{Callee, Item};
+use crate::mini::words::Item;
 use crate::program::{Error, Layout};
+use crate::sources::Sources;
+use crate::table::{Handles, Numbered, Table, Thing, renumbered};
+use crate::{Rewrites, Source, builds_tables, rewritten, starts_thread};
 use base::ItemId;
-use layout::{Concrete, View};
-use mir::{Format, Ty};
+use layout::{ItemMap, Types};
+use mir::{Declaration, PackedDeclaration};
+use pool::Pool;
 use std::collections::{HashMap, HashSet};
 
-const MODULUS: u128 = 1_000_000_000_000_000_003;
-
-fn times_plus(a: u64, b: u64, c: u128) -> u64 {
-    ((a as u128 * b as u128).saturating_add(c) % MODULUS) as u64
+/// The program, as every thread reads it.
+#[derive(Drop)]
+pub struct Shared<'a> {
+    pub source: &'a Source<'a>,
+    pub rewrites: Rewrites,
+    pub statics: HashMap<ItemId, &'a PackedDeclaration>,
+    /// The ids of the statics.
+    pub listed: HashSet<ItemId>,
 }
 
-/// Some steps of a hash, which make `so_far` into `so_far * times + plus`. A type can have exponentially many parts,
-/// so the steps of each are worked out once. `RattleMini.Linker.Directory` goes through them all.
-#[derive(Clone, Copy)]
-struct Mix {
-    times: u64,
-    plus: u64,
-}
-
-impl Mix {
-    const NONE: Mix = Mix { times: 1, plus: 0 };
-
-    /// `mix` there.
-    fn and(self, next: u128) -> Mix {
-        const FACTOR: u64 = (0x1e37_79b9_7f4a_7c15 % MODULUS) as u64;
-        self.then(Mix { times: FACTOR, plus: (next.saturating_add(1) % MODULUS) as u64 })
-    }
-
-    fn then(self, next: Mix) -> Mix {
-        Mix {
-            times: times_plus(self.times, next.times, 0),
-            plus: times_plus(self.plus, next.times, next.plus as u128),
-        }
-    }
-
-    fn from(self, so_far: u64) -> u64 {
-        times_plus(so_far, self.times, self.plus as u128)
-    }
-}
-
-/// The steps of the types so far.
-type Mixes = HashMap<Concrete, Mix>;
-
-fn scalar_number(ty: Ty) -> u128 {
-    match ty {
-        Ty::Int(own) => own.width() as u128 + if own.is_signed() { 1 } else { 0 },
-        Ty::Float(Format::Binary32) => 34,
-        Ty::Float(Format::Binary64) => 66,
-        Ty::MaybeNan(Format::Binary32) => 35,
-        Ty::MaybeNan(Format::Binary64) => 67,
-        Ty::Bool => 1,
-        Ty::RawPointer => 2,
-        Ty::NonNull => 3,
-        _ => 0,
-    }
-}
-
-/// An item, and what it names.
-type Need = (Item, Vec<Item>);
-
-impl<'a> Program<'a> {
-    #[partial]
-    fn mix_type(&self, known: &mut Mixes, ty: Concrete) -> Mix {
-        if let Some(found) = known.get(&ty) {
-            return *found;
-        }
-        let Some(view) = self.types.try_view(ty) else {
-            return Mix::NONE;
-        };
-        let found = match view {
-            View::Scalar(own) => Mix::NONE.and(scalar_number(own).saturating_mul(8)),
-            View::Array(element, count) => {
-                Mix::NONE.and(8 * count as u128 + 1).then(self.mix_type(known, element))
-            }
-            View::Simd(lane, count) => {
-                Mix::NONE.and(8 * count as u128 + 2).then(self.mix_type(known, lane))
-            }
-            View::MaybeUninit(inner) => Mix::NONE.and(3).then(self.mix_type(known, inner)),
-            View::Const(n) => {
-                Mix::NONE.and(8 * (n >> 32) as u128 + 4).and((n & 0xffff_ffff) as u128)
-            }
-            View::Instance(id) => {
-                let own = Mix::NONE.and(8 * id.to_bits() as u128 + 5);
-                self.mix_types(known, own, &self.arguments_of(ty)).and(7)
-            }
-            View::Witness(id) => {
-                let own = Mix::NONE.and(8 * id.to_bits() as u128 + 6);
-                self.mix_types(known, own, &self.arguments_of(ty)).and(7)
-            }
-        };
-        known.insert(ty, found);
-        found
-    }
-
-    #[partial]
-    fn mix_types(&self, known: &mut Mixes, first: Mix, all: &[Concrete]) -> Mix {
-        let mut found = first;
-        for ty in all {
-            found = found.then(self.mix_type(known, *ty));
-        }
-        found
-    }
-
-    fn hash(&self, known: &mut Mixes, item: &Item) -> u64 {
-        let start = Mix::NONE;
-        match item {
-            Item::Function(it) => {
-                self.mix_types(known, start.and(it.id.to_bits() as u128), &it.generic_args).from(1)
-            }
-            Item::Descriptor(it) => {
-                self.mix_types(known, start.and(it.id.to_bits() as u128), &it.generic_args).from(2)
-            }
-            Item::Table(of) => self.mix_type(known, *of).from(3),
-            Item::Static(id) if id.to_bits() == 2001 => 1,
-            Item::Static(id) => start.and(id.to_bits() as u128).from(4),
-            Item::Local(id) => start.and(id.to_bits() as u128).from(5),
-        }
-    }
-
-    fn needs_of(&mut self, listed: &HashSet<ItemId>, item: &Item) -> Result<Vec<Item>, Error> {
-        match item {
-            Item::Function(callee) => {
-                self.function_code(callee);
-                Ok(self.places.take_noted())
-            }
-            Item::Descriptor(callee) => Ok(vec![Item::Function(callee.clone())]),
-            _ => Ok(needs_in(&self.datum_of(listed, item)?.chunks)),
-        }
-    }
-
-    /// Everything that `main` and the statics need, and what each item names.
-    pub fn survey(&mut self, statics: &[ItemId]) -> Result<(Layout, Needs), Error> {
-        self.places = Places::survey();
-        let mut listed = HashSet::new();
-        let main = Callee { id: self.main, generic_args: Vec::new() };
-        let mut waiting = vec![Item::Function(main.clone())];
-        for id in statics {
-            listed.insert(*id);
-            waiting.push(Item::Static(*id));
-        }
-        let mut seen = HashSet::new();
-        let mut needs: Vec<Need> = Vec::new();
-        while let Some(item) = waiting.pop() {
-            if !seen.insert(item.clone()) {
-                continue;
-            }
-            let mut named = self.needs_of(&listed, &item)?;
-            let mut own = HashSet::new();
-            named.retain(|it| own.insert(it.clone()));
-            waiting.extend_from_slice(&named);
-            needs.push((item, named));
-        }
-
-        let mut order: Vec<(u64, Item)> = Vec::new();
-        let mut known = HashMap::new();
-        for it in &needs {
-            order.push((self.hash(&mut known, &it.0), it.0.clone()));
-        }
-        order.sort_by(|a, b| a.0.cmp(&b.0));
-        let (mut callees, mut datums) = (vec![main.clone()], Vec::new());
-        for (_, item) in order {
-            match item {
-                Item::Function(callee) => {
-                    if callee != main {
-                        callees.push(callee);
-                    }
-                }
-                other => datums.push(other),
-            }
-        }
-        let layout = Layout { callees, datums, statics: statics.to_vec() };
-        Ok((layout, Needs { needs: needs.into_iter().collect() }))
-    }
+/// Part of a datum, with the thing that a pointer is to.
+#[derive(Drop)]
+pub enum Part {
+    Literal(Vec<u8>),
+    Zeros(u64),
+    Pointer(u32, u64),
+    /// The function's place in the table.
+    Index(u32),
 }
 
 #[derive(Drop)]
-pub struct Needs {
-    needs: HashMap<Item, Vec<Item>>,
+pub enum Contents {
+    Function {
+        code: Encoded,
+        is_stub: bool,
+        starts_thread: bool,
+        builds_tables: bool,
+    },
+    Datum { parts: Vec<Part>, align: u64 },
+    /// It has no bytes, which would be a mistake in what the front end gave.
+    Nothing,
 }
 
-impl Needs {
-    /// What `first` can reach by calls, pointers to functions, tables and statics.
-    pub fn reached_from(&self, first: Item) -> HashSet<Item> {
-        let mut seen = HashSet::new();
-        let mut waiting = vec![first];
-        while let Some(item) = waiting.pop() {
-            if !seen.insert(item.clone()) {
-                continue;
+/// An item, without where the others are.
+#[derive(Drop)]
+pub struct Made {
+    pub contents: Contents,
+    /// The things that it names, each once, in the order that its code numbers them.
+    pub names: Vec<u32>,
+    /// The build that made it.
+    at: u64,
+}
+
+/// What one thread made. The names count in its own table.
+#[derive(Drop)]
+struct Batch {
+    table: Table,
+    made: Vec<(u32, Made)>,
+}
+
+/// The fewest items that a thread takes at once: a table for the types isn't free.
+const LEAST_AT_ONCE: usize = 4;
+
+const MOST_AT_ONCE: usize = 64;
+
+fn function_of(
+    rewrites: Rewrites,
+    sources: &Sources,
+    program: &mut Program<'_>,
+    numbered: &mut Numbered,
+    id: ItemId,
+    generic_args: Option<Vec<layout::Concrete>>,
+) -> Made {
+    let own = sources.function_at(id);
+    let changed = own.and_then(|it| rewritten(it, rewrites));
+    let function = match &changed {
+        Some(it) => Some(it),
+        None => own,
+    };
+    let found = match (function, &generic_args) {
+        (Some(it), Some(all)) => program.function_code(it, all),
+        _ => None,
+    };
+    let is_stub = found.is_none();
+    let mut names = Vec::new();
+    for item in &program.places.take_noted() {
+        names.push(numbered.thing(&program.types, item));
+    }
+    Made {
+        contents: Contents::Function {
+            code: Encoded::of(&or_stub(found)),
+            is_stub,
+            starts_thread: function.is_some_and(|it| starts_thread(it)),
+            builds_tables: function.is_some_and(|it| builds_tables(it)),
+        },
+        names,
+        at: sources.now(),
+    }
+}
+
+fn datum_made(at: u64, program: &Program<'_>, numbered: &mut Numbered, found: Option<Datum>) -> Made {
+    let Some(it) = found else {
+        return Made { contents: Contents::Nothing, names: Vec::new(), at };
+    };
+    let (mut parts, mut names) = (Vec::new(), Vec::new());
+    for chunk in it.chunks {
+        parts.push(match chunk {
+            Chunk::Literal(bytes) => Part::Literal(bytes),
+            Chunk::Zeros(size) => Part::Zeros(size),
+            Chunk::Pointer(item, addend) => {
+                let thing = numbered.thing(&program.types, &item);
+                names.push(thing);
+                Part::Pointer(thing, addend)
             }
-            if let Some(named) = self.needs.get(&item) {
-                waiting.extend_from_slice(named);
+        });
+    }
+    Made { contents: Contents::Datum { parts, align: it.align }, names, at }
+}
+
+fn batch_of(shared: &Shared<'_>, sources: &Sources, items: &ItemMap, table: &Table, things: &[u32]) -> Batch {
+    let at = sources.now();
+    let mut program = Program {
+        types: Types::new(items),
+        statics: &shared.statics,
+        places: Places::new(),
+    };
+    let (mut handles, mut numbered, mut made) = (Handles::new(), Numbered::new(), Vec::new());
+    for number in things {
+        let it = match table.thing(*number) {
+            Some(Thing::Function(id, all)) => {
+                let all = handles.handles(table, &mut program.types, all);
+                function_of(shared.rewrites, sources, &mut program, &mut numbered, *id, all)
+            }
+            Some(Thing::Table(of)) => {
+                let found = match handles.handle(table, &mut program.types, *of) {
+                    Some(of) => program.table_datum(of),
+                    None => None,
+                };
+                datum_made(at, &program, &mut numbered, found)
+            }
+            Some(Thing::Static(id)) => {
+                let found = program.static_datum(&shared.listed, *id);
+                datum_made(at, &program, &mut numbered, found)
+            }
+            Some(Thing::Local(id)) => {
+                let found = program.local_datum(*id);
+                datum_made(at, &program, &mut numbered, found)
+            }
+            // `make` has made it.
+            Some(Thing::Descriptor(..)) | None => continue,
+        };
+        made.push((*number, it));
+    }
+    Batch { table: numbered.table, made }
+}
+
+/// Every thing's number in `numbers`, each once.
+fn renumber(made: &mut Made, numbers: &[u32]) {
+    for it in made.names.iter_mut() {
+        *it = renumbered(numbers, *it);
+    }
+    if let Contents::Datum { parts, .. } = &mut made.contents {
+        let mut own = HashSet::new();
+        made.names.retain(|it| own.insert(*it));
+        for part in parts.iter_mut() {
+            if let Part::Pointer(thing, _) = part {
+                *thing = renumbered(numbers, *thing);
             }
         }
-        seen
+    }
+}
+
+/// The types and impls. The first item with an id is the one that counts.
+fn items_of(source: &Source<'_>) -> ItemMap {
+    let mut items = ItemMap::new(source.limits);
+    for (id, it) in source.declarations.iter().rev() {
+        let own = it.get();
+        if !matches!(own, Declaration::Static(_)) {
+            items.insert(*id, &own);
+        }
+    }
+    items
+}
+
+/// The things so far, and what was made of each, in this build or an earlier one.
+#[derive(Drop)]
+pub struct Things {
+    pub table: Table,
+    pub sources: Sources,
+    made: Vec<Option<Made>>,
+}
+
+impl Things {
+    pub fn new() -> Self {
+        Things { table: Table::new(), sources: Sources::new(), made: Vec::new() }
+    }
+
+    pub fn made(&self, thing: u32) -> Option<&Made> {
+        self.made.get(thing as usize)?.as_ref()
+    }
+
+    fn put(&mut self, thing: u32, made: Made) {
+        while self.made.len() <= thing as usize {
+            self.made.push(None);
+        }
+        if let Some(slot) = self.made.get_mut(thing as usize) {
+            *slot = Some(made);
+        }
+    }
+
+    /// Whether nothing has changed that it was made from.
+    fn is_good(&self, thing: u32) -> bool {
+        match (self.made(thing), self.table.thing(thing)) {
+            (Some(made), Some(it)) => self.sources.stamp(it) <= made.at,
+            _ => false,
+        }
+    }
+
+    /// Makes each of these that an earlier build hasn't left as it has to be.
+    fn make(&mut self, shared: &Shared<'_>, items: &mut Option<ItemMap>, wanted: &[u32], pool: &Pool) {
+        let mut others = Vec::new();
+        for number in wanted {
+            if self.is_good(*number) {
+                continue;
+            }
+            let function = match self.table.thing(*number) {
+                // It holds its function's number, which is the function's entry in the table.
+                Some(Thing::Descriptor(id, all)) => Thing::Function(*id, all.clone()),
+                _ => {
+                    others.push(*number);
+                    continue;
+                }
+            };
+            let function = self.table.add_thing(function);
+            let contents = Contents::Datum { parts: vec![Part::Index(function)], align: 8 };
+            self.put(*number, Made { contents, names: vec![function], at: self.sources.now() });
+        }
+        if others.is_empty() {
+            return;
+        }
+
+        let at_once = others.len().checked_div(pool.threads().saturating_mul(4)).unwrap_or(1);
+        let mut groups = Vec::new();
+        let mut group = Vec::new();
+        for number in others {
+            group.push(number);
+            if group.len() >= at_once.clamp(LEAST_AT_ONCE, MOST_AT_ONCE) {
+                groups.push(std::mem::take(&mut group));
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        let items = &*items.get_or_insert_with(|| items_of(shared.source));
+        let (table, sources) = (&self.table, &self.sources);
+        let batches = pool.map(&groups, |group: &Vec<u32>| batch_of(shared, sources, items, table, group));
+        for batch in batches {
+            let numbers = self.table.take_in(&batch.table);
+            for (number, mut made) in batch.made {
+                renumber(&mut made, &numbers);
+                self.put(number, made);
+            }
+        }
+        self.sources.note_shapes(&self.table);
+    }
+
+    /// Everything that `main` and the statics need, in the order that the module has it.
+    pub fn survey(
+        &mut self,
+        shared: &Shared<'_>,
+        main: ItemId,
+        statics: &[ItemId],
+        pool: &Pool,
+    ) -> Result<Layout, Error> {
+        let main = self.table.add_thing(Thing::Function(main, Vec::new()));
+        let mut wave = vec![main];
+        for id in statics {
+            wave.push(self.table.add_thing(Thing::Static(*id)));
+        }
+        let (mut seen, mut found, mut items) = (Marks::new(), Vec::new(), None);
+        while !wave.is_empty() {
+            wave.retain(|it| seen.mark(*it));
+            self.make(shared, &mut items, &wave, pool);
+            let mut next = Vec::new();
+            for it in &wave {
+                if let Some(made) = self.made(*it) {
+                    next.extend_from_slice(&made.names);
+                }
+            }
+            found.append(&mut wave);
+            wave = next;
+        }
+
+        let mut order: Vec<(u64, u32)> = Vec::new();
+        for it in &found {
+            order.push((self.table.hash(*it), *it));
+        }
+        order.sort_by(|a, b| a.0.cmp(&b.0));
+        let (mut callees, mut datums) = (vec![main], Vec::new());
+        for (_, it) in order {
+            match self.table.thing(it) {
+                Some(Thing::Function(..)) => {
+                    if it != main {
+                        callees.push(it);
+                    }
+                }
+                _ => datums.push(it),
+            }
+        }
+        Ok(Layout { callees, datums, statics: statics.to_vec() })
+    }
+
+    /// What `first` can reach by calls, pointers to functions, tables and statics, in the order that it is found.
+    pub fn reached_from(&self, first: u32) -> Vec<u32> {
+        let (mut seen, mut found, mut waiting) = (Marks::new(), Vec::new(), vec![first]);
+        while let Some(it) = waiting.pop() {
+            if seen.mark(it) {
+                found.push(it);
+                if let Some(made) = self.made(it) {
+                    waiting.extend_from_slice(&made.names);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// A set of numbers.
+#[derive(Drop)]
+pub struct Marks {
+    all: Vec<bool>,
+}
+
+impl Marks {
+    pub fn new() -> Self {
+        Marks { all: Vec::new() }
+    }
+
+    /// Whether it is new.
+    pub fn mark(&mut self, number: u32) -> bool {
+        let index = number as usize;
+        if index >= self.all.len() {
+            self.all.resize(index.saturating_add(1), false);
+        }
+        match self.all.get_mut(index) {
+            Some(slot) => !std::mem::replace(slot, true),
+            None => false,
+        }
+    }
+
+    pub fn has(&self, number: u32) -> bool {
+        self.all.get(number as usize).copied().unwrap_or(false)
     }
 }
