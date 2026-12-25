@@ -6,23 +6,22 @@ on:
 permissions:
   contents: read
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 15
+  linux-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Install and build as the notes say
-        shell: powershell
+      - name: Install with the proofs, and prove a program that prints
         run: |
-          $ErrorActionPreference = 'Stop'
-          irm https://github.com/disturbing/rattle/releases/download/toolchain-292dc674a/install.ps1 | iex
-          $rattle = "$env:LOCALAPPDATA\Programs\Rattle\rattle-292dc674a-x86_64-windows"
-          $lib = "$rattle\lib"
-          $env:Path = "$rattle\bin;$env:Path"
-          $ErrorActionPreference = 'Continue'
-          [IO.File]::WriteAllText("$pwd\hello.rt", "fn main() { println!(`"hello`"); }`n")
-          rattle build --unproved --target wasm32 --crate-name hello --output hello.wasm (Get-Content "$lib\wasm32\std.crates") hello=hello.rt,core,std
-          if ("$(node "$lib\..\wasm\run.mjs" hello.wasm 2>$null)" -eq 'hello') { 'ok wasm32' } else { 'BAD wasm32'; exit 1 }
-          rattle build --unproved --crate-name hello --output hello.exe (Get-Content "$lib\x86_64-windows\std.crates") hello=hello.rt,core,std
-          if ("$(.\hello.exe)" -eq 'hello') { 'ok hello.exe' } else { 'BAD exe'; exit 1 }
-          1..3 | % { (Measure-Command { rattle build --unproved --crate-name hello --output hello.exe (Get-Content "$lib\x86_64-windows\std.crates") hello=hello.rt,core,std 2>$null }).TotalMilliseconds }
-          exit 0
+          set -euo pipefail
+          curl -fsSL https://github.com/disturbing/rattle/releases/download/toolchain-f4088922c/install.sh | RATTLE_PROOFS=1 sh
+          folder=$(echo ~/.rattle/rattle-*)
+          printf '#[unconfined]\nfn main() {\n    println!("hello");\n}\n' > hello.rt
+          below=() theorems=()
+          for crate in core os access global alloc heap std; do
+            below+=(--interface "$folder/lib/x86_64-linux/$crate.rti" --contracts "$folder/proofs/$crate.contracts")
+            theorems+=("$folder/proofs/$crate.theorem")
+          done
+          read -ra logic <<< "--checked-logic $folder/checked $(cat "$folder/logic.words")"
+          ~/.local/bin/rattle theorem --crate-name hello --output hello.theorem "${logic[@]}" "${below[@]}" --untracked hello.rt
+          ~/.local/bin/rattle verdict --crate-name hello --output hello "${logic[@]}" "${theorems[@]}" hello.theorem
+          test "$(./hello)" = hello && echo "ok proved hello"
