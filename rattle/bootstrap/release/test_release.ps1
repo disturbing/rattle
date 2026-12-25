@@ -83,7 +83,7 @@ Copy-Item "$reference\programs\*" $programs
 $names = (Get-ChildItem "$programs\*.rt").BaseName
 $library = Get-Content "$folder\lib\x86_64-windows\std.crates"
 foreach ($level in @(), @('--baseline')) {
-    foreach ($name in 'hello', 'grades', 'word_frequency') {
+    foreach ($name in 'hello', 'library_loans', 'word_frequency') {
         $built = Run $rattle (@('build', '--unproved') + $level + @('--crate-name', $name, '--output', "$name.exe") + $library + "$name=programs/$name.rt,core,std")
         if ($built.Code -ne 0) { Fail "$name.exe $level is not built: $($built.Said)"; continue }
         $ran = Run "$work\$name.exe" @()
