@@ -102,7 +102,7 @@ fn low_half(bits: u128) -> u64 {
 }
 
 fn neg_off(d: u64) -> i64 {
-    0i64.wrapping_sub(d as i64)
+    0i64.wrapping_sub(d.cast_signed())
 }
 
 fn align_up(v: u64, align: u64) -> u64 {
@@ -605,7 +605,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Width::B8
                         };
                         self.b
-                            .store_at(w, XZR, dst_reg, dst_off.wrapping_add(done as i64));
+                            .store_at(w, XZR, dst_reg, dst_off.wrapping_add(done.cast_signed()));
                         done = done.wrapping_add(w.bytes());
                     }
                 }
@@ -721,7 +721,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         // Load raw tag bytes into X9
         let w = Width::from_bytes(tag_sz);
         self.b
-            .load_at(w, X9, base, base_off.wrapping_add(tag_off as i64));
+            .load_at(w, X9, base, base_off.wrapping_add(tag_off.cast_signed()));
 
         // Fast path: identity mapping tag_of_variant(v) == Some(v) for all v
         let mut is_identity = untagged.is_none();
@@ -1185,7 +1185,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.write_operand_to(
                             fop,
                             FP,
-                            neg_off(h.depth).wrapping_add((foff as i64)),
+                            neg_off(h.depth).wrapping_add(foff.cast_signed()),
                         )?;
                     }
                     fi = fi.wrapping_add(1);
@@ -1197,7 +1197,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Width::from_bytes(tag_sz),
                             X9,
                             FP,
-                            neg_off(h.depth).wrapping_add((tag_off as i64)),
+                            neg_off(h.depth).wrapping_add(tag_off.cast_signed()),
                         );
                     }
                 }
@@ -1220,7 +1220,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             FP,
                             neg_off(h.depth),
                             FP,
-                            neg_off(sh.depth).wrapping_add((foff as i64)),
+                            neg_off(sh.depth).wrapping_add(foff.cast_signed()),
                             h.size,
                         );
                     }
@@ -1481,9 +1481,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cmp_imm(X6, 0));
                                 self.b.emit(cset(X6, Cond::Ne));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::OverflowingSub => {
                             if let Some(&borrow_op) = ops.get(2) {
@@ -1512,9 +1512,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cset(X9, Cond::Lo));
                                 self.b.emit(orr_reg(X6, X6, X9));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::OverflowingMul => {
                             emit_mul_256(&mut self.b, signed);
@@ -1530,9 +1530,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cmp_imm(X10, 0));
                                 self.b.emit(cset(X9, Cond::Ne));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X9, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X9, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::WideningMul => {
                             emit_mul_256(&mut self.b, signed);
@@ -1564,10 +1564,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                     self.b.emit(adc_reg(X7, X7, XZR));
                                 }
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
-                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()).wrapping_add(8));
                         }
                         mir::WideOp::WideningCarrylessMul => {
                             // 128x128 carryless multiply: A=(X0,X1), B=(X2,X3) -> low=(X4,X5), high=(X6,X7)
@@ -1609,10 +1609,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.emit(lsl_imm(X0, X0, 1));
                             self.b.emit(sub_imm(X12, X12, 1));
                             self.b.cbnz(X12, lp);
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
-                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()).wrapping_add(8));
                         }
                     }
                 } else {
@@ -1638,8 +1638,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     } else {
                         Width::B8
                     };
-                    self.b.store_at(w0, X0, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                    self.b.store_at(w1, X2, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                    self.b.store_at(w0, X0, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                    self.b.store_at(w1, X2, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                 }
             }
             Intrinsic::Select(_) => {
@@ -2060,7 +2060,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         self.emit_mask_lane_cond(mask, i)?;
                         self.load_lane(*a_op, i, X1)?;
                         self.load_lane(*b_op, i, X2)?;
@@ -2078,7 +2078,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         match inner {
                             Rvalue::Operand(splat_op) => {
                                 self.load_lane(*splat_op, i, X0)?;
@@ -2218,7 +2218,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     while i < count {
                         self.b.load_imm(X0, i);
                         self.b
-                            .store_at(lw, X0, FP, neg_off(h.depth).wrapping_add((i.wrapping_mul(lsz)) as i64));
+                            .store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(i.wrapping_mul(lsz).cast_signed()));
                         i = i.wrapping_add(1);
                     }
                 }
@@ -2246,7 +2246,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         } else {
                             self.load_lane(*second, idx.wrapping_sub(fcount), X0)?;
                         }
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2300,7 +2300,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.load_at(lw, X0, X10, 0);
 
                         self.b.bind(got_lane);
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2354,7 +2354,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.emit(movz(X0, 0, 0));
 
                         self.b.bind(got_lane);
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2373,7 +2373,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.emit_mask_lane_cond(mask, i)?;
                         self.b.emit(cmp_imm(X0, 0));
                         self.b.emit(cset(X0, Cond::Ne));
-                        self.b.store_at(Width::B8, X0, FP, neg_off(h.depth).wrapping_add(i as i64));
+                        self.b.store_at(Width::B8, X0, FP, neg_off(h.depth).wrapping_add(i.cast_signed()));
                         i = i.wrapping_add(1);
                     }
                 }
@@ -2384,7 +2384,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let inactive = self.b.new_label();
                         let got = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
@@ -2406,7 +2406,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let inactive = self.b.new_label();
                         let got = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
@@ -2429,7 +2429,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let skip = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
                         self.b.cbz(X0, skip);
@@ -2492,7 +2492,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
             let lw = Width::from_bytes(lsz);
             self.b
-                .load_at(lw, dst, FP, neg_off(lh.depth).wrapping_add((lane.wrapping_mul(lsz)) as i64));
+                .load_at(lw, dst, FP, neg_off(lh.depth).wrapping_add(lane.wrapping_mul(lsz).cast_signed()));
         } else {
             self.load_word(op, dst);
         }
@@ -2937,7 +2937,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.sub_const(X9, FP, self.home(l).depth);
                         }
                         self.b
-                            .store_at(Width::B64, X9, SP, ((ai.wrapping_sub(6)) as i64).wrapping_mul(8));
+                            .store_at(Width::B64, X9, SP, (ai.wrapping_sub(6) as u64).cast_signed().wrapping_mul(8));
                         ai = ai.wrapping_add(1);
                     }
 
@@ -3272,7 +3272,7 @@ fn function_code(
             let source = if pi < 6 {
                 arg_reg(pi)
             } else {
-                let off = 16i64.wrapping_add(((pi.wrapping_sub(6)) as i64).wrapping_mul(8));
+                let off = 16i64.wrapping_add((pi.wrapping_sub(6) as u64).cast_signed().wrapping_mul(8));
                 ctx.b.load_at(Width::B64, X11, FP, off);
                 X11
             };

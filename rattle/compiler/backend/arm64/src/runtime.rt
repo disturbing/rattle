@@ -1934,7 +1934,7 @@ fn rattle_param_fp_off(r_idx: usize) -> i64 {
     if r_idx < 6 {
         (-16i64).wrapping_sub((r_idx as i64).wrapping_mul(8))
     } else {
-        16i64.wrapping_add(((r_idx.wrapping_sub(6)) as i64).wrapping_mul(8))
+        16i64.wrapping_add((r_idx.wrapping_sub(6) as u64).cast_signed().wrapping_mul(8))
     }
 }
 
@@ -1943,18 +1943,18 @@ fn rattle_param_fp_off(r_idx: usize) -> i64 {
 #[partial]
 pub(crate) fn emit_load_nbytes(b: &mut CodeBuf, dst: u32, base: u32, off: u64, size: u64) {
     if size == 8 {
-        b.load_at(Width::B64, dst, base, off as i64);
+        b.load_at(Width::B64, dst, base, off.cast_signed());
     } else if size == 4 {
-        b.load_at(Width::B32, dst, base, off as i64);
+        b.load_at(Width::B32, dst, base, off.cast_signed());
     } else if size == 2 {
-        b.load_at(Width::B16, dst, base, off as i64);
+        b.load_at(Width::B16, dst, base, off.cast_signed());
     } else if size == 1 {
-        b.load_at(Width::B8, dst, base, off as i64);
+        b.load_at(Width::B8, dst, base, off.cast_signed());
     } else {
         b.emit(movz(dst, 0, 0));
         let mut bi: u64 = 0;
         while bi < size && bi < 8 {
-            b.load_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+            b.load_at(Width::B8, X11, base, off.wrapping_add(bi).cast_signed());
             if bi > 0 {
                 b.emit(lsl_imm(X11, X11, bi.wrapping_mul(8) as u32));
             }
@@ -1968,21 +1968,21 @@ pub(crate) fn emit_load_nbytes(b: &mut CodeBuf, dst: u32, base: u32, off: u64, s
 #[partial]
 pub(crate) fn emit_store_nbytes(b: &mut CodeBuf, src: u32, base: u32, off: u64, size: u64) {
     if size == 8 {
-        b.store_at(Width::B64, src, base, off as i64);
+        b.store_at(Width::B64, src, base, off.cast_signed());
     } else if size == 4 {
-        b.store_at(Width::B32, src, base, off as i64);
+        b.store_at(Width::B32, src, base, off.cast_signed());
     } else if size == 2 {
-        b.store_at(Width::B16, src, base, off as i64);
+        b.store_at(Width::B16, src, base, off.cast_signed());
     } else if size == 1 {
-        b.store_at(Width::B8, src, base, off as i64);
+        b.store_at(Width::B8, src, base, off.cast_signed());
     } else {
         let mut bi: u64 = 0;
         while bi < size && bi < 8 {
             if bi == 0 {
-                b.store_at(Width::B8, src, base, off as i64);
+                b.store_at(Width::B8, src, base, off.cast_signed());
             } else {
                 b.emit(lsr_imm(X11, src, bi.wrapping_mul(8) as u32));
-                b.store_at(Width::B8, X11, base, off.wrapping_add(bi) as i64);
+                b.store_at(Width::B8, X11, base, off.wrapping_add(bi).cast_signed());
             }
             bi = bi.wrapping_add(1);
         }
@@ -1994,13 +1994,13 @@ pub(crate) fn emit_store_nbytes(b: &mut CodeBuf, src: u32, base: u32, off: u64, 
 pub(crate) fn emit_memcpy_const(b: &mut CodeBuf, dst_base: u32, dst_off: u64, src_base: u32, size: u64) {
     let mut off: u64 = 0;
     while off.wrapping_add(8) <= size {
-        b.load_at(Width::B64, X11, src_base, off as i64);
-        b.store_at(Width::B64, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        b.load_at(Width::B64, X11, src_base, off.cast_signed());
+        b.store_at(Width::B64, X11, dst_base, dst_off.wrapping_add(off).cast_signed());
         off = off.wrapping_add(8);
     }
     while off < size {
-        b.load_at(Width::B8, X11, src_base, off as i64);
-        b.store_at(Width::B8, X11, dst_base, dst_off.wrapping_add(off) as i64);
+        b.load_at(Width::B8, X11, src_base, off.cast_signed());
+        b.store_at(Width::B8, X11, dst_base, dst_off.wrapping_add(off).cast_signed());
         off = off.wrapping_add(1);
     }
 }
@@ -2435,7 +2435,7 @@ pub fn emit_foreign_adapter(
                     b.load_at(Width::B64, X9, FP, rattle_param_fp_off(r_idx));
                     emit_memcpy_const(&mut b, SP, sp_copy, X9, size);
                     b.add_const(X10, SP, sp_copy);
-                    b.store_at(Width::B64, X10, SP, off as i64);
+                    b.store_at(Width::B64, X10, SP, off.cast_signed());
                 }
                 CArgAction::GprReg { .. } | CArgAction::FpReg { .. } => {}
             }
@@ -2500,7 +2500,7 @@ pub fn emit_foreign_adapter(
                 let mut k: usize = 0;
                 while k < count {
                     b.emit(fmov_to_gpr(is_double, X10, k as u32));
-                    b.store_at(elem_w, X10, X9, (k as i64).wrapping_mul(elem_sz as i64));
+                    b.store_at(elem_w, X10, X9, (k as u64).cast_signed().wrapping_mul(elem_sz.cast_signed()));
                     k = k.wrapping_add(1);
                 }
             }
