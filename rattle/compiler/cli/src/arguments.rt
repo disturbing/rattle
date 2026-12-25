@@ -61,6 +61,10 @@ options:
   --lossy-casts CRATE       make `as` keep the low bits of a number that doesn't fit in that crate's
                             `.rt` files, as it does in `.rs` files and always in build; a step that
                             makes or checks a proof refuses it
+  --checks CRATE            make overflow, a bad index and a division by zero panic, and say where, in all
+                            files of that crate, as in `dialect(Rust)`. `all` is each crate but the standard
+                            library's. For code whose callers aren't proved. A step that makes or checks a
+                            proof refuses it
   --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
                             end later, and nothing else changes
   --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
@@ -200,6 +204,9 @@ Linux refuses a size, all get --stack-size or less. An executable that runs out 
 starts, or of table space stops with SIGTRAP and no message, unless memory runs out first. If
 `ulimit -v` or `ulimit -d` is less than the table space, Linux kills it with SIGSEGV.";
 
+/// What `--checks` takes for each crate but the standard library's.
+const ALL_CRATES: &str = "all";
+
 /// A host puts all of it back after each call, so it is small.
 const DEFAULT_WASM_LIBRARY_STACK_BYTES: u64 = 64 << 10;
 
@@ -269,6 +276,8 @@ pub struct Arguments<'a> {
     without_debug_assertions: Vec<&'a str>,
     /// The crates whose `as` keeps the low bits. No proof is made of them.
     lossy_casts: Vec<&'a str>,
+    /// The crates whose operators and indices panic, or `all`. No proof is made of them.
+    checks: Vec<&'a str>,
     editions: Vec<(&'a str, u16)>,
     pub output: &'a str,
     pub inputs: Vec<&'a str>,
@@ -352,6 +361,7 @@ impl<'a> Arguments<'a> {
             variables: Vec::new(),
             without_debug_assertions: Vec::new(),
             lossy_casts: Vec::new(),
+            checks: Vec::new(),
             editions: Vec::new(),
             output: "",
             inputs: Vec::new(),
@@ -478,15 +488,18 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only -O3 takes a `--profile`"));
         }
         check_unproved(arguments.step, allows_unproved)?;
-        if !arguments.lossy_casts.is_empty()
-            && matches!(
-                arguments.step,
-                Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
-            )
-        {
-            return Err(String::from(
-                "error: this step makes or checks a proof, so it takes no `--lossy-casts`",
-            ));
+        if matches!(
+            arguments.step,
+            Step::Logic | Step::Contracts | Step::Theorem | Step::Typing | Step::Verdict
+        ) {
+            for (option, is_given) in [
+                ("--lossy-casts", !arguments.lossy_casts.is_empty()),
+                ("--checks", !arguments.checks.is_empty()),
+            ] {
+                if is_given {
+                    return Err(format!("error: this step makes or checks a proof, so it takes no `{option}`"));
+                }
+            }
         }
         arguments.check_incremental()?;
         if arguments.json_diagnostics
@@ -570,6 +583,11 @@ impl<'a> Arguments<'a> {
         }
         for &krate in &self.lossy_casts {
             self.check_listed(krate)?;
+        }
+        for &krate in &self.checks {
+            if krate != ALL_CRATES {
+                self.check_listed(krate)?;
+            }
         }
         for &(krate, _) in &self.editions {
             self.check_listed(krate)?;
@@ -951,6 +969,11 @@ impl<'a> Arguments<'a> {
         !has_name(&self.without_debug_assertions, krate)
     }
 
+    pub fn has_checks(&self, krate: &str) -> bool {
+        has_name(&self.checks, krate)
+            || has_name(&self.checks, ALL_CRATES) && !has_name(&self.library_crates, krate)
+    }
+
     pub fn has_lossy_casts(&self, krate: &str) -> bool {
         has_name(&self.lossy_casts, krate)
     }
@@ -996,6 +1019,7 @@ impl<'a> Arguments<'a> {
             "--feature" => self.features.push(parse_feature(value)?),
             "--no-debug-assertions" => self.without_debug_assertions.push(parse_name(value)?),
             "--lossy-casts" => self.lossy_casts.push(parse_name(value)?),
+            "--checks" => self.checks.push(parse_name(value)?),
             "--edition" => self.editions.push(parse_edition(value)?),
             "--env" => self.variables.push(parse_variable(value)?),
             "--output" => self.output = value,

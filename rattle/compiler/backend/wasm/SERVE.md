@@ -49,6 +49,8 @@ First line, before any request:
   - `canonical_nans`: whether each NaN is made canonical. `true` if left out. (`--wasm-canonical-nans`)
 - `kind`: `program` has a `main`; `library` exports functions.
 - `level`: `dev` or `o3`. The answer repeats it. With `canonical_nans`, both levels are to compute equal results.
+- `checks`: the crates whose overflow, bad index and division by zero panic with their place, whatever their dialect, or
+  `["all"]` for each crate but the library's. None if left out. Another list starts the session's crates over. (`--checks`)
 - `after`: `true` to wait for the build that runs instead of cancelling it (see Cancel).
 
 A field that this version doesn't know is refused by its name, also inside `module` and `crates`. So a newer host notices
