@@ -26,7 +26,8 @@ def attributes(crate):
     scope = {"load": lambda *_: None, "filegroup": lambda **_: None, "glob": lambda *_, **__: [],
              "rattle_library": lambda **given: found.append(given), "__builtins__": {"True": True, "False": False}}
     exec((RATTLE / "library" / crate / "BUILD.bazel").read_text(), scope)
-    known = {"name", "large", "needs_type_depth", "sliced", "unproved", "uses_core", "deps", "const_eval"}
+    known = {"name", "large", "needs_type_depth", "sliced", "unproved", "uses_core", "deps", "const_eval",
+             "weak_contracts"}  # The last is for the `questions` step alone.
     if len(found) != 1 or set(found[0]) - known:
         sys.exit(f"library/{crate}/BUILD.bazel has something that this script doesn't know")
     return found[0]
