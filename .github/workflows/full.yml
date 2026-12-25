@@ -2,8 +2,9 @@
 #
 # It starts every hour. It does nothing if this commit has passed already, or has failed twice: the same sources
 # give the same result, so a third try waits for a new commit, or for someone who starts it by hand.
-# One run is under way at a time. Without a compiler change it takes minutes, as in ci.yml. With one, nothing is
-# in the cache for the new compiler, and it takes about three hours. Then the next run takes all that landed since.
+# Without a compiler change it takes minutes, as in ci.yml. With one, nothing is in the cache for the new compiler, and
+# it takes about three hours. One run builds a compiler at a time, and one tests. They don't wait for each other: until
+# main's compiler is published, every pull request has to build its own. If several wait to test, the newest does.
 #
 # It is the only writer of the two things that pull requests take from main (see ci.yml's header):
 # - the shared Bazel cache, which job check fills as it goes. Bazel stores only what passed.
@@ -33,10 +34,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: full
-  cancel-in-progress: false
 
 jobs:
   decide:
@@ -89,11 +86,16 @@ jobs:
             --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.name) \(.conclusion)"' > "$RUNNER_TEMP/checks"
           passed=$(grep -cx 'full-good success' "$RUNNER_TEMP/checks" || true)
           failed=$(grep -cxE '(build-compiler|full-check|wasm-check) (failure|timed_out)' "$RUNNER_TEMP/checks" || true)
+          # This run's own jobs of these names don't exist before this one ends.
+          under_way=$(grep -cxE '(build-compiler|publish-compiler|full-check) null' "$RUNNER_TEMP/checks" || true)
           run=true
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             echo "Started by hand."
           elif [ "$passed" -gt 0 ]; then
             echo "$GITHUB_SHA has passed, and nothing has landed since." | tee -a "$GITHUB_STEP_SUMMARY"
+            run=false
+          elif [ "$under_way" -gt 0 ]; then
+            echo "Another run is at $GITHUB_SHA already." | tee -a "$GITHUB_STEP_SUMMARY"
             run=false
           elif [ "$failed" -ge 2 ]; then
             echo "::warning::$GITHUB_SHA has failed $failed times. This waits for a new commit, or for a start by hand."
@@ -120,6 +122,9 @@ jobs:
     name: build-compiler
     needs: decide
     if: github.ref == 'refs/heads/main' && needs.decide.outputs.run == 'true' && needs.decide.outputs.same != 'true'
+    concurrency:
+      group: full-build
+      cancel-in-progress: false
     runs-on: battleship-16core
     # It took 45 minutes.
     timeout-minutes: 120
@@ -278,6 +283,9 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' && !cancelled() && needs.decide.outputs.run == 'true' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    concurrency:
+      group: full-check
+      cancel-in-progress: false
     runs-on: battleship-16core
     # All tests and proofs took 130 minutes with nothing in the cache.
     timeout-minutes: 300
