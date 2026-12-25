@@ -168,6 +168,17 @@ for given, options in [(["constants"], ["--callers", "constants"]), (["all"], ["
 check("the callers are there", modules["for all"] == modules["for constants"] != modules["for "] == modules["all"])
 answer = service.build("checks", callers=["nobody"])
 check("callers for no crate of the build", answer["result"] == "failed" and "nobody" in answer["errors"][0]["text"], answer)
+answer = service.build("checks", callers=["core"])
+check("callers for the library", answer["result"] == "failed" and "`core`" in answer["errors"][0]["text"], answer)
+write("rust", {"constants/lib.rt": "#![dialect(Rust)]\npub fn at(all: &[u64], index: usize) -> u64 { all[index] }\n",
+               "game/main.rt": MAIN.replace("v[(constants::SPEED % 3) as usize]", "constants::at(&v, 2)").replace("constants::SPEED", "7"),
+               "game/ship.rt": SHIP})
+for given, options in [(["all"], ["--callers", "all"]), (["all", "constants"], ["--callers", "all", "--callers", "constants"]),
+                       (["all"], ["--callers", "all"]), (["constants"], ["--callers", "constants"]), ([], [])]:
+    answer = service.build("rust", callers=given)
+    modules["rust " + " ".join(given)] = read(out)
+    check(f"callers {given} in the dialect of Rust", answer["result"] == "ok" and read(out) == fresh("rust", *options), answer)
+check("only the name covers it", modules["rust "] == modules["rust all"] != modules["rust constants"] == modules["rust all constants"])
 service.build("c")
 
 # ---- Errors
