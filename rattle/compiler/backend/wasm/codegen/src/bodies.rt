@@ -20,10 +20,10 @@ use crate::mini::words::{
 use crate::selecting::{branch_code, select_code};
 use crate::syntax::{
     BinaryOp, Code, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp,
-    FunctionType, Instr, Sign, Ty, Value, WORD, plain,
+    FunctionType, Instr, Sign, Ty, Value, WORD, plain, push_if,
 };
 use crate::words::{
-    ADD, AND, AS_ADDRESS, Access, EXTEND, FRAME_POINTER, Frame, Promoted, SMALL_COPY, below_code,
+    ADD, AND, AS_ADDRESS, Access, EXTEND, cut, FRAME_POINTER, Frame, Promoted, SMALL_COPY, below_code,
     fill_code, flush_code, framed, framed_command, home_access, indexed_below, load_word, low_part, low_store,
     misses, misses_all, number_code, of_word as home_of_word, store_word, to_word,
 };
@@ -783,7 +783,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         out.push(Instr::Compare(Ty::I64, Comparison::Lt(Sign::Unsigned)));
         let mut overflow = Vec::new();
         stops(&mut overflow, OVERFLOWS);
-        out.push(Instr::If(plain(), overflow, Vec::new()));
+        push_if(out, plain(), overflow, Vec::new());
         if stored {
             below_code(out, RESULT_DEPTH);
             out.push(AS_ADDRESS);
@@ -1354,9 +1354,8 @@ impl<'c, 'a> Inside<'c, 'a> {
         Some(())
     }
 
-    /// `depth` counts the WebAssembly labels around the code, and `exits` has the depth of each of MIR's,
-    /// the innermost last.
-    #[partial]
+    /// Of a statement with no body in it. `depth` counts the WebAssembly labels around the code, and `exits` has the
+    /// depth of each of MIR's, the innermost last.
     fn run_statement(
         &mut self,
         out: &mut Code,
@@ -1365,7 +1364,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         statement: &Statement<'_>,
         top: u64,
         depth: u64,
-        exits: &mut Vec<u64>,
+        exits: &[u64],
     ) -> Option<()> {
         match statement {
             Statement::Assign(to, rvalue) => self.assign_code(out, h, *to, rvalue, statement),
@@ -1381,42 +1380,8 @@ impl<'c, 'a> Inside<'c, 'a> {
                 fill_code(out, h.promoted);
                 Some(())
             }
-            Statement::WithStorage(pointer, ty, body) => {
-                let end = self.begin_storage(out, h, *pointer, *ty, top)?;
-                self.run_body(out, h, result, body, end, depth, exits)
-            }
             Statement::WithWitness(..) => {
                 stops(out, OVERFLOWS);
-                Some(())
-            }
-            Statement::Cond(condition, on_true, on_false) => {
-                let word = self.read_word(condition)?;
-                let (mut test, mut first, mut second) = (Vec::new(), Vec::new(), Vec::new());
-                self.word_code(&mut test, h, &word)?;
-                self.run_body(&mut first, h, result, on_true, top, depth.saturating_add(1), exits)?;
-                self.run_body(&mut second, h, result, on_false, top, depth.saturating_add(1), exits)?;
-                branch_code(out, h.promoted, &mut test, first, second);
-                Some(())
-            }
-            Statement::Switch(a, arms, otherwise) => {
-                let (is_long, bits) = self.bits_of(a)?;
-                self.run_arms(out, h, result, arms.clone(), otherwise, is_long, &bits, top, depth, exits)
-            }
-            Statement::Block(body) => {
-                let mut inner = Vec::new();
-                exits.push(depth);
-                self.run_body(&mut inner, h, result, body, top, depth.saturating_add(1), exits)?;
-                exits.pop();
-                out.push(Instr::Block(plain(), inner));
-                Some(())
-            }
-            Statement::Loop(body) => {
-                let mut inner = Vec::new();
-                exits.push(depth);
-                self.run_body(&mut inner, h, result, body, top, depth.saturating_add(1), exits)?;
-                exits.pop();
-                inner.push(Instr::Br(0));
-                out.push(Instr::Loop(plain(), inner));
                 Some(())
             }
             Statement::Exit(index) => {
@@ -1441,18 +1406,72 @@ impl<'c, 'a> Inside<'c, 'a> {
         }
     }
 
-    #[partial]
-    pub fn run_body(
+    /// The code of a body, with `top` where the storage around it ends. Bodies nest as deep as the source does, so this
+    /// keeps its own stack.
+    pub fn run_body(&mut self, out: &mut Code, h: Homes<'_>, result: Concrete, body: &Body<'_>, top: u64) -> Option<()> {
+        let mut run = Run { exits: Vec::new(), starts: Vec::new(), arms: Vec::new() };
+        let mut waiting = vec![Running::Body { rest: body.clone(), top, depth: 0 }];
+        while let Some(next) = waiting.pop() {
+            match next {
+                Running::Body { rest, top, depth } => {
+                    self.run_to_nested(out, h, result, rest, top, depth, &mut run, &mut waiting)?;
+                }
+                Running::Arm => run.starts.push(out.len()),
+                Running::EndArm => run.arms.push(cut(out, run.starts.pop()?)),
+                Running::EndCond(mut test) => {
+                    let (second, first) = (run.arms.pop()?, run.arms.pop()?);
+                    branch_code(out, h.promoted, &mut test, first, second);
+                }
+                Running::EndPair { first, pair, top, depth } => {
+                    let (when_false, when_true) = (run.arms.pop()?, run.arms.pop()?);
+                    match select_code(h.promoted, &pair.test, &when_true, &when_false) {
+                        Some(mut code) => {
+                            self.run_statement(out, h, result, &first, top, depth, &run.exits)?;
+                            out.append(&mut code);
+                        }
+                        None => pair_code(out, pair, when_true, when_false),
+                    }
+                }
+                Running::Switch(it) => self.run_arm(out, h, it, &mut waiting)?,
+                Running::Otherwise(it) => {
+                    out.push(Instr::Eqz(Ty::I64));
+                    out.push(Instr::If(plain()));
+                    waiting.push(Running::EndSwitch);
+                    waiting.push(Running::Switch(it));
+                }
+                // The arm for the keys was compiled first, but comes last.
+                Running::EndSwitch => {
+                    out.push(Instr::Else);
+                    out.append(&mut run.arms.pop()?);
+                    out.push(Instr::End);
+                }
+                Running::EndBlock => {
+                    run.exits.pop();
+                    out.push(Instr::End);
+                }
+                Running::EndLoop => {
+                    run.exits.pop();
+                    out.push(Instr::Br(0));
+                    out.push(Instr::End);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Runs the statements up to one that holds others. Then `waiting` has those, and the rest of the body.
+    fn run_to_nested<'m>(
         &mut self,
         out: &mut Code,
         h: Homes<'_>,
         result: Concrete,
-        body: &Body<'_>,
+        mut rest: Body<'m>,
         top: u64,
         depth: u64,
-        exits: &mut Vec<u64>,
+        run: &mut Run,
+        waiting: &mut Vec<Running<'m>>,
     ) -> Option<()> {
-        let mut rest = body.clone();
+        let inside = depth.saturating_add(1);
         while let Some(statement) = rest.next() {
             if is_late(&statement) {
                 stops(out, OVERFLOWS);
@@ -1460,14 +1479,76 @@ impl<'c, 'a> Inside<'c, 'a> {
             }
             let mut after = rest.clone();
             if let Some(Statement::Cond(condition, on_true, on_false)) = after.next() {
-                if let Some(it) = self.pair_of(h, &statement, &condition) {
-                    self.run_pair(out, h, result, &statement, it, (&on_true, &on_false), top, depth, exits)?;
-                    rest = after;
+                if let Some(pair) = self.pair_of(h, &statement, &condition) {
+                    waiting.push(Running::Body { rest: after, top, depth });
+                    waiting.push(Running::EndPair { first: statement, pair, top, depth });
+                    push_arms(waiting, on_true, on_false, top, inside);
+                    return Some(());
+                }
+            }
+            match statement {
+                Statement::WithStorage(pointer, ty, body) => {
+                    let end = self.begin_storage(out, h, pointer, ty, top)?;
+                    waiting.push(Running::Body { rest, top, depth });
+                    waiting.push(Running::Body { rest: body, top: end, depth });
+                }
+                Statement::Cond(condition, on_true, on_false) => {
+                    let word = self.read_word(&condition)?;
+                    let mut test = Vec::new();
+                    self.word_code(&mut test, h, &word)?;
+                    waiting.push(Running::Body { rest, top, depth });
+                    waiting.push(Running::EndCond(test));
+                    push_arms(waiting, on_true, on_false, top, inside);
+                }
+                Statement::Switch(a, arms, otherwise) => {
+                    let (is_long, bits) = self.bits_of(&a)?;
+                    waiting.push(Running::Body { rest, top, depth });
+                    waiting.push(Running::Switch(Switching { arms, otherwise, is_long, bits, top, depth }));
+                }
+                Statement::Block(body) => {
+                    out.push(Instr::Block(plain()));
+                    run.exits.push(depth);
+                    waiting.push(Running::Body { rest, top, depth });
+                    waiting.push(Running::EndBlock);
+                    waiting.push(Running::Body { rest: body, top, depth: inside });
+                }
+                Statement::Loop(body) => {
+                    out.push(Instr::Loop(plain()));
+                    run.exits.push(depth);
+                    waiting.push(Running::Body { rest, top, depth });
+                    waiting.push(Running::EndLoop);
+                    waiting.push(Running::Body { rest: body, top, depth: inside });
+                }
+                other => {
+                    self.run_statement(out, h, result, &other, top, depth, &run.exits)?;
                     continue;
                 }
             }
-            self.run_statement(out, h, result, &statement, top, depth, exits)?;
+            return Some(());
         }
+        Some(())
+    }
+
+    /// The next arm of a `Switch`, or its last body.
+    fn run_arm<'m>(
+        &mut self,
+        out: &mut Code,
+        h: Homes<'_>,
+        it: Switching<'m>,
+        waiting: &mut Vec<Running<'m>>,
+    ) -> Option<()> {
+        let Switching { mut arms, otherwise, is_long, bits, top, depth } = it;
+        let Some(arm) = arms.next() else {
+            waiting.push(Running::Body { rest: otherwise, top, depth });
+            return Some(());
+        };
+        let keys: Vec<u128> = arm.keys.clone().collect();
+        self.word_code(out, h, &is_one_of(is_long, &bits, &keys))?;
+        let inside = depth.saturating_add(1);
+        waiting.push(Running::Otherwise(Switching { arms, otherwise, is_long, bits, top, depth: inside }));
+        waiting.push(Running::EndArm);
+        waiting.push(Running::Body { rest: arm.body, top, depth: inside });
+        waiting.push(Running::Arm);
         Some(())
     }
 
@@ -1492,78 +1573,70 @@ impl<'c, 'a> Inside<'c, 'a> {
         Some(pair)
     }
 
-    /// A comparison whose result the next statement tests: the `if` takes the comparison itself, and each arm begins
-    /// by setting the result, which it knows. A pair that `branch_code` gives selects is left to it.
-    #[partial]
-    fn run_pair(
-        &mut self,
-        out: &mut Code,
-        h: Homes<'_>,
-        result: Concrete,
-        first: &Statement<'_>,
-        pair: Pair,
-        (on_true, on_false): (&Body<'_>, &Body<'_>),
-        top: u64,
-        depth: u64,
-        exits: &mut Vec<u64>,
-    ) -> Option<()> {
-        let (mut when_true, mut when_false) = (Vec::new(), Vec::new());
-        self.run_body(&mut when_true, h, result, on_true, top, depth.saturating_add(1), exits)?;
-        self.run_body(&mut when_false, h, result, on_false, top, depth.saturating_add(1), exits)?;
-        if let Some(mut code) = select_code(h.promoted, &pair.test, &when_true, &when_false) {
-            // What `run_statement` gives for the two, without compiling the arms again.
-            self.run_statement(out, h, result, first, top, depth, exits)?;
-            out.append(&mut code);
-            return Some(());
-        }
-        let Pair { mut compare, mut set_true, mut set_false, test: _, opposite } = pair;
-        set_true.append(&mut when_true);
-        set_false.append(&mut when_false);
-        out.append(&mut compare);
-        out.push(if opposite {
-            Instr::If(plain(), set_false, set_true)
-        } else {
-            Instr::If(plain(), set_true, set_false)
-        });
-        Some(())
-    }
+}
 
-    #[partial]
-    fn run_arms<'m>(
-        &mut self,
-        out: &mut Code,
-        h: Homes<'_>,
-        result: Concrete,
-        mut arms: List<'m, Arm<'m>>,
-        otherwise: &Body<'_>,
-        is_long: bool,
-        bits: &Number,
-        top: u64,
-        depth: u64,
-        exits: &mut Vec<u64>,
-    ) -> Option<()> {
-        let Some(arm) = arms.next() else {
-            return self.run_body(out, h, result, otherwise, top, depth, exits);
-        };
-        let keys: Vec<u128> = arm.keys.clone().collect();
-        self.word_code(out, h, &is_one_of(is_long, bits, &keys))?;
-        let (mut first, mut second) = (Vec::new(), Vec::new());
-        self.run_body(&mut first, h, result, &arm.body, top, depth.saturating_add(1), exits)?;
-        self.run_arms(
-            &mut second,
-            h,
-            result,
-            arms,
-            otherwise,
-            is_long,
-            bits,
-            top,
-            depth.saturating_add(1),
-            exits,
-        )?;
-        out.push(Instr::Eqz(Ty::I64));
-        out.push(Instr::If(plain(), second, first));
-        Some(())
+/// What a body's code has so far, besides its instructions.
+#[derive(Drop)]
+struct Run {
+    /// The depth of each of MIR's blocks and loops around, the innermost last.
+    exits: Vec<u64>,
+    /// Where the arms that are being compiled start in the code.
+    starts: Vec<usize>,
+    /// The code of those that are done and have no place yet.
+    arms: Vec<Code>,
+}
+
+/// What `run_body` still has to do.
+#[partial]
+#[derive(Drop)]
+enum Running<'m> {
+    Body { rest: Body<'m>, top: u64, depth: u64 },
+    /// What follows, up to `EndArm`, is an arm.
+    Arm,
+    EndArm,
+    /// The test's code. Both arms are done.
+    EndCond(Code),
+    /// `first` is the comparison that the test reads.
+    EndPair { first: Statement<'m>, pair: Pair, top: u64, depth: u64 },
+    Switch(Switching<'m>),
+    /// What is left of it, after an arm.
+    Otherwise(Switching<'m>),
+    EndSwitch,
+    EndBlock,
+    EndLoop,
+}
+
+/// What is left of a `Switch` on these bits.
+#[partial]
+#[derive(Drop)]
+struct Switching<'m> {
+    arms: List<'m, Arm<'m>>,
+    otherwise: Body<'m>,
+    is_long: bool,
+    bits: Number,
+    top: u64,
+    depth: u64,
+}
+
+fn push_arms<'m>(waiting: &mut Vec<Running<'m>>, on_true: Body<'m>, on_false: Body<'m>, top: u64, depth: u64) {
+    for body in [on_false, on_true] {
+        waiting.push(Running::EndArm);
+        waiting.push(Running::Body { rest: body, top, depth });
+        waiting.push(Running::Arm);
+    }
+}
+
+/// A comparison whose result the next statement tests: the `if` takes the comparison itself, and each arm begins by
+/// setting the result, which it knows. A pair that `branch_code` gives selects is left to it. (`run_pair`.)
+fn pair_code(out: &mut Code, pair: Pair, mut when_true: Code, mut when_false: Code) {
+    let Pair { mut compare, mut set_true, mut set_false, test: _, opposite } = pair;
+    set_true.append(&mut when_true);
+    set_false.append(&mut when_false);
+    out.append(&mut compare);
+    if opposite {
+        push_if(out, plain(), set_false, set_true);
+    } else {
+        push_if(out, plain(), set_true, set_false);
     }
 }
 

@@ -268,13 +268,6 @@ pub struct Encoded {
     types: Vec<FunctionType>,
 }
 
-/// What is left of a body, and the other arm that comes after it.
-#[derive(Clone, Copy)]
-struct Inside<'c> {
-    left: &'c [Instr],
-    on_false: Option<&'c [Instr]>,
-}
-
 impl Encoded {
     pub fn of(f: &Function) -> Encoded {
         let mut it = Encoded { ty: f.ty.clone(), bytes: Vec::new(), holes: Vec::new(), types: Vec::new() };
@@ -335,52 +328,30 @@ impl Encoded {
         self.hole(Hole::BlockType(index));
     }
 
-    /// With a stack of its own, as deep as the blocks nest.
-    #[partial]
     fn code(&mut self, code: &[Instr]) {
-        let mut around = Vec::new();
-        let mut now = Inside { left: code, on_false: None };
-        loop {
-            let Some((first, rest)) = now.left.split_first() else {
-                if let Some(on_false) = now.on_false {
-                    self.bytes.push(0x05);
-                    now = Inside { left: on_false, on_false: None };
-                    continue;
-                }
-                match around.pop() {
-                    Some(outer) => {
-                        self.bytes.push(0x0b);
-                        now = outer;
-                        continue;
-                    }
-                    None => return,
-                }
-            };
-            now.left = rest;
-            let (byte, ty, inner) = match first {
-                Instr::Block(ty, body) => (0x02, ty, Inside { left: body.as_slice(), on_false: None }),
-                Instr::Loop(ty, body) => (0x03, ty, Inside { left: body.as_slice(), on_false: None }),
-                Instr::If(ty, on_true, on_false) => {
-                    (0x04, ty, Inside { left: on_true.as_slice(), on_false: Some(on_false.as_slice()) })
-                }
+        for it in code {
+            let (byte, ty) = match it {
+                Instr::Block(ty) => (0x02, ty),
+                Instr::Loop(ty) => (0x03, ty),
+                Instr::If(ty) => (0x04, ty),
                 _ => {
-                    self.instr(first);
+                    self.instr(it);
                     continue;
                 }
             };
             self.bytes.push(byte);
             self.block_type(ty);
-            around.push(now);
-            now = inner;
         }
     }
 
-    /// Of one that holds no others.
+    /// Of one that starts no block.
     fn instr(&mut self, it: &Instr) {
         let out = &mut self.bytes;
         match it {
             Instr::Unreachable => out.push(0x00),
-            Instr::Block(..) | Instr::Loop(..) | Instr::If(..) => {}
+            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) => {}
+            Instr::Else => out.push(0x05),
+            Instr::End => out.push(0x0b),
             Instr::CallIndirect(ty) => {
                 let index = self.type_number(ty);
                 self.bytes.push(0x11);

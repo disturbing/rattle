@@ -8,51 +8,83 @@ use mir::{
     AbortKind, ArmBuf, Body, BodyBuf, Entry, List, Operand, PackedFunction, Rvalue, Statement,
 };
 
-/// What is left to run from the first label with this number. One inside a `WithStorage` isn't found.
-#[partial]
-fn from_label(number: u32, body: &Body<'_>) -> Option<BodyBuf> {
-    let mut rest = body.clone();
-    while let Some(first) = rest.next() {
-        if let Some(mut part) = inside(number, &first) {
-            for it in rest {
-                part.push(&it);
-            }
-            return Some(part);
-        }
-    }
-    None
+/// A body on the way to a label.
+#[derive(Drop)]
+struct Level<'m> {
+    rest: Body<'m>,
+    /// The bodies beside it, of the same statement, that come after it. The next is the last.
+    others: Vec<Body<'m>>,
+    holder: Holder<'m>,
 }
 
-#[partial]
-fn inside(number: u32, statement: &Statement<'_>) -> Option<BodyBuf> {
-    match statement {
-        Statement::Label(own) if *own == number => Some(BodyBuf::new()),
-        Statement::Block(body) => {
-            let mut found = BodyBuf::new();
-            found.push_block(&mut from_label(number, body)?);
-            Some(found)
-        }
-        // The rest of this round, and then the others.
-        Statement::Loop(body) => {
-            let mut found = BodyBuf::new();
-            found.push_block(&mut from_label(number, body)?);
-            found.push(statement);
-            Some(found)
-        }
-        Statement::Cond(_, on_true, on_false) => match from_label(number, on_true) {
-            Some(found) => Some(found),
-            None => from_label(number, on_false),
-        },
-        Statement::Switch(_, arms, otherwise) => {
-            for arm in arms.clone() {
-                if let Some(found) = from_label(number, &arm.body) {
-                    return Some(found);
+/// What holds a body.
+#[derive(Drop)]
+enum Holder<'m> {
+    /// The function, or a branch.
+    Nothing,
+    Block,
+    Loop(Statement<'m>),
+}
+
+/// What is left to run from the first label with this number. One inside a `WithStorage` isn't found.
+///
+/// Bodies nest as deep as the source does, so this keeps its own stack.
+fn from_label(number: u32, body: &Body<'_>) -> Option<BodyBuf> {
+    let mut levels = vec![Level { rest: body.clone(), others: Vec::new(), holder: Holder::Nothing }];
+    loop {
+        let level = levels.last_mut()?;
+        let Some(statement) = level.rest.next() else {
+            match level.others.pop() {
+                Some(next) => level.rest = next,
+                None => {
+                    levels.pop();
                 }
             }
-            from_label(number, otherwise)
-        }
-        _ => None,
+            continue;
+        };
+        let inner = match statement {
+            Statement::Label(own) if own == number => return Some(what_is_left(levels)),
+            Statement::Block(body) => Level { rest: body, others: Vec::new(), holder: Holder::Block },
+            Statement::Loop(body) => {
+                Level { rest: body.clone(), others: Vec::new(), holder: Holder::Loop(Statement::Loop(body)) }
+            }
+            Statement::Cond(_, on_true, on_false) => {
+                Level { rest: on_true, others: vec![on_false], holder: Holder::Nothing }
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let mut others = vec![otherwise];
+                for arm in arms {
+                    others.push(arm.body);
+                }
+                if let Some(of_arms) = others.get_mut(1..) {
+                    of_arms.reverse();
+                }
+                Level { rest: Body::empty(), others, holder: Holder::Nothing }
+            }
+            _ => continue,
+        };
+        levels.push(inner);
     }
+}
+
+fn what_is_left(mut levels: Vec<Level<'_>>) -> BodyBuf {
+    let mut part = BodyBuf::new();
+    while let Some(level) = levels.pop() {
+        for it in level.rest {
+            part.push(&it);
+        }
+        if matches!(level.holder, Holder::Nothing) {
+            continue;
+        }
+        let mut found = BodyBuf::new();
+        found.push_block(&mut part);
+        // The rest of this round, and then the others.
+        if let Holder::Loop(statement) = &level.holder {
+            found.push(statement);
+        }
+        part = found;
+    }
+    part
 }
 
 /// `None` if the function is no coroutine.

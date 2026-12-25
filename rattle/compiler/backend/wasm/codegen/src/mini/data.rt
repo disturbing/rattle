@@ -104,16 +104,45 @@ fn word(n: u64) -> Chunk {
     Chunk::Literal(digits(8, n as u128))
 }
 
-/// Whether it points to nothing, however deep: `closed` gives it a value.
-#[partial]
-fn is_closed(it: &Constant<'_>) -> bool {
-    match it {
-        Constant::Scalar(..) => true,
-        Constant::Aggregate(_, _, fields) => {
-            fields.as_bytes().is_some() || fields.clone().all(|field| is_closed(&field))
+/// Whether these point to nothing, however deep: `closed` gives such a value.
+fn are_closed(fields: &Constants<'_>) -> bool {
+    let mut waiting = vec![fields.clone()];
+    while let Some(fields) = waiting.pop() {
+        if fields.as_bytes().is_some() {
+            continue;
         }
-        _ => false,
+        for it in fields {
+            match it {
+                Constant::Scalar(..) => {}
+                Constant::Aggregate(_, _, own) => waiting.push(own),
+                _ => return false,
+            }
+        }
     }
+    true
+}
+
+/// A constant that is laid out, up to the next one in it.
+#[derive(Drop)]
+enum Laying<'k> {
+    Elements { ty: Concrete, left: u64, rest: Constants<'k>, found: Chunks },
+    Fields {
+        own: Concrete,
+        variant: u32,
+        /// Of the field that is next, or whose chunks are being made, and its offset.
+        index: u64,
+        offset: u64,
+        rest: Constants<'k>,
+        pieces: Vec<Piece>,
+        limits: Option<(u64, u64)>,
+    },
+    Repeat(u64),
+}
+
+enum Laid<'k> {
+    Whole(Chunks),
+    /// This one comes first.
+    Needs(Concrete, Constant<'k>),
 }
 
 /// A static's initial value: the program, the statics that it has, and the static's own environment.
@@ -198,30 +227,33 @@ impl<'c, 'a> Initial<'c, 'a> {
         }
     }
 
-    #[partial]
-    fn chunks_of(&mut self, wanted: Concrete, it: &Constant<'_>) -> Option<Chunks> {
+    /// Constants nest as deep as their types, so this keeps its own stack.
+    fn chunks_of<'k>(&mut self, wanted: Concrete, it: &Constant<'k>) -> Option<Chunks> {
+        let mut around = Vec::new();
+        let mut laid = self.begin(wanted, it, &mut around)?;
+        loop {
+            laid = match laid {
+                Laid::Needs(ty, inner) => self.begin(ty, &inner, &mut around)?,
+                Laid::Whole(chunks) => match around.pop() {
+                    Some(outer) => self.go_on(outer, Some(chunks), &mut around)?,
+                    None => return Some(chunks),
+                },
+            };
+        }
+    }
+
+    fn begin<'k>(&mut self, wanted: Concrete, it: &Constant<'k>, around: &mut Vec<Laying<'k>>) -> Option<Laid<'k>> {
         match it {
-            Constant::Scalar(ty, bits) => self.scalar_chunks(wanted, *ty, *bits),
             Constant::Aggregate(ty, variant, fields) => {
                 self.is_same(*ty, wanted)?;
                 if let Some((element, count)) = self.program.as_elements(wanted) {
-                    return if *variant == 0 {
-                        self.elements_of(element, count, fields)
-                    } else {
-                        None
-                    };
+                    return if *variant == 0 { self.elements_of(element, count, fields, around) } else { None };
                 }
                 let limits = self.restriction(wanted);
-                if limits.is_some() && !is_closed(it) {
+                if limits.is_some() && !are_closed(fields) {
                     return None;
                 }
-                let chunks = self.fields_of(wanted, *variant, fields)?;
-                if let Some((first, last)) = limits {
-                    if !is_within(&chunks, first, last) {
-                        return None;
-                    }
-                }
-                Some(chunks)
+                self.fields_of(wanted, *variant, fields, limits, around)
             }
             Constant::Repeat(ty, count, element) => {
                 self.is_same(*ty, wanted)?;
@@ -229,8 +261,18 @@ impl<'c, 'a> Initial<'c, 'a> {
                 if *count != length {
                     return None;
                 }
-                Some(repeated(*count, self.chunks_of(own, &element.get())?))
+                around.push(Laying::Repeat(*count));
+                Some(Laid::Needs(own, element.get()))
             }
+            _ => Some(Laid::Whole(self.simple_chunks(wanted, it)?)),
+        }
+    }
+
+    /// Of a constant with no others in it.
+    fn simple_chunks(&mut self, wanted: Concrete, it: &Constant<'_>) -> Option<Chunks> {
+        match it {
+            Constant::Scalar(ty, bits) => self.scalar_chunks(wanted, *ty, *bits),
+            Constant::Aggregate(..) | Constant::Repeat(..) => None,
             Constant::Function(id, indices) => {
                 let mut generic_args = Vec::new();
                 for index in indices.clone() {
@@ -251,50 +293,85 @@ impl<'c, 'a> Initial<'c, 'a> {
         }
     }
 
-    #[partial]
-    fn elements_of(&mut self, ty: Concrete, count: u64, all: &Constants<'_>) -> Option<Chunks> {
+    /// With the chunks of the one that it needed, if it has begun.
+    fn go_on<'k>(
+        &mut self,
+        outer: Laying<'k>,
+        inner: Option<Chunks>,
+        around: &mut Vec<Laying<'k>>,
+    ) -> Option<Laid<'k>> {
+        match outer {
+            Laying::Elements { ty, left, mut rest, mut found } => {
+                if let Some(mut chunks) = inner {
+                    found.append(&mut chunks);
+                }
+                let Some(it) = rest.next() else {
+                    return if left == 0 { Some(Laid::Whole(found)) } else { None };
+                };
+                around.push(Laying::Elements { ty, left: left.checked_sub(1)?, rest, found });
+                Some(Laid::Needs(ty, it))
+            }
+            Laying::Fields { own, variant, mut index, offset, mut rest, mut pieces, limits } => {
+                if let Some(chunks) = inner {
+                    pieces.push((offset, chunks));
+                    index = index.saturating_add(1);
+                }
+                if let Some(it) = rest.next() {
+                    let (offset, ty) = self.program.types.try_shape(own)?.field(variant, index)?;
+                    around.push(Laying::Fields { own, variant, index, offset, rest, pieces, limits });
+                    return Some(Laid::Needs(ty, it));
+                }
+                if index != self.program.types.try_shape(own)?.field_count(variant)? {
+                    return None;
+                }
+                let chunks = lay(self.program.size(own)?, pieces)?;
+                match limits {
+                    Some((first, last)) if !is_within(&chunks, first, last) => None,
+                    _ => Some(Laid::Whole(chunks)),
+                }
+            }
+            Laying::Repeat(count) => Some(Laid::Whole(repeated(count, inner?))),
+        }
+    }
+
+    fn elements_of<'k>(
+        &mut self,
+        ty: Concrete,
+        count: u64,
+        all: &Constants<'k>,
+        around: &mut Vec<Laying<'k>>,
+    ) -> Option<Laid<'k>> {
         if let (Some(bytes), Some(Ty::Int(IntTy::U8))) = (all.as_bytes(), self.program.scalar(ty)) {
             return if bytes.len() as u64 == count {
-                Some(vec![Chunk::Literal(bytes.to_vec())])
+                Some(Laid::Whole(vec![Chunk::Literal(bytes.to_vec())]))
             } else {
                 None
             };
         }
-        let mut found = Vec::new();
-        let mut left = count;
-        for it in all.clone() {
-            if left == 0 {
-                return None;
-            }
-            left -= 1;
-            found.append(&mut self.chunks_of(ty, &it)?);
-        }
-        if left == 0 { Some(found) } else { None }
+        self.go_on(Laying::Elements { ty, left: count, rest: all.clone(), found: Vec::new() }, None, around)
     }
 
-    #[partial]
-    fn fields_of(&mut self, own: Concrete, variant: u32, fields: &Constants<'_>) -> Option<Chunks> {
-        let size = self.program.size(own)?;
+    fn fields_of<'k>(
+        &mut self,
+        own: Concrete,
+        variant: u32,
+        fields: &Constants<'k>,
+        limits: Option<(u64, u64)>,
+        around: &mut Vec<Laying<'k>>,
+    ) -> Option<Laid<'k>> {
+        self.program.size(own)?;
         let mut pieces = Vec::new();
-        let count = {
-            let shape = self.program.types.try_shape(own)?;
-            match shape.tag_of_variant(variant) {
-                Some(n) => {
-                    let tag = shape.tag();
-                    pieces.push((tag.offset(), vec![Chunk::Literal(digits(tag.size(), n as u128))]));
-                }
-                None if shape.untagged() == Some(variant) => {}
-                None => return None,
+        let shape = self.program.types.try_shape(own)?;
+        match shape.tag_of_variant(variant) {
+            Some(n) => {
+                let tag = shape.tag();
+                pieces.push((tag.offset(), vec![Chunk::Literal(digits(tag.size(), n as u128))]));
             }
-            shape.field_count(variant)?
-        };
-        let mut index = 0;
-        for it in fields.clone() {
-            let (offset, ty) = self.program.types.try_shape(own)?.field(variant, index)?;
-            pieces.push((offset, self.chunks_of(ty, &it)?));
-            index = index.saturating_add(1);
+            None if shape.untagged() == Some(variant) => {}
+            None => return None,
         }
-        if index == count { lay(size, pieces) } else { None }
+        let begun = Laying::Fields { own, variant, index: 0, offset: 0, rest: fields.clone(), pieces, limits };
+        self.go_on(begun, None, around)
     }
 }
 

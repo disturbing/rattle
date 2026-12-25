@@ -7,7 +7,7 @@
 use crate::mini::program::{Program, concrete};
 use crate::mini::words::{Binary, Word, binary};
 use layout::{Concrete, Environment};
-use mir::{Body, Function, Local, Operand, Statement, Ty};
+use mir::{Body, Function, Local, Operand, Preorder, Statement, Ty};
 
 pub const RESULT_DEPTH: u64 = 16;
 
@@ -102,48 +102,34 @@ impl<'a> Program<'a> {
         }
     }
 
-    #[partial]
-    fn needs(&mut self, environment: &Environment, statement: &Statement<'_>, top: u64) -> Needs {
-        match statement {
-            Statement::Call(_, _, arguments) => {
-                let mut end = top;
-                let mut count = 0u64;
-                for it in arguments.clone() {
-                    count = count.saturating_add(1);
-                    if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = it {
-                        end = end.saturating_add(padded(self.size_or_zero(environment, ty)));
-                    }
-                }
-                (end, count)
-            }
-            Statement::WithStorage(_, ty, body) => {
-                let align = self.alignment_or_zero(environment, *ty);
-                let bytes = self.size_or_zero(environment, *ty);
-                self.body_needs(environment, body, storage_at(top, bytes, align).0)
-            }
-            Statement::Cond(_, on_true, on_false) => most(
-                self.body_needs(environment, on_true, top),
-                self.body_needs(environment, on_false, top),
-            ),
-            Statement::Switch(_, arms, otherwise) => {
-                let mut found = self.body_needs(environment, otherwise, top);
-                for arm in arms.clone() {
-                    found = most(found, self.body_needs(environment, &arm.body, top));
-                }
-                found
-            }
-            Statement::Block(body) | Statement::Loop(body) => {
-                self.body_needs(environment, body, top)
-            }
-            _ => (top, 0),
-        }
-    }
-
-    #[partial]
+    /// What a body needs from `top` on. Each body in it starts where the storage around it ends.
     fn body_needs(&mut self, environment: &Environment, body: &Body<'_>, top: u64) -> Needs {
         let mut found = (top, 0);
-        for statement in body.clone() {
-            found = most(found, self.needs(environment, &statement, top));
+        let mut walk = Preorder::new(body.clone(), top);
+        while let Some((statement, top)) = walk.next() {
+            let mut end = top;
+            match &statement {
+                Statement::Call(_, _, arguments) => {
+                    let mut count = 0u64;
+                    for it in arguments.clone() {
+                        count = count.saturating_add(1);
+                        if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = it {
+                            end = end.saturating_add(padded(self.size_or_zero(environment, ty)));
+                        }
+                    }
+                    found = most(found, (end, count));
+                }
+                Statement::WithStorage(_, ty, _) => {
+                    let align = self.alignment_or_zero(environment, *ty);
+                    let bytes = self.size_or_zero(environment, *ty);
+                    end = storage_at(top, bytes, align).0;
+                    found = most(found, (end, 0));
+                }
+                // The body of a table has no code.
+                Statement::WithWitness(..) => continue,
+                _ => {}
+            }
+            walk.enter(&statement, end);
         }
         found
     }

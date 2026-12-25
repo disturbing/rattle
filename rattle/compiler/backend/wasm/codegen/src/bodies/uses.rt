@@ -10,7 +10,7 @@ use crate::mini::frames::Home;
 use crate::mini::program::Inside;
 use crate::mini::words::{Command, Width, Word, byte_count};
 use crate::words::{Promoted, SMALL_COPY, pieces};
-use mir::{Body, Operand, Rvalue, Statement};
+use mir::{Body, Operand, Preorder, Rvalue, Statement};
 
 /// The parts read or written whole, each with one width, and the bytes reached by address, or by code
 /// that needs them in memory. Each function here adds to them.
@@ -21,31 +21,19 @@ pub struct Uses {
 }
 
 impl Uses {
-    #[partial]
     fn word(&mut self, word: &Word) {
-        match word {
-            Word::Load(w, a) => match &**a {
-                Word::Below(depth) => self.parts.push((*depth, *w)),
-                _ => self.word(a),
-            },
-            Word::Below(depth) => self.ranges.push((*depth, 1)),
-            Word::Unary(_, a) => self.word(a),
-            Word::Binary(_, a, b) => {
-                self.word(a);
-                self.word(b);
+        let mut waiting = vec![word];
+        while let Some(word) = waiting.pop() {
+            if let Word::Load(w, a) = word {
+                if let Word::Below(depth) = &**a {
+                    self.parts.push((*depth, *w));
+                    continue;
+                }
             }
-            Word::Choose(a, b, c) | Word::CompareBytes(a, b, c) => {
-                self.word(a);
-                self.word(b);
-                self.word(c);
+            if let Word::Below(depth) = word {
+                self.ranges.push((*depth, 1));
             }
-            Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
-                self.word(a);
-                self.word(b);
-                self.word(c);
-                self.word(d);
-            }
-            _ => {}
+            word.push_parts(&mut waiting);
         }
     }
 
@@ -69,18 +57,20 @@ impl Uses {
         }
     }
 
-    #[partial]
     fn command(&mut self, command: &Command) {
+        let mut waiting = vec![command];
+        while let Some(command) = waiting.pop() {
+            self.simple_command(command, &mut waiting);
+        }
+    }
+
+    fn simple_command<'w>(&mut self, command: &'w Command, waiting: &mut Vec<&'w Command>) {
         match command {
             Command::Skip => {}
-            Command::Then(first, rest) => {
-                self.command(first);
-                self.command(rest);
-            }
+            Command::Then(first, rest) => waiting.extend_from_slice(&[&**rest, &**first]),
             Command::Branch(test, a, b) => {
                 self.word(test);
-                self.command(a);
-                self.command(b);
+                waiting.extend_from_slice(&[&**b, &**a]);
             }
             Command::Store(w, to, a) => {
                 match to {
@@ -169,7 +159,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         self.local_uses(uses, to);
     }
 
-    #[partial]
+    /// Of the statement alone, without those in it.
     fn statement_uses(&mut self, uses: &mut Uses, bytes: u64, statement: &Statement<'_>) {
         match statement {
             Statement::Assign(to, rvalue) => match self.simple(statement) {
@@ -192,25 +182,14 @@ impl<'c, 'a> Inside<'c, 'a> {
                 }
                 self.local_uses(uses, *to);
             }
-            Statement::WithStorage(pointer, _, body) => {
-                self.local_uses(uses, *pointer);
-                self.body_uses(uses, bytes, body);
-            }
-            Statement::Cond(condition, on_true, on_false) => {
+            Statement::WithStorage(pointer, _, _) => self.local_uses(uses, *pointer),
+            Statement::Cond(condition, _, _) => {
                 if let Some(word) = self.read_word(condition) {
                     uses.word(&word);
                 }
-                self.body_uses(uses, bytes, on_true);
-                self.body_uses(uses, bytes, on_false);
             }
-            Statement::Switch(a, arms, otherwise) => {
-                self.operand_uses(uses, a);
-                for arm in arms.clone() {
-                    self.body_uses(uses, bytes, &arm.body);
-                }
-                self.body_uses(uses, bytes, otherwise);
-            }
-            Statement::Block(body) | Statement::Loop(body) => self.body_uses(uses, bytes, body),
+            Statement::Switch(a, _, _) => self.operand_uses(uses, a),
+            Statement::Block(_) | Statement::Loop(_) => {}
             Statement::Return(a) => {
                 if fits_two_words(bytes) {
                     self.operand_uses(uses, a);
@@ -229,10 +208,14 @@ impl<'c, 'a> Inside<'c, 'a> {
     }
 
     /// The function's result has `bytes` bytes.
-    #[partial]
     pub fn body_uses(&mut self, uses: &mut Uses, bytes: u64, body: &Body<'_>) {
-        for statement in body.clone() {
+        let mut walk = Preorder::new(body.clone(), ());
+        while let Some(statement) = walk.next_untagged() {
             self.statement_uses(uses, bytes, &statement);
+            // A table's body has no code.
+            if !matches!(statement, Statement::WithWitness(..)) {
+                walk.enter(&statement, ());
+            }
         }
     }
 

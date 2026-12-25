@@ -85,16 +85,15 @@ pub fn extended(ty: IntTy, a: &Number) -> Number {
 }
 
 /// The sum of `count` groups of this many bits, in the opposite order.
-#[partial]
 fn reversed(bits: u64, total: u64, a: &Word, count: u64) -> Word {
-    if count == 0 {
-        return ZERO;
+    let mut sum = ZERO;
+    for i in 0..count {
+        let shifted = word_binary(Binary::ShiftRight, a, &Word::Number(i.saturating_mul(bits)));
+        let group = both(&shifted, &Word::Number(low_word(power(bits).saturating_sub(1))));
+        let place = total.saturating_sub(i.saturating_add(1)).saturating_mul(bits);
+        sum = plus(&word_binary(Binary::ShiftLeft, &group, &Word::Number(place)), &sum);
     }
-    let i = count - 1;
-    let shifted = word_binary(Binary::ShiftRight, a, &Word::Number(i.saturating_mul(bits)));
-    let group = both(&shifted, &Word::Number(low_word(power(bits).saturating_sub(1))));
-    let moved = word_binary(Binary::ShiftLeft, &group, &Word::Number(total.saturating_sub(count).saturating_mul(bits)));
-    plus(&moved, &reversed(bits, total, a, i))
+    sum
 }
 
 fn is_negative(ty: IntTy, a: &Number) -> Word {
