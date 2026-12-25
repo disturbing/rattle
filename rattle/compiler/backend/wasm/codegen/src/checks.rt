@@ -5,7 +5,8 @@
 //! mean and how far they go. Here facts are a set, since nothing there depends on their order.
 
 use mir::{
-    ArmBuf, BinaryOp, Body, BodyBuf, Function, Local, Operand, PackedFunction, Rvalue, Statement, Ty,
+    Arm, ArmBuf, BinaryOp, Body, BodyBuf, Function, List, Local, Operand, PackedFunction, Preorder, Rvalue, Statement,
+    Ty,
 };
 use std::collections::HashSet;
 
@@ -48,34 +49,23 @@ fn kill(facts: &mut Facts, x: Local) {
 }
 
 /// The locals that a body changes.
-#[partial]
 fn changed_in(body: &Body<'_>, found: &mut HashSet<Local>) {
-    for it in body.clone() {
-        match it {
+    let mut walk = Preorder::new(body.clone(), ());
+    while let Some(it) = walk.next_untagged() {
+        match &it {
             Statement::Assign(x, _)
             | Statement::Vector(x, _)
             | Statement::Bulk(x, _, _)
             | Statement::Call(x, _, _)
-            | Statement::ReadConstant(x, _, _, _) => {
-                found.insert(x);
+            | Statement::ReadConstant(x, _, _, _)
+            | Statement::WithStorage(x, _, _) => {
+                found.insert(*x);
             }
-            Statement::WithStorage(x, _, own) => {
-                found.insert(x);
-                changed_in(&own, found);
-            }
-            Statement::Block(own) | Statement::Loop(own) => changed_in(&own, found),
-            Statement::Cond(_, on_true, on_false) => {
-                changed_in(&on_true, found);
-                changed_in(&on_false, found);
-            }
-            Statement::Switch(_, arms, otherwise) => {
-                for arm in arms {
-                    changed_in(&arm.body, found);
-                }
-                changed_in(&otherwise, found);
-            }
+            // `is_plain` refuses it.
+            Statement::WithWitness(..) => continue,
             _ => {}
         }
+        walk.enter(&it, ());
     }
 }
 
@@ -94,17 +84,15 @@ fn keep(facts: &Facts, bodies: &[&Body<'_>]) -> Facts {
 }
 
 /// What this pass handles.
-#[partial]
 fn is_plain(body: &Body<'_>) -> bool {
-    body.clone().all(|it| match it {
-        Statement::Vector(..) | Statement::WithWitness(..) => false,
-        Statement::WithStorage(_, _, own) | Statement::Block(own) | Statement::Loop(own) => is_plain(&own),
-        Statement::Cond(_, on_true, on_false) => is_plain(&on_true) && is_plain(&on_false),
-        Statement::Switch(_, arms, otherwise) => {
-            arms.clone().all(|arm| is_plain(&arm.body)) && is_plain(&otherwise)
+    let mut walk = Preorder::new(body.clone(), ());
+    while let Some(it) = walk.next_untagged() {
+        if matches!(it, Statement::Vector(..) | Statement::WithWitness(..)) {
+            return false;
         }
-        _ => true,
-    })
+        walk.enter(&it, ());
+    }
+    true
 }
 
 /// `left < right`, `left >= right` and `left > right` on words.
@@ -225,6 +213,39 @@ struct Checking {
     words: Vec<bool>,
 }
 
+/// What comes after a body that is being checked.
+#[derive(Drop)]
+enum After<'m> {
+    /// It was a branch that is always taken, so its statements are already in place.
+    Nothing,
+    Storage(Local, Ty),
+    /// The second branch, with the facts there.
+    First { test: Operand, on_true: Body<'m>, on_false: Body<'m>, facts: Facts, facts_there: Facts },
+    /// The first branch, and how it ended.
+    Second { test: Operand, on_true: Body<'m>, on_false: Body<'m>, facts: Facts, first: BodyBuf, ended: Option<Facts> },
+    /// The arms still to check. `keys` has those of the arm that is being checked.
+    Arms { on: Operand, keys: List<'m, u128>, arms: List<'m, Arm<'m>>, otherwise: Body<'m>, checked: ArmBuf, facts: Facts, kept: Facts },
+    Otherwise { on: Operand, checked: ArmBuf, kept: Facts },
+    Block(Facts),
+    Loop,
+}
+
+/// The body around one that is being checked: what is left of it, what it has so far, and why it waits.
+#[derive(Drop)]
+struct Around<'m> {
+    rest: Body<'m>,
+    out: BodyBuf,
+    after: After<'m>,
+}
+
+/// A body that is being checked.
+#[derive(Drop)]
+struct Now<'m> {
+    facts: Facts,
+    rest: Body<'m>,
+    out: BodyBuf,
+}
+
 impl Checking {
     fn written(&self, facts: &mut Facts, x: Local) {
         kill(facts, x);
@@ -248,94 +269,183 @@ impl Checking {
         }
     }
 
-    /// The facts after the body, if it can go on.
-    #[partial]
-    fn check_body(&self, mut facts: Facts, body: &Body<'_>, out: &mut BodyBuf) -> Option<Facts> {
-        let mut rest = body.clone();
-        while let Some(first) = rest.next() {
-            match self.check_statement(facts, &first, out) {
-                Some(after) => facts = after,
-                None => {
-                    for it in rest {
-                        out.push(&it);
-                    }
-                    return None;
+    /// The body as it is checked. Bodies nest as deep as the source does, so this keeps its own stack.
+    fn check_body(&self, body: &Body<'_>) -> BodyBuf {
+        let mut around = Vec::new();
+        let mut now = Now { facts: Vec::new(), rest: body.clone(), out: BodyBuf::new() };
+        loop {
+            // The facts after the body, if it can go on.
+            let mut ended = match self.check_to_nested(now, &mut around) {
+                Checked::Nested(inner) => {
+                    now = inner;
+                    continue;
                 }
-            }
+                Checked::Ended(ended, out) => (ended, out),
+            };
+            now = loop {
+                let Some(outer) = around.pop() else {
+                    return ended.1;
+                };
+                match resume_after(outer, ended.0, ended.1, &mut around) {
+                    Checked::Nested(next) => break next,
+                    Checked::Ended(after, out) => ended = (after, out),
+                }
+            };
         }
-        Some(facts)
     }
 
-    #[partial]
-    fn check_statement(&self, mut facts: Facts, it: &Statement<'_>, out: &mut BodyBuf) -> Option<Facts> {
-        match it {
-            Statement::Assign(x, e) => {
-                out.push(it);
-                self.assigned(&mut facts, *x, e);
-                Some(facts)
-            }
-            Statement::Bulk(x, _, _) | Statement::Call(x, _, _) | Statement::ReadConstant(x, _, _, _) => {
-                out.push(it);
-                self.written(&mut facts, *x);
-                Some(facts)
-            }
-            Statement::WithStorage(x, ty, body) => {
-                kill(&mut facts, *x);
-                let mut inner = BodyBuf::new();
-                let after = self.check_body(facts, body, &mut inner);
-                out.push_storage(*x, *ty, &mut inner);
-                after
-            }
-            Statement::Cond(a, on_true, on_false) => match known(&facts, *a) {
-                Some(true) => self.check_body(facts, on_true, out),
-                Some(false) => self.check_body(facts, on_false, out),
-                None => {
-                    let (mut first, mut second) = (BodyBuf::new(), BodyBuf::new());
-                    let t = self.check_body(inside(&facts, *a, true), on_true, &mut first);
-                    let f = self.check_body(inside(&facts, *a, false), on_false, &mut second);
-                    out.push_cond(*a, &mut first, &mut second);
-                    match (t, f) {
-                        (None, other) => other,
-                        (some, None) => some,
-                        (Some(_), Some(_)) => Some(keep(&facts, &[on_true, on_false])),
-                    }
+    /// Checks the statements up to one that holds others, which is next.
+    fn check_to_nested<'m>(&self, now: Now<'m>, around: &mut Vec<Around<'m>>) -> Checked<'m> {
+        let Now { mut facts, mut rest, mut out } = now;
+        while let Some(it) = rest.next() {
+            match it {
+                Statement::Assign(x, e) => {
+                    self.assigned(&mut facts, x, &e);
+                    out.push(&Statement::Assign(x, e));
                 }
-            },
-            Statement::Switch(a, arms, otherwise) => {
-                let (mut checked, mut last) = (ArmBuf::new(), BodyBuf::new());
-                let mut kept = keep(&facts, &[otherwise]);
-                for arm in arms.clone() {
-                    let mut own = BodyBuf::new();
-                    self.check_body(facts.clone(), &arm.body, &mut own);
-                    checked.push_arm(arm.keys.clone(), &mut own);
-                    kept = keep(&kept, &[&arm.body]);
+                Statement::Bulk(x, _, _) | Statement::Call(x, _, _) | Statement::ReadConstant(x, _, _, _) => {
+                    out.push(&it);
+                    self.written(&mut facts, x);
                 }
-                self.check_body(facts, otherwise, &mut last);
-                out.push_switch(*a, &mut checked, &mut last);
-                Some(kept)
-            }
-            Statement::Block(body) => {
-                let kept = keep(&facts, &[body]);
-                let mut inner = BodyBuf::new();
-                self.check_body(facts, body, &mut inner);
-                out.push_block(&mut inner);
-                Some(kept)
-            }
-            Statement::Loop(body) => {
-                let mut inner = BodyBuf::new();
-                self.check_body(keep(&facts, &[body]), body, &mut inner);
-                out.push_loop(&mut inner);
-                None
-            }
-            Statement::Exit(_) | Statement::Return(_) | Statement::Abort(_) | Statement::Unreachable => {
-                out.push(it);
-                None
-            }
-            _ => {
-                out.push(it);
-                Some(facts)
+                Statement::WithStorage(x, ty, body) => {
+                    kill(&mut facts, x);
+                    around.push(Around { rest, out, after: After::Storage(x, ty) });
+                    return Checked::Nested(Now { facts, rest: body, out: BodyBuf::new() });
+                }
+                Statement::Cond(test, on_true, on_false) => {
+                    let taken = match known(&facts, test) {
+                        Some(true) => on_true,
+                        Some(false) => on_false,
+                        None => {
+                            let (there, facts_there) = (inside(&facts, test, true), inside(&facts, test, false));
+                            let body = on_true.clone();
+                            around.push(Around {
+                                rest,
+                                out,
+                                after: After::First { test, on_true, on_false, facts, facts_there },
+                            });
+                            return Checked::Nested(Now { facts: there, rest: body, out: BodyBuf::new() });
+                        }
+                    };
+                    // It goes on in the same place.
+                    around.push(Around { rest, out: BodyBuf::new(), after: After::Nothing });
+                    return Checked::Nested(Now { facts, rest: taken, out });
+                }
+                Statement::Switch(on, arms, otherwise) => {
+                    let kept = keep(&facts, &[&otherwise]);
+                    let waiting = Waiting { on, arms, otherwise, checked: ArmBuf::new(), facts, kept };
+                    return next_arm(waiting, rest, out, around);
+                }
+                Statement::Block(body) => {
+                    let kept = keep(&facts, &[&body]);
+                    around.push(Around { rest, out, after: After::Block(kept) });
+                    return Checked::Nested(Now { facts, rest: body, out: BodyBuf::new() });
+                }
+                Statement::Loop(body) => {
+                    let kept = keep(&facts, &[&body]);
+                    around.push(Around { rest, out, after: After::Loop });
+                    return Checked::Nested(Now { facts: kept, rest: body, out: BodyBuf::new() });
+                }
+                Statement::Exit(_) | Statement::Return(_) | Statement::Abort(_) | Statement::Unreachable => {
+                    out.push(&it);
+                    return unreached(rest, out);
+                }
+                _ => out.push(&it),
             }
         }
+        Checked::Ended(Some(facts), out)
+    }
+}
+
+/// What comes next: a body, or the end of one with the facts after it, if it can go on.
+#[derive(Drop)]
+enum Checked<'m> {
+    Nested(Now<'m>),
+    Ended(Option<Facts>, BodyBuf),
+}
+
+/// Nothing gets to the rest of the body, which stays as it is.
+fn unreached<'m>(rest: Body<'_>, mut out: BodyBuf) -> Checked<'m> {
+    for it in rest {
+        out.push(&it);
+    }
+    Checked::Ended(None, out)
+}
+
+/// A `Switch` with some arms left.
+#[derive(Drop)]
+struct Waiting<'m> {
+    on: Operand,
+    arms: List<'m, Arm<'m>>,
+    otherwise: Body<'m>,
+    checked: ArmBuf,
+    facts: Facts,
+    kept: Facts,
+}
+
+fn next_arm<'m>(waiting: Waiting<'m>, rest: Body<'m>, out: BodyBuf, around: &mut Vec<Around<'m>>) -> Checked<'m> {
+    let Waiting { on, mut arms, otherwise, checked, facts, kept } = waiting;
+    let Some(arm) = arms.next() else {
+        around.push(Around { rest, out, after: After::Otherwise { on, checked, kept } });
+        return Checked::Nested(Now { facts, rest: otherwise, out: BodyBuf::new() });
+    };
+    let (there, kept) = (facts.clone(), keep(&kept, &[&arm.body]));
+    let after = After::Arms { on, keys: arm.keys, arms, otherwise, checked, facts, kept };
+    around.push(Around { rest, out, after });
+    Checked::Nested(Now { facts: there, rest: arm.body, out: BodyBuf::new() })
+}
+
+/// Goes on with the body around one that has ended so.
+fn resume_after<'m>(
+    outer: Around<'m>,
+    ended: Option<Facts>,
+    mut inner: BodyBuf,
+    around: &mut Vec<Around<'m>>,
+) -> Checked<'m> {
+    let Around { rest, mut out, after } = outer;
+    let facts = match after {
+        After::Nothing => {
+            out = inner;
+            ended
+        }
+        After::Storage(x, ty) => {
+            out.push_storage(x, ty, &mut inner);
+            ended
+        }
+        After::First { test, on_true, on_false, facts, facts_there } => {
+            let body = on_false.clone();
+            let after = After::Second { test, on_true, on_false, facts, first: inner, ended };
+            around.push(Around { rest, out, after });
+            return Checked::Nested(Now { facts: facts_there, rest: body, out: BodyBuf::new() });
+        }
+        After::Second { test, on_true, on_false, facts, mut first, ended: before } => {
+            out.push_cond(test, &mut first, &mut inner);
+            match (before, ended) {
+                (None, other) => other,
+                (some, None) => some,
+                (Some(_), Some(_)) => Some(keep(&facts, &[&on_true, &on_false])),
+            }
+        }
+        After::Arms { on, keys, arms, otherwise, mut checked, facts, kept } => {
+            checked.push_arm(keys, &mut inner);
+            return next_arm(Waiting { on, arms, otherwise, checked, facts, kept }, rest, out, around);
+        }
+        After::Otherwise { on, mut checked, kept } => {
+            out.push_switch(on, &mut checked, &mut inner);
+            Some(kept)
+        }
+        After::Block(kept) => {
+            out.push_block(&mut inner);
+            Some(kept)
+        }
+        After::Loop => {
+            out.push_loop(&mut inner);
+            None
+        }
+    };
+    match facts {
+        Some(facts) => Checked::Nested(Now { facts, rest, out }),
+        None => unreached(rest, out),
     }
 }
 
@@ -353,7 +463,6 @@ pub fn check_function(packed: &PackedFunction) -> Option<PackedFunction> {
     for ty in f.parameters.clone().chain(f.variables.clone()) {
         words.push(ty == Ty::Usize);
     }
-    let mut out = BodyBuf::new();
-    Checking { words }.check_body(Vec::new(), &f.body, &mut out);
+    let out = Checking { words }.check_body(&f.body);
     Some(with_body(packed, &out))
 }

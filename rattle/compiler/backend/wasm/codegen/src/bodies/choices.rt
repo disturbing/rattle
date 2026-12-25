@@ -13,7 +13,7 @@ use crate::mini::words::Width;
 use crate::syntax::{Code, Instr};
 use crate::words::{Promoted, apart_all, indexed_below, inside_homes, valid};
 use layout::Concrete;
-use mir::{Body, Format, Intrinsic, Rvalue, Statement, Ty};
+use mir::{Body, Format, Intrinsic, Preorder, Rvalue, Statement, Ty};
 
 pub fn is_f64(program: &Program<'_>, ty: Concrete) -> bool {
     matches!(
@@ -55,17 +55,10 @@ impl Counts {
         }
     }
 
-    #[partial]
     fn code_locals(&mut self, code: &Code) {
         for it in code {
-            match it {
-                Instr::LocalGet(i) | Instr::LocalSet(i) | Instr::LocalTee(i) => self.add(*i),
-                Instr::Block(_, body) | Instr::Loop(_, body) => self.code_locals(body),
-                Instr::If(_, on_true, on_false) => {
-                    self.code_locals(on_true);
-                    self.code_locals(on_false);
-                }
-                _ => {}
+            if let Instr::LocalGet(i) | Instr::LocalSet(i) | Instr::LocalTee(i) = it {
+                self.add(*i);
             }
         }
     }
@@ -102,23 +95,17 @@ fn is_cold(body: &Body<'_>) -> bool {
 }
 
 /// How deep a body's loops go: 0 if it has none.
-#[partial]
 fn depth_body(body: &Body<'_>) -> u64 {
     let mut found = 0;
-    for statement in body.clone() {
-        found = found.max(match &statement {
-            Statement::WithStorage(_, _, body) | Statement::Block(body) => depth_body(body),
-            Statement::Loop(body) => depth_body(body).saturating_add(1),
-            Statement::Cond(_, on_true, on_false) => depth_body(on_true).max(depth_body(on_false)),
-            Statement::Switch(_, arms, otherwise) => {
-                let mut deepest = depth_body(otherwise);
-                for arm in arms.clone() {
-                    deepest = deepest.max(depth_body(&arm.body));
-                }
-                deepest
-            }
-            _ => 0,
-        });
+    let mut walk = Preorder::new(body.clone(), 0u64);
+    while let Some((statement, depth)) = walk.next() {
+        let is_loop = matches!(statement, Statement::Loop(_));
+        let inside = if is_loop { depth.saturating_add(1) } else { depth };
+        found = found.max(inside);
+        // The walk goes into a table's body too, which has no code.
+        if !matches!(statement, Statement::WithWitness(..)) {
+            walk.enter(&statement, inside);
+        }
     }
     found
 }
@@ -147,6 +134,27 @@ impl Part {
     }
 }
 
+/// The bodies in a statement, for a walk that keeps its own stack, with the part that it looks at there. `false` if the
+/// statement has none that has code.
+fn push_inner<'m>(waiting: &mut Vec<(Body<'m>, Part)>, statement: &Statement<'m>, part: Part) -> bool {
+    match statement {
+        Statement::WithStorage(_, _, body) | Statement::Block(body) => waiting.push((body.clone(), part)),
+        Statement::Loop(body) => waiting.push((body.clone(), part.inside())),
+        Statement::Cond(_, on_true, on_false) => {
+            waiting.push((on_false.clone(), part));
+            waiting.push((on_true.clone(), part));
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            waiting.push((otherwise.clone(), part));
+            for arm in arms.clone() {
+                waiting.push((arm.body, part));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn is_system_call(statement: &Statement<'_>) -> bool {
     matches!(statement, Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(_), _)))
 }
@@ -170,34 +178,20 @@ impl<'c, 'a> Inside<'c, 'a> {
 
     /// Whether this part of the body has a statement that is not direct, not on its way to a trap and no system
     /// call: `costly_body` and `loops_costly` there.
-    #[partial]
     fn is_costly(&mut self, h: Homes<'_>, part: Part, body: &Body<'_>) -> bool {
-        let mut rest = body.clone();
-        while let Some(statement) = rest.next() {
-            let found = match &statement {
-                Statement::WithStorage(_, _, body) | Statement::Block(body) => {
-                    self.is_costly(h, part, body)
+        let mut waiting = vec![(body.clone(), part)];
+        while let Some((mut rest, part)) = waiting.pop() {
+            while let Some(statement) = rest.next() {
+                if push_inner(&mut waiting, &statement, part) {
+                    continue;
                 }
-                Statement::Loop(body) => self.is_costly(h, part.inside(), body),
-                Statement::Cond(_, on_true, on_false) => {
-                    self.is_costly(h, part, on_true) || self.is_costly(h, part, on_false)
+                if part.has()
+                    && !is_system_call(&statement)
+                    && !is_cold(&rest)
+                    && !self.is_direct(h, &statement)
+                {
+                    return true;
                 }
-                Statement::Switch(_, arms, otherwise) => {
-                    let mut found = false;
-                    for arm in arms.clone() {
-                        found = found || self.is_costly(h, part, &arm.body);
-                    }
-                    found || self.is_costly(h, part, otherwise)
-                }
-                _ => {
-                    part.has()
-                        && !is_system_call(&statement)
-                        && !is_cold(&rest)
-                        && !self.is_direct(h, &statement)
-                }
-            };
-            if found {
-                return true;
             }
         }
         false
@@ -205,31 +199,16 @@ impl<'c, 'a> Inside<'c, 'a> {
 
     /// The locals that the direct statements of this part of the body use: `loop_locals` and `inner_locals`
     /// there.
-    #[partial]
     fn part_locals(&mut self, counts: &mut Counts, h: Homes<'_>, part: Part, body: &Body<'_>) {
-        for statement in body.clone() {
-            match &statement {
-                Statement::WithStorage(_, _, body) | Statement::Block(body) => {
-                    self.part_locals(counts, h, part, body)
+        let mut waiting = vec![(body.clone(), part)];
+        while let Some((rest, part)) = waiting.pop() {
+            for statement in rest {
+                if push_inner(&mut waiting, &statement, part) || !part.has() {
+                    continue;
                 }
-                Statement::Loop(body) => self.part_locals(counts, h, part.inside(), body),
-                Statement::Cond(_, on_true, on_false) => {
-                    self.part_locals(counts, h, part, on_true);
-                    self.part_locals(counts, h, part, on_false);
-                }
-                Statement::Switch(_, arms, otherwise) => {
-                    for arm in arms.clone() {
-                        self.part_locals(counts, h, part, &arm.body);
-                    }
-                    self.part_locals(counts, h, part, otherwise);
-                }
-                _ => {
-                    if part.has() {
-                        let mut code = Vec::new();
-                        if self.direct_code(&mut code, h, &statement).is_some() {
-                            counts.code_locals(&code);
-                        }
-                    }
+                let mut code = Vec::new();
+                if self.direct_code(&mut code, h, &statement).is_some() {
+                    counts.code_locals(&code);
                 }
             }
         }
@@ -297,9 +276,9 @@ impl<'c, 'a> Inside<'c, 'a> {
             return false;
         }
         let h = Homes { promoted: own, temporary: (own.len() as u64).saturating_add(FIRST_TEMPORARY) };
-        let (mut code, mut exits) = (Vec::new(), Vec::new());
+        let mut code = Vec::new();
         let top = self.plan.homes_end;
-        self.run_body(&mut code, h, result, body, top, 0, &mut exits).is_some()
+        self.run_body(&mut code, h, result, body, top).is_some()
     }
 
     /// Pairs split in two only if the whole body has code with them; else whole homes only.
@@ -310,27 +289,13 @@ impl<'c, 'a> Inside<'c, 'a> {
     }
 
     /// Whether every statement of a body has code with the promoted homes in their locals.
-    #[partial]
     fn all_direct(&mut self, h: Homes<'_>, body: &Body<'_>) -> bool {
-        for statement in body.clone() {
-            let found = match &statement {
-                Statement::WithStorage(_, _, body)
-                | Statement::Block(body)
-                | Statement::Loop(body) => self.all_direct(h, body),
-                Statement::Cond(_, on_true, on_false) => {
-                    self.all_direct(h, on_true) && self.all_direct(h, on_false)
+        let mut waiting = vec![(body.clone(), Part::All)];
+        while let Some((rest, part)) = waiting.pop() {
+            for statement in rest {
+                if !push_inner(&mut waiting, &statement, part) && !self.is_direct(h, &statement) {
+                    return false;
                 }
-                Statement::Switch(_, arms, otherwise) => {
-                    let mut found = self.all_direct(h, otherwise);
-                    for arm in arms.clone() {
-                        found = found && self.all_direct(h, &arm.body);
-                    }
-                    found
-                }
-                _ => self.is_direct(h, &statement),
-            };
-            if !found {
-                return false;
             }
         }
         true

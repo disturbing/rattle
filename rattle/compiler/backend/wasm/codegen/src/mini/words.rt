@@ -73,9 +73,9 @@ pub enum Half {
     High,
 }
 
-/// Its parts are shared, since a value that is used twice is there twice.
-#[partial]
-#[derive(Clone, Drop)]
+/// Its parts are shared, since a value that is used twice is there twice. But each part of a new word gets an `Rc` of its
+/// own: `compiler/cli/tests/recursion/library.txt` counts on that for how deep a drop goes.
+#[derive(Clone)]
 pub enum Word {
     Number(u64),
     /// Addresses in the frame.
@@ -91,6 +91,75 @@ pub enum Word {
     LongQuotient(Half, Rc<Word>, Rc<Word>, Rc<Word>, Rc<Word>),
     LongRemainder(Half, Rc<Word>, Rc<Word>, Rc<Word>, Rc<Word>),
     CompareBytes(Rc<Word>, Rc<Word>, Rc<Word>),
+}
+
+impl Word {
+    /// Those that it is made of, the first of them last: a walk with a stack of its own takes them in order.
+    pub fn push_parts<'w>(&'w self, waiting: &mut Vec<&'w Word>) {
+        match self {
+            Word::Number(_) | Word::Below(_) | Word::Above(_) | Word::AddressOf(_) | Word::ThreadPointer => {}
+            Word::Load(_, a) | Word::Unary(_, a) => waiting.push(&**a),
+            Word::Binary(_, a, b) => waiting.extend_from_slice(&[&**b, &**a]),
+            Word::Choose(a, b, c) | Word::CompareBytes(a, b, c) => {
+                waiting.extend_from_slice(&[&**c, &**b, &**a]);
+            }
+            Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
+                waiting.extend_from_slice(&[&**d, &**c, &**b, &**a]);
+            }
+        }
+    }
+
+    /// Leaves it with parts that have none themselves, or that something else has too, and gives the others.
+    fn detach(&mut self, waiting: &mut Vec<Word>) {
+        match self {
+            Word::Number(_) | Word::Below(_) | Word::Above(_) | Word::AddressOf(_) | Word::ThreadPointer => {}
+            Word::Load(_, a) | Word::Unary(_, a) => take(a, waiting),
+            Word::Binary(_, a, b) => {
+                take(a, waiting);
+                take(b, waiting);
+            }
+            Word::Choose(a, b, c) | Word::CompareBytes(a, b, c) => {
+                take(a, waiting);
+                take(b, waiting);
+                take(c, waiting);
+            }
+            Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
+                take(a, waiting);
+                take(b, waiting);
+                take(c, waiting);
+                take(d, waiting);
+            }
+        }
+    }
+
+    fn has_parts(&self) -> bool {
+        !matches!(
+            self,
+            Word::Number(_) | Word::Below(_) | Word::Above(_) | Word::AddressOf(_) | Word::ThreadPointer
+        )
+    }
+}
+
+fn take(part: &mut Rc<Word>, waiting: &mut Vec<Word>) {
+    if let Some(own) = Rc::get_mut(part) {
+        if own.has_parts() {
+            waiting.push(std::mem::replace(own, Word::ThreadPointer));
+        }
+    }
+}
+
+/// Words nest as deep as the types that the program looks into, so this keeps its own stack.
+impl Drop for Word {
+    fn drop(&mut self) {
+        if !self.has_parts() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        self.detach(&mut waiting);
+        while let Some(mut next) = waiting.pop() {
+            next.detach(&mut waiting);
+        }
+    }
 }
 
 pub fn load(w: Width, address: &Word) -> Word {
@@ -109,8 +178,6 @@ pub fn choose(test: &Word, a: &Word, b: &Word) -> Word {
     Word::Choose(Rc::new(test.clone()), Rc::new(a.clone()), Rc::new(b.clone()))
 }
 
-#[partial]
-#[derive(Drop)]
 pub enum Command {
     Skip,
     Then(Box<Command>, Box<Command>),
@@ -124,6 +191,32 @@ pub enum Command {
     FillBytes(Word, Word, Word),
     /// The first bytes, of this size, are repeated until there are this many copies.
     Spread(Word, u64, u64),
+}
+
+impl Command {
+    fn detach(&mut self, waiting: &mut Vec<Command>) {
+        if let Command::Then(a, b) | Command::Branch(_, a, b) = self {
+            for it in [a, b] {
+                if matches!(&**it, Command::Then(..) | Command::Branch(..)) {
+                    waiting.push(std::mem::replace(&mut **it, Command::Skip));
+                }
+            }
+        }
+    }
+}
+
+/// A command for each field of a value nests as deep as there are fields.
+impl Drop for Command {
+    fn drop(&mut self) {
+        if !matches!(self, Command::Then(..) | Command::Branch(..)) {
+            return;
+        }
+        let mut waiting = Vec::new();
+        self.detach(&mut waiting);
+        while let Some(mut next) = waiting.pop() {
+            next.detach(&mut waiting);
+        }
+    }
 }
 
 pub fn both(first: Command, rest: Command) -> Command {

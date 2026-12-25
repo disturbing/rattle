@@ -16,7 +16,7 @@ use crate::program::{Error, Layout, data_bytes, datum_of, laid, pieces_of, set_p
 use crate::survey::{Contents, Made, Shared, Things};
 use crate::syntax::{
     BinaryOp, Code, Comparison, Conversion, FloatTy, Function, FunctionType, Instr, Segment, Sign, Ty, Value,
-    ValueTy, WORD, Width, plain,
+    ValueTy, WORD, Width, plain, push_if,
 };
 use crate::table::Thing;
 use crate::{Mode, Rewrites};
@@ -301,7 +301,6 @@ struct Heap {
 /// up to 15 bytes later. That is all that `library/heap/src/lib.wasm32-library.rt` needs: it isn't on a page of its own.
 fn map_code(heap: Heap) -> Code {
     let (size, start, end) = (Instr::LocalGet(0), 1, 2);
-    let fails = vec![word(0), Instr::Return];
     vec![
         int(heap.state),
         Instr::Load(Ty::I64, Width::Bits64, Sign::Unsigned, 0),
@@ -315,7 +314,11 @@ fn map_code(heap: Heap) -> Code {
         size.clone(),
         word(heap.end),
         compare(ABOVE),
-        Instr::If(plain(), fails.clone(), Vec::new()),
+        Instr::If(plain()),
+        word(0),
+        Instr::Return,
+        Instr::Else,
+        Instr::End,
         Instr::LocalGet(start),
         size,
         op(BinaryOp::Add),
@@ -326,7 +329,11 @@ fn map_code(heap: Heap) -> Code {
         Instr::LocalTee(end),
         word(heap.end),
         compare(ABOVE),
-        Instr::If(plain(), fails, Vec::new()),
+        Instr::If(plain()),
+        word(0),
+        Instr::Return,
+        Instr::Else,
+        Instr::End,
         int(heap.state),
         Instr::LocalGet(end),
         Instr::Store(Ty::I64, Width::Bits64, 0),
@@ -457,7 +464,7 @@ fn check_slices(out: &mut Code, texts: &mut Texts, name: &str, slices: &[(usize,
         let number = index.saturating_add(1);
         let text = format!("argument {number} of `{name}` isn't in the frame, or not on a multiple of {} bytes", it.element);
         texts.panics(&mut wrong, &text);
-        found.push(Instr::If(plain(), wrong, Vec::new()));
+        push_if(&mut found, plain(), wrong, Vec::new());
         out.extend_from_slice(&found);
     }
     let (mut tests, mut count) = (Vec::new(), 0usize);
@@ -486,7 +493,7 @@ fn check_slices(out: &mut Code, texts: &mut Texts, name: &str, slices: &[(usize,
     if count > 0 {
         let mut wrong = Vec::new();
         texts.panics(&mut wrong, &format!("`{name}` may change an argument that overlaps another"));
-        tests.push(Instr::If(plain(), wrong, Vec::new()));
+        push_if(&mut tests, plain(), wrong, Vec::new());
         out.extend_from_slice(&tests);
     }
 }

@@ -13,7 +13,7 @@ use crate::mini::program::Places;
 use crate::mini::words::{Binary, Command, Half, Item, Unary, Width, Word, byte_count};
 use crate::syntax::{
     BinaryOp, Code, Comparison, Conversion, FloatTy, FunctionType, Instr, Sign, Ty, UnaryOp, Value, WORD,
-    plain,
+    plain, push_if,
 };
 
 /// Where the image starts: after 64 KiB that nothing uses, and the stack.
@@ -189,7 +189,7 @@ fn unless_none(out: &mut Code, t: u64, bulk: Instr) {
         AS_ADDRESS,
         bulk,
     ];
-    out.push(Instr::If(plain(), Vec::new(), body));
+    push_if(out, plain(), Vec::new(), body);
 }
 
 // ---- Homes in locals
@@ -268,34 +268,43 @@ fn is_framed(address: &Word) -> bool {
 }
 
 /// Whether a word reads only homes.
-#[partial]
 pub fn framed(word: &Word) -> bool {
-    match word {
-        Word::Load(_, a) => is_framed(a),
-        Word::Unary(_, a) => framed(a),
-        Word::Binary(_, a, b) => framed(a) && framed(b),
-        Word::Choose(test, a, b) => framed(test) && framed(a) && framed(b),
-        Word::LongQuotient(_, a, b, c, d) | Word::LongRemainder(_, a, b, c, d) => {
-            framed(a) && framed(b) && framed(c) && framed(d)
+    let mut waiting = vec![word];
+    while let Some(word) = waiting.pop() {
+        match word {
+            Word::Load(_, a) if is_framed(a) => {}
+            Word::Load(..) | Word::CompareBytes(..) => return false,
+            _ => word.push_parts(&mut waiting),
         }
-        Word::CompareBytes(..) => false,
-        _ => true,
     }
+    true
 }
 
 /// Whether a command reads and writes only homes.
-#[partial]
 pub fn framed_command(command: &Command) -> bool {
-    match command {
-        Command::Skip => true,
-        Command::Then(first, rest) => framed_command(first) && framed_command(rest),
-        Command::Branch(test, a, b) => framed(test) && framed_command(a) && framed_command(b),
-        Command::Store(_, to, a) => is_framed(to) && framed(a),
-        Command::StoreLong(to, a, b) => is_framed(to) && framed(a) && framed(b),
-        Command::Copy(_, to, from) => is_framed(to) && is_framed(from),
-        Command::MoveBytes(..) | Command::FillBytes(..) => false,
-        Command::Spread(to, _, _) => is_framed(to),
+    let mut waiting = vec![command];
+    while let Some(command) = waiting.pop() {
+        let is_ok = match command {
+            Command::Skip => true,
+            Command::Then(first, rest) => {
+                waiting.extend_from_slice(&[&**rest, &**first]);
+                true
+            }
+            Command::Branch(test, a, b) => {
+                waiting.extend_from_slice(&[&**b, &**a]);
+                framed(test)
+            }
+            Command::Store(_, to, a) => is_framed(to) && framed(a),
+            Command::StoreLong(to, a, b) => is_framed(to) && framed(a) && framed(b),
+            Command::Copy(_, to, from) => is_framed(to) && is_framed(from),
+            Command::MoveBytes(..) | Command::FillBytes(..) => false,
+            Command::Spread(to, _, _) => is_framed(to),
+        };
+        if !is_ok {
+            return false;
+        }
     }
+    true
 }
 
 /// The low `w` of a word, as a store of `w` keeps it.
@@ -401,6 +410,43 @@ fn fits_in(w: Width, word: &Word) -> bool {
     found.pop() == Some(true)
 }
 
+/// Takes the code from here on.
+pub fn cut(out: &mut Code, start: usize) -> Code {
+    out.split_off(start.min(out.len()))
+}
+
+/// What `word_code` still has to do.
+#[derive(Clone, Copy)]
+enum Pushing<'w> {
+    Word(&'w Word),
+    Load(Width),
+    Unary(Unary),
+    Binary(Binary),
+    AtMost(u64),
+    /// Of a helper, with this number pushed first.
+    Call(Option<u64>, u64),
+    FirstArm,
+    SecondArm,
+    EndArms,
+}
+
+/// The same for the parts of a word.
+fn push_all<'w>(word: &'w Word, waiting: &mut Vec<Pushing<'w>>) {
+    let mut parts = Vec::new();
+    word.push_parts(&mut parts);
+    for it in parts {
+        waiting.push(Pushing::Word(it));
+    }
+}
+
+/// What `command_code` still has to do.
+#[derive(Clone, Copy)]
+enum Doing<'w> {
+    Command(&'w Command),
+    SecondArm,
+    EndArms,
+}
+
 impl<'f> Frame<'f> {
     /// The same, with every home in the frame.
     pub fn with(self, promoted: &'f [Promoted]) -> Frame<'f> {
@@ -437,8 +483,43 @@ impl<'f> Frame<'f> {
     }
 
     /// Code that pushes the word.
-    #[partial]
     pub fn word_code(&self, out: &mut Code, word: &Word) -> Option<()> {
+        let (mut waiting, mut starts, mut arms) = (vec![Pushing::Word(word)], Vec::new(), Vec::new());
+        while let Some(next) = waiting.pop() {
+            match next {
+                Pushing::Word(word) => self.push_word(out, word, &mut waiting)?,
+                Pushing::Load(w) => {
+                    out.push(AS_ADDRESS);
+                    out.push(load_word(w, 0));
+                }
+                Pushing::Unary(op) => unary_code(out, op),
+                Pushing::Binary(op) => binary_code(out, op),
+                Pushing::AtMost(c) => at_most_code(out, c),
+                Pushing::Call(kind, function) => {
+                    if let Some(kind) = kind {
+                        number_code(out, kind);
+                    }
+                    out.push(Instr::Call(function));
+                }
+                // The first arm is compiled first, but comes last.
+                Pushing::FirstArm => starts.push(out.len()),
+                Pushing::SecondArm => {
+                    arms.push(cut(out, starts.pop()?));
+                    out.push(Instr::Eqz(Ty::I64));
+                    out.push(Instr::If(gives()));
+                }
+                Pushing::EndArms => {
+                    out.push(Instr::Else);
+                    out.append(&mut arms.pop()?);
+                    out.push(Instr::End);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The code of a word with no parts. Else what is to do for its parts, and then with them on the stack.
+    fn push_word<'w>(&self, out: &mut Code, word: &'w Word, waiting: &mut Vec<Pushing<'w>>) -> Option<()> {
         match word {
             Word::Number(n) => number_code(out, *n),
             Word::Below(offset) => below_code(out, *offset),
@@ -453,63 +534,51 @@ impl<'f> Frame<'f> {
                 if let Word::Below(depth) = &**address {
                     return self.load_below(out, *depth, *w);
                 }
-                self.word_code(out, address)?;
-                out.push(AS_ADDRESS);
-                out.push(load_word(*w, 0));
+                waiting.push(Pushing::Load(*w));
+                waiting.push(Pushing::Word(&**address));
             }
             Word::Unary(op, a) => {
-                self.word_code(out, a)?;
-                unary_code(out, *op);
+                waiting.push(Pushing::Unary(*op));
+                waiting.push(Pushing::Word(&**a));
             }
             Word::Binary(op, a, b) => {
                 // Whether a product with a constant fits in a word: a compare instead of the helper.
                 if let (Binary::IsEqual, Word::Binary(Binary::MultiplyHigh, x, y), Word::Number(0)) =
                     (*op, &**a, &**b)
                 {
-                    if let Word::Number(c) = &**x {
-                        self.word_code(out, y)?;
-                        at_most_code(out, *c);
-                        return Some(());
-                    }
-                    if let Word::Number(c) = &**y {
-                        self.word_code(out, x)?;
-                        at_most_code(out, *c);
+                    let fits = match (&**x, &**y) {
+                        (Word::Number(c), other) | (other, Word::Number(c)) => Some((*c, other)),
+                        _ => None,
+                    };
+                    if let Some((c, other)) = fits {
+                        waiting.push(Pushing::AtMost(c));
+                        waiting.push(Pushing::Word(other));
                         return Some(());
                     }
                 }
-                self.word_code(out, a)?;
-                self.word_code(out, b)?;
-                binary_code(out, *op);
+                waiting.push(Pushing::Binary(*op));
+                waiting.push(Pushing::Word(&**b));
+                waiting.push(Pushing::Word(&**a));
             }
             Word::Choose(test, a, b) => {
-                self.word_code(out, test)?;
-                let (mut first, mut second) = (Vec::new(), Vec::new());
-                self.word_code(&mut first, a)?;
-                self.word_code(&mut second, b)?;
-                out.push(Instr::Eqz(Ty::I64));
-                out.push(Instr::If(gives(), second, first));
+                waiting.push(Pushing::EndArms);
+                waiting.push(Pushing::Word(&**b));
+                waiting.push(Pushing::SecondArm);
+                waiting.push(Pushing::Word(&**a));
+                waiting.push(Pushing::FirstArm);
+                waiting.push(Pushing::Word(&**test));
             }
-            Word::LongQuotient(half, a, b, c, d) => {
-                self.word_code(out, a)?;
-                self.word_code(out, b)?;
-                self.word_code(out, c)?;
-                self.word_code(out, d)?;
-                number_code(out, half_kind(*half));
-                out.push(Instr::Call(LONG_DIVISION_FUNCTION));
+            Word::LongQuotient(half, ..) => {
+                waiting.push(Pushing::Call(Some(half_kind(*half)), LONG_DIVISION_FUNCTION));
+                push_all(word, waiting);
             }
-            Word::LongRemainder(half, a, b, c, d) => {
-                self.word_code(out, a)?;
-                self.word_code(out, b)?;
-                self.word_code(out, c)?;
-                self.word_code(out, d)?;
-                number_code(out, half_kind(*half).saturating_add(2));
-                out.push(Instr::Call(LONG_DIVISION_FUNCTION));
+            Word::LongRemainder(half, ..) => {
+                waiting.push(Pushing::Call(Some(half_kind(*half).saturating_add(2)), LONG_DIVISION_FUNCTION));
+                push_all(word, waiting);
             }
-            Word::CompareBytes(left, right, count) => {
-                self.word_code(out, left)?;
-                self.word_code(out, right)?;
-                self.word_code(out, count)?;
-                out.push(Instr::Call(COMPARE_BYTES_FUNCTION));
+            Word::CompareBytes(..) => {
+                waiting.push(Pushing::Call(None, COMPARE_BYTES_FUNCTION));
+                push_all(word, waiting);
             }
         }
         Some(())
@@ -650,22 +719,44 @@ impl<'f> Frame<'f> {
     }
 
     /// Code for the command. `t` is the first local that it may use.
-    #[partial]
     pub fn command_code(&self, out: &mut Code, t: u64, command: &Command) -> Option<()> {
+        let (mut waiting, mut starts, mut arms) = (vec![Doing::Command(command)], Vec::new(), Vec::new());
+        while let Some(next) = waiting.pop() {
+            match next {
+                Doing::Command(Command::Then(first, rest)) => {
+                    waiting.push(Doing::Command(&**rest));
+                    waiting.push(Doing::Command(&**first));
+                }
+                Doing::Command(Command::Branch(test, a, b)) => {
+                    self.word_code(out, test)?;
+                    waiting.push(Doing::EndArms);
+                    waiting.push(Doing::Command(&**b));
+                    waiting.push(Doing::SecondArm);
+                    waiting.push(Doing::Command(&**a));
+                    // The first arm is compiled first, but comes last.
+                    starts.push(out.len());
+                }
+                Doing::Command(other) => self.one_command(out, t, other)?,
+                Doing::SecondArm => {
+                    arms.push(cut(out, starts.pop()?));
+                    out.push(Instr::Eqz(Ty::I64));
+                    out.push(Instr::If(plain()));
+                }
+                Doing::EndArms => {
+                    out.push(Instr::Else);
+                    out.append(&mut arms.pop()?);
+                    out.push(Instr::End);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Of a command that has no others in it.
+    fn one_command(&self, out: &mut Code, t: u64, command: &Command) -> Option<()> {
         match command {
-            Command::Skip => {}
-            Command::Then(first, rest) => {
-                self.command_code(out, t, first)?;
-                self.command_code(out, t, rest)?;
-            }
-            Command::Branch(test, a, b) => {
-                self.word_code(out, test)?;
-                let (mut first, mut second) = (Vec::new(), Vec::new());
-                self.command_code(&mut first, t, a)?;
-                self.command_code(&mut second, t, b)?;
-                out.push(Instr::Eqz(Ty::I64));
-                out.push(Instr::If(plain(), second, first));
-            }
+            // These have others.
+            Command::Skip | Command::Then(..) | Command::Branch(..) => {}
             Command::Store(w, to, a) => self.store_in(out, *w, to, a)?,
             Command::Copy(size, to, from) => self.copy_code(out, t, *size, to, from)?,
             Command::StoreLong(to, a, b) => {

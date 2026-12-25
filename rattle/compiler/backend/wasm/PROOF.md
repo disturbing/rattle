@@ -85,25 +85,25 @@ These need a lemma of their own, not just an induction along both functions.
 AnTT function too. Tick a file when all in it are proved. **None is.**
 
 - [ ] **`bodies.rt`**
-  - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_whole`, `float_unary_op`, `just_below_half`, `float_steps`, `operand_pushed`, `nan_constant`, `comparison`, `compared_in`, `reads_home`, `store_flag`, `run_pair`, `float_change`, `sign_of`, `whole_code`, `int_to_float`, `float_to_int`, `cast_code`, `number_form`, `passed_word`, `number_cast`, `number_cast_in`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`, `run_arms`
+  - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_whole`, `float_unary_op`, `just_below_half`, `float_steps`, `operand_pushed`, `nan_constant`, `comparison`, `compared_in`, `reads_home`, `store_flag`, `float_change`, `sign_of`, `whole_code`, `int_to_float`, `float_to_int`, `cast_code`, `number_form`, `passed_word`, `number_cast`, `number_cast_in`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`
   - as in `WasmBackend.Words`: `word_code`, `command_code`
-  - otherwise: `pair_of` (the first half of `run_pair`); `takes` (the types in `host_types`); `none` (the empty `Code`); `float_arithmetic` (cases of `float_code`); `float_comparison` (cases of `float_code`); `bounded` (at_most and at_least; `float_to_int` has the six ends in it, and to_int32); `keep_form` (`cast_keep`); `passed_to` (a store of `passed_code`); `flush_for_around` (the flush around a host call); `frame` (a record of `WasmBackend.Words`); `has_room_for` (the room that a call checks); `special_intrinsic` (cases of `special`); `assign_code` (an assignment in `run_statement`); `is_late` (`late_method`)
+  - otherwise: `run_to_nested` (`run_body` up to a statement with others in it); `run_arm` (an arm of `run_arms`); `push_arms` (the arms of `run_statement`'s `if`); `pair_code` (`run_pair`); `pair_of` (the first half of `run_pair`); `takes` (the types in `host_types`); `none` (the empty `Code`); `float_arithmetic` (cases of `float_code`); `float_comparison` (cases of `float_code`); `bounded` (at_most and at_least; `float_to_int` has the six ends in it, and to_int32); `keep_form` (`cast_keep`); `passed_to` (a store of `passed_code`); `flush_for_around` (the flush around a host call); `frame` (a record of `WasmBackend.Words`); `has_room_for` (the room that a call checks); `special_intrinsic` (cases of `special`); `assign_code` (an assignment in `run_statement`); `is_late` (`late_method`)
 - [ ] **`bodies/choices.rt`**
   - as in `WasmBackend.Bodies`: `is_f64`, `code_locals`, `home_slots`, `number_apart`, `is_cold`, `depth_body`, `is_direct`, `kept_among`, `chosen_among`, `promoted_for`, `has_code_with`, `chosen_homes`, `all_direct`, `best_homes`, `keeps_address`, `with_address`, `keep_used`, `hottest`
   - as in `WasmBackend.Checks`: `inside`
-  - otherwise: `new` (a constructor); `of` (`inside`); `add` (`with_address`); `has` (`kept_among`); `is_system_call` (a case of `is_cold`); `is_costly` (a case of `chosen_among`); `part_locals` (`code_locals`)
+  - otherwise: `push_inner` (the arms of a statement in `code_locals`); `new` (a constructor); `of` (`inside`); `add` (`with_address`); `has` (`kept_among`); `is_system_call` (a case of `is_cold`); `is_costly` (a case of `chosen_among`); `part_locals` (`code_locals`)
 - [ ] **`bodies/functions.rt`**
   - as in `WasmBackend.Bodies`: `entry_words`, `numbered_from`, `stub`, `compiled_with`, `compiled_in`, `function_code`
   - as in `RattleMini.Control`: `compiled`, `or_stub`
 - [ ] **`bodies/uses.rt`**
   - as in `WasmBackend.Bodies`: `local_uses`, `operand_uses`, `rvalue_uses`, `statement_uses`, `body_uses`, `parameter_uses`, `float_depths`, `kept_parts`
   - as in `RattleMini.Code`: `merged`
-  - otherwise: `word` (`word_uses`); `range` (`range_uses`); `side` (`side_uses`); `command` (`command_uses`); `half` (`half_uses`); `home` (`home_uses`); `is_apart` (`apart` in `number_apart`)
+  - otherwise: `simple_command` (a step of `command`); `word` (`word_uses`); `range` (`range_uses`); `side` (`side_uses`); `command` (`command_uses`); `half` (`half_uses`); `home` (`home_uses`); `is_apart` (`apart` in `number_apart`)
 - [ ] **`calls.rt`**
   - as in `WasmBackend.Bodies`: `call_number`
 - [ ] **`checks.rt`**
-  - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_statement`, `check_function`
-  - otherwise: `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
+  - as in `WasmBackend.Checks`: `kill`, `keep`, `compare_of`, `by_order`, `is_bounded`, `decide_on`, `less_if`, `learned_on`, `inside`, `known`, `written`, `assigned`, `check_body`, `check_function`
+  - otherwise: `check_to_nested` (`check_body` up to a statement with others in it); `next_arm` (`check_statement` of a `Switch`); `resume_after` (the rest of `check_body`); `unreached` (`check_body` with nothing known); `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
 - [ ] **`encoder.rt`**
   - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_unary_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `block_type`, `code`, `instr`, `vector`, `section`
   - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `of` (`function_body`, before its numbers are known); `type_number` (`code_names`, for one function); `hole` (`instr`, for a number that isn't known yet); `place_of` (the number that `instr` has); `close` (the rest of `function_body`); `closed` (`function_body`, for some functions); `decimal` (a number's digits, in the export section); `name` (as in the import and export sections); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`); `first_section` (the first section of `encoded_as`); `code_and_data` (the last two sections of `encoded_as`); `own_calls` (none: only a library module uses it); `calls_by_table` (none: only a library module uses it); `encoded_library` (none: only a library module uses it)
@@ -135,11 +135,11 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`mini/data.rt`**
   - as in `RattleMini.Chunks`: `size_of`, `total`, `is_zero`, `repeated`, `lay`
   - as in `RattleMini.Data`: `digits`, `word`, `points`, `scalar_chunks`, `chunks_of`, `elements_of`, `fields_of`, `static_datum`, `rows`, `table_datum`
-  - otherwise: `is_over` (`n < 2 ^ (8 * size)`, negated); `push_gap` (`lay`); `is_closed` (`closed` gives a value); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
+  - otherwise: `begin` (a step of `chunks_of`); `simple_chunks` (its cases with no constant inside); `go_on` (a step of `elements_of` and `fields_of`); `is_over` (`n < 2 ^ (8 * size)`, negated); `push_gap` (`lay`); `are_closed` (`closed` gives a value for each); `is_same` (`if_same`); `scalar_bytes` (`by_semantics` of a scalar); `restriction` (`is_restricted`); `canonical_nan` (`some_nan format 0`); `size_of_float` (`float_size`); `is_within` (`if_outside`, in `restricted`); `closed_environment` (`closed_context`); `local_datum` (`local_contents`); `declares_method` (`declares_method` of `RattleLanguage.Types`)
 - [ ] **`mini/frames.rt`**
   - as in `RattleMini.Frames`: `spare_depth`, `home`
   - as in `WasmBackend.Bodies`: `padded`
-  - as in `RattleMini.Control`: `round_up`, `storage_at`, `most`, `homes_from`, `needs`, `body_needs`, `plan_for`
+  - as in `RattleMini.Control`: `round_up`, `storage_at`, `most`, `homes_from`, `body_needs`, `plan_for`
   - otherwise: `size_or_zero` (`extent`, or 0); `alignment_or_zero` (`extent`, or 0)
 - [ ] **`mini/objects.rt`**
   - as in `RattleMini.Objects`: `plus`, `times`, `width_for`, `load_integer`, `store_integer`, `minus`, `look_up`, `as_integer`, `get`, `set`, `field`, `advance`, `element`, `runs`, `get_variant`, `set_tag`
@@ -170,22 +170,22 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `RattleMini.Words`: `load`, `unary`, `binary`, `choose`
   - as in `RattleMini.Arithmetic.Terms`: `both`
   - as in `RattleMini.Numbers`: `literal`, `of_word`
-  - otherwise: `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
+  - otherwise: `push_parts` (none: the parts, for a loop); `has_parts` (none: the same); `detach` (none: for `drop`); `take` (none: the same); `drop` (none: it frees memory); `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
 - [ ] **`names.rt`**
   - otherwise: `vector` (as in `encoder.rt`); `name_section` (none: only `--wasm-names` uses it, after the module)
 - [ ] **`nans.rt`**
-  - otherwise: `canonical` (none: only a library module with `--wasm-canonical-nans` uses it); `changed` (the same); `level_of` (the same); `makes` (the same); `takes_any` (the same); `with_canonical_nans` (the same)
+  - otherwise: `canonical` (none: only a library module with `--wasm-canonical-nans` uses it); `changed` (the same); `makes` (the same); `takes_any` (the same); `with_canonical_nans` (the same)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `pieces_of` (whose steps are those of before), `module_of`, `entry`
   - otherwise: `text` (a message); `fmt` (a message); `describe` (a message); `size_of` (`total`); `set_place` (how `numbered` and `laid` add places); `place_of` (`find`); `mode_of` (the stack's end is a constant there)
 - [ ] **`resume.rt`**
-  - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `inside` (as there, with `inside_arms`); `resumed` (as there, with `entries` and `or_abort`)
+  - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `what_is_left` (the end of `inside` and `inside_arms` there); `resumed` (as there, with `entries` and `or_abort`)
 - [ ] **`selecting.rt`**
   - as in `WasmBackend.Selecting`: `local_type`, `value_in`, `is_divisor`, `never_traps`, `effect`, `effects`, `all_set`, `cost`, `select_code`, `branch_code`
   - otherwise: `on_one` (cases of `effect`); `on_two` (cases of `effect`)
 - [ ] **`sinking.rt`**
-  - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `prefixed`, `window`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
-  - otherwise: `has` (the predicate `dead`)
+  - as in `WasmBackend.Sinking`: `operand_ok`, `operands_ok`, `place_ok`, `argument_ok`, `arguments_ok`, `callee_ok`, `rvalue_ok`, `sink_body`, `sink_statement`, `built_in`, `sink_function`
+  - otherwise: `window_at` (the start of `window`, with `prefixed`); `sink_to_nested` (`sink_body` up to a statement with others in it); `begin_side` (the side in `window`); `after_side` (the rest of `window`); `next_arm` (`sink_statement` of a `Switch`); `go_on` (the rest of `sink_body`); `statement` (the statement of a nested body, built again); `has` (the predicate `dead`)
 - [ ] **`sources.rt`**
   - otherwise: `new` (a constructor); `now` (a field); `add` (none: this file only says what a later build can keep); `declaration` (none: the same); `function` (none: the same); `numbers_of` (none: the same); `function_at` (a lookup in the program); `take` (none: the same); `set_names` (none: the same); `take_declaration` (none: the same); `deepen` (none: the same); `note_shapes` (none: the same); `deep` (none: the same); `shape_stamp` (none: the same); `shapes_stamp` (none: the same); `stamp` (none: the same); `add_terms` (none: the same); `ids_of_function` (none: the same); `ids_of_declaration` (none: the same)
 - [ ] **`survey.rt`**
@@ -194,9 +194,10 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
 - [ ] **`syntax.rt`**
   - as in `Wasm.Syntax`: `plain`
   - as in `RattleMini.Words`: `then`
+  - otherwise: `push_if` (`W.if_else`); `push_block_loop` (`W.block` of a `W.loop`)
 - [ ] **`table.rt`**
   - as in `RattleMini.Linker.Directory`: `scalar_number`, `hash`
   - otherwise: `and` (`mix`); `then` (two steps of `mix`); `from` (steps of `mix`); `times_plus` (a step of `mix`); `mix_of` (`mix_type`, looked up); `mix_all` (`mix_types`); `add_shape` (`mix_type`, a type at a time); `add_thing` (`hash`); `new` (a constructor); `shapes` (a field); `things` (a field); `shape` (a lookup); `thing` (a lookup); `take_in` (none: from one table's numbers to another's); `renumbered` (none: the same); `all_renumbered` (none: the same); `arguments_of` (`layout`'s, and nothing for a foreign handle); `known_all` (none: the same); `number` (none: a type for its handle); `number_all` (none: the same); `value_of` (none: a handle for its type); `handle` (none: the same); `handles` (none: the same)
 - [ ] **`words.rt`**
   - as in `WasmBackend.Words`: `fits_in`, `to_word`, `of_word`, `number_code`, `gives`, `mask`, `unary_code`, `test_code`, `binary_code`, `most_by`, `at_most_code`, `half_kind`, `pieces`, `unless_none`, `misses`, `home_access`, `misses_all`, `apart_all`, `valid`, `inside_homes`, `indexed_below`, `access`, `is_framed`, `framed`, `framed_command`, `low_part`, `low_store`, `float_move`, `fill_code`, `flush_code`, `put_code`, `word_code`, `address_code`, `under_code`, `store_in`, `part_load`, `part_address`, `part_store`, `keeps_side`, `split_copy`, `whole_side`, `command_code`, `fits_side`
-  - otherwise: `address_of` (`address_for`, left open); `load_word` (cases of `load_code`); `store_word` (cases of `store_code`); `below_code` (`word_code` under a store); `with` (`◌++◌`); `load_below` (cases of `part_load`); `copy_code` (the copy in `command_code`); `bulk_copy` (the copy in `command_code`); `keep_word` (`store_in`); `needs_temporaries` (`split_copy`); `spread_code` (`doubled`, `copy_on` and `next_part`, in one loop)
+  - otherwise: `cut` (none: code is appended here, and joined there); `push_word` (a step of `word_code`); `push_all` (its parts); `one_command` (`command_code` of one with no others in it); `address_of` (`address_for`, left open); `load_word` (cases of `load_code`); `store_word` (cases of `store_code`); `below_code` (`word_code` under a store); `with` (`◌++◌`); `load_below` (cases of `part_load`); `copy_code` (the copy in `command_code`); `bulk_copy` (the copy in `command_code`); `keep_word` (`store_in`); `needs_temporaries` (`split_copy`); `spread_code` (`doubled`, `copy_on` and `next_part`, in one loop)

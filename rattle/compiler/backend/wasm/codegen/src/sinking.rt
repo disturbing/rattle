@@ -5,18 +5,19 @@
 //! says when it applies.
 
 use mir::{
-    ArmBuf, Body, BodyBuf, FunctionRef, GenericArg, List, Local, Operand, PackedFunction, Place, Projection,
-    Rvalue, Statement, Ty,
+    Arm, ArmBuf, Body, BodyBuf, FunctionRef, GenericArg, List, Local, Operand, PackedFunction, Place, Preorder,
+    Projection, Rvalue, Statement, Ty,
 };
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// The locals that sink.
-#[derive(Drop)]
-struct Dead<'d> {
-    locals: &'d HashSet<Local>,
+#[derive(Clone, Drop)]
+struct Dead {
+    locals: Rc<HashSet<Local>>,
 }
 
-impl<'d> Dead<'d> {
+impl Dead {
     fn has(&self, local: Local) -> bool {
         self.locals.contains(&local)
     }
@@ -89,33 +90,76 @@ impl<'d> Dead<'d> {
 
 /// `x = construct(…)`.
 #[derive(Drop)]
-struct Built<'b, 'm> {
+struct Built<'m> {
     local: Local,
     ty: Ty,
     variant: u32,
-    fields: &'b List<'m, Operand>,
+    fields: List<'m, Operand>,
 }
 
-/// A branch as it is, if it can be; else with the value built first. (`prefixed`.)
-#[partial]
-fn prefixed(dead: &Dead<'_>, built: &Built<'_, '_>, branch: &Body<'_>) -> Option<BodyBuf> {
-    if let Some(same) = sink_body(dead, branch) {
-        return Some(same);
+impl<'m> Built<'m> {
+    fn statement(&self) -> Statement<'m> {
+        Statement::Assign(self.local, Rvalue::Construct(self.ty, self.variant, self.fields.clone()))
     }
-    let mut fewer = dead.locals.clone();
-    fewer.remove(&built.local);
-    let mut moved = sink_body(&Dead { locals: &fewer }, branch)?;
-    let mut found = BodyBuf::new();
-    let construct = Rvalue::Construct(built.ty, built.variant, built.fields.clone());
-    found.push(&Statement::Assign(built.local, construct));
-    found.append(&mut moved);
-    Some(found)
 }
 
-/// What follows where a dead local is built: assignments that don't change its fields, then the branch. It gives
-/// what is left after the branch, which `sink_body` goes on with.
-#[partial]
-fn window<'m>(dead: &Dead<'_>, built: &Built<'_, '_>, mut rest: Body<'m>, out: &mut BodyBuf) -> Option<Body<'m>> {
+/// A body whose locals sink, as far as it goes. It has none if the body reads a dead local anywhere but in such a
+/// branch.
+#[derive(Drop)]
+struct Now<'m> {
+    dead: Dead,
+    rest: Body<'m>,
+    out: BodyBuf,
+}
+
+/// What comes after a body.
+#[derive(Drop)]
+enum After<'m> {
+    Storage(Local, Ty),
+    First { test: Operand, on_false: Body<'m> },
+    Second { test: Operand, first: BodyBuf },
+    /// `keys` has those of the arm that is being done.
+    Arms { on: Operand, keys: List<'m, u128>, arms: List<'m, Arm<'m>>, otherwise: Body<'m>, sunk: ArmBuf },
+    Otherwise { on: Operand, sunk: ArmBuf },
+    Block,
+    Loop,
+    Window(Box<Window<'m>>),
+}
+
+/// What follows where a dead local is built: assignments that don't change its fields, which `own` has, then the
+/// branch, each side of which is done on its own. (`window`, with `prefixed`.)
+#[derive(Drop)]
+struct Window<'m> {
+    built: Built<'m>,
+    own: BodyBuf,
+    test: Operand,
+    side: Body<'m>,
+    /// The other side, until its turn comes.
+    on_false: Option<Body<'m>>,
+    first: Option<BodyBuf>,
+    /// Whether the value is built before this side, since the side can't be as it is.
+    is_prefixed: bool,
+    after: Body<'m>,
+}
+
+#[derive(Drop)]
+struct Around<'m> {
+    dead: Dead,
+    rest: Body<'m>,
+    out: BodyBuf,
+    after: After<'m>,
+}
+
+/// What comes next: a body, or the end of one, which has nothing if it couldn't be done.
+#[derive(Drop)]
+enum Next<'m> {
+    Nested(Now<'m>),
+    Ended(Option<BodyBuf>),
+}
+
+/// The start of a window, if there is one here.
+fn window_at<'m>(dead: &Dead, built: Built<'m>, mut rest: Body<'m>) -> Option<Window<'m>> {
+    let mut own = BodyBuf::new();
     loop {
         match rest.next()? {
             Statement::Assign(y, e) => {
@@ -123,47 +167,98 @@ fn window<'m>(dead: &Dead<'_>, built: &Built<'_, '_>, mut rest: Body<'m>, out: &
                 if dead.has(y) || !dead.rvalue_ok(&e) || changes {
                     return None;
                 }
-                out.push(&Statement::Assign(y, e));
+                own.push(&Statement::Assign(y, e));
             }
-            Statement::Cond(a, on_true, on_false) => {
-                if !dead.operand_ok(a) {
+            Statement::Cond(test, on_true, on_false) => {
+                if !dead.operand_ok(test) {
                     return None;
                 }
-                let mut first = prefixed(dead, built, &on_true)?;
-                let mut second = prefixed(dead, built, &on_false)?;
-                out.push_cond(a, &mut first, &mut second);
-                return Some(rest);
+                return Some(Window {
+                    built,
+                    own,
+                    test,
+                    side: on_true,
+                    on_false: Some(on_false),
+                    first: None,
+                    is_prefixed: false,
+                    after: rest,
+                });
             }
             _ => return None,
         }
     }
 }
 
-/// `None` if the body reads a dead local anywhere but in such a branch.
-#[partial]
-fn sink_body(dead: &Dead<'_>, body: &Body<'_>) -> Option<BodyBuf> {
-    let mut out = BodyBuf::new();
-    let mut rest = body.clone();
+/// `None` if the body reads a dead local anywhere but in such a branch. Bodies nest as deep as the source does, so
+/// this keeps its own stack.
+fn sink_body(dead: &Dead, body: &Body<'_>) -> Option<BodyBuf> {
+    let mut around = Vec::new();
+    let mut next = Next::Nested(Now { dead: dead.clone(), rest: body.clone(), out: BodyBuf::new() });
+    loop {
+        next = match next {
+            Next::Nested(now) => sink_to_nested(now, &mut around),
+            Next::Ended(done) => match around.pop() {
+                Some(outer) => go_on(outer, done, &mut around),
+                None => return done,
+            },
+        };
+    }
+}
+
+fn sink_to_nested<'m>(now: Now<'m>, around: &mut Vec<Around<'m>>) -> Next<'m> {
+    let Now { mut dead, mut rest, mut out } = now;
     while let Some(first) = rest.next() {
         if let Statement::Assign(local, Rvalue::Construct(ty, variant, fields)) = &first {
             if dead.has(*local) && dead.operands_ok(fields) {
-                let built = Built { local: *local, ty: *ty, variant: *variant, fields };
-                let mut own = BodyBuf::new();
-                if let Some(after) = window(dead, &built, rest.clone(), &mut own) {
-                    out.append(&mut own);
-                    rest = after;
-                    continue;
+                let built = Built { local: *local, ty: *ty, variant: *variant, fields: fields.clone() };
+                if let Some(window) = window_at(&dead, built, rest.clone()) {
+                    return begin_side(window, dead, rest, out, around);
                 }
             }
         }
-        sink_statement(dead, &first, &mut out)?;
+        match sink_statement(dead, first, rest, out, around) {
+            Sunk::On(own_dead, own_rest, own_out) => (dead, rest, out) = (own_dead, own_rest, own_out),
+            Sunk::Next(next) => return next,
+        }
     }
-    Some(out)
+    Next::Ended(Some(out))
 }
 
-#[partial]
-fn sink_statement(dead: &Dead<'_>, it: &Statement<'_>, out: &mut BodyBuf) -> Option<()> {
-    let is_ok = match it {
+/// Does the window's side, as it is or with fewer locals dead.
+fn begin_side<'m>(
+    window: Window<'m>,
+    dead: Dead,
+    rest: Body<'m>,
+    out: BodyBuf,
+    around: &mut Vec<Around<'m>>,
+) -> Next<'m> {
+    let inner = if window.is_prefixed {
+        let mut fewer = (*dead.locals).clone();
+        fewer.remove(&window.built.local);
+        Dead { locals: Rc::new(fewer) }
+    } else {
+        dead.clone()
+    };
+    let side = window.side.clone();
+    around.push(Around { dead, rest, out, after: After::Window(Box::new(window)) });
+    Next::Nested(Now { dead: inner, rest: side, out: BodyBuf::new() })
+}
+
+#[derive(Drop)]
+enum Sunk<'m> {
+    /// The statement is done, and the body goes on.
+    On(Dead, Body<'m>, BodyBuf),
+    Next(Next<'m>),
+}
+
+fn sink_statement<'m>(
+    dead: Dead,
+    it: Statement<'m>,
+    rest: Body<'m>,
+    mut out: BodyBuf,
+    around: &mut Vec<Around<'m>>,
+) -> Sunk<'m> {
+    let is_ok = match &it {
         Statement::Assign(_, e) => dead.rvalue_ok(e),
         Statement::Store(p, a) => dead.place_ok(p) && dead.operand_ok(*a),
         Statement::Bulk(_, _, sources) => dead.operands_ok(sources),
@@ -172,66 +267,126 @@ fn sink_statement(dead: &Dead<'_>, it: &Statement<'_>, out: &mut BodyBuf) -> Opt
         Statement::Vector(..) | Statement::WithWitness(..) => false,
         Statement::Return(a) => dead.operand_ok(*a),
         Statement::Exit(_) | Statement::Label(_) | Statement::Abort(_) | Statement::Unreachable => true,
-        Statement::WithStorage(x, ty, body) => {
-            out.push_storage(*x, *ty, &mut sink_body(dead, body)?);
-            return Some(());
-        }
-        Statement::Cond(a, on_true, on_false) => {
-            if !dead.operand_ok(*a) {
-                return None;
-            }
-            out.push_cond(*a, &mut sink_body(dead, on_true)?, &mut sink_body(dead, on_false)?);
-            return Some(());
-        }
-        Statement::Switch(a, arms, otherwise) => {
-            if !dead.operand_ok(*a) {
-                return None;
-            }
-            let mut sunk = ArmBuf::new();
-            for arm in arms.clone() {
-                sunk.push_arm(arm.keys.clone(), &mut sink_body(dead, &arm.body)?);
-            }
-            out.push_switch(*a, &mut sunk, &mut sink_body(dead, otherwise)?);
-            return Some(());
-        }
-        Statement::Block(body) => {
-            out.push_block(&mut sink_body(dead, body)?);
-            return Some(());
-        }
-        Statement::Loop(body) => {
-            out.push_loop(&mut sink_body(dead, body)?);
-            return Some(());
-        }
+        Statement::Cond(a, _, _) | Statement::Switch(a, _, _) => dead.operand_ok(*a),
+        Statement::WithStorage(..) | Statement::Block(_) | Statement::Loop(_) => true,
     };
     if !is_ok {
-        return None;
+        return Sunk::Next(Next::Ended(None));
     }
-    out.push(it);
-    Some(())
+    let (after, body) = match it {
+        Statement::WithStorage(x, ty, body) => (After::Storage(x, ty), body),
+        Statement::Cond(test, on_true, on_false) => (After::First { test, on_false }, on_true),
+        Statement::Switch(on, arms, otherwise) => {
+            return Sunk::Next(next_arm(on, arms, otherwise, ArmBuf::new(), (dead, rest, out), around));
+        }
+        Statement::Block(body) => (After::Block, body),
+        Statement::Loop(body) => (After::Loop, body),
+        other => {
+            out.push(&other);
+            return Sunk::On(dead, rest, out);
+        }
+    };
+    let inner = dead.clone();
+    around.push(Around { dead, rest, out, after });
+    Sunk::Next(Next::Nested(Now { dead: inner, rest: body, out: BodyBuf::new() }))
+}
+
+fn next_arm<'m>(
+    on: Operand,
+    mut arms: List<'m, Arm<'m>>,
+    otherwise: Body<'m>,
+    sunk: ArmBuf,
+    (dead, rest, out): (Dead, Body<'m>, BodyBuf),
+    around: &mut Vec<Around<'m>>,
+) -> Next<'m> {
+    let inner = dead.clone();
+    let (after, body) = match arms.next() {
+        Some(arm) => (After::Arms { on, keys: arm.keys, arms, otherwise, sunk }, arm.body),
+        None => (After::Otherwise { on, sunk }, otherwise),
+    };
+    around.push(Around { dead, rest, out, after });
+    Next::Nested(Now { dead: inner, rest: body, out: BodyBuf::new() })
+}
+
+/// Goes on with the body around one that has ended so.
+fn go_on<'m>(outer: Around<'m>, done: Option<BodyBuf>, around: &mut Vec<Around<'m>>) -> Next<'m> {
+    let Around { dead, rest, mut out, after } = outer;
+    let after = match after {
+        After::Window(window) => return after_side(*window, done, dead, rest, out, around),
+        other => other,
+    };
+    let Some(mut inner) = done else {
+        return Next::Ended(None);
+    };
+    match after {
+        After::Storage(x, ty) => out.push_storage(x, ty, &mut inner),
+        After::First { test, on_false } => {
+            let of_inner = dead.clone();
+            around.push(Around { dead, rest, out, after: After::Second { test, first: inner } });
+            return Next::Nested(Now { dead: of_inner, rest: on_false, out: BodyBuf::new() });
+        }
+        After::Second { test, mut first } => out.push_cond(test, &mut first, &mut inner),
+        After::Arms { on, keys, arms, otherwise, mut sunk } => {
+            sunk.push_arm(keys, &mut inner);
+            return next_arm(on, arms, otherwise, sunk, (dead, rest, out), around);
+        }
+        After::Otherwise { on, mut sunk } => out.push_switch(on, &mut sunk, &mut inner),
+        After::Block => out.push_block(&mut inner),
+        After::Loop => out.push_loop(&mut inner),
+        After::Window(_) => return Next::Ended(None),
+    }
+    Next::Nested(Now { dead, rest, out })
+}
+
+/// A branch as it is, if it can be; else with the value built first; and else no window, and the statement that builds
+/// the value is like any other.
+fn after_side<'m>(
+    mut window: Window<'m>,
+    done: Option<BodyBuf>,
+    dead: Dead,
+    rest: Body<'m>,
+    mut out: BodyBuf,
+    around: &mut Vec<Around<'m>>,
+) -> Next<'m> {
+    let Some(mut side) = done else {
+        if !window.is_prefixed {
+            window.is_prefixed = true;
+            return begin_side(window, dead, rest, out, around);
+        }
+        return match sink_statement(dead, window.built.statement(), rest, out, around) {
+            Sunk::On(dead, rest, out) => Next::Nested(Now { dead, rest, out }),
+            Sunk::Next(next) => next,
+        };
+    };
+    if window.is_prefixed {
+        let mut found = BodyBuf::new();
+        found.push(&window.built.statement());
+        found.append(&mut side);
+        side = found;
+    }
+    if let Some(on_false) = window.on_false.take() {
+        window.side = on_false;
+        window.first = Some(side);
+        window.is_prefixed = false;
+        return begin_side(window, dead, rest, out, around);
+    }
+    let Window { mut own, test, first, after, .. } = window;
+    let mut first = first.unwrap_or_else(|| BodyBuf::new());
+    out.append(&mut own);
+    out.push_cond(test, &mut first, &mut side);
+    Next::Nested(Now { dead, rest: after, out })
 }
 
 /// The locals that a body builds from operands.
-#[partial]
 fn built_in(body: &Body<'_>, found: &mut HashSet<Local>) {
-    for it in body.clone() {
-        match it {
+    let mut walk = Preorder::new(body.clone(), ());
+    while let Some(it) = walk.next_untagged() {
+        match &it {
             Statement::Assign(x, Rvalue::Construct(..)) => {
-                found.insert(x);
+                found.insert(*x);
             }
-            Statement::WithStorage(_, _, own) | Statement::Block(own) | Statement::Loop(own) => {
-                built_in(&own, found);
-            }
-            Statement::Cond(_, on_true, on_false) => {
-                built_in(&on_true, found);
-                built_in(&on_false, found);
-            }
-            Statement::Switch(_, arms, otherwise) => {
-                for arm in arms {
-                    built_in(&arm.body, found);
-                }
-                built_in(&otherwise, found);
-            }
-            _ => {}
+            Statement::WithWitness(..) => {}
+            _ => walk.enter(&it, ()),
         }
     }
 }
@@ -245,13 +400,13 @@ pub fn sink_function(packed: &PackedFunction) -> Option<PackedFunction> {
     for x in &built {
         let mut one = HashSet::new();
         one.insert(*x);
-        if sink_body(&Dead { locals: &one }, &f.body).is_some() {
+        if sink_body(&Dead { locals: Rc::new(one) }, &f.body).is_some() {
             alone.insert(*x);
         }
     }
     if alone.is_empty() {
         return None;
     }
-    let body = sink_body(&Dead { locals: &alone }, &f.body)?;
+    let body = sink_body(&Dead { locals: Rc::new(alone) }, &f.body)?;
     Some(crate::checks::with_body(packed, &body))
 }

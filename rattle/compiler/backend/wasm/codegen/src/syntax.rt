@@ -140,7 +140,6 @@ pub fn plain() -> FunctionType {
     }
 }
 
-#[partial]
 #[derive(Clone, Drop)]
 pub enum Instr {
     Unreachable,
@@ -166,9 +165,13 @@ pub enum Instr {
     Store(Ty, Width, u64),
     MemoryCopy,
     MemoryFill,
-    Block(FunctionType, Vec<Instr>),
-    Loop(FunctionType, Vec<Instr>),
-    If(FunctionType, Vec<Instr>, Vec<Instr>),
+    /// What is inside follows, up to its `End`.
+    Block(FunctionType),
+    Loop(FunctionType),
+    /// Its first arm goes up to an `Else`, which it always has.
+    If(FunctionType),
+    Else,
+    End,
     Br(u64),
     BrIf(u64),
     Call(u64),
@@ -177,14 +180,32 @@ pub enum Instr {
     CallIndirect(FunctionType),
 }
 
+/// In the order of the binary format, so that no instruction holds others.
 pub type Code = Vec<Instr>;
+
+/// `if`, with the first arm for a test that isn't 0.
+pub fn push_if(out: &mut Code, ty: FunctionType, mut on_true: Code, mut on_false: Code) {
+    out.push(Instr::If(ty));
+    out.append(&mut on_true);
+    out.push(Instr::Else);
+    out.append(&mut on_false);
+    out.push(Instr::End);
+}
+
+/// A block with nothing in it but this loop, which goes on until something leaves the block.
+pub fn push_block_loop(out: &mut Code, mut round: Code) {
+    out.push(Instr::Block(plain()));
+    out.push(Instr::Loop(plain()));
+    out.append(&mut round);
+    out.push(Instr::End);
+    out.push(Instr::End);
+}
 
 pub fn then(mut first: Code, mut rest: Code) -> Code {
     first.append(&mut rest);
     first
 }
 
-#[partial]
 #[derive(Drop)]
 pub struct Function {
     pub ty: FunctionType,
