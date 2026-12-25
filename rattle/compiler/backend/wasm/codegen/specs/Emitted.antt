@@ -1,0 +1,171 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When code that `codegen` wrote is the code that the AnTT backend gives. That one nests, and this one is a list in
+-- the order of the binary format, so both are read as a list of tokens.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm32.types use
+    syntax-BinaryOp as BinaryOp, syntax-Comparison as Comparison, syntax-Conversion as Conversion,
+    syntax-FloatBinaryOp as FloatBinaryOp, syntax-FloatComparison as FloatComparison,
+    syntax-FloatTy as FloatTy, syntax-FloatUnaryOp as FloatUnaryOp,
+    syntax-FunctionType as FunctionType, syntax-Instr as Instr, syntax-Sign as Sign,
+    syntax-Ty as Ty, syntax-UnaryOp as UnaryOp, syntax-Value as Value, syntax-ValueTy as ValueTy,
+    syntax-Width as Width
+use Wasm.Syntax as W
+from Wasm.Syntax use done, ◌⨾◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub ty_of : Ty → W.Ty
+ty_of Ty.I32 = W.i32
+ty_of Ty.I64 = W.i64
+
+abbrev pub float_ty_of : FloatTy → W.FloatTy
+float_ty_of FloatTy.F32 = W.f32
+float_ty_of FloatTy.F64 = W.f64
+
+abbrev pub value_ty_of : ValueTy → W.ValueTy
+value_ty_of (ValueTy.Int ty) = W.int (ty_of ty)
+value_ty_of (ValueTy.Float ty) = W.float (float_ty_of ty)
+
+abbrev pub value_of : Value → W.Value
+value_of (Value.I32Of n) = W.i32_of n
+value_of (Value.I64Of n) = W.i64_of n
+value_of (Value.FloatOf ty n) = W.float_of (float_ty_of ty) n
+
+abbrev pub width_of : Width → W.Width
+width_of Width.Bits8 = W.bits8
+width_of Width.Bits16 = W.bits16
+width_of Width.Bits32 = W.bits32
+width_of Width.Bits64 = W.bits64
+
+abbrev pub sign_of : Sign → W.Sign
+sign_of Sign.Signed = W.signed
+sign_of Sign.Unsigned = W.unsigned
+
+abbrev pub unary_of : UnaryOp → W.UnaryOp
+unary_of UnaryOp.Clz = W.clz
+unary_of UnaryOp.Ctz = W.ctz
+unary_of UnaryOp.Popcnt = W.popcnt
+
+abbrev pub binary_of : BinaryOp → W.BinaryOp
+binary_of BinaryOp.Add = W.add
+binary_of BinaryOp.Sub = W.sub
+binary_of BinaryOp.Mul = W.mul
+binary_of BinaryOp.And = W.and
+binary_of BinaryOp.Or = W.or
+binary_of BinaryOp.Xor = W.xor
+binary_of BinaryOp.Shl = W.shl
+binary_of (BinaryOp.Div s) = W.div (sign_of s)
+binary_of (BinaryOp.Rem s) = W.rem (sign_of s)
+binary_of (BinaryOp.Shr s) = W.shr (sign_of s)
+
+abbrev pub comparison_of : Comparison → W.Comparison
+comparison_of Comparison.Eq = W.eq
+comparison_of Comparison.Ne = W.ne
+comparison_of (Comparison.Lt s) = W.lt (sign_of s)
+comparison_of (Comparison.Gt s) = W.gt (sign_of s)
+comparison_of (Comparison.Le s) = W.le (sign_of s)
+comparison_of (Comparison.Ge s) = W.ge (sign_of s)
+
+abbrev pub float_unary_of : FloatUnaryOp → W.FloatUnaryOp
+float_unary_of FloatUnaryOp.Ceil = W.ceil
+float_unary_of FloatUnaryOp.Floor = W.floor
+float_unary_of FloatUnaryOp.Trunc = W.trunc
+float_unary_of FloatUnaryOp.Nearest = W.nearest
+float_unary_of FloatUnaryOp.Sqrt = W.sqrt
+float_unary_of FloatUnaryOp.Neg = W.neg
+float_unary_of FloatUnaryOp.Abs = W.abs
+
+abbrev pub float_binary_of : FloatBinaryOp → W.FloatBinaryOp
+float_binary_of FloatBinaryOp.Plus = W.plus
+float_binary_of FloatBinaryOp.Minus = W.minus
+float_binary_of FloatBinaryOp.Times = W.times
+float_binary_of FloatBinaryOp.Over = W.over
+float_binary_of FloatBinaryOp.Minimum = W.minimum
+float_binary_of FloatBinaryOp.Maximum = W.maximum
+float_binary_of FloatBinaryOp.CopySign = W.copysign
+
+abbrev pub float_comparison_of : FloatComparison → W.FloatComparison
+float_comparison_of FloatComparison.Equal = W.equal
+float_comparison_of FloatComparison.Unequal = W.unequal
+float_comparison_of FloatComparison.Less = W.less
+float_comparison_of FloatComparison.Greater = W.greater
+float_comparison_of FloatComparison.AtMost = W.at_most
+float_comparison_of FloatComparison.AtLeast = W.at_least
+
+abbrev pub conversion_of : Conversion → W.Conversion
+conversion_of Conversion.WrapI64 = W.wrap_i64
+conversion_of (Conversion.ExtendI32 s) = W.extend_i32 (sign_of s)
+conversion_of (Conversion.ExtendLow ty w) = W.extend_low (ty_of ty) (width_of w)
+conversion_of Conversion.Demote = W.demote
+conversion_of Conversion.Promote = W.promote
+conversion_of (Conversion.ToFloat ty) = W.to_float (float_ty_of ty)
+conversion_of (Conversion.ToInt ty) = W.to_int (float_ty_of ty)
+conversion_of (Conversion.TruncateSaturating to from s) =
+    W.truncate_saturating (ty_of to) (float_ty_of from) (sign_of s)
+conversion_of (Conversion.Convert to from s) = W.convert (float_ty_of to) (ty_of from) (sign_of s)
+
+abbrev pub function_type_of : FunctionType → W.FunctionType
+function_type_of it = record {
+  parameters = map value_ty_of it.parameters;
+  results = map value_ty_of it.results;
+}
+
+pub data Token : Type 0 where
+  single : W.Instr → Token
+  block_begins loop_begins if_begins : W.FunctionType → Token
+  otherwise ends : Token
+
+-- What a function's code leaves open until the module is laid out: the address and the function that each of its
+-- names stands for, and the numbers here of the functions that it calls by the numbers that they have in a program.
+pub record Names : Type 0 where
+  pub address : ℕ → ℕ
+  pub function : ℕ → ℕ
+  pub own : ℕ → ℕ
+
+abbrev pub token_of : Names → Instr → Token
+token_of _ Instr.Unreachable = single W.unreachable
+token_of _ Instr.Drop = single W.drop
+token_of _ Instr.Select = single W.select
+token_of _ Instr.Return = single W.return
+token_of _ (Instr.Const value) = single (W.const (value_of value))
+token_of names (Instr.Address name) = single (W.const (W.i64_of (names.address name)))
+token_of _ (Instr.Unary ty op) = single (W.unary (ty_of ty) (unary_of op))
+token_of _ (Instr.Binary ty op) = single (W.binary (ty_of ty) (binary_of op))
+token_of _ (Instr.Compare ty op) = single (W.compare (ty_of ty) (comparison_of op))
+token_of _ (Instr.Eqz ty) = single (W.eqz (ty_of ty))
+token_of _ (Instr.FloatUnary ty op) = single (W.float_unary (float_ty_of ty) (float_unary_of op))
+token_of _ (Instr.FloatBinary ty op) = single (W.float_binary (float_ty_of ty) (float_binary_of op))
+token_of _ (Instr.FloatCompare ty op) =
+    single (W.float_compare (float_ty_of ty) (float_comparison_of op))
+token_of _ (Instr.Change it) = single (W.change (conversion_of it))
+token_of _ (Instr.LocalGet index) = single (W.local_get index)
+token_of _ (Instr.LocalSet index) = single (W.local_set index)
+token_of _ (Instr.LocalTee index) = single (W.local_tee index)
+token_of _ (Instr.Load ty w s offset) = single (W.load (ty_of ty) (width_of w) (sign_of s) offset)
+token_of _ (Instr.Store ty w offset) = single (W.store (ty_of ty) (width_of w) offset)
+token_of _ Instr.MemoryCopy = single W.memory_copy
+token_of _ Instr.MemoryFill = single W.memory_fill
+token_of _ (Instr.Block ty) = block_begins (function_type_of ty)
+token_of _ (Instr.Loop ty) = loop_begins (function_type_of ty)
+token_of _ (Instr.If ty) = if_begins (function_type_of ty)
+token_of _ Instr.Else = otherwise
+token_of _ Instr.End = ends
+token_of _ (Instr.Br depth) = single (W.br depth)
+token_of _ (Instr.BrIf depth) = single (W.br_if depth)
+token_of names (Instr.Call function) = single (W.call (names.own function))
+token_of names (Instr.CallNamed name) = single (W.call (names.function name))
+token_of _ (Instr.CallIndirect ty) = single (W.call_indirect (function_type_of ty))
+
+abbrev mutual
+  pub tokens : W.Code → List Token
+  tokens done = []
+  tokens (it ⨾ rest) = tokens_in it ++ tokens rest
+
+  pub tokens_in : W.Instr → List Token
+  tokens_in (W.block ty code) = block_begins ty ∷ (tokens code ++ [ ends ])
+  tokens_in (W.loop ty code) = loop_begins ty ∷ (tokens code ++ [ ends ])
+  tokens_in (W.if ty a b) = if_begins ty ∷ (tokens a ++ (otherwise ∷ (tokens b ++ [ ends ])))
+  tokens_in it = [ single it ]

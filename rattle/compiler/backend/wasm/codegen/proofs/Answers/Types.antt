@@ -1,0 +1,65 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a type's number, in a module and in a function.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Types {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌+◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Closing use first_left, just_added
+from Rattle.wasm32.crate.proofs.Same {𝓁} use function_type_eq, function_type_is, same_function_type
+use Wasm.Encoder as E
+from native.List use length
+from std.List use [], append-nil, ◌++◌, ◌∷◌
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub encoder-impl-Types-type_index-returns-then-eq :
+    goal.encoder-impl-Types-type_index-returns-then-eq-goal
+unfolding E.type_index
+encoder-impl-Types-type_index-returns-then-eq known =
+    let same = function_type_eq known.in-Some.field-0.now known.args.ty.now in
+    grind (usual, same, known.loop-it.invariant.1)
+
+pub encoder-impl-Types-type_index-loop-it-preserved :
+    goal.encoder-impl-Types-type_index-loop-it-preserved-goal
+unfolding E.type_index
+encoder-impl-Types-type_index-loop-it-preserved known =
+    let same = function_type_eq known.in-Some.field-0.now known.args.ty.now in
+    grind (usual, same, known.loop-it.invariant.0, known.loop-it.invariant.1)
+
+pub encoder-impl-Types-type_index-returns : goal.encoder-impl-Types-type_index-returns-goal
+unfolding E.type_index
+encoder-impl-Types-type_index-returns known = grind (usual, known.loop-it.invariant.1)
+
+pub encoder-impl-Encoded-type_number-returns-then-eq :
+    goal.encoder-impl-Encoded-type_number-returns-then-eq-goal
+encoder-impl-Encoded-type_number-returns-then-eq known fits =
+    let kept : known.args.self.new ≡ known.args.self.old = grind usual in
+    let (_, left) = known.loop-it.invariant (rw kept at fits) in
+    let next : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind usual in
+    let (first, _) = first_left known.loop-it.index known.args.self.old.types (left ∙ next) in
+    let same = function_type_is known.in-Some.field-0.now known.args.ty.now (grind usual) in
+    ([], rw kept (sym (append-nil _)), rw (kept, sym same) first)
+
+pub encoder-impl-Encoded-type_number-loop-it-preserved :
+    goal.encoder-impl-Encoded-type_number-loop-it-preserved-goal
+encoder-impl-Encoded-type_number-loop-it-preserved known fits =
+    let (size, left) = known.loop-it.invariant fits in
+    let taken : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind usual in
+    let (_, after) = first_left known.loop-it.index known.args.self.old.types (left ∙ taken) in
+    let next : known.saturating_add-index.result ≡ known.loop-it.index + 1 = grind usual in
+    (grind usual, rw next after)
+
+pub encoder-impl-Encoded-type_number-returns : goal.encoder-impl-Encoded-type_number-returns-goal
+encoder-impl-Encoded-type_number-returns known fits =
+    let copy = same_function_type _ _ known.clone.ensures.value in
+    let grown : known.args.self.new.types ≡ known.args.self.old.types ++ [ known.args.ty.now ] =
+      grind (usual, copy) in
+    let (size, _) = known.loop-it.invariant (grind usual) in
+    let last : known.loop-it.index ≡ length known.args.self.old.types = grind usual in
+    ([ known.args.ty.now ], grown,
+      rw (grown, last) (just_added known.args.self.old.types known.args.ty.now))

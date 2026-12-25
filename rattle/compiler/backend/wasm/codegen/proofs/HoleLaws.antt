@@ -1,0 +1,113 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a filled code becomes when bytes or a hole are added at its end.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wasm32.specs.Holes use Bytes, InOrder, filled_from
+from native.List use drop, length, lengths, take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+drop_inside : (count : ℕ) (bytes more : Bytes)
+    → count ≤ length bytes
+    → drop count (bytes ++ more) ≡ drop count bytes ++ more
+drop_inside zero _ _ _ = refl
+drop_inside (suc _) [] _ inside = absurd (omega inside)
+drop_inside (suc count) (_ ∷ bytes) more inside = drop_inside count bytes more (omega inside)
+
+take_inside : (count : ℕ) (bytes more : Bytes)
+    → count ≤ length bytes
+    → take count (bytes ++ more) ≡ take count bytes
+take_inside zero _ _ _ = refl
+take_inside (suc _) [] _ inside = absurd (omega inside)
+take_inside (suc count) (it ∷ bytes) more inside =
+    ap (λ rest. it ∷ rest) (take_inside count bytes more (omega inside))
+
+drop_all : (bytes : Bytes) → drop (length bytes) bytes ≡ []
+drop_all [] = refl
+drop_all (_ ∷ bytes) = drop_all bytes
+
+take_all : (bytes : Bytes) → take (length bytes) bytes ≡ bytes
+take_all [] = refl
+take_all (it ∷ bytes) = ap (λ rest. it ∷ rest) (take_all bytes)
+
+-- Those from `from` up to the end.
+take_rest : (from : ℕ) (bytes : Bytes)
+    → from ≤ length bytes
+    → take (length bytes - from) (drop from bytes) ≡ drop from bytes
+take_rest zero bytes _ =
+    let same : length bytes - 0 ≡ length bytes = omega in rw same (take_all bytes)
+take_rest (suc _) [] inside = absurd (omega inside)
+take_rest (suc from) (_ ∷ bytes) inside =
+    let same : suc (length bytes) - suc from ≡ length bytes - from = omega in
+    rw same (take_rest from bytes (omega inside))
+
+together : (a b c d : Bytes) → a ++ (b ++ (c ++ d)) ≡ (a ++ (b ++ c)) ++ d
+together a b c d = sym (append_assoc a (b ++ c) d ∙ ap (λ it. a ++ it) (append_assoc b c d))
+
+mod _ {Hole : Type 0} (inside : Hole → Bytes) {IsGood : Hole → Type 0} where
+  -- The places are inside.
+  pub reaches :
+      (from size : ℕ) (holes : List (ℕ × Hole)) → InOrder IsGood from size holes → from ≤ size
+  reaches _ _ [] is = is
+  reaches from size ((at, _) ∷ rest) (before, _, after) = omega (before, reaches at size rest after)
+
+  pub filled-more : (from : ℕ) (bytes more : Bytes) (holes : List (ℕ × Hole))
+      → InOrder IsGood from (length bytes) holes
+      → filled_from inside from (bytes ++ more) holes ≡ filled_from inside from bytes holes ++ more
+  filled-more from bytes more [] is = drop_inside from bytes more is
+  filled-more from bytes more ((at, hole) ∷ rest) (before, good, after) =
+      let is_inside = reaches at (length bytes) rest after in
+      let room : at - from ≤ length (drop from bytes) = grind (lengths, before, is_inside) in
+      let first : take (at - from) (drop from (bytes ++ more))
+          ≡ take (at - from) (drop from bytes) =
+        ap (λ it. take (at - from) it) (drop_inside from bytes more omega)
+        ∙ take_inside (at - from) (drop from bytes) more room in
+      ap₂ (λ a b. a ++ (inside hole ++ b)) first (filled-more at bytes more rest after)
+      ∙ together (take (at - from) (drop from bytes)) (inside hole)
+          (filled_from inside at bytes rest) more
+
+  pub filled-hole : (from : ℕ) (bytes : Bytes) (hole : Hole) (holes : List (ℕ × Hole))
+      → InOrder IsGood from (length bytes) holes
+      → filled_from inside from bytes (holes ++ [ (length bytes, hole) ])
+        ≡ filled_from inside from bytes holes ++ inside hole
+  filled-hole from bytes hole [] is =
+      rw (take_rest from bytes is, drop_all bytes, append-nil (inside hole)) refl
+  filled-hole from bytes hole ((at, other) ∷ rest) (_, _, after) =
+      ap (λ it. take (at - from) (drop from bytes) ++ (inside other ++ it))
+        (filled-hole at bytes hole rest after)
+      ∙ together (take (at - from) (drop from bytes)) (inside other)
+          (filled_from inside at bytes rest) (inside hole)
+
+  pub in_order-more : (from size more : ℕ) (holes : List (ℕ × Hole))
+      → InOrder IsGood from size holes
+      → InOrder IsGood from (size + more) holes
+  in_order-more _ _ _ [] is = omega is
+  in_order-more _ size more ((at, _) ∷ rest) (before, good, after) =
+      (before, good, in_order-more at size more rest after)
+
+  pub in_order-hole : (from size : ℕ) (hole : Hole) (holes : List (ℕ × Hole))
+      → InOrder IsGood from size holes
+      → IsGood hole
+      → InOrder IsGood from size (holes ++ [ (size, hole) ])
+  in_order-hole _ _ _ [] is good = (is, good, omega)
+  in_order-hole _ size hole ((at, _) ∷ rest) (before, first, after) good =
+      (before, first, in_order-hole at size hole rest after good)
+
+-- What is good, and what goes into good holes, may change as the list of types grows.
+mod _ {Hole : Type 0} {IsGood IsBetter : Hole → Type 0} (inside other : Hole → Bytes)
+    (still : (it : Hole) → IsGood it → IsBetter it × (other it ≡ inside it)) where
+  pub in_order-still : (from size : ℕ) (holes : List (ℕ × Hole))
+      → InOrder IsGood from size holes
+      → InOrder IsBetter from size holes
+  in_order-still _ _ [] is = is
+  in_order-still _ size ((at, hole) ∷ rest) (before, good, after) =
+      (before, (still hole good).0, in_order-still at size rest after)
+
+  pub filled-still : (from : ℕ) (bytes : Bytes) (size : ℕ) (holes : List (ℕ × Hole))
+      → InOrder IsGood from size holes
+      → filled_from other from bytes holes ≡ filled_from inside from bytes holes
+  filled-still _ _ _ [] _ = refl
+  filled-still from bytes size ((at, hole) ∷ rest) (_, good, after) =
+      rw ((still hole good).1, filled-still at bytes size rest after) refl

@@ -1,0 +1,192 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `runs_of` starts at the last local, and the code at the first. Both give the same runs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wasm32.specs.Emitted use value_ty_of
+from Rattle.wasm32.specs.Runs use into, joined
+from Rattle.wasm32.types use syntax-ValueTy as Local
+from RattleLemmas.Proofs.Quantifiers use All-push, All_split, All_weaken
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+from Wasm.Encoder use Run
+from Wasm.Step use same_ty
+from Wasm.Syntax use ValueTy, f32, f64, float, i32, i64, int
+from native.List use get_elem?, length, set
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub same_itself : (ty : ValueTy) → same_ty ty ty ≡ true
+same_itself (int i32) = refl
+same_itself (int i64) = refl
+same_itself (float f32) = refl
+same_itself (float f64) = refl
+
+into-last : (runs : List Run) (count : ℕ) (ty : ValueTy) (others : List Run)
+    → into (runs ++ [ (count, ty) ]) others ≡ runs ++ joined count ty others
+unfolding into
+into-last [] _ _ _ = refl
+into-last [ _ ] _ _ _ = refl
+into-last (run ∷ next ∷ rest) count ty others =
+    ap (λ it. run ∷ it) (into-last (next ∷ rest) count ty others)
+
+pub into-nothing : (runs : List Run) → into runs [] ≡ runs
+unfolding into joined
+into-nothing [] = refl
+into-nothing [ _ ] = refl
+into-nothing (run ∷ next ∷ rest) = ap (λ it. run ∷ it) (into-nothing (next ∷ rest))
+
+one_joins : (ty : ValueTy) (others : List Run) → joined 1 ty others ≡ E.with_local ty others
+unfolding joined E.with_local
+one_joins _ [] = refl
+one_joins ty ((more, next) ∷ rest) = let one : 1 + more ≡ suc more = omega in rw one refl
+
+goes_on : (count : ℕ) (ty : ValueTy) (others : List Run)
+    → joined (count + 1) ty others ≡ joined count ty (E.with_local ty others)
+unfolding joined E.with_local
+goes_on count ty [] = rw (same_itself ty) refl
+goes_on count ty ((more, next) ∷ rest) = by (same_ty ty next) refl
+  where
+    by : (b : _)
+        → same_ty ty next ≡ b
+        → cond b ((count + 1 + more, next) ∷ rest) ((count + 1, ty) ∷ (more, next) ∷ rest)
+          ≡ joined count ty (cond b ((suc more, next) ∷ rest) ((1, ty) ∷ (more, next) ∷ rest))
+    by true same = let sum : count + 1 + more ≡ count + suc more = omega in rw (same, sum) refl
+    by false _ = rw (same_itself ty) refl
+
+starts_again : (count : ℕ) (ty next : ValueTy) (others : List Run)
+    → same_ty ty next ≡ false
+    → joined count ty (E.with_local next others) ≡ (count, ty) ∷ E.with_local next others
+unfolding joined E.with_local
+starts_again _ ty next [] other = rw other refl
+starts_again count ty next ((more, last) ∷ rest) other = by (same_ty next last) refl
+  where
+    differs : same_ty next last ≡ true → same_ty ty last ≡ false
+    differs same = grind (same, other)
+
+    by : (b : _)
+        → same_ty next last ≡ b
+        → joined count ty (cond b ((suc more, last) ∷ rest) ((1, next) ∷ (more, last) ∷ rest))
+          ≡ (count, ty) ∷ cond b ((suc more, last) ∷ rest) ((1, next) ∷ (more, last) ∷ rest)
+    by true same = rw (differs same) refl
+    by false _ = rw other refl
+
+-- ---- One more local
+
+pub first_run :
+    (ty : ValueTy) (others : List Run) → into [ (1, ty) ] others ≡ into [] (E.with_local ty others)
+unfolding into
+first_run ty others = one_joins ty others
+
+pub same_run : (runs : List Run) (count : ℕ) (ty : ValueTy) (others : List Run)
+    → into (runs ++ [ (count + 1, ty) ]) others
+      ≡ into (runs ++ [ (count, ty) ]) (E.with_local ty others)
+same_run runs count ty others =
+    into-last runs (count + 1) ty others
+    ∙ ap (λ it. runs ++ it) (goes_on count ty others)
+    ∙ sym (into-last runs count ty (E.with_local ty others))
+
+pub next_run : (runs : List Run) (count : ℕ) (ty next : ValueTy) (others : List Run)
+    → same_ty ty next ≡ false
+    → into ((runs ++ [ (count, ty) ]) ++ [ (1, next) ]) others
+      ≡ into (runs ++ [ (count, ty) ]) (E.with_local next others)
+next_run runs count ty next others other =
+    into-last (runs ++ [ (count, ty) ]) 1 next others
+    ∙ ap (λ it. (runs ++ [ (count, ty) ]) ++ it) (one_joins next others)
+    ∙ append_assoc runs [ (count, ty) ] (E.with_local next others)
+    ∙ ap (λ it. runs ++ it) (sym (starts_again count ty next others other))
+    ∙ sym (into-last runs count ty (E.with_local next others))
+
+-- ---- The last of a list
+
+pub at_the_end : {A : Type 0} (xs : List A) (x y : A)
+    → get_elem? xs (length xs - 1) ≡ some x
+    → (before : List A) × (xs ≡ before ++ [ x ]) × (set xs (length xs - 1) y ≡ before ++ [ y ])
+at_the_end [] _ _ is = absurd (cc is)
+at_the_end (only ∷ []) x y is = ([], ap (λ it. [ it ]) (cc is), refl)
+at_the_end (first ∷ next ∷ rest) x y is =
+    let one_less : suc (suc (length rest)) - 1 ≡ suc (length rest) = omega in
+    let same : suc (length rest) - 1 ≡ length rest = omega in
+    let (before, whole, changed) = at_the_end (next ∷ rest) x y (rw same (rw one_less at is)) in
+    (first ∷ before, ap (λ it. first ∷ it) whole,
+      rw one_less (ap (λ it. first ∷ it) (rw same at changed)))
+
+-- ---- A step of `runs_of`, which counts the locals before the `left` that are still to come
+
+abbrev pub run_of : ℕ × Local → Run
+run_of (count, ty) = (count, value_ty_of ty)
+
+abbrev pub Counted : (left total : ℕ) → List (ℕ × Local) → Type 0
+Counted left total runs = All (λ run. run.0 + left ≤ total) runs
+
+pub fewer_left : (left total : ℕ) (runs : List (ℕ × Local))
+    → Counted (suc left) total runs
+    → Counted left total runs
+fewer_left left total runs =
+    All_weaken (λ run. run.0 + suc left ≤ total) (λ run. run.0 + left ≤ total) (λ _ it. omega it)
+      runs
+
+pub last_goes_on :
+    (runs new : List (ℕ × Local)) (count left total : ℕ) (ty : Local) (others : List Run)
+    → get_elem? runs (length runs - 1) ≡ some (count, ty)
+    → new ≡ set runs (length runs - 1) (count + 1, ty)
+    → Counted (suc left) total runs
+    → (into (map run_of new) others ≡ into (map run_of runs) (E.with_local (value_ty_of ty) others))
+      × Counted left total new
+last_goes_on runs new count left total ty others found is each =
+    let (before, was, now) = at_the_end runs (count, ty) (count + 1, ty) found in
+    by before was (is ∙ now)
+  where
+    by : (before : List (ℕ × Local))
+        → runs ≡ before ++ [ (count, ty) ]
+        → new ≡ before ++ [ (count + 1, ty) ]
+        → (into (map run_of new) others
+            ≡ into (map run_of runs) (E.with_local (value_ty_of ty) others))
+          × Counted left total new
+    by before was now =
+        let (_, last) =
+          All_split (λ run. run.0 + suc left ≤ total) before [ (count, ty) ] (rw was at each) in
+        let room : count + suc left ≤ total = last 0 (count, ty) omega in
+        let (first, _) =
+          All_split (λ run. run.0 + left ≤ total) before [ (count, ty) ]
+            (rw was at (fewer_left left total runs each)) in
+        rw (now, was, map-append run_of before [ (count + 1, ty) ],
+            map-append run_of before [ (count, ty) ])
+          (same_run (map run_of before) count (value_ty_of ty) others,
+            All-push (λ run. run.0 + left ≤ total) before (count + 1, ty) first (omega room))
+
+pub another_starts : (runs : List (ℕ × Local)) (count : ℕ) (last ty : Local) (others : List Run)
+    → get_elem? runs (length runs - 1) ≡ some (count, last)
+    → same_ty (value_ty_of last) (value_ty_of ty) ≡ false
+    → into (map run_of (runs ++ [ (1, ty) ])) others
+      ≡ into (map run_of runs) (E.with_local (value_ty_of ty) others)
+another_starts runs count last ty others found other =
+    let (before, was, _) = at_the_end runs (count, last) (count, last) found in by before was
+  where
+    by : (before : List (ℕ × Local))
+        → runs ≡ before ++ [ (count, last) ]
+        → into (map run_of (runs ++ [ (1, ty) ])) others
+          ≡ into (map run_of runs) (E.with_local (value_ty_of ty) others)
+    by before was =
+        rw (was, map-append run_of (before ++ [ (count, last) ]) [ (1, ty) ],
+            map-append run_of before [ (count, last) ])
+          (next_run (map run_of before) count (value_ty_of last) (value_ty_of ty) others other)
+
+pub count_fits : (runs : List (ℕ × Local)) (count : ℕ) (last : Local) (left total : ℕ)
+    → get_elem? runs (length runs - 1) ≡ some (count, last)
+    → Counted (suc left) total runs
+    → count + suc left ≤ total
+count_fits runs count last left total found each =
+    let (before, was, _) = at_the_end runs (count, last) (count, last) found in
+    let (_, only) =
+      All_split (λ run. run.0 + suc left ≤ total) before [ (count, last) ] (rw was at each) in
+    only 0 (count, last) omega
+
+pub set_same :
+    {A : Type 0} (xs : List A) (at : ℕ) (x : A) → get_elem? xs at ≡ some x → set xs at x ≡ xs
+set_same [] _ _ is = absurd (cc is)
+set_same (_ ∷ xs) zero x is = ap (λ it. it ∷ xs) (sym (cc is))
+set_same (first ∷ xs) (suc at) x is = ap (λ it. first ∷ it) (set_same xs at x is)

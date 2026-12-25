@@ -3,9 +3,15 @@
 
 //! LEB128 in its shortest form. The counterpart of the encoders in `Wasm.Leb`.
 
+ghost { use Wasm.Leb as spec };
+
 /// Seven bits a byte, the lowest first. The fuel is the most bytes that it may take.
 #[partial]
-fn unsigned_leb(out: &mut Vec<u8>, fuel: u32, mut n: u64) {
+fn unsigned_leb(out: &mut Vec<u8>, fuel: u32, mut n: u64)
+    ensures {
+        out.new ≡ out.old ++ spec.unsigned_leb fuel n
+    }
+{
     let mut left = fuel;
     while left != 0 {
         if n < 128 {
@@ -18,13 +24,22 @@ fn unsigned_leb(out: &mut Vec<u8>, fuel: u32, mut n: u64) {
     }
 }
 
-fn power(n: u32) -> u128 {
+fn power(n: u32) -> u128
+    ensures {
+        n < 128 → result ≡ 2 ^ n
+    }
+{
     if n < 128 { 1 << n } else { 0 }
 }
 
 /// Of the number that `bits` is in two's complement over `width` bits.
 #[partial]
-fn signed_leb(out: &mut Vec<u8>, fuel: u32, width: u32, bits: u64) {
+fn signed_leb(out: &mut Vec<u8>, fuel: u32, width: u32, bits: u64)
+    ensures grows { length out.old ≤ length out.new }
+    ensures value {
+        width ≤ 64 → bits < 2 ^ width → out.new ≡ out.old ++ spec.signed_leb fuel width bits
+    }
+{
     let (mut left, mut width, mut bits) = (fuel, width, bits as u128);
     while left != 0 {
         // How far below 2^width it is, if the number is negative.
@@ -45,18 +60,35 @@ fn signed_leb(out: &mut Vec<u8>, fuel: u32, width: u32, bits: u64) {
     }
 }
 
-pub fn u32(out: &mut Vec<u8>, n: u64) {
+pub fn u32(out: &mut Vec<u8>, n: u64)
+    ensures {
+        out.new ≡ out.old ++ spec.u32 n
+    }
+{
     unsigned_leb(out, 5, n);
 }
 
-pub fn s32(out: &mut Vec<u8>, bits: u64) {
+pub fn s32(out: &mut Vec<u8>, bits: u64)
+    ensures grows { length out.old ≤ length out.new }
+    ensures value {
+        bits < 2 ^ 32 → out.new ≡ out.old ++ spec.s32 bits
+    }
+{
     signed_leb(out, 5, 32, bits);
 }
 
-pub fn s33(out: &mut Vec<u8>, bits: u64) {
+pub fn s33(out: &mut Vec<u8>, bits: u64)
+    ensures {
+        bits < 2 ^ 33 → out.new ≡ out.old ++ spec.s33 bits
+    }
+{
     signed_leb(out, 5, 33, bits);
 }
 
-pub fn s64(out: &mut Vec<u8>, bits: u64) {
+pub fn s64(out: &mut Vec<u8>, bits: u64)
+    ensures {
+        out.new ≡ out.old ++ spec.s64 bits
+    }
+{
     signed_leb(out, 10, 64, bits);
 }

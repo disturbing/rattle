@@ -1,0 +1,140 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Runs {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Growing use and_then, with_bytes
+from Rattle.wasm32.crate.proofs.RunLaws use
+    another_starts, count_fits, fewer_left, first_run, into-nothing, last_goes_on, run_of, set_same
+from Rattle.wasm32.crate.proofs.Same {𝓁} use same_function_type, value_ty_eq, value_ty_is
+from Rattle.wasm32.specs.Emitted use value_ty_of
+from Rattle.wasm32.specs.Encoded use HasHoles, bytes_of
+from Rattle.wasm32.specs.Runs use into
+from Rattle.wasm32.types use encoder-Encoded as Encoded
+from RattleLemmas.Proofs.Quantifiers use All-nil, All-push
+use Wasm.Encoder as E
+from native.List use get_elem?, length, length-map, lengths, set
+from std.List use [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub encoder-runs_of-loop-ty-init : goal.encoder-runs_of-loop-ty-init-goal
+unfolding into
+encoder-runs_of-loop-ty-init known =
+    rw (known.new-runs.ensures.value, known.into_iter.ensures.value) (refl, omega, All-nil _)
+
+pub encoder-runs_of-loop-ty-preserved : goal.encoder-runs_of-loop-ty-preserved-goal
+unfolding E.runs_of into
+encoder-runs_of-loop-ty-preserved known =
+    let total = length known.args.locals.now in
+    let ty = known.in-Some.field-0.now in
+    let left = known.borrow-next.new in
+    let others = E.runs_of (map value_ty_of left) in
+    let next : known.loop-ty.ty-iterator ≡ ty ∷ left = grind usual in
+    let (whole, room_left, each) = rw next at known.loop-ty.invariant in
+    elim known.after-match-last_mut.branch [
+      | inl way ↦
+          let (count, last) = way.in-Some-last_mut.field-0.old in
+          let last_is : last ≡ ty = value_ty_is last ty (grind usual) in
+          let found : get_elem? known.loop-ty.runs (length known.loop-ty.runs - 1)
+              ≡ some (count, last) =
+            grind usual in
+          let room = count_fits known.loop-ty.runs count last (length left) total found each in
+          let new : known.after-match-last_mut.runs ≡ set known.loop-ty.runs
+                (length known.loop-ty.runs - 1) (count + 1, ty) =
+            grind (usual, last_is, room) in
+          let (goes_on, counted) =
+            last_goes_on known.loop-ty.runs known.after-match-last_mut.runs count (length left)
+              total ty others (rw last_is at found) new each in
+          (goes_on ∙ whole, omega room_left, counted)
+      | inr way ↦
+          let new : known.after-match-last_mut.runs ≡ known.loop-ty.runs ++ [ (1, ty) ] =
+            elim way.not-in-Some.branch [
+              | inl case ↦ grind usual
+              | inr case ↦
+                  let it = case.in-Some-last_mut.field-0 in
+                  let found : get_elem? known.loop-ty.runs (length known.loop-ty.runs - 1)
+                      ≡ some it.old =
+                    grind usual in
+                  let kept : it.new ≡ it.old = elim case.end-value [
+                    | inl (_, none, _) ↦ absurd (cc (sym none ∙ case.in-Some-last_mut.is))
+                    | inr (inl (fields, is, (raised, _))) ↦
+                        let same : some fields.0 ≡ some it = sym is ∙ case.in-Some-last_mut.is in
+                        let same_2 : fields.0 ≡ it = cc same in rw same_2 at raised.lower
+                    | inr (inr never) ↦ absurd never.lower
+                  ] in
+                  grind (usual, kept,
+                    set_same known.loop-ty.runs (length known.loop-ty.runs - 1) it.old found)
+            ] in
+          rw new
+            (elim way.not-in-Some.branch [
+              | inl case ↦
+                  let none_yet : known.loop-ty.runs ≡ [] = grind usual in
+                  rw none_yet (first_run (value_ty_of ty) others ∙ rw none_yet at whole)
+              | inr case ↦
+                  let (count, last) = case.in-Some-last_mut.field-0.old in
+                  let found : get_elem? known.loop-ty.runs (length known.loop-ty.runs - 1)
+                      ≡ some (count, last) =
+                    grind usual in
+                  another_starts known.loop-ty.runs count last ty others found
+                    (sym (value_ty_eq last ty) ∙ grind usual)
+                  ∙ whole
+            ],
+              omega room_left,
+              All-push (λ run. run.0 + length left ≤ total) known.loop-ty.runs (1, ty)
+                (fewer_left (length left) total known.loop-ty.runs each) (omega room_left))
+    ]
+
+pub encoder-runs_of-returns : goal.encoder-runs_of-returns-goal
+unfolding E.runs_of
+encoder-runs_of-returns known =
+    let whole = known.loop-ty.invariant.0 in
+    grind (usual, whole, into-nothing (map (λ run. (run.0, value_ty_of run.1)) known.loop-ty.runs))
+
+pub encoder-impl-Encoded-of-loop-count-init : goal.encoder-impl-Encoded-of-loop-count-init-goal
+unfolding E.number
+encoder-impl-Encoded-of-loop-count-init known = grind usual
+
+pub encoder-impl-Encoded-of-loop-count-preserved :
+    goal.encoder-impl-Encoded-of-loop-count-preserved-goal
+unfolding E.local_groups E.number
+encoder-impl-Encoded-of-loop-count-preserved known =
+    grind (usual, append_assoc, known.loop-count.invariant)
+
+pub encoder-impl-Encoded-of-returns : goal.encoder-impl-Encoded-of-returns-goal
+unfolding E.local_groups
+encoder-impl-Encoded-of-returns known =
+    let runs = known.runs_of-runs.result in
+    let of_locals = E.runs_of (map value_ty_of known.args.f.now.locals) in
+    let body = known.args.f.now.body in
+    let started : Encoded = record {
+      ty = known.clone.result;
+      bytes = known.loop-count.it-bytes;
+      holes = known.new-2.result;
+      types = known.new-3.result;
+    } in
+    let coded = known.borrow-code.new in
+    let new : Encoded = record coded { bytes = known.borrow-push-2.new } in
+    let copy = same_function_type _ _ known.clone.ensures.value in
+    let same_runs : map run_of runs ≡ of_locals = grind usual in
+    let count : length runs ≡ length of_locals =
+      sym (length-map runs run_of) ∙ ap length same_runs in
+    let same_body : known.deref-2.result.now ≡ body = grind usual in
+    let head_of_runs : known.loop-count.it-bytes ≡ E.vector (length runs)
+          (E.local_groups (map run_of runs)) =
+      grind (usual, append-nil, known.loop-count.invariant) in
+    let head : known.loop-count.it-bytes ≡ E.vector (length of_locals) (E.local_groups of_locals) =
+      rw (count, same_runs) at head_of_runs in
+    (known.code.ensures.ty ∙ copy,
+      λ fit bytes_fit types_fit.
+        let shorter : length coded.bytes < 2 ^ 32 = grind (usual, lengths) in
+        let nothing : HasHoles started = rw known.new-2.ensures.value omega in
+        let first = known.code.ensures.value (grind (usual, fit)) shorter types_fit in
+        let last = with_bytes coded new [ 0x0b ] known.push-2.ensures.value refl refl in
+        let (holes, whole) = and_then started coded new first last nothing in
+        (holes,
+          λ names index. whole names index ∙ rw (known.new-2.ensures.value, head, same_body) refl))

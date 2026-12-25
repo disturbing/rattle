@@ -3,6 +3,21 @@
 
 //! The binary format. The counterpart of `Wasm.Encoder`, whose functions give lists. These append to a buffer.
 
+ghost {
+    from Rattle.wasm32.specs.Emitted use
+        binary_of, comparison_of, conversion_of, float_binary_of, float_comparison_of, float_ty_of, float_unary_of,
+        function_type_of, sign_of, ty_of, unary_of, value_of, value_ty_of, width_of
+};
+ghost {
+    from Rattle.wasm32.specs.Encoded use
+        Fits, FitsValue, HasHoles, StartsNoBlock, TypesFit, bytes_of, filled, index_in, names_in, place_in,
+        with_length
+};
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use get_elem? };
+ghost { from std.List use [], map as list_map };
+ghost { use Wasm.Encoder as spec };
+
 use crate::leb::{s32, s33, s64, u32 as number};
 use crate::syntax::{
     BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
@@ -10,7 +25,11 @@ use crate::syntax::{
 };
 use pool::Pool;
 
-fn ty_code(ty: ValueTy) -> u8 {
+fn ty_code(ty: ValueTy) -> u8
+    ensures {
+        result ≡ spec.ty_code (value_ty_of ty)
+    }
+{
     match ty {
         ValueTy::Int(Ty::I32) => 0x7f,
         ValueTy::Int(Ty::I64) => 0x7e,
@@ -19,28 +38,44 @@ fn ty_code(ty: ValueTy) -> u8 {
     }
 }
 
-fn tys(out: &mut Vec<u8>, all: &[ValueTy]) {
+fn tys(out: &mut Vec<u8>, all: &[ValueTy])
+    ensures {
+        out.new ≡ out.old ++ spec.vector (length all.now) (spec.tys (list_map value_ty_of all.now))
+    }
+{
     number(out, all.len() as u64);
     for ty in all {
         out.push(ty_code(*ty));
     }
 }
 
-fn function_type(out: &mut Vec<u8>, it: &FunctionType) {
+fn function_type(out: &mut Vec<u8>, it: &FunctionType)
+    ensures {
+        out.new ≡ out.old ++ spec.function_type (function_type_of it.now)
+    }
+{
     out.push(0x60);
     tys(out, &it.parameters);
     tys(out, &it.results);
 }
 
 /// The unsigned form of an instruction comes right after its signed one.
-fn by_sign(sign: Sign, signed: u8) -> u8 {
+fn by_sign(sign: Sign, signed: u8) -> u8
+    ensures {
+        signed < 255 → result ≡ signed + spec.is_signed (sign_of sign)
+    }
+{
     match sign {
         Sign::Signed => signed,
         Sign::Unsigned => signed.saturating_add(1),
     }
 }
 
-fn unary_code(op: UnaryOp) -> u8 {
+fn unary_code(op: UnaryOp) -> u8
+    ensures {
+        result ≡ spec.unary_code (unary_of op)
+    }
+{
     match op {
         UnaryOp::Clz => 0,
         UnaryOp::Ctz => 1,
@@ -48,7 +83,11 @@ fn unary_code(op: UnaryOp) -> u8 {
     }
 }
 
-fn binary_code(op: BinaryOp) -> u8 {
+fn binary_code(op: BinaryOp) -> u8
+    ensures {
+        result ≡ spec.binary_code (binary_of op)
+    }
+{
     match op {
         BinaryOp::Add => 3,
         BinaryOp::Sub => 4,
@@ -63,7 +102,11 @@ fn binary_code(op: BinaryOp) -> u8 {
     }
 }
 
-fn compare_code(op: Comparison) -> u8 {
+fn compare_code(op: Comparison) -> u8
+    ensures {
+        result ≡ spec.compare_code (comparison_of op)
+    }
+{
     match op {
         Comparison::Eq => 1,
         Comparison::Ne => 2,
@@ -74,14 +117,22 @@ fn compare_code(op: Comparison) -> u8 {
     }
 }
 
-fn base(ty: Ty, of_i32: u8, of_i64: u8) -> u8 {
+fn base(ty: Ty, of_i32: u8, of_i64: u8) -> u8
+    ensures {
+        result ≡ spec.base (ty_of ty) of_i32 of_i64
+    }
+{
     match ty {
         Ty::I32 => of_i32,
         Ty::I64 => of_i64,
     }
 }
 
-fn load_code(ty: Ty, width: Width, s: Sign) -> u8 {
+fn load_code(ty: Ty, width: Width, s: Sign) -> u8
+    ensures {
+        result ≡ spec.load_code (ty_of ty) (width_of width) (sign_of s)
+    }
+{
     match (ty, width) {
         (Ty::I32, Width::Bits32) => 0x28,
         (Ty::I32, Width::Bits8) => by_sign(s, 0x2c),
@@ -93,7 +144,11 @@ fn load_code(ty: Ty, width: Width, s: Sign) -> u8 {
     }
 }
 
-fn store_code(ty: Ty, width: Width) -> u8 {
+fn store_code(ty: Ty, width: Width) -> u8
+    ensures {
+        result ≡ spec.store_code (ty_of ty) (width_of width)
+    }
+{
     match (ty, width) {
         (Ty::I32, Width::Bits8) => 0x3a,
         (Ty::I32, Width::Bits16) => 0x3b,
@@ -105,7 +160,11 @@ fn store_code(ty: Ty, width: Width) -> u8 {
     }
 }
 
-fn float_unary_code(op: FloatUnaryOp) -> u8 {
+fn float_unary_code(op: FloatUnaryOp) -> u8
+    ensures {
+        result ≡ spec.float_unary_code (float_unary_of op)
+    }
+{
     match op {
         FloatUnaryOp::Abs => 0,
         FloatUnaryOp::Neg => 1,
@@ -117,7 +176,11 @@ fn float_unary_code(op: FloatUnaryOp) -> u8 {
     }
 }
 
-fn float_binary_code(op: FloatBinaryOp) -> u8 {
+fn float_binary_code(op: FloatBinaryOp) -> u8
+    ensures {
+        result ≡ spec.float_binary_code (float_binary_of op)
+    }
+{
     match op {
         FloatBinaryOp::Plus => 7,
         FloatBinaryOp::Minus => 8,
@@ -129,7 +192,11 @@ fn float_binary_code(op: FloatBinaryOp) -> u8 {
     }
 }
 
-fn float_compare_code(op: FloatComparison) -> u8 {
+fn float_compare_code(op: FloatComparison) -> u8
+    ensures {
+        result ≡ spec.float_compare_code (float_comparison_of op)
+    }
+{
     match op {
         FloatComparison::Equal => 0,
         FloatComparison::Unequal => 1,
@@ -140,14 +207,22 @@ fn float_compare_code(op: FloatComparison) -> u8 {
     }
 }
 
-fn float_base(ty: FloatTy, of_f32: u8, of_f64: u8) -> u8 {
+fn float_base(ty: FloatTy, of_f32: u8, of_f64: u8) -> u8
+    ensures {
+        result ≡ spec.float_base (float_ty_of ty) of_f32 of_f64
+    }
+{
     match ty {
         FloatTy::F32 => of_f32,
         FloatTy::F64 => of_f64,
     }
 }
 
-fn conversion(out: &mut Vec<u8>, it: Conversion) {
+fn conversion(out: &mut Vec<u8>, it: Conversion)
+    ensures {
+        out.new ≡ out.old ++ spec.conversion (conversion_of it)
+    }
+{
     let code = match it {
         Conversion::WrapI64 => 0xa7,
         Conversion::ExtendI32(s) => by_sign(s, 0xac),
@@ -171,7 +246,12 @@ fn conversion(out: &mut Vec<u8>, it: Conversion) {
     out.push(code);
 }
 
-fn constant(out: &mut Vec<u8>, value: Value) {
+fn constant(out: &mut Vec<u8>, value: Value)
+    ensures grows { length out.old ≤ length out.new }
+    ensures value {
+        FitsValue value → out.new ≡ out.old ++ spec.constant (value_of value)
+    }
+{
     match value {
         Value::I32Of(bits) => {
             out.push(0x41);
@@ -231,7 +311,11 @@ impl Types {
     }
 
     /// Every type is there, since `encoded_as` adds them all.
-    fn type_index(&self, ty: &FunctionType) -> u64 {
+    fn type_index(&self, ty: &FunctionType) -> u64
+        ensures {
+            result ≡ index_in self.now (function_type_of ty.now)
+        }
+    {
         let mut index = 0;
         for it in &self.found {
             if *it == *ty {
@@ -268,7 +352,11 @@ pub struct Encoded {
 }
 
 /// How many locals in a row have one type, and the type, in runs that are as long as possible.
-fn runs_of(locals: &[ValueTy]) -> Vec<(u64, ValueTy)> {
+fn runs_of(locals: &[ValueTy]) -> Vec<(u64, ValueTy)>
+    ensures {
+        list_map (λ run. (run.0, value_ty_of run.1)) result ≡ spec.runs_of (list_map value_ty_of locals.now)
+    }
+{
     let mut runs: Vec<(u64, ValueTy)> = Vec::new();
     for ty in locals {
         match runs.last_mut() {
@@ -280,7 +368,16 @@ fn runs_of(locals: &[ValueTy]) -> Vec<(u64, ValueTy)> {
 }
 
 impl Encoded {
-    pub fn of(f: &Function) -> Encoded {
+    pub fn of(f: &Function) -> Encoded
+        ensures {
+            result.ty ≡ f.now.ty
+            × (All Fits f.now.body → TypesFit result
+              → HasHoles result × ((names : _) (index : _) → filled names index result
+                ≡ spec.vector (length (spec.runs_of (list_map value_ty_of f.now.locals)))
+                    (spec.local_groups (spec.runs_of (list_map value_ty_of f.now.locals)))
+                  ++ (bytes_of names index f.now.body ++ [ 0x0b ])))
+        }
+    {
         let mut it = Encoded { ty: f.ty.clone(), bytes: Vec::new(), holes: Vec::new(), types: Vec::new() };
         let runs = runs_of(&f.locals);
         number(&mut it.bytes, runs.len() as u64);
@@ -308,7 +405,15 @@ impl Encoded {
         self.holes.iter().any(|it| matches!(&it.1, Hole::Type(_)))
     }
 
-    fn type_number(&mut self, ty: &FunctionType) -> u32 {
+    fn type_number(&mut self, ty: &FunctionType) -> u32
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures rest { (self.new.bytes ≡ self.old.bytes) × (self.new.holes ≡ self.old.holes) }
+        ensures value {
+            TypesFit self.new → (more : _) × (self.new.types ≡ self.old.types ++ more)
+            × (get_elem? self.new.types result ≡ Some ty.now)
+        }
+        ensures grows { length self.old.types ≤ length self.new.types }
+    {
         let mut index = 0u32;
         for it in &self.types {
             if *it == *ty {
@@ -320,11 +425,25 @@ impl Encoded {
         index
     }
 
-    fn hole(&mut self, it: Hole) {
+    fn hole(&mut self, it: Hole)
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures rest { (self.new.bytes ≡ self.old.bytes) × (self.new.types ≡ self.old.types) }
+        ensures value { self.new.holes ≡ self.old.holes ++ [ (length self.old.bytes, it) ] }
+    {
         self.holes.push((self.bytes.len(), it));
     }
 
-    fn block_type(&mut self, ty: &FunctionType) {
+    fn block_type(&mut self, ty: &FunctionType)
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures grows {
+            (length self.old.bytes ≤ length self.new.bytes) × (length self.old.types ≤ length self.new.types)
+        }
+        ensures value {
+            TypesFit self.new → HasHoles self.old
+            → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
+              ≡ filled names index self.old ++ spec.block_type index (function_type_of ty.now))
+        }
+    {
         // The module lists it even if the code doesn't use its number.
         let index = self.type_number(ty);
         if ty.parameters.is_empty() {
@@ -340,7 +459,17 @@ impl Encoded {
         self.hole(Hole::BlockType(index));
     }
 
-    fn code(&mut self, code: &[Instr]) {
+    fn code(&mut self, code: &[Instr])
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures grows {
+            (length self.old.bytes ≤ length self.new.bytes) × (length self.old.types ≤ length self.new.types)
+        }
+        ensures value {
+            All Fits code.now → TypesFit self.new → HasHoles self.old
+            → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
+              ≡ filled names index self.old ++ bytes_of names index code.now)
+        }
+    {
         for it in code {
             let (byte, ty) = match it {
                 Instr::Block(ty) => (0x02, ty),
@@ -357,7 +486,17 @@ impl Encoded {
     }
 
     /// Of one that starts no block.
-    fn instr(&mut self, it: &Instr) {
+    fn instr(&mut self, it: &Instr)
+        ensures ty { self.new.ty ≡ self.old.ty }
+        ensures grows {
+            (length self.old.bytes ≤ length self.new.bytes) × (length self.old.types ≤ length self.new.types)
+        }
+        ensures value {
+            Fits it.now → StartsNoBlock it.now → TypesFit self.new → HasHoles self.old
+            → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
+              ≡ filled names index self.old ++ bytes_of names index [ it.now ])
+        }
+    {
         let out = &mut self.bytes;
         match it {
             Instr::Unreachable => out.push(0x00),
@@ -419,7 +558,11 @@ impl Encoded {
     }
 }
 
-fn with_number(out: &mut Vec<u8>, byte: u8, n: u64) {
+fn with_number(out: &mut Vec<u8>, byte: u8, n: u64)
+    ensures {
+        out.new ≡ out.old ++ (byte ∷ spec.number n)
+    }
+{
     out.push(byte);
     number(out, n);
 }
@@ -475,7 +618,11 @@ pub struct Module<'a> {
     pub data_segments: Vec<Segment>,
 }
 
-fn place_of(m: &Module<'_>, piece: Piece<'_>, item: u32) -> u64 {
+fn place_of(m: &Module<'_>, piece: Piece<'_>, item: u32) -> u64
+    ensures {
+        result ≡ place_in m.now piece item
+    }
+{
     let place = piece.names.get(item as usize).and_then(|it| m.places.get(*it as usize));
     place.copied().unwrap_or(0)
 }
@@ -488,7 +635,13 @@ fn close(
     piece: Piece<'_>,
     numbers: &mut Vec<u8>,
     ends: &mut Vec<usize>,
-) {
+)
+    ensures {
+        HasHoles piece.code.now → length types.now.found < 2 ^ 32
+        → length (filled (names_in m.now piece) (index_in types.now) piece.code.now) < 2 ^ 64
+        → out.new ≡ out.old ++ with_length (filled (names_in m.now piece) (index_in types.now) piece.code.now)
+    }
+{
     numbers.clear();
     ends.clear();
     let mut own_types = Vec::new();

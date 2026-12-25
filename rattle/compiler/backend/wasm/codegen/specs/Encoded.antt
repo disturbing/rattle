@@ -1,0 +1,121 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of code that isn't nested, and of code whose numbers are still missing.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.wasm32.specs.Emitted use
+    Names, Token, block_begins, ends, function_type_of, if_begins, loop_begins, otherwise, single,
+    token_of
+from Rattle.wasm32.specs.Holes use Bytes, InOrder, filled_from
+from Rattle.wasm32.types use
+    encoder-Encoded as Encoded, encoder-Hole as Hole, encoder-Module as Module,
+    encoder-Piece as Piece, encoder-Types as Types, syntax-FunctionType as FunctionType,
+    syntax-Instr as Instr, syntax-Value as Value
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Code in the order of the binary format
+
+mod _ (names : Names) (index : W.FunctionType → ℕ) where
+  abbrev pub bytes_of_token : Token → Bytes
+  bytes_of_token (single it) = E.instr index it
+  bytes_of_token (block_begins ty) = 0x02 ∷ E.block_type index ty
+  bytes_of_token (loop_begins ty) = 0x03 ∷ E.block_type index ty
+  bytes_of_token (if_begins ty) = 0x04 ∷ E.block_type index ty
+  bytes_of_token otherwise = [ 0x05 ]
+  bytes_of_token ends = [ 0x0b ]
+
+  abbrev pub bytes_of : List Instr → Bytes
+  bytes_of [] = []
+  bytes_of (it ∷ rest) = bytes_of_token (token_of names it) ++ bytes_of rest
+
+-- An i32's bits are below 2^32. AnTT's encoder, too, gives a number's bytes only for those.
+abbrev pub FitsValue : Value → Type 0
+FitsValue (Value.I32Of bits) = bits < 2 ^ 32
+FitsValue _ = Unit {0}
+
+abbrev pub Fits : Instr → Type 0
+Fits (Instr.Const value) = FitsValue value
+Fits _ = Unit {0}
+
+abbrev pub StartsNoBlock : Instr → Type 0
+StartsNoBlock (Instr.Block _) = ⊥
+StartsNoBlock (Instr.Loop _) = ⊥
+StartsNoBlock (Instr.If _) = ⊥
+StartsNoBlock _ = Unit {0}
+
+-- ---- Code with holes
+
+mod _ (names : Names) (index : W.FunctionType → ℕ) (types : List FunctionType) where
+  abbrev pub index_at : ℕ → ℕ
+  index_at at = elim (get_elem? types at) [ some ty ↦ index (function_type_of ty) | none ↦ 0 ]
+
+  -- What goes into a hole.
+  abbrev pub bytes_in : Hole → Bytes
+  bytes_in (Hole.Address item) = L.s64 (names.address item)
+  bytes_in (Hole.Callee item) = L.u32 (names.function item)
+  bytes_in (Hole.Own x) = L.u32 (names.own x)
+  bytes_in (Hole.Type at) = L.u32 (index_at at)
+  bytes_in (Hole.BlockType at) = L.s33 (index_at at)
+
+abbrev pub filled : Names → (index : W.FunctionType → ℕ) → Encoded → Bytes
+filled names index it = filled_from (bytes_in names index it.types) 0 it.bytes it.holes
+
+-- A hole for a type names one that is listed.
+abbrev pub NamesType : (count : ℕ) → Hole → Type 0
+NamesType count (Hole.Type at) = at < count
+NamesType count (Hole.BlockType at) = at < count
+NamesType _ _ = Unit {0}
+
+-- The number of a type in a hole is a `u32`, and stays one.
+abbrev pub TypesFit : Encoded → Type 0
+TypesFit it = length it.types < 2 ^ 32
+
+abbrev pub HasHoles : Encoded → Type 0
+HasHoles it = InOrder (NamesType (length it.types)) 0 (length it.bytes) it.holes
+
+-- ---- A module's numbers
+
+abbrev pub index_in : Types → W.FunctionType → ℕ
+index_in types = E.type_index 0 (map function_type_of types.found)
+
+abbrev pub place_in : Module → Piece → (item : ℕ) → ℕ
+place_in m piece item = elim (get_elem? piece.names.now item) [
+  | some name ↦ elim (get_elem? m.places.now name) [ some place ↦ place | none ↦ 0 ]
+  | none ↦ 0
+]
+
+-- What a function's names stand for in this module. Sums stop at the largest `u64`, as in the code.
+abbrev pub names_in : Module → Piece → Names
+names_in m piece = record {
+  address = λ item. min (m.image + place_in m piece item) (2 ^ 64 - 1);
+  function = λ item. min (m.first_own + place_in m piece item) (2 ^ 64 - 1);
+  own = λ x. elim (get_elem? m.own.now x) [ some here ↦ here | none ↦ x ];
+}
+
+-- `place_in` and `index_at` give 0 for what is missing, as the code does, so an equality of bytes says nothing about a
+-- module that lacks something. Whoever lays out the module (`program`) owes that nothing is missing: each name of a
+-- hole is one of the piece's, each of those has a place, and each type of the code has a number.
+abbrev pub NamesItem : (count : ℕ) → Hole → Type 0
+NamesItem count (Hole.Address item) = item < count
+NamesItem count (Hole.Callee item) = item < count
+NamesItem _ _ = Unit {0}
+
+pub record HasAllNumbers (types : Types) (m : Module) (piece : Piece) : Type 0 where
+  pub items : All (λ it. NamesItem (length piece.names.now) it.1) piece.code.now.holes
+  pub places : All (λ name. name < length m.places.now) piece.names.now
+  pub numbers :
+      All
+        (λ ty. E.is_among (map function_type_of types.found) (function_type_of ty) ≡ true)
+        piece.code.now.types
+
+abbrev pub with_length : Bytes → Bytes
+with_length body = E.number (length body) ++ body
