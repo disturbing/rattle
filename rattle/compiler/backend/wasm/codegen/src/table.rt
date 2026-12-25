@@ -4,8 +4,8 @@
 //! Types and items by number, for a whole program. `layout`'s handles mean something only to one table, and each
 //! thread has its own while it compiles. A number here stays the same from one build to the next.
 
-use crate::number_at;
 use crate::mini::words::{Callee, Item};
+use crate::{next_number, number_at};
 use base::ItemId;
 use layout::{Concrete, Types, View};
 use mir::{Format, Generics, Term, TermBuf, Ty};
@@ -120,6 +120,11 @@ impl Table {
         self.things.get(number as usize)
     }
 
+    /// Whether a type or an item may be missing here, as there are too many.
+    pub fn is_full(&self) -> bool {
+        next_number(self.shapes.len()).is_none() || next_number(self.things.len()).is_none()
+    }
+
     /// By which the module's items are ordered.
     pub fn hash(&self, number: u32) -> u64 {
         self.hashes.get(number as usize).copied().unwrap_or(0)
@@ -150,7 +155,7 @@ impl Table {
             Shape::Instance(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 5), all).and(7),
             Shape::Witness(id, all) => self.mix_all(Mix::NONE.and(8 * id.to_bits() as u128 + 6), all).and(7),
         };
-        let number = number_at(self.shapes.len());
+        let Some(number) = next_number(self.shapes.len()) else { return u32::MAX };
         self.shapes.push(shape.clone());
         self.mixes.push(mix);
         self.shape_numbers.insert(shape, number);
@@ -170,7 +175,7 @@ impl Table {
             Thing::Static(id) => start.and(id.to_bits() as u128).from(4),
             Thing::Local(id) => start.and(id.to_bits() as u128).from(5),
         };
-        let number = number_at(self.things.len());
+        let Some(number) = next_number(self.things.len()) else { return u32::MAX };
         self.things.push(thing.clone());
         self.hashes.push(hash);
         self.thing_numbers.insert(thing, number);
@@ -324,7 +329,7 @@ pub struct Handles {
 fn value_of(types: &mut Types<'_>, arguments: &[Concrete], term: &Term<'_>) -> Option<Concrete> {
     let mut terms = TermBuf::new();
     terms.push(term);
-    let count = number_at(arguments.len());
+    let count = next_number(arguments.len())?;
     let generics = Generics { parameter_count: count, terms: terms.as_list() };
     if !types.owns_all(arguments) {
         return None;

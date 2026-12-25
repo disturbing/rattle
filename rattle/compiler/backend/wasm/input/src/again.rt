@@ -17,7 +17,10 @@ use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The number of the slot at an index. One that doesn't fit is the last, and no slot has that one.
+/// More items than this have no slots.
+const MOST_ITEMS: usize = u32::MAX as usize;
+
+/// The number of the slot at an index. `u32::MAX` stands for an item that has none.
 fn number_at(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
@@ -244,6 +247,10 @@ impl Kept {
     fn number(&mut self, id: ItemId) -> u32 {
         if let Some(number) = self.numbers.get(&id) {
             return *number;
+        }
+        // `prune` then gives up.
+        if self.slots.len() >= MOST_ITEMS {
+            return u32::MAX;
         }
         let number = number_at(self.slots.len());
         self.slots.push(Slot { id, facts: Facts::Missing, place: None, version: 0, earlier: None });
@@ -496,6 +503,9 @@ impl Kept {
     fn prune(&mut self, main: ItemId, limits: CompilationConfig) -> bool {
         let main = self.number(main);
         let inputs = self.numbers_of(&[ItemId::input_bytes(), ItemId::input_pointers(), ItemId::input_bounds()]);
+        if self.slots.len() >= MOST_ITEMS {
+            return false;
+        }
         let mut statics = Vec::new();
         for (_, declarations) in &self.order {
             for it in declarations {

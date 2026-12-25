@@ -3,7 +3,6 @@
 
 //! The binary format. The counterpart of `Wasm.Encoder`, whose functions give lists. These append to a buffer.
 
-use crate::number_at;
 use crate::leb::{s32, s33, s64, u32 as number};
 use crate::syntax::{
     BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
@@ -263,7 +262,7 @@ pub struct Encoded {
     ty: FunctionType,
     bytes: Vec<u8>,
     /// Each hole, and how many of the bytes come before it.
-    holes: Vec<(u32, Hole)>,
+    holes: Vec<(usize, Hole)>,
     /// Those that the code names, each once, in the order of their first uses.
     types: Vec<FunctionType>,
 }
@@ -309,7 +308,7 @@ impl Encoded {
     }
 
     fn hole(&mut self, it: Hole) {
-        self.holes.push((number_at(self.bytes.len()), it));
+        self.holes.push((self.bytes.len(), it));
     }
 
     fn block_type(&mut self, ty: &FunctionType) {
@@ -498,10 +497,9 @@ fn close(
     number(out, bytes.len().saturating_add(numbers.len()) as u64);
     let (mut from, mut start) = (0usize, 0usize);
     for ((at, _), end) in piece.code.holes.iter().zip(ends.iter()) {
-        let at = *at as usize;
-        out.extend_from_slice(bytes.get(from..at).unwrap_or(&[]));
+        out.extend_from_slice(bytes.get(from..*at).unwrap_or(&[]));
         out.extend_from_slice(numbers.get(start..*end).unwrap_or(&[]));
-        (from, start) = (at, *end);
+        (from, start) = (*at, *end);
     }
     out.extend_from_slice(bytes.get(from..).unwrap_or(&[]));
 }

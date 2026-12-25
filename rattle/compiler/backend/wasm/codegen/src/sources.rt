@@ -16,8 +16,7 @@
 //! caller gives by comparing all of its bytes. An item is good as long as it was made in the latest of its sources'
 //! stamps or later.
 
-use crate::number_at;
-use crate::Source;
+use crate::{Source, next_number, number_at};
 use crate::table::{Shape, Table, Thing};
 use base::ItemId;
 use mir::{
@@ -73,8 +72,13 @@ impl Sources {
         self.now
     }
 
+    /// Whether an item may be missing here, as there are too many.
+    pub fn is_full(&self) -> bool {
+        next_number(self.all.len()).is_none()
+    }
+
     fn add(&mut self) -> u32 {
-        let number = number_at(self.all.len());
+        let Some(number) = next_number(self.all.len()) else { return u32::MAX };
         self.all.push(Own {
             kind: Kind::Missing,
             version: None,
