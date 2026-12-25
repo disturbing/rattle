@@ -129,6 +129,18 @@ if ($kept.Count -eq 1) { Pass "the library's units are kept in $($kept[0].Direct
 $whole = $sources -replace '=library/(\w+)/src/lib.rt', "=$folder\library\`$1\src\lib.rt"
 Test-Module 'hello.sources.wasm' 'hello' $whole $work "$programs\hello.rt"
 
+# ---- A module whose host calls its functions, which has a library of its own
+
+$modules = Get-Content "$folder\lib\wasm32-library\std.crates"
+Copy-Item "$reference\module.rs" "$work\module.rs"
+$options = @('--wasm-library', '--wasm-frame', '4096')
+foreach ($level in @(), @('-O3')) {
+    $name = if ($level) { 'module.O3.wasm' } else { 'module.wasm' }
+    $built = Run $rattle (@('build', '--unproved', '--target', 'wasm32') + $options + $level + @('--crate-name', 'module', '--output', $name) + $modules + 'module=module.rs,core,std')
+    if ($built.Code -eq 0 -and (Get-FileHash "$work\$name").Hash -eq $sums[$name]) { Pass "$name in $($built.Time) ms has the bytes that Linux makes" }
+    else { Fail "$name has other bytes than on Linux, or is not built: $($built.Said)" }
+}
+
 # ---- Sessions, which build again after an edit. Each module has to be a fresh build's.
 
 # A `rattle build` that keeps running, whose answers and orders go through pipes.
@@ -154,18 +166,27 @@ $edits = @(
     @('an error', $first.Replace('println!("one");', 'missing();')),
     @('the first text again', $first)
 )
-foreach ($mode in '--incremental', '--watch') {
-    [IO.File]::WriteAllText("$work\live.rt", $first, $utf8)
-    $common = @('build', '--unproved', '--target', 'wasm32', '--crate-name', 'live') + $library + 'live=live.rt,core,std'
+$game = "#[unsafe(no_mangle)]`npub extern `"C`" fn step(frame: &mut [u64], control: u64) -> u64 {`n    frame[0] = control * 3;`n    frame.len() as u64`n}`n#[unsafe(no_mangle)]`npub extern `"C`" fn draw(x: f32) -> f32 {`n    x / 2.0`n}`n"
+$gameEdits = @(
+    @('another number', $game.Replace('* 3', '* 4')),
+    @('more code', $game.Replace('x / 2.0', 'let it = vec![x, 2.0]; it.iter().sum::<f32>().sqrt()')),
+    @('an error', $game.Replace('x / 2.0', 'missing()')),
+    @('the first text again', $game)
+)
+foreach ($case in @('--incremental', $false), @('--watch', $false), @('--incremental', $true), @('--watch', $true)) {
+    $mode, $isLibrary = $case
+    $kind, $file, $start, $changes = if ($isLibrary) { 'a library module', 'live.rs', $game, $gameEdits } else { 'wasm32', 'live.rt', $first, $edits }
+    [IO.File]::WriteAllText("$work\$file", $start, $utf8)
+    $common = @('build', '--unproved', '--target', 'wasm32', '--crate-name', 'live') + $(if ($isLibrary) { $options + $modules } else { $library }) + "live=$file,core,std"
     Remove-Item "$work\live.wasm" -ErrorAction SilentlyContinue
     $session = Start-Session ($common + @($mode, '--output', 'live.wasm'))
     try {
         $answer = Read-Answer $session
-        if ($answer -ne 'ok') { Fail "$mode for wasm32 starts with '$answer'"; continue }
-        foreach ($edit in $edits) {
-            # In one step, so that a session which watches never sees half a file.
+        if ($answer -ne 'ok') { Fail "$mode for $kind starts with '$answer'"; continue }
+        foreach ($edit in $changes) {
+            # In one step, so that a session which watches never sees half a file. PowerShell would pass $null as an empty path.
             [IO.File]::WriteAllText("$work\live.new", $edit[1], $utf8)
-            [IO.File]::Replace("$work\live.new", "$work\live.rt", $null)
+            [IO.File]::Replace("$work\live.new", "$work\$file", [NullString]::Value)
             $watch = [Diagnostics.Stopwatch]::StartNew()
             if ($mode -eq '--incremental') { $session.Process.StandardInput.Write("`n"); $session.Process.StandardInput.Flush() }
             $answer = Read-Answer $session
@@ -173,17 +194,48 @@ foreach ($mode in '--incremental', '--watch') {
             $fresh = Run $rattle ($common + @('--output', 'fresh.wasm'))
             $right = if ($fresh.Code -ne 0) { $answer -eq 'failed' -and -not (Test-Path "$work\live.wasm") }
                 else { $answer -eq 'ok' -and (Same "$work\live.wasm" "$work\fresh.wasm") }
-            $what = "$mode for wasm32, $($edit[0]): '$answer' in $time ms, and a fresh build in $($fresh.Time) ms"
+            $what = "$mode for $kind, $($edit[0]): '$answer' in $time ms, and a fresh build in $($fresh.Time) ms"
             if ($right) { Pass $what } else { Fail $what }
         }
         if ($mode -eq '--incremental') {
             $session.Process.StandardInput.Close()
-            if ($session.Process.WaitForExit(20000) -and $session.Errors.Result -match 'missing') { Pass "$mode ends with its input, and has named the error" }
-            else { Fail "$mode doesn't end with its input, or didn't name the error" }
+            if ($session.Process.WaitForExit(20000) -and $session.Errors.Result -match 'missing') { Pass "$mode for $kind ends with its input, and has named the error" }
+            else { Fail "$mode for $kind doesn't end with its input, or didn't name the error" }
         }
     } finally {
         if (-not $session.Process.HasExited) { $session.Process.Kill(); $session.Process.WaitForExit() }
     }
+}
+
+# ---- A session that a host drives, with the library's files. They are ready, so it compiles no library.
+
+New-Item -ItemType Directory "$work\serve\app" | Out-Null
+$session = Start-Session (@('build', '--serve', '--unproved', '--target', 'wasm32', '--cache', "$work\serve\cache") + $modules)
+try {
+    $hello = Read-Answer $session | ConvertFrom-Json
+    if ($hello.ready -and $hello.protocol -eq 1) { Pass "--serve starts, $($hello.compiler)" } else { Fail '--serve does not start' }
+    $id = 0
+    foreach ($edit in ,@('the first build', $game) + $gameEdits) {
+        [IO.File]::WriteAllText("$work\serve\app\lib.rs", $edit[1], $utf8)
+        $request = @{ id = ++$id; do = 'build'; sources = "$work\serve"; output = "$work\serve\live.wasm"; level = 'dev'; kind = 'library'
+            main = 'live'; module = @{ frame = 4096; canonical_nans = $false }; crates = @(@{ name = 'live'; root = 'app/lib.rs'; uses = @() }) }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $session.Process.StandardInput.Write((ConvertTo-Json -Compress -Depth 5 $request) + "`r`n")
+        $session.Process.StandardInput.Flush()
+        $line = Read-Answer $session
+        $time = $watch.ElapsedMilliseconds
+        $answer = $line | ConvertFrom-Json
+        $fresh = Run $rattle (@('build', '--unproved', '--target', 'wasm32') + $options + @('--crate-name', 'live', '--output', "$work\fresh.wasm") + $modules + 'live=app/lib.rs,core,std') "$work\serve"
+        $right = $answer.id -eq $id -and $(if ($fresh.Code -ne 0) { $answer.result -eq 'failed' -and $answer.errors[0].file -eq 'app/lib.rs' -and $answer.errors[0].line -eq 8 }
+            else { $answer.result -eq 'ok' -and (Same "$work\serve\live.wasm" "$work\fresh.wasm") })
+        if ($right) { Pass "--serve, $($edit[0]): '$($answer.result)' in $time ms" } else { Fail "--serve, $($edit[0]): $line $($fresh.Said)" }
+    }
+    $session.Process.StandardInput.Close()
+    if ($session.Process.WaitForExit(20000) -and $session.Process.ExitCode -eq 0) { Pass '--serve ends with its input' } else { Fail '--serve does not end with its input' }
+    if ($session.Errors.Result -match 'compiling the standard library' -or (Get-ChildItem "$work\serve\cache" -ErrorAction SilentlyContinue)) { Fail "--serve compiles a library that is ready: $($session.Errors.Result)" }
+    else { Pass "--serve uses the library's files as they are" }
+} finally {
+    if (-not $session.Process.HasExited) { $session.Process.Kill(); $session.Process.WaitForExit() }
 }
 
 # ---- What it refuses

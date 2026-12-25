@@ -452,3 +452,15 @@ jobs:
           Select-String '^(ok|FAILED|\d+ failed)' test.log | ForEach-Object Line | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           exit $status
+
+      # The host's own test of the protocol, with the library's sources as they were installed.
+      - name: rattle.exe build --serve
+        if: '!cancelled()'
+        shell: powershell
+        run: |
+          $env:PYTHONUTF8 = '1'
+          $folder = (Get-ChildItem "$env:RUNNER_TEMP\release\a home\Rattle").FullName
+          $env:RATTLE_LIBRARY = "$folder\library"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\serve" | Out-Null
+          python rattle\compiler\backend\wasm\tests\serve.py "$folder\bin\rattle.exe" "$env:RUNNER_TEMP\serve"
+          exit $LASTEXITCODE

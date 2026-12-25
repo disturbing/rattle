@@ -8,6 +8,7 @@
 #   OUT/programs/NAME.stdout   what each prints in Node
 #   OUT/wasm.sums              the sha256 of each module: NAME.wasm made with the library's files, NAME.O3.wasm with -O3
 #                              too, and NAME.sources.wasm made with the library's sources
+#   OUT/module.rs              a module whose host calls its functions, as module.wasm and module.O3.wasm in the sums
 set -euo pipefail
 [ $# = 3 ] || { echo "usage: wasm_reference.sh RATTLE FOLDER OUT" >&2; exit 2; }
 rattle=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -57,5 +58,35 @@ for file in programs/*.rt; do
   done
 done
 build hello.sources.wasm hello "${sources[@]}"
+
+cat > "$out/module.rs" << 'END'
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn step(frame: &mut [f32], count: u32) -> u64 {
+    let mut all: Vec<u64> = Vec::new();
+    for i in 0..count { all.push(i as u64 * 3); }
+    for (i, it) in frame.iter_mut().enumerate() { *it = (i as f32 * 0.5).sqrt(); }
+    FRAMES.fetch_add(1, Ordering::Relaxed) + 1 + all.iter().sum::<u64>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn draw(x: f32) -> f32 { x * 0.5 }
+END
+cp "$out/module.rs" module.rs
+for level in "" -O3; do
+  module=module${level:+.O3}.wasm
+  # shellcheck disable=SC2086
+  RATTLE_CACHE='' "$rattle" build --unproved --target wasm32 --wasm-library --wasm-frame 4096 $level --crate-name module \
+    --output "$module" --library-crates "$libraries" "${files[@]/wasm32/wasm32-library}" module=module.rs,core,std \
+    2> notes || { cat notes >&2; exit 1; }
+  node -e '
+    const module = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+    const { step, draw } = new WebAssembly.Instance(module, { rattle: { panic() { throw new Error("panic"); } } }).exports;
+    const found = [step(0n, 0n, 1000), step(0n, 0n, 1000), draw(3)].join(" ");
+    if (found !== "1498501 1498502 1.5") throw new Error(found);' "$module"
+done
 sha256sum -- *.wasm > "$out/wasm.sums"
 echo "$(wc -l < "$out/wasm.sums") modules"
