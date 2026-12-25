@@ -20,12 +20,18 @@ RATTLE = Path(__file__).resolve().parents[2]
 CRATES = ("core", "os", "access", "global", "alloc", "heap", "std")
 
 
+class Rules(dict):
+    """The names in a BUILD.bazel. Every rule but those given is for Bazel alone, such as a test."""
+
+    def __missing__(self, name):
+        return lambda *_, **__: []
+
+
 def attributes(crate):
     """What the crate gives to rattle_library."""
     found = []
-    scope = {"load": lambda *_: None, "filegroup": lambda **_: None, "glob": lambda *_, **__: [],
-             "rattle_library": lambda **given: found.append(given), "__builtins__": {"True": True, "False": False}}
-    exec((RATTLE / "library" / crate / "BUILD.bazel").read_text(), scope)
+    rules = Rules(rattle_library=lambda **given: found.append(given))
+    exec((RATTLE / "library" / crate / "BUILD.bazel").read_text(), {"__builtins__": {}}, rules)
     known = {"name", "large", "needs_type_depth", "sliced", "unproved", "uses_core", "deps", "const_eval",
              "weak_contracts"}  # The last is for the `questions` step alone.
     if len(found) != 1 or set(found[0]) - known:
