@@ -88,7 +88,8 @@ def scan(objdump: str, path: str) -> tuple[int, int, list[str]]:
         read.add(start)
         count += 1
         words = found[2].split()
-        while words and words[0] in ("lock", "rep", "repz", "repne", "data16"):
+        # `rex` is how GNU's objdump shows the prefix 0x40 where it changes nothing. LLVM's leaves it out.
+        while words and words[0] in ("lock", "rep", "repz", "repne", "data16", "rex"):
             words = words[1:]
         if words and not is_known(words[0]):
             errors.append(f"{address:#x} in {name}: {' '.join(words)}")
