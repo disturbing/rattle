@@ -1,4 +1,4 @@
--- Modified by d-rattle: `spread` copies whole parts, doubling.
+-- Modified by d-rattle: `spread` copies whole parts, doubling; a store leaves out a mask that changes nothing.
 
 -- Commands where some homes are promoted to WebAssembly locals (`Words.Frame.promoted`): the code
 -- changes the memory and the homes' locals as `RattleMiniProof.Machine.Meaning`'s `after` says.
@@ -12,9 +12,10 @@
 
 from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
-from Rattle.assembler.specs.Machine use bit_count, byte_count, load as read, stored
+from Rattle.assembler.specs.Machine use bit, bit_count, byte_count, load as read, stored
 from RattleFunction.Proofs.Blocks use by_test
 from RattleMini.Words use ◌⨾◌ as seq
+from RattleMini.Words use and, binary, choose, is_below, is_equal, is_less, number, or, unary, xor, zero_extend
 from RattleMini.Words use
     Command, Word, below, branch, copy, fill_bytes, load, move_bytes, skip, spread, store, store_long
 from RattleMiniProof.Machine.Meaning use written, AllIn, CanCompute, CanRun, Frame, Rights, after, value
@@ -40,7 +41,7 @@ from WasmBackend.Words use
     frame_pointer, home_address, keeps_side, number_code, one, own_width, part_address, part_load, part_loads,
     part_store, part_stores, put_code, split_copy, store_code, temporaries, under_code, unless_none, width_of,
     apart_all, home_access, in_local, in_low, in_memory, low_part, low_store, misses, refused, same_width, valid,
-    width_for, word_code, ◌>>◌, held_value, float_move, store_in, framed, framed_command, is_framed, misses_all,
+    width_for, word_code, ◌>>◌, held_value, fits_in, float_move, of_word, store_fitting, store_in, framed, framed_command, is_framed, misses_all,
     pieces, small_copy, inside_frame, inside_homes, whole_side
 from Rattle.assembler.specs.Lemmas.Bytes use load-lt
 from WasmBackend.Words use Frame as CodeFrame
@@ -55,6 +56,8 @@ from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bool use ltb-eq-true_iff
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
 from native.Bits use bit_and-bit_not-add, bit_and-two-pow-sub-one, bit_not, bit_not_of_lt, bit_or_comm, mul-two-pow-bit_or
 
 -- ---- Bytes
@@ -1208,6 +1211,73 @@ mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Righ
         (from_some {P = AddressesPlaced promoted a} (address_code (frame_in promoted) a) is
           (addresses_run_placed promoted a) bytes are s it.view it.held can placed vs)
 
+  -- What `fits_in` says of a word's value.
+  widths : (v w : Width) → leb (byte_count v) (byte_count w) ≡ true → 256 ^ byte_count v ≤ 2 ^ bit_count w
+  widths Bits8 Bits8 _ = omega
+  widths Bits8 Bits16 _ = omega
+  widths Bits8 Bits32 _ = omega
+  widths Bits8 Bits64 _ = omega
+  widths Bits16 Bits16 _ = omega
+  widths Bits16 Bits32 _ = omega
+  widths Bits16 Bits64 _ = omega
+  widths Bits32 Bits32 _ = omega
+  widths Bits32 Bits64 _ = omega
+  widths Bits64 Bits64 _ = omega
+  widths _ _ never = absurd (cc only never)
+
+  load_fits : (v w : Width) (address : ℕ) (bytes : ℕ → ℕ) → leb (byte_count v) (byte_count w) ≡ true
+      → read (byte_count v) address bytes < 2 ^ bit_count w
+  load_fits v w address bytes narrower =
+      omega only (load-lt (byte_count v) address bytes, widths v w narrower)
+
+  widened : (v w : Width) (n : ℕ) → leb (byte_count v) (byte_count w) ≡ true → n % 2 ^ bit_count v < 2 ^ bit_count w
+  widened v w n narrower =
+      omega only (mod-lt n (some_power v), widths v w narrower, powers v)
+    where
+      some_power : (v : Width) → 0 < 2 ^ bit_count v
+      some_power Bits8 = omega
+      some_power Bits16 = omega
+      some_power Bits32 = omega
+      some_power Bits64 = omega
+
+  bit_fits : (w : Width) (b : Bool) → bit b < 2 ^ bit_count w
+  bit_fits Bits8 true = omega
+  bit_fits Bits16 true = omega
+  bit_fits Bits32 true = omega
+  bit_fits Bits64 true = omega
+  bit_fits Bits8 false = omega
+  bit_fits Bits16 false = omega
+  bit_fits Bits32 false = omega
+  bit_fits Bits64 false = omega
+
+  fits_value : (w : Width) (a : Word) (bytes : ℕ → ℕ) → fits_in w a ≡ true → value frame bytes a < 2 ^ bit_count w
+  unfolding fits_in value
+  fits_value w (number n) bytes fit = (ltb-eq-true_iff _ _).0 fit
+  fits_value w (load v address) bytes fit = load_fits v w (value frame bytes address) bytes fit
+  fits_value w (unary (zero_extend v) a) bytes fit = widened v w (value frame bytes a) fit
+  fits_value w (binary is_equal a b) bytes _ = bit_fits w _
+  fits_value w (binary is_below a b) bytes _ = bit_fits w _
+  fits_value w (binary is_less a b) bytes _ = bit_fits w _
+  fits_value w (binary and a b) bytes fit =
+      by_test (fits_in w a)
+        (λ first.
+          let small = fits_value w a bytes first in
+          omega only (small, bit_and-le_left (value frame bytes a) (value frame bytes b)))
+        λ other.
+          let small = fits_value w b bytes (grind_qf only (fit, other)) in
+          omega only (small, bit_and-le_right (value frame bytes a) (value frame bytes b))
+  fits_value w (binary or a b) bytes fit =
+      bit_or-lt-two-pow (bit_count w) (value frame bytes a) (value frame bytes b)
+        (fits_value w a bytes (grind_qf only fit)) (fits_value w b bytes (grind_qf only fit))
+  fits_value w (binary xor a b) bytes fit =
+      bit_xor-lt-two-pow (bit_count w) (value frame bytes a) (value frame bytes b)
+        (fits_value w a bytes (grind_qf only fit)) (fits_value w b bytes (grind_qf only fit))
+  fits_value w (choose test a b) bytes fit =
+      by_test (eqb (value frame bytes test) 0)
+        (λ zero. rw zero (fits_value w b bytes (grind_qf only fit)))
+        λ other. rw other (fits_value w a bytes (grind_qf only fit))
+  fits_value _ _ _ never = absurd (cc only never)
+
   -- A store, given that its accesses are placed.
   pub store_placed : (promoted : List Promoted) → valid promoted ≡ true → (t : ℕ) (w : Width) (to a : Word)
       → IfSome (store_in (frame_in promoted) w to a) (DoesPlaced promoted (store w to a) t)
@@ -1272,6 +1342,38 @@ mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Righ
                 (leads_then h m pushes (puts.leads vs))))
             puts.shown
 
+      -- Into a home's local, of a word that fits: as the store with the mask, which changes nothing.
+      fitting : (i : ℕ) (f : Bool) → fits_in w a ≡ true → access promoted to w ≡ in_local i f
+          → IfSome (word_code (frame_in promoted) a >> some (of_word f then one (W.local_set i)))
+              (DoesPlaced promoted (store w to a) t)
+      fitting i f fit found =
+          let (depth, is_to, home_found) = access_home promoted to w i found in
+          from_found {P = DoesPlaced promoted (store w to a) t} _ λ code is.
+          let (vc, pc, is_vc, is_pc, joined) = then_found _ _ is in
+          subst (λ c. DoesPlaced promoted (store w to a) t c) (ap (λ c. vc then c) (some-injective _ _ is_pc) ∙ joined)
+            (subst (λ (x' : Word). DoesPlaced promoted (store w x' a) t (vc then (of_word f then one (W.local_set i))))
+              (sym is_to) (into depth i f fit home_found vc is_vc))
+        where
+          into : (depth i : ℕ) (f : Bool) → fits_in w a ≡ true → home_access promoted depth w ≡ in_local i f
+              → (vc : Code) → word_code (frame_in promoted) a ≡ some vc
+              → DoesPlaced promoted (store w (below depth) a) t (vc then (of_word f then one (W.local_set i)))
+          into depth i f fit found vc is_vc bytes are can placed s view held small room vs =
+              let word : ℕ = value frame bytes a in
+              let word_small : word < 2 ^ 64 = value_is_word {rights = rights} {bytes = bytes} fits a can.1 in
+              let same : word % 2 ^ bit_count w ≡ word = mod-eq_of_lt (fits_value w a bytes fit) in
+              let inside : i < length s.locals =
+                found_inside s.locals i _ (held_home (scene_at bytes are) s promoted depth w i f found held) in
+              reaching (record s { locals = set s.locals i (held_value f word) })
+                (leads_then h m
+                  (from_some {P = PushesPlaced promoted a} (word_code (frame_in promoted) a) is_vc (words_run_placed promoted a)
+                    bytes are s view held can.1 placed.1 vs)
+                  (leads_then h m (of_word_runs h m s f word word_small vs)
+                    (leads_straight h m _ (sets_local h m frame fits rights helps s i (held_value f word) vs inside))))
+                (shown_home depth w i f _ (after_has_bytes frame (store w (below depth) a) bytes are) word found ok can.0
+                  (λ x apart. stored_elsewhere (byte_count w) (frame.pointer - depth) word bytes x apart)
+                  (read_stored (byte_count w) (frame.pointer - depth) word bytes ∙ ap (λ k. word % k) (sym (powers w)) ∙ same)
+                  (record { view = view; held = held; small = small; room = room }))
+
       by_access : (x : Access) → access promoted to w ≡ x
           → IfSome (store_code w (address_code (frame_in promoted) to) (word_code (frame_in promoted) a) x)
               (DoesPlaced promoted (store w to a) t)
@@ -1284,16 +1386,25 @@ mod _ (h : Host) (m : Module) (frame : Frame) (fits : Fits frame) (rights : Righ
       by_access in_memory found = in_store found
       by_access refused _ = none_after (word_code (frame_in promoted) a)
 
+      by_fit : (fit : Bool) → fits_in w a ≡ fit → (x : Access) → access promoted to w ≡ x
+          → IfSome (store_fitting fit w (address_code (frame_in promoted) to) (word_code (frame_in promoted) a) x)
+              (DoesPlaced promoted (store w to a) t)
+      by_fit true fit (in_local i f) found = fitting i f fit found
+      by_fit false _ (in_local i f) found = by_access (in_local i f) found
+      by_fit _ _ (in_low i) found = by_access (in_low i) found
+      by_fit _ _ in_memory found = by_access in_memory found
+      by_fit _ _ refused found = by_access refused found
+
       by_move : (o : Option Code) → float_move (access promoted to w) promoted w a ≡ o
           → IfSome (elim o [
               | some code ↦ some code
-              | none ↦ store_code w (address_code (frame_in promoted) to) (word_code (frame_in promoted) a)
+              | none ↦ store_fitting (fits_in w a) w (address_code (frame_in promoted) to) (word_code (frame_in promoted) a)
                   (access promoted to w)
             ]) (DoesPlaced promoted (store w to a) t)
       by_move (some code) is =
           subst (λ o. IfSome o (DoesPlaced promoted (store w to a) t)) is
             (move_placed promoted ok t to (access promoted to w) w a refl)
-      by_move none _ = by_access (access promoted to w) refl
+      by_move none _ = by_fit (fits_in w a) refl (access promoted to w) refl
 
   -- ---- Copies
 

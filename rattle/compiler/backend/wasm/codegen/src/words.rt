@@ -366,6 +366,41 @@ fn put_code(out: &mut Code, w: Width, to: Access) -> Option<()> {
     Some(())
 }
 
+/// What `fits_in` still has to do: look at a word, or put together what the last two gave.
+#[derive(Clone, Copy)]
+enum Fitting<'w> {
+    Word(&'w Word),
+    Either,
+    Both,
+}
+
+/// Whether a word is sure to fit in this width, by its form.
+fn fits_in(w: Width, word: &Word) -> bool {
+    let (mut waiting, mut found) = (vec![Fitting::Word(word)], Vec::new());
+    while let Some(next) = waiting.pop() {
+        let fits = match next {
+            Fitting::Word(Word::Number(n)) => w == Width::Bits64 || *n <= mask(w),
+            Fitting::Word(Word::Load(v, _) | Word::Unary(Unary::ZeroExtend(v), _)) => byte_count(*v) <= byte_count(w),
+            Fitting::Word(Word::Binary(Binary::IsEqual | Binary::IsBelow | Binary::IsLess, _, _)) => true,
+            Fitting::Word(Word::Binary(Binary::And, a, b)) => {
+                waiting.extend_from_slice(&[Fitting::Either, Fitting::Word(&**b), Fitting::Word(&**a)]);
+                continue;
+            }
+            Fitting::Word(Word::Binary(Binary::Or | Binary::Xor, a, b) | Word::Choose(_, a, b)) => {
+                waiting.extend_from_slice(&[Fitting::Both, Fitting::Word(&**b), Fitting::Word(&**a)]);
+                continue;
+            }
+            Fitting::Word(_) => false,
+            Fitting::Either | Fitting::Both => {
+                let (b, a) = (found.pop() == Some(true), found.pop() == Some(true));
+                if matches!(next, Fitting::Either) { a || b } else { a && b }
+            }
+        };
+        found.push(fits);
+    }
+    found.pop() == Some(true)
+}
+
 impl<'f> Frame<'f> {
     /// The same, with every home in the frame.
     pub fn with(self, promoted: &'f [Promoted]) -> Frame<'f> {
@@ -500,6 +535,14 @@ impl<'f> Frame<'f> {
             out.push(Instr::LocalGet(i));
             out.push(Instr::LocalSet(j));
             return Some(());
+        }
+        if let Access::InLocal(index, float) = place {
+            if fits_in(w, a) {
+                self.word_code(out, a)?;
+                of_word(out, float);
+                out.push(Instr::LocalSet(index));
+                return Some(());
+            }
         }
         self.under_code(out, to, place)?;
         self.word_code(out, a)?;

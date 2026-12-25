@@ -183,7 +183,7 @@ fn float_comparison(op: mir::BinaryOp) -> Option<FloatComparison> {
     }
 }
 
-/// To a whole number, as a float. No instruction rounds ties away from zero.
+/// To a whole number, as a float. No instruction rounds ties away from zero: `ties_away` has that.
 fn float_whole(way: mir::Rounding) -> Option<FloatUnaryOp> {
     match way {
         mir::Rounding::TowardZero => Some(FloatUnaryOp::Trunc),
@@ -192,6 +192,30 @@ fn float_whole(way: mir::Rounding) -> Option<FloatUnaryOp> {
         mir::Rounding::TiesEven => Some(FloatUnaryOp::Nearest),
         mir::Rounding::TiesAway => None,
     }
+}
+
+/// The bits of the largest float below a half.
+fn just_below_half(f: FloatTy) -> u64 {
+    match f {
+        FloatTy::F32 => 0x3effffff,
+        FloatTy::F64 => 0x3fdfffffffffffff,
+    }
+}
+
+/// An operation on one float, with its operand pushed from `start` on. Ties go away from zero by adding almost a half,
+/// with the operand's sign, and dropping the fraction; a half would be too much for the float just below one.
+fn float_steps(out: &mut Code, start: usize, op: mir::UnaryOp, f: FloatTy) -> Option<()> {
+    if let mir::UnaryOp::ToWhole(_, mir::Rounding::TiesAway) = op {
+        let mut again = out.get(start..)?.to_vec();
+        out.push(Instr::Const(Value::FloatOf(f, just_below_half(f))));
+        out.append(&mut again);
+        out.push(Instr::FloatBinary(f, FloatBinaryOp::CopySign));
+        out.push(Instr::FloatBinary(f, FloatBinaryOp::Plus));
+        out.push(Instr::FloatUnary(f, FloatUnaryOp::Trunc));
+        return Some(());
+    }
+    out.push(Instr::FloatUnary(f, float_unary_op(op)?));
+    Some(())
 }
 
 /// The operations on one float that have an instruction. `simple` compiles the last two for a `float`, so they come
@@ -1024,10 +1048,10 @@ impl<'c, 'a> Inside<'c, 'a> {
             Rvalue::Unary(op, ty, a) => {
                 let home = self.plan.home(to)?;
                 let f = self.float_type(*ty)?;
-                let own = float_unary_op(*op)?;
+                let start = out.len();
                 passed_code(out, self.as_word(a)?);
                 to_float(out, f);
-                out.push(Instr::FloatUnary(f, own));
+                float_steps(out, start, *op, f)?;
                 from_float(out, f);
                 keep(out, h.temporary, home);
                 Some(())
@@ -1199,10 +1223,10 @@ impl<'c, 'a> Inside<'c, 'a> {
             Rvalue::Unary(op, ty, a) => {
                 let home = self.plan.home(to)?;
                 let f = self.float_type(*ty)?;
-                let own = float_unary_op(*op)?;
                 let it = self.as_word(a)?;
+                let start = out.len();
                 self.float_pushed(out, h, f, a, it)?;
-                out.push(Instr::FloatUnary(f, own));
+                float_steps(out, start, *op, f)?;
                 self.keep_form(out, h, Form::AsAFloat(f), home)
             }
             Rvalue::Cast(old, new, a)
