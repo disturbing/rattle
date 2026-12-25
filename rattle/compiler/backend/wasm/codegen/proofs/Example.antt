@@ -1,0 +1,170 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A small module that is the same in both, found by computing. So `IsModule`, which the theorem about
+-- `encoded_as_importing` asks for, can be met. The code has a hole of each kind.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Encoded use HasAllNumbers, NamesItem, filled, names_in, with_length
+from Rattle.wasm32.specs.Whole use
+    IsFunction, IsModule, ListsTypes, all_sections, all_types, types_of
+from Rattle.wasm32.types use
+    encoder-Encoded as Encoded, encoder-Hole as Hole, encoder-Module as Module,
+    encoder-Piece as Piece, encoder-Types as Types, syntax-FunctionType as FunctionType,
+    syntax-Ty as Ty, syntax-ValueTy as ValueTy
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from Wasm.Syntax use done, ◌⨾◌
+from std.Bool use true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev nothing : FunctionType
+nothing = record { parameters = []; results = [] }
+
+abbrev two : FunctionType
+two = record { parameters = []; results = [ ValueTy.Int Ty.I64, ValueTy.Int Ty.I64 ] }
+
+abbrev code : Encoded
+code = record {
+  ty = nothing;
+  bytes = [ 0x01, 0x01, 0x7e, 0x41, 0x00, 0x11, 0x00, 0x10, 0x42, 0x1a, 0x10, 0x02, 0x42, 0x01,
+      0x42, 0x02, 0x0b, 0x1a, 0x1a, 0x0b ];
+  holes = [
+    (6, Hole.Type 0),
+    (8, Hole.Callee 0),
+    (9, Hole.Address 1),
+    (11, Hole.Own 0),
+    (12, Hole.BlockType 1),
+  ];
+  types = [ nothing, two ];
+}
+
+abbrev piece : Piece
+piece = record { code = record { now = code }; names = record { now = [ 0, 1 ] } }
+
+abbrev here : Module
+here = record {
+  imports = [ nothing ];
+  functions = [ piece ];
+  places = record { now = [ 0, 8 ] };
+  image = 1024;
+  first_own = 1;
+  own = record { now = [ 0 ] };
+  table = [ 1 ];
+  pages = 2;
+  max_pages = 3;
+  data_segments = [ record { start = 1032; contents = [ 7, 8 ] } ];
+}
+
+abbrev there-nothing : W.FunctionType
+there-nothing = record { parameters = []; results = [] }
+
+abbrev there-two : W.FunctionType
+there-two = record { parameters = []; results = [ W.int W.i64, W.int W.i64 ] }
+
+abbrev function : W.Function
+function = record {
+  type = there-nothing;
+  locals = [ W.int W.i64 ];
+  body =
+      W.const (W.i32_of 0)
+      ⨾ W.call_indirect there-nothing
+      ⨾ W.call 1
+      ⨾ W.const (W.i64_of 1032)
+      ⨾ W.drop
+      ⨾ W.call 0
+      ⨾ W.block there-two (W.const (W.i64_of 1) ⨾ W.const (W.i64_of 2) ⨾ done)
+      ⨾ W.drop
+      ⨾ W.drop
+      ⨾ done;
+}
+
+abbrev there : W.Module
+there = record {
+  imports = [ there-nothing ];
+  functions = [ function ];
+  table = [ some 1 ];
+  globals = [];
+  pages = 2;
+  max_pages = 3;
+  data_segments = [ record { start = 1032; contents = [ 7, 8 ] } ];
+}
+
+abbrev Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each P [] = Unit {0}
+Each P (x ∷ rest) = P x × Each P rest
+
+to_all : {A : Type 0} (P : A → Type 0) (xs : List A) → Each P xs → All P xs
+to_all P [] _ = All-nil P
+to_all P (x ∷ rest) (first, others) = All-cons P x rest first (to_all P rest others)
+
+inside : (index : W.FunctionType → ℕ)
+    → filled (names_in here piece) index code
+      ≡ E.vector 1 (E.local_groups [ (1, W.int W.i64) ]) ++ E.code index function.body ++ [ 0x0b ]
+unfolding E.local_groups E.code E.instr E.constant E.block_type E.number L.unsigned_leb L.signed_leb
+    L.u32 L.s32 L.s64 E.ty_code
+inside index = simp append_assoc refl
+
+is_same : IsFunction here piece function
+unfolding E.function_body E.distinct E.is_among E.code_names E.instr_names E.runs_of E.with_local
+is_same = record {
+  type = refl;
+  types = refl;
+  holes = (omega only, omega only, (omega only, tt, (omega only, tt, (omega only, tt, (omega only,
+      omega only, omega only)))));
+  bytes = λ index. ap with_length (inside index);
+}
+
+pub meets : IsModule here there
+meets = record {
+  imports = refl;
+  functions = (is_same, tt);
+  table = refl;
+  globals = refl;
+  pages = refl;
+  max_pages = refl;
+  segments = refl;
+  starts = to_all (λ it. it.start < 2 ^ 32) here.data_segments (omega only, tt);
+}
+
+abbrev types : Types
+types = record {
+  found = [ nothing, two ];
+  bytes = [ 0x60, 0x00, 0x00, 0x60, 0x00, 0x02, 0x7e, 0x7e ];
+}
+
+lists : ListsTypes types (E.distinct [] (all_types here))
+unfolding E.distinct E.is_among E.function_types E.function_type E.tys E.ty_code E.number
+    L.unsigned_leb L.u32
+lists = (refl, refl)
+
+-- No number is missing, either.
+numbers : HasAllNumbers types here piece
+unfolding E.is_among
+numbers = record {
+  items =
+      to_all (λ it. NamesItem 2 it.1) code.holes (tt, (omega only, (omega only, (tt, (tt, tt)))));
+  places = to_all (λ name. name < 2) piece.names.now (omega only, (omega only, tt));
+  numbers =
+      to_all (λ ty. E.is_among (types_of types.found) (function_type_of ty) ≡ true) code.types
+        (refl, (refl, tt));
+}
+
+-- The whole file.
+file : all_sections here types ≡ [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02,
+    0x60, 0x00, 0x00, 0x60, 0x00, 0x02, 0x7e, 0x7e, 0x02, 0x15, 0x02, 0x04, 0x68, 0x6f, 0x73, 0x74,
+    0x01, 0x30, 0x00, 0x00, 0x04, 0x68, 0x6f, 0x73, 0x74, 0x01, 0x6d, 0x02, 0x01, 0x02, 0x03, 0x03,
+    0x02, 0x01, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x06, 0x01, 0x00, 0x07, 0x0a, 0x02, 0x02,
+    0x66, 0x30, 0x00, 0x01, 0x01, 0x6d, 0x02, 0x00, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01,
+    0x01, 0x0a, 0x1c, 0x01, 0x1a, 0x01, 0x01, 0x7e, 0x41, 0x00, 0x11, 0x00, 0x00, 0x10, 0x01, 0x42,
+    0x88, 0x08, 0x1a, 0x10, 0x00, 0x02, 0x01, 0x42, 0x01, 0x42, 0x02, 0x0b, 0x1a, 0x1a, 0x0b, 0x0b,
+    0x09, 0x01, 0x00, 0x41, 0x88, 0x08, 0x0b, 0x02, 0x07, 0x08 ]
+unfolding E.section E.number L.unsigned_leb E.import_entries E.digits E.decimal E.elements E.joined
+    E.constant E.data_entries E.type_index L.u32 L.s32 L.signed_leb L.s64 L.s33
+file = refl

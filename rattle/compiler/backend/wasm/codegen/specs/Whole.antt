@@ -1,0 +1,162 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When a module of `codegen` is a module of the AnTT backend, and what its sections hold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Encoded use HasHoles, filled, index_in, names_in, with_length
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, encoder-Types as Types,
+    syntax-FunctionType as FunctionType, syntax-Instr as Instr, syntax-Segment as Segment
+from RattleLemmas.Quantifiers use All, AllZip
+use Wasm.Encoder as E
+use Wasm.Syntax as W
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ---- The types that are named
+
+-- `distinct`, with those that are listed already in the order in which they were found.
+abbrev pub adding : (found : List W.FunctionType) → W.FunctionType → List W.FunctionType
+adding found ty = cond (E.is_among found ty) found (found ++ [ ty ])
+
+abbrev pub adding_all : (found : List W.FunctionType) → List W.FunctionType → List W.FunctionType
+adding_all found [] = found
+adding_all found (ty ∷ rest) = adding_all (adding found ty) rest
+
+abbrev pub type_named : Instr → List W.FunctionType
+type_named (Instr.Block ty) = [ function_type_of ty ]
+type_named (Instr.Loop ty) = [ function_type_of ty ]
+type_named (Instr.If ty) = [ function_type_of ty ]
+type_named (Instr.CallIndirect ty) = [ function_type_of ty ]
+type_named _ = []
+
+abbrev pub types_named : List Instr → List W.FunctionType
+types_named [] = []
+types_named (it ∷ rest) = type_named it ++ types_named rest
+
+abbrev pub types_of : List FunctionType → List W.FunctionType
+types_of = map function_type_of
+
+abbrev pub own_types : List Piece → List W.FunctionType
+own_types = map λ piece. function_type_of piece.code.now.ty
+
+abbrev pub body_types : List Piece → List W.FunctionType
+body_types [] = []
+body_types (piece ∷ rest) = types_of piece.code.now.types ++ body_types rest
+
+-- Of the whole module, maybe more than once.
+abbrev pub all_types : Module → List W.FunctionType
+all_types m = types_of m.imports ++ own_types m.functions ++ body_types m.functions
+
+-- Each once, with their bytes.
+abbrev pub ListsTypes : Types → List W.FunctionType → Type 0
+ListsTypes types found = (types_of types.found ≡ found) × (types.bytes ≡ E.function_types found)
+
+-- ---- What the sections hold
+
+abbrev pub start_of_module : Bytes
+start_of_module = [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
+
+abbrev pub type_section : Types → Bytes
+type_section types = E.section 1 (E.vector (length types.found) types.bytes)
+
+-- A function's code with its numbers, after its length.
+abbrev pub closing : Module → Types → Piece → Bytes
+closing m types piece = with_length (filled (names_in m piece) (index_in types) piece.code.now)
+
+abbrev pub closings : Module → Types → List Piece → Bytes
+closings m types [] = []
+closings m types (piece ∷ rest) = closing m types piece ++ closings m types rest
+
+abbrev pub segment_of : Segment → W.Segment
+segment_of it = record { start = it.start; contents = it.contents }
+
+abbrev pub code_section : Module → Types → Bytes
+code_section m types = E.section 10 (E.vector (length m.functions) (closings m types m.functions))
+
+abbrev pub data_section : Module → Bytes
+data_section m =
+    E.section 11
+      (E.vector (length m.data_segments) (E.data_entries (map segment_of m.data_segments)))
+
+-- The number of each type.
+abbrev pub type_numbers : (index : W.FunctionType → ℕ) → List W.FunctionType → Bytes
+type_numbers _ [] = []
+type_numbers index (ty ∷ rest) = E.number (index ty) ++ type_numbers index rest
+
+-- The exports of functions, whose names are `f` and a number.
+abbrev pub function_exports : (first start count : ℕ) → Bytes
+function_exports first start zero = []
+function_exports first start (suc count) =
+    let name = 102 ∷ E.digits start in
+    E.vector (length name) name
+    ++ 0x00 ∷ E.number (first + start)
+    ++ function_exports first (suc start) count
+
+-- What `encoded_as_importing` writes, from the first section to the last, in the words of `E.encoded_as`.
+abbrev pub first_sections : Module → Types → Bytes
+first_sections m types =
+    let first = length m.imports in
+    let count = length m.functions in
+    start_of_module
+    ++ type_section types
+    ++ E.section 2 (
+        E.vector (first + 1) (
+          E.import_entries (index_in types) 0 (types_of m.imports)
+          ++ 0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ 0x01 ∷ 109 ∷ 0x02 ∷ 0x01 ∷ E.number m.pages
+          ++ E.number m.max_pages))
+    ++ E.section 3 (E.vector count (type_numbers (index_in types) (own_types m.functions)))
+    ++ E.section 4 (0x01 ∷ 0x70 ∷ 0x00 ∷ E.number (length m.table))
+    ++ E.section 6 (E.vector 0 [])
+    ++ E.section 7
+        (E.vector (count + 1) (function_exports first 0 count ++ [ 0x01, 109, 0x02, 0x00 ]))
+    ++ E.section 9 (E.vector (length m.table) (E.joined (E.elements 0 (map some m.table))))
+
+abbrev pub all_sections : Module → Types → Bytes
+all_sections m types = first_sections m types ++ code_section m types ++ data_section m
+
+-- Every hole of every function is inside its code.
+abbrev pub AllHaveHoles : List Piece → Type 0
+AllHaveHoles = All λ piece. HasHoles piece.code.now
+
+-- A datum starts below 2^32, as AnTT's encoder, too, needs for an `i32`.
+abbrev pub DataFit : Module → Type 0
+DataFit m = All (λ it. it.start < 2 ^ 32) m.data_segments
+
+-- ---- The same module
+
+-- `Encoded::of` gives all of this for a function with the same types, locals and tokens (`gives` in
+-- `proofs/Gives.antt`).
+pub record IsFunction (m : Module) (piece : Piece) (it : W.Function) : Type 0 where
+  pub type : function_type_of piece.code.now.ty ≡ it.type
+  pub types : types_of piece.code.now.types ≡ E.distinct [] (E.code_names it.body)
+  pub holes : HasHoles piece.code.now
+  pub bytes : (index : W.FunctionType → ℕ)
+      → with_length (filled (names_in m piece) index piece.code.now) ≡ E.function_body index it
+
+pub record IsModule (m : Module) (it : W.Module) : Type 0 where
+  pub imports : types_of m.imports ≡ it.imports
+  pub functions : AllZip (IsFunction m) m.functions it.functions
+  -- No entry is empty.
+  pub table : map some m.table ≡ it.table
+  pub globals : it.globals ≡ []
+  pub pages : m.pages ≡ it.pages
+  pub max_pages : m.max_pages ≡ it.max_pages
+  pub segments : map segment_of m.data_segments ≡ it.data_segments
+  pub starts : DataFit m
+
+-- ---- A library module, which AnTT's encoder doesn't have
+
+abbrev pub Ascend : (after : ℕ) → List (ℕ × Bytes) → (before : ℕ) → Type 0
+Ascend after [] before = after < before
+Ascend after ((id, _) ∷ rest) before = (after < id) × Ascend id rest before
+
+abbrev pub sections : List (ℕ × Bytes) → Bytes
+sections [] = []
+sections ((id, body) ∷ rest) = E.section id body ++ sections rest

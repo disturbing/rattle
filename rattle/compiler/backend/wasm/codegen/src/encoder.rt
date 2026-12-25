@@ -13,6 +13,11 @@ ghost {
         Fits, FitsValue, HasHoles, StartsNoBlock, TypesFit, bytes_of, filled, index_in, names_in, place_in,
         with_length
 };
+ghost {
+    from Rattle.wasm32.specs.Whole use
+        AllHaveHoles, Ascend, DataFit, IsModule, ListsTypes, all_types, closings, code_section, data_section, sections,
+        segment_of, start_of_module, type_named, type_section, types_named, types_of, adding, adding_all
+};
 ghost { from RattleLemmas.Quantifiers use All };
 ghost { from native.List use get_elem? };
 ghost { from std.List use [], map as list_map };
@@ -280,7 +285,9 @@ struct Types {
 }
 
 impl Types {
-    fn of(m: &Module<'_>) -> Types {
+    fn of(m: &Module<'_>) -> Types
+        ensures { ListsTypes result (spec.distinct [] (all_types m.now)) }
+    {
         let mut types = Types { found: Vec::new(), bytes: Vec::new() };
         for ty in &m.imports {
             types.add(ty);
@@ -297,13 +304,19 @@ impl Types {
     }
 
     /// The start of a module, and the section with these.
-    fn first_section(&self) -> Vec<u8> {
+    fn first_section(&self) -> Vec<u8>
+        ensures { result ≡ start_of_module ++ type_section self.now }
+    {
         let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
         section(&mut out, 1, self.found.len() as u64, &self.bytes);
         out
     }
 
-    fn add(&mut self, ty: &FunctionType) {
+    fn add(&mut self, ty: &FunctionType)
+        ensures {
+            (found : _) → ListsTypes self.old found → ListsTypes self.new (adding found (function_type_of ty.now))
+        }
+    {
         if self.found.iter().all(|it| *it != *ty) {
             function_type(&mut self.bytes, ty);
             self.found.push(ty.clone());
@@ -377,6 +390,7 @@ impl Encoded {
                     (spec.local_groups (spec.runs_of (list_map value_ty_of f.now.locals)))
                   ++ (bytes_of names index f.now.body ++ [ 0x0b ])))
         }
+        ensures types { types_of result.types ≡ spec.distinct [] (types_named f.now.body) }
     {
         let mut it = Encoded { ty: f.ty.clone(), bytes: Vec::new(), holes: Vec::new(), types: Vec::new() };
         let runs = runs_of(&f.locals);
@@ -413,6 +427,7 @@ impl Encoded {
             × (get_elem? self.new.types result ≡ Some ty.now)
         }
         ensures grows { length self.old.types ≤ length self.new.types }
+        ensures types { types_of self.new.types ≡ adding (types_of self.old.types) (function_type_of ty.now) }
     {
         let mut index = 0u32;
         for it in &self.types {
@@ -443,6 +458,7 @@ impl Encoded {
             → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
               ≡ filled names index self.old ++ spec.block_type index (function_type_of ty.now))
         }
+        ensures types { types_of self.new.types ≡ adding (types_of self.old.types) (function_type_of ty.now) }
     {
         // The module lists it even if the code doesn't use its number.
         let index = self.type_number(ty);
@@ -469,6 +485,7 @@ impl Encoded {
             → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
               ≡ filled names index self.old ++ bytes_of names index code.now)
         }
+        ensures types { types_of self.new.types ≡ adding_all (types_of self.old.types) (types_named code.now) }
     {
         for it in code {
             let (byte, ty) = match it {
@@ -495,6 +512,10 @@ impl Encoded {
             Fits it.now → StartsNoBlock it.now → TypesFit self.new → HasHoles self.old
             → HasHoles self.new × ((names : _) (index : _) → filled names index self.new
               ≡ filled names index self.old ++ bytes_of names index [ it.now ])
+        }
+        ensures types {
+            StartsNoBlock it.now
+            → types_of self.new.types ≡ adding_all (types_of self.old.types) (type_named it.now)
         }
     {
         let out = &mut self.bytes;
@@ -567,24 +588,40 @@ fn with_number(out: &mut Vec<u8>, byte: u8, n: u64)
     number(out, n);
 }
 
-fn vector(out: &mut Vec<u8>, count: u64, items: &[u8]) {
+fn vector(out: &mut Vec<u8>, count: u64, items: &[u8])
+    ensures {
+        out.new ≡ out.old ++ spec.vector count items.now
+    }
+{
     number(out, count);
     out.extend_from_slice(items);
 }
 
 /// With the number of entries before them, where the section is a vector.
-fn section(out: &mut Vec<u8>, id: u8, count: u64, entries: &[u8]) {
+fn section(out: &mut Vec<u8>, id: u8, count: u64, entries: &[u8])
+    ensures {
+        out.new ≡ out.old ++ spec.section id (spec.vector count entries.now)
+    }
+{
     let mut body = Vec::new();
     vector(&mut body, count, entries);
     out.push(id);
     vector(out, body.len() as u64, &body);
 }
 
-fn name(out: &mut Vec<u8>, text: &str) {
+fn name(out: &mut Vec<u8>, text: &str)
+    ensures {
+        out.new ≡ out.old ++ spec.vector (length text.now) text.now
+    }
+{
     vector(out, text.len() as u64, text.as_bytes());
 }
 
-fn data_entry(out: &mut Vec<u8>, it: &Segment) {
+fn data_entry(out: &mut Vec<u8>, it: &Segment)
+    ensures {
+        it.now.start < 2 ^ 32 → out.new ≡ out.old ++ spec.data_entries [ segment_of it.now ]
+    }
+{
     out.push(0x00);
     constant(out, Value::I32Of(it.start));
     out.push(0x0b);
@@ -641,6 +678,10 @@ fn close(
         → length (filled (names_in m.now piece) (index_in types.now) piece.code.now) < 2 ^ 64
         → out.new ≡ out.old ++ with_length (filled (names_in m.now piece) (index_in types.now) piece.code.now)
     }
+    ensures grows {
+        HasHoles piece.code.now → length types.now.found < 2 ^ 32
+        → length out.old + length (filled (names_in m.now piece) (index_in types.now) piece.code.now) ≤ length out.new
+    }
 {
     numbers.clear();
     ends.clear();
@@ -673,7 +714,12 @@ fn close(
 /// How many functions a thread takes at once.
 const FUNCTIONS_AT_ONCE: usize = 256;
 
-fn closed(m: &Module<'_>, types: &Types, group: &[Piece<'_>]) -> Vec<u8> {
+fn closed(m: &Module<'_>, types: &Types, group: &[Piece<'_>]) -> Vec<u8>
+    ensures {
+        AllHaveHoles group.now → length types.now.found < 2 ^ 32 → length result < 2 ^ 64
+        → result ≡ closings m.now types.now group.now
+    }
+{
     let (mut bodies, mut numbers, mut ends) = (Vec::new(), Vec::new(), Vec::new());
     for f in group {
         close(&mut bodies, m, types, *f, &mut numbers, &mut ends);
@@ -681,7 +727,11 @@ fn closed(m: &Module<'_>, types: &Types, group: &[Piece<'_>]) -> Vec<u8> {
     bodies
 }
 
-fn decimal(out: &mut Vec<u8>, n: u64) {
+fn decimal(out: &mut Vec<u8>, n: u64)
+    ensures {
+        out.new ≡ out.old ++ spec.digits n
+    }
+{
     let (mut left, mut digits) = (n, Vec::new());
     loop {
         digits.push(b'0'.saturating_add((left % 10) as u8));
@@ -695,7 +745,11 @@ fn decimal(out: &mut Vec<u8>, n: u64) {
 }
 
 /// The module, with its memory from the host: `encoded_as true`.
-pub fn encoded_as_importing(m: &Module<'_>, pool: &Pool) -> Vec<u8> {
+pub fn encoded_as_importing(m: &Module<'_>, pool: &Pool) -> Vec<u8>
+    ensures {
+        (it : _) → IsModule m.now it → length result < 2 ^ 32 → result ≡ spec.encoded_as true it
+    }
+{
     let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
     let types = Types::of(m);
     let mut out = types.first_section();
@@ -754,9 +808,20 @@ pub fn encoded_as_importing(m: &Module<'_>, pool: &Pool) -> Vec<u8> {
 }
 
 /// The last two sections.
-fn code_and_data(out: &mut Vec<u8>, m: &Module<'_>, types: &Types, pool: &Pool) {
+fn code_and_data(out: &mut Vec<u8>, m: &Module<'_>, types: &Types, pool: &Pool)
+    ensures grows { length out.old ≤ length out.new }
+    ensures value {
+        AllHaveHoles m.now.functions → DataFit m.now → length types.now.found < 2 ^ 32
+        → out.new ≡ out.old ++ (code_section m.now types.now ++ data_section m.now)
+    }
+{
     let groups: Vec<&[Piece<'_>]> = m.functions.chunks(FUNCTIONS_AT_ONCE).collect();
-    let bodies = pool.map(&groups, |group: &&[Piece<'_>]| closed(m, types, *group));
+    let bodies = pool.map(&groups, |group: &&[Piece<'_>]| -> Vec<u8>
+        ensures {
+            AllHaveHoles group.now.now → length types.now.found < 2 ^ 32 → length result < 2 ^ 64
+            → result ≡ closings m.now types.now group.now.now
+        }
+        { closed(m, types, *group) });
     let (mut start, mut size) = (Vec::new(), 0usize);
     number(&mut start, m.functions.len() as u64);
     for it in &bodies {
@@ -790,7 +855,14 @@ pub struct Outside<'a> {
 
 /// A module with a memory of its own, whose size never changes. It has a table only if `m.table` isn't empty. Nothing in
 /// the AnTT backend is like this.
-pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>, pool: &Pool) -> Vec<u8> {
+pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>, pool: &Pool) -> Vec<u8>
+    ensures {
+        AllHaveHoles m.now.functions → DataFit m.now → length result < 2 ^ 32
+        → (types : _) × (middle : _) × ListsTypes types (spec.distinct [] (all_types m.now)) × Ascend 1 middle 10
+          × (result ≡ start_of_module ++ (type_section types ++ (sections middle
+              ++ (code_section m.now types ++ data_section m.now))))
+    }
+{
     let types = Types::of(m);
     let mut out = types.first_section();
     if !m.imports.is_empty() {

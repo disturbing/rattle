@@ -1,0 +1,161 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The last two sections, of which several threads write one.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Last {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Iterator use collects_all
+from Rattle.core.specs.Sequences.Slice.Chunks use Cuts
+from Rattle.core.specs.Traits.Iterator use Lifted
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Grouping use Closes, all_of, all_there, joined_is
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.specs.Whole use closings, code_section, data_section, segment_of
+from Rattle.wasm32.types use encoder-Piece as Piece, syntax-Segment as Segment
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use AllZip
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from native.Bool use ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub encoder-code_and_data-loop-it-preserved : goal.encoder-code_and_data-loop-it-preserved-goal
+unfolding E.joined
+encoder-code_and_data-loop-it-preserved known small =
+    let body = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let next : known.loop-it.it-iterator ≡ body ∷ rest = grind usual in
+    let size : known.saturating_add-size.result ≡ known.loop-it.size + length body =
+      grind (usual, small) in
+    let before = rw next at (known.loop-it.invariant (omega (small, size))) in
+    rw size (omega (before, length-append body (E.joined rest)))
+
+pub encoder-code_and_data-loop-it-2-preserved : goal.encoder-code_and_data-loop-it-2-preserved-goal
+unfolding E.joined
+encoder-code_and_data-loop-it-2-preserved known =
+    grind (usual, append_assoc, known.loop-it-2.invariant)
+
+one_segment : (first : W.Segment) (rest : List W.Segment)
+    → E.data_entries [ first ] ++ E.data_entries rest ≡ E.data_entries (first ∷ rest)
+unfolding E.data_entries
+one_segment first rest = grind (append-nil, append_assoc)
+
+pub encoder-code_and_data-loop-it-3-preserved : goal.encoder-code_and_data-loop-it-3-preserved-goal
+encoder-code_and_data-loop-it-3-preserved known fit =
+    let first = known.in-Some-next-2.field-0.now in
+    let rest = known.borrow-next-3.new in
+    let Starts = λ (it : Segment). it.start < 2 ^ 32 in
+    let next : known.loop-it-3.it-iterator ≡ first ∷ rest = grind usual in
+    let (left, so_far) = rw next at (known.loop-it-3.invariant fit) in
+    let written = known.data_entry.ensures.value (All-head Starts first rest left) in
+    (All-tail Starts first rest left,
+      rw written (
+        append_assoc known.loop-it-3.data (E.data_entries [ segment_of first ])
+          (E.data_entries (map segment_of rest))
+        ∙ ap (λ it. known.loop-it-3.data ++ it)
+            (one_segment (segment_of first) (map segment_of rest))
+        ∙ so_far))
+
+short_number : (fuel n : ℕ) → length (L.unsigned_leb fuel n) ≤ fuel
+unfolding L.unsigned_leb
+short_number zero n = omega only
+short_number (suc fuel) n = by (ltb n 128) (short_number fuel (n / 128))
+  where
+    by : (b : Bool)
+        → length (L.unsigned_leb fuel (n / 128)) ≤ fuel
+        → length (cond b [ n ] ((128 + n % 128) ∷ L.unsigned_leb fuel (n / 128))) ≤ suc fuel
+    by true _ = omega
+    by false after = omega after
+
+-- A section in the order in which it is written: its number, its length, the count and the entries.
+one_section : (out : Bytes) (id size : ℕ) (count entries : Bytes)
+    → size ≡ length (count ++ entries)
+    → (((out ++ [ id ]) ++ E.number size) ++ count) ++ entries
+      ≡ out ++ E.section id (count ++ entries)
+unfolding E.section
+one_section out id size count entries is = rw is (
+    append_assoc ((out ++ [ id ]) ++ E.number (length (count ++ entries))) count entries
+    ∙ append_assoc (out ++ [ id ]) (E.number (length (count ++ entries))) (count ++ entries)
+    ∙ append_assoc out [ id ] (E.number (length (count ++ entries)) ++ (count ++ entries)))
+
+number_is : (n : ℕ) → E.number n ≡ L.u32 n
+unfolding E.number
+number_is n = refl
+
+short_count : (n : ℕ) → length (E.number n) ≤ 5
+unfolding E.number L.u32
+short_count n = short_number 5 n
+
+no_bodies : E.joined [] ≡ []
+unfolding E.joined
+no_bodies = refl
+
+no_data : E.data_entries [] ≡ []
+unfolding E.data_entries
+no_data = refl
+
+each_pair : {A B : Type 0} {Q : A → B → Type 0} (R : A → B → Type 0) (xs : List A) (ys : List B)
+    → AllZip Q xs ys
+    → ((x : A) (y : B) → Q x y → R x y)
+    → AllZip R xs ys
+each_pair R [] [] _ _ = tt
+each_pair R [] (_ ∷ _) never _ = absurd never
+each_pair R (_ ∷ _) [] never _ = absurd never
+each_pair R (x ∷ xs) (y ∷ ys) (first, others) gives =
+    (gives x y first, each_pair R xs ys others gives)
+
+pub encoder-code_and_data-returns : goal.encoder-code_and_data-returns-goal
+encoder-code_and_data-returns known holes fit few =
+    let m = known.args.m.now in
+    let types = known.args.types.now in
+    let out = known.args.out.old in
+    let groups = known.deref-2.result.now in
+    let bodies = known.map-bodies.result in
+    let count = E.number (length m.functions) in
+    let zipped =
+      each_pair (Closes m types) groups bodies known.map-bodies.ensures.value
+        λ _ _ post. post.lower in
+    let grouped : all_of known.collect-groups.result ≡ known.chunks.result.rest =
+      all_there known.chunks.result known.collect-groups.result (
+        collects_all (Lifted {𝓁} (Cuts {A = Piece})) known.chunks.result _
+          known.collect-groups.ensures.value) in
+    let functions : all_of groups ≡ m.functions =
+      ap all_of known.deref-2.ensures.value
+      ∙ grouped
+      ∙ known.chunks.ensures.value.1
+      ∙ known.deref.ensures.value in
+    let none_left : known.loop-it.it-iterator ≡ [] = grind usual in
+    let none_left_2 : known.loop-it-2.it-iterator ≡ [] = grind usual in
+    let none_left_3 : known.loop-it-3.it-iterator ≡ [] = grind usual in
+    let small : known.loop-it.size < 2 ^ 63 = grind (usual, known.reserve.ensures.fits) in
+    let size : known.loop-it.size ≡ length (E.joined bodies) =
+      grind (no_bodies, rw none_left at (known.loop-it.invariant small)) in
+    let all : E.joined bodies ≡ closings m types m.functions =
+      joined_is m types groups bodies zipped (rw functions holes) few (omega (size, small))
+      ∙ ap (closings m types) functions in
+    let started : known.borrow-u32.new ≡ count = grind (usual, number_is) in
+    let whole_size : known.saturating_add.result ≡ length (count ++ E.joined bodies) = grind (usual,
+      small, size, started, length-append count (E.joined bodies),
+      short_count (length m.functions)) in
+    let begun : known.borrow-append-2.new ≡ ((out ++ [ 10 ])
+            ++ E.number (length (count ++ E.joined bodies)))
+          ++ count =
+      grind (usual, number_is, started, whole_size) in
+    let filled_in : known.loop-it-2.out ≡ known.borrow-append-2.new ++ E.joined bodies =
+      grind (append-nil, no_bodies, rw none_left_2 at known.loop-it-2.invariant) in
+    let first : known.loop-it-2.out ≡ out ++ code_section m types = rw all at (
+      filled_in
+      ∙ ap (λ it. it ++ E.joined bodies) begun
+      ∙ one_section out 10 (length (count ++ E.joined bodies)) count (E.joined bodies) refl) in
+    let contents : known.loop-it-3.data ≡ E.data_entries (map segment_of m.data_segments) =
+      grind (append-nil, no_data, rw none_left_3 at (known.loop-it-3.invariant fit).1) in
+    known.section.ensures.value
+    ∙ rw (first, known.deref-4.ensures.value, contents, known.len-4.ensures.value)
+        (append_assoc out (code_section m types) (data_section m))

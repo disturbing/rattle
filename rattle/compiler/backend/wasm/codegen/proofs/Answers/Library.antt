@@ -1,0 +1,120 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A library module: which sections it has, and what the first and the last two of them hold.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Library {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Modules use few_types
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.specs.Whole use
+    Ascend, code_section, data_section, sections, start_of_module, type_section
+use Wasm.Encoder as E
+from native.List use length, length-append
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Sections with numbers from 2 up to, but not including, `before` come after `first`.
+Reaches : (first out : Bytes) (before : ℕ) → Type 0
+Reaches first out before =
+    (middle : List (ℕ × Bytes)) × Ascend 1 middle before × (out ≡ first ++ sections middle)
+
+ascend-widen : (after : ℕ) (middle : List (ℕ × Bytes)) (before more : ℕ)
+    → before ≤ more
+    → Ascend after middle before
+    → Ascend after middle more
+ascend-widen after [] before more within small = omega (within, small)
+ascend-widen after ((id, _) ∷ rest) before more within (above, others) =
+    (above, ascend-widen id rest before more within others)
+
+ascend-last : (after : ℕ) (middle : List (ℕ × Bytes)) (id : ℕ) (body : Bytes)
+    → Ascend after middle id
+    → Ascend after (middle ++ [ (id, body) ]) (suc id)
+ascend-last after [] id body small = (small, omega)
+ascend-last after ((_, _) ∷ rest) id body (above, others) =
+    (above, ascend-last _ rest id body others)
+
+sections-last : (middle : List (ℕ × Bytes)) (id : ℕ) (body : Bytes)
+    → sections (middle ++ [ (id, body) ]) ≡ sections middle ++ E.section id body
+sections-last [] id body = append-nil (E.section id body)
+sections-last ((other, first) ∷ rest) id body =
+    rw (sections-last rest id body)
+      (sym (append_assoc (E.section other first) (sections rest) (E.section id body)))
+
+begins : (first out : Bytes) → out ≡ first → Reaches first out 2
+unfolding Reaches
+begins first out same = ([], omega, same ∙ sym (append-nil first))
+
+adds : {first out new : Bytes} (id : ℕ) (body : Bytes)
+    → Reaches first out id
+    → new ≡ out ++ E.section id body
+    → Reaches first new (suc id)
+unfolding Reaches
+adds {first} id body (middle, ascends, is) new_is = (middle ++ [ (id, body) ],
+    ascend-last 1 middle id body ascends,
+    new_is
+      ∙ rw (is, sections-last middle id body)
+          (append_assoc first (sections middle) (E.section id body)))
+
+passes : {first out new : Bytes} (before more : ℕ)
+    → before ≤ more
+    → Reaches first out before
+    → new ≡ out
+    → Reaches first new more
+unfolding Reaches
+passes before more within (middle, ascends, is) same =
+    (middle, ascend-widen 1 middle before more within ascends, same ∙ is)
+
+opened : {first out : Bytes} {before : ℕ}
+    → Reaches first out before
+    → (middle : List (ℕ × Bytes)) × Ascend 1 middle before × (out ≡ first ++ sections middle)
+unfolding Reaches
+opened reached = reached
+
+pub encoder-encoded_library-returns : goal.encoder-encoded_library-returns-goal
+encoder-encoded_library-returns known holes fit short =
+    let m = known.args.m.now in
+    let types = known.of-types.result in
+    let lists = known.of-types.ensures.value in
+    let first = start_of_module ++ type_section types in
+    let r2 : Reaches first known.first_section-out.result 2 =
+      begins first _ known.first_section-out.ensures.value in
+    let r3 : Reaches first known.if-not-is_empty.out 3 = elim known.if-not-is_empty.branch [
+      | inl way ↦ adds 2 _ r2 (way.out-is ∙ way.section.ensures.value)
+      | inr way ↦ passes 2 3 omega r2 way.out-is
+    ] in
+    let r4 : Reaches first known.borrow-section-2.new 4 =
+      adds 3 _ r3 known.section-2.ensures.value in
+    let r5 : Reaches first known.if-not-is_empty-2.out 5 = elim known.if-not-is_empty-2.branch [
+      | inl way ↦ adds 4 _ r4 (way.out-is ∙ way.section-then-not-is_empty.ensures.value)
+      | inr way ↦ passes 4 5 omega r4 way.out-is
+    ] in
+    let r6 : Reaches first known.borrow-section-3.new 6 =
+      adds 5 _ r5 known.section-3.ensures.value in
+    let r7 : Reaches first known.after-match-frame.out 7 = elim known.after-match-frame.branch [
+      | inl way ↦ adds 6 _ r6 (way.out-is ∙ way.section-in-Some.ensures.value)
+      | inr way ↦ passes 6 7 omega r6 way.out-is
+    ] in
+    let r8 : Reaches first known.borrow-section-4.new 8 =
+      adds 7 _ r7 known.section-4.ensures.value in
+    let r10 : Reaches first known.if-not-is_empty-3.out 10 = elim known.if-not-is_empty-3.branch [
+      | inl way ↦
+          adds 9 _ (passes 8 9 omega r8 refl)
+            (way.out-is ∙ way.section-then-not-is_empty-2.ensures.value)
+      | inr way ↦ passes 8 10 omega r8 way.out-is
+    ] in
+    let (middle, ascends, is) = opened r10 in
+    let enough : length first ≤ length known.borrow-code_and_data.new =
+      omega
+        (ap length is, length-append first (sections middle), known.code_and_data.ensures.grows) in
+    let few = few_types types _ (length known.borrow-code_and_data.new) lists enough short in
+    let ends = known.code_and_data.ensures.value holes fit few in
+    let last = code_section m types ++ data_section m in
+    (types, middle, lists, ascends,
+      ends
+        ∙ rw is (
+            append_assoc first (sections middle) last
+            ∙ append_assoc start_of_module (type_section types) (sections middle ++ last)))

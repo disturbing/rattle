@@ -3,24 +3,29 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.wasm32.crate.given use
-    encoder-close-given, encoder-impl-Encoded-code-given, encoder-impl-Encoded-of-given,
-    encoder-impl-Encoded-type_number-given, encoder-impl-Types-type_index-given,
-    encoder-runs_of-given, encoder-tys-given, leb-signed_leb-given, leb-unsigned_leb-given
+    encoder-close-given, encoder-closed-given, encoder-code_and_data-given, encoder-decimal-given,
+    encoder-encoded_as_importing-given, encoder-impl-Encoded-code-given,
+    encoder-impl-Encoded-of-given, encoder-impl-Encoded-type_number-given,
+    encoder-impl-Types-of-given, encoder-impl-Types-type_index-given, encoder-runs_of-given,
+    encoder-tys-given, leb-signed_leb-given, leb-unsigned_leb-given
 from Rattle.wasm32.specs.Closing use all_inside, ends_from
 from Rattle.wasm32.specs.Emitted use Names, function_type_of, value_ty_of
 from Rattle.wasm32.specs.Encoded use
-    Fits, HasHoles, NamesType, TypesFit, bytes_in, bytes_of, filled, index_in, names_in,
-    with_length
+    Fits, HasHoles, NamesType, TypesFit, bytes_in, bytes_of, filled, index_in, names_in
 from Rattle.wasm32.specs.Holes use InOrder, filled_from
 from Rattle.wasm32.specs.Runs use into
+from Rattle.wasm32.specs.Whole use
+    AllHaveHoles, ListsTypes, adding_all, all_types, body_types, closings, function_exports,
+    own_types, segment_of, type_numbers, types_named, types_of
 from RattleLemmas.Quantifiers use All
 use Wasm.Encoder as E
 use Wasm.Leb as L
 use Wasm.Syntax as W
 from native.List use drop, length
-from std.List use map, ◌++◌
+from std.List use [], map, reverse, ◌++◌
+from std.Option use some
 from std.Path use ◌≡◌
 
 -- What is written, and then the bytes of the number that is left, are the whole number's.
@@ -82,9 +87,12 @@ encoder-impl-Encoded-of = record {
 abbrev pub encoder-impl-Encoded-type_number {𝓁} : encoder-impl-Encoded-type_number-given {𝓁, 0}
 encoder-impl-Encoded-type_number = record {
   loop-it = λ now.
-      TypesFit now.args.self.old
-      → (now.index + length now.it-iterator ≡ length now.args.self.old.types)
-        × (drop now.index now.args.self.old.types ≡ now.it-iterator);
+      -- None of those before is the same.
+      (E.is_among (types_of now.args.self.old.types) (function_type_of now.args.ty.now)
+        ≡ E.is_among (types_of now.it-iterator) (function_type_of now.args.ty.now))
+      × (TypesFit now.args.self.old
+          → (now.index + length now.it-iterator ≡ length now.args.self.old.types)
+            × (drop now.index now.args.self.old.types ≡ now.it-iterator));
 }
 
 abbrev pub encoder-impl-Encoded-code {𝓁} : encoder-impl-Encoded-code-given {𝓁, 0}
@@ -93,6 +101,8 @@ encoder-impl-Encoded-code = record {
       (now.self.old.ty ≡ now.args.self.old.ty)
       × (length now.args.self.old.bytes ≤ length now.self.old.bytes)
       × (length now.args.self.old.types ≤ length now.self.old.types)
+      × (adding_all (types_of now.self.old.types) (types_named now.it-iterator)
+          ≡ adding_all (types_of now.args.self.old.types) (types_named now.args.code.now))
       × (All Fits now.args.code.now
           → TypesFit now.self.old
           → HasHoles now.args.self.old
@@ -124,11 +134,96 @@ encoder-close = record {
       let whole = filled_from inside 0 code.bytes code.holes in
       HasHoles code
       → length now.types.now.found < 2 ^ 32
-      → length whole < 2 ^ 64
       → InOrder (NamesType (length code.types)) now.from (length code.bytes) now.at-iterator.left
         × (now.at-iterator.right ≡ ends_from inside now.start now.at-iterator.left)
         × (length now.numbers.old ≡ now.start + length (all_inside inside now.at-iterator.left))
         × (drop now.start now.numbers.old ≡ all_inside inside now.at-iterator.left)
+        × (written : ℕ) × (length whole < 2 ^ 64 → written ≡ length whole)
         × (now.out.old ++ filled_from inside now.from code.bytes now.at-iterator.left
-            ≡ now.args.out.old ++ with_length whole);
+            ≡ now.args.out.old ++ (E.number written ++ whole));
+}
+
+-- The list so far has its bytes, and the types that are left lead to all of them.
+abbrev pub encoder-impl-Types-of {𝓁} : encoder-impl-Types-of-given {𝓁, 0}
+encoder-impl-Types-of = record {
+  loop-ty = λ now.
+      let m = now.args.m.now in
+      ListsTypes now.types (types_of now.types.found)
+      × (adding_all (types_of now.types.found)
+            (types_of now.ty-iterator ++ own_types m.functions ++ body_types m.functions)
+          ≡ adding_all [] (all_types m));
+  loop-f = λ now.
+      let m = now.args.m.now in
+      ListsTypes now.types (types_of now.types.found)
+      × (adding_all (types_of now.types.found) (own_types now.f-iterator ++ body_types m.functions)
+          ≡ adding_all [] (all_types m));
+  loop-f-2 = λ now.
+      ListsTypes now.types (types_of now.types.found)
+      × (adding_all (types_of now.types.found) (body_types now.f-iterator)
+          ≡ adding_all [] (all_types now.args.m.now));
+  loop-ty-2 = λ now.
+      ListsTypes now.types (types_of now.types.found)
+      × (adding_all (types_of now.types.found)
+            (types_of now.ty-iterator ++ body_types now.f-iterator)
+          ≡ adding_all [] (all_types now.args.m.now));
+}
+
+abbrev pub encoder-closed {𝓁} : encoder-closed-given {𝓁, 0}
+encoder-closed = record {
+  loop-f = λ now.
+      let m = now.args.m.now in
+      let types = now.args.types.now in
+      AllHaveHoles now.args.group.now
+      → length types.found < 2 ^ 32
+      → AllHaveHoles now.f-iterator
+        × (length now.bodies < 2 ^ 64
+            → now.bodies ++ closings m types now.f-iterator ≡ closings m types now.args.group.now);
+}
+
+-- The digits of what is left come before those that are there, which are the wrong way round.
+abbrev pub encoder-decimal {𝓁} : encoder-decimal-given {𝓁, 0}
+encoder-decimal = record {
+  loop-left = λ now.
+      (fuel : ℕ) × (now.left < 10 ^ fuel)
+      × (1 ≤ fuel)
+      × (E.decimal fuel now.left ++ reverse now.digits ≡ E.digits now.args.n);
+}
+
+abbrev pub encoder-code_and_data {𝓁} : encoder-code_and_data-given {𝓁, 0}
+encoder-code_and_data = record {
+  -- A sum below the largest number hasn't stopped there.
+  loop-it = λ now.
+      now.size < 2 ^ 63
+      → now.size + length (E.joined now.it-iterator) ≡ length (E.joined now.bodies);
+  loop-it-2 =
+      λ now. now.out.old ++ E.joined now.it-iterator ≡ now.out-initial.old ++ E.joined now.bodies;
+  loop-it-3 = λ now.
+      let segments = now.args.m.now.data_segments in
+      All (λ it. it.start < 2 ^ 32) segments
+      → All (λ it. it.start < 2 ^ 32) now.it-iterator
+        × (now.data ++ E.data_entries (map segment_of now.it-iterator)
+            ≡ E.data_entries (map segment_of segments));
+}
+
+abbrev pub encoder-encoded_as_importing {𝓁} : encoder-encoded_as_importing-given {𝓁, 0}
+encoder-encoded_as_importing = record {
+  loop-ty = λ now.
+      let all = now.args.m.now.imports in
+      (now.index + length now.ty-iterator ≡ length all)
+      × (now.imports ++ E.import_entries (index_in now.types) now.index (types_of now.ty-iterator)
+          ≡ E.import_entries (index_in now.types) 0 (types_of all));
+  loop-f = λ now.
+      now.indices ++ type_numbers (index_in now.types) (own_types now.f-iterator)
+      ≡ type_numbers (index_in now.types) (own_types now.args.m.now.functions);
+  loop-index = λ now.
+      (now.index ≤ now.index-end)
+      × (now.exports ++ function_exports now.first now.index (now.index-end - now.index)
+          ≡ function_exports now.first 0 now.index-end);
+  loop-x = λ now.
+      let all = now.args.m.now.table in
+      (now.start + length now.x-iterator ≡ length all)
+      × (length all ≤ length now.elements + length now.x-iterator)
+      × (length all < 2 ^ 32
+          → now.elements ++ E.joined (E.elements now.start (map some now.x-iterator))
+            ≡ E.joined (E.elements 0 (map some all)));
 }

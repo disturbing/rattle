@@ -1,0 +1,173 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A module here and the same module in AnTT: their types, their functions, and all of their bytes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm32.crate.proofs.Listing use distinct-is, each_has_bytes, types-of-types, types-then
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Encoded use HasHoles, index_in
+from Rattle.wasm32.specs.Whole use
+    AllHaveHoles, IsFunction, IsModule, ListsTypes, adding_all, all_sections, all_types, body_types,
+    closing, closings, function_exports, own_types, segment_of, start_of_module, type_numbers,
+    type_section, types_of
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, encoder-Types as Types
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil, AllZip-length
+from RattleLemmas.Quantifiers use AllZip
+use Wasm.Encoder as E
+use Wasm.Syntax as W
+from native.List use length, length-append, length-map
+from native.Nat use add-zero
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub closings-then : (m : Module) (types : Types) (a b : List Piece)
+    → closings m types (a ++ b) ≡ closings m types a ++ closings m types b
+closings-then m types [] b = refl
+closings-then m types (piece ∷ a) b =
+    ap (λ it. closing m types piece ++ it) (closings-then m types a b)
+    ∙ sym (append_assoc (closing m types piece) (closings m types a) (closings m types b))
+
+mod _ (m : Module) where
+  Same : List Piece → List W.Function → Type 0
+  Same = AllZip (IsFunction m)
+
+  pub have_holes : (pieces : List Piece) (fs : List W.Function)
+      → AllZip (IsFunction m) pieces fs
+      → AllHaveHoles pieces
+  have_holes [] _ _ = All-nil λ piece. HasHoles piece.code.now
+  have_holes (_ ∷ _) [] never = absurd never
+  have_holes (piece ∷ rest) (_ ∷ fs) (first, others) =
+      All-cons (λ piece. HasHoles piece.code.now) piece rest first.holes (have_holes rest fs others)
+
+  pub same_bodies : (types : Types) (pieces : List Piece) (fs : List W.Function)
+      → AllZip (IsFunction m) pieces fs
+      → closings m types pieces ≡ E.bodies (index_in types) fs
+  unfolding E.bodies
+  same_bodies types [] [] _ = refl
+  same_bodies types [] (_ ∷ _) never = absurd never
+  same_bodies types (_ ∷ _) [] never = absurd never
+  same_bodies types (piece ∷ rest) (f ∷ fs) (first, others) =
+      rw (first.bytes (index_in types), same_bodies types rest fs others) refl
+
+  pub same_own : (pieces : List Piece) (fs : List W.Function)
+      → AllZip (IsFunction m) pieces fs
+      → own_types pieces ≡ E.own_types fs
+  unfolding E.own_types
+  same_own [] [] _ = refl
+  same_own [] (_ ∷ _) never = absurd never
+  same_own (_ ∷ _) [] never = absurd never
+  same_own (piece ∷ rest) (f ∷ fs) (first, others) = rw (first.type, same_own rest fs others) refl
+
+  -- A function's types come once each here, and as often as they are named there.
+  pub same_named : (found : List W.FunctionType) (pieces : List Piece) (fs : List W.Function)
+      → AllZip (IsFunction m) pieces fs
+      → adding_all found (body_types pieces) ≡ adding_all found (E.body_names fs)
+  unfolding E.body_names
+  same_named found [] [] _ = refl
+  same_named found [] (_ ∷ _) never = absurd never
+  same_named found (_ ∷ _) [] never = absurd never
+  same_named found (piece ∷ rest) (f ∷ fs) (first, others) =
+      let once = first.types ∙ sym (distinct-is (E.code_names f.body)) in
+      types-then found (types_of piece.code.now.types) (body_types rest)
+      ∙ ap (λ it. adding_all it (body_types rest))
+          (ap (λ it. adding_all found it) once ∙ types-of-types found [] (E.code_names f.body))
+      ∙ same_named (adding_all found (E.code_names f.body)) rest fs others
+      ∙ sym (types-then found (E.code_names f.body) (E.body_names fs))
+
+  pub same_types_listed : (it : W.Module)
+      → IsModule m it
+      → E.distinct [] (all_types m)
+        ≡ E.distinct [] (it.imports ++ E.own_types it.functions ++ E.body_names it.functions)
+  same_types_listed it same =
+      let own = same_own m.functions it.functions same.functions in
+      let named =
+        same_named (adding_all (adding_all [] it.imports) (E.own_types it.functions)) m.functions
+          it.functions same.functions in
+      let both = λ (last : List W.FunctionType).
+        types-then [] (it.imports ++ E.own_types it.functions) last
+        ∙ ap (λ found. adding_all found last)
+            (types-then [] it.imports (E.own_types it.functions)) in
+      rw (same.imports, own)
+        (sym (distinct-is (it.imports ++ E.own_types it.functions ++ body_types m.functions))
+          ∙ both (body_types m.functions)
+          ∙ named
+          ∙ sym (both (E.body_names it.functions))
+          ∙ distinct-is (it.imports ++ E.own_types it.functions ++ E.body_names it.functions))
+
+same_indices : (index : W.FunctionType → ℕ) (fs : List W.Function)
+    → type_numbers index (E.own_types fs) ≡ E.indices index fs
+unfolding E.own_types E.indices
+same_indices index [] = refl
+same_indices index (f ∷ fs) = rw (same_indices index fs) refl
+
+same_exports : (first start : ℕ) (fs : List W.Function)
+    → function_exports first start (length fs) ≡ E.exports_own first start fs
+unfolding E.exports_own
+same_exports first start [] = refl
+same_exports first start (f ∷ fs) =
+    let name = 102 ∷ E.digits start in
+    ap (λ it. E.vector (length name) name ++ 0x00 ∷ E.number (first + start) ++ it)
+      (same_exports first (suc start) fs)
+
+-- One segment for each entry.
+pub elements-length :
+    (start : ℕ) (table : List ℕ) → length (E.elements start (map some table)) ≡ length table
+unfolding E.elements
+elements-length start [] = refl
+elements-length start (x ∷ rest) = ap suc (elements-length (suc start) rest)
+
+pub whole : (m : Module) (types : Types) (it : W.Module)
+    → IsModule m it
+    → ListsTypes types (E.distinct [] (all_types m))
+    → all_sections m types ≡ E.encoded_as true it
+unfolding E.encoded_as E.global_entries E.exports
+whole m types it same (found, bytes) =
+    let there =
+      E.distinct [] (it.imports ++ E.own_types it.functions ++ E.body_names it.functions) in
+    let listed_same : types_of types.found ≡ there = found ∙ same_types_listed m it same in
+    let bytes_same : types.bytes ≡ E.function_types there =
+      bytes ∙ ap E.function_types (same_types_listed m it same) in
+    let how_many : length types.found ≡ length there =
+      sym (length-map types.found function_type_of) ∙ ap length listed_same in
+    let index_same : index_in types ≡ E.type_index 0 there = ap (E.type_index 0) listed_same in
+    let count : length m.functions ≡ length it.functions =
+      AllZip-length (IsFunction m) m.functions it.functions same.functions in
+    let first : length m.imports ≡ length it.imports =
+      sym (length-map m.imports function_type_of) ∙ ap length same.imports in
+    let entries : length m.table ≡ length it.table =
+      sym (length-map m.table some) ∙ ap length same.table in
+    let segments : length m.data_segments ≡ length it.data_segments =
+      sym (length-map m.data_segments segment_of) ∙ ap length same.segments in
+    let filled_entries : length (E.elements 0 it.table) ≡ length m.table =
+      ap (λ table. length (E.elements 0 table)) (sym same.table) ∙ elements-length 0 m.table in
+    let numbers : type_numbers (index_in types) (own_types m.functions)
+        ≡ E.indices (index_in types) it.functions =
+      ap (type_numbers (index_in types)) (same_own m m.functions it.functions same.functions)
+      ∙ same_indices (index_in types) it.functions in
+    let exported : function_exports (length m.imports) 0 (length m.functions)
+        ≡ E.exports_own (length m.imports) 0 it.functions =
+      ap (function_exports (length m.imports) 0) count
+      ∙ same_exports (length m.imports) 0 it.functions in
+    let codes = same_bodies m types m.functions it.functions same.functions in
+    rw (same.globals, filled_entries, numbers, exported, codes, bytes_same, how_many, index_same,
+        same.imports, same.table, same.segments, same.pages, same.max_pages, count, first, entries,
+        segments)
+      (simp (append-nil, add-zero) refl)
+
+-- A short module has few types.
+pub few_types : (types : Types) (all : List W.FunctionType) (size : ℕ)
+    → ListsTypes types all
+    → length (start_of_module ++ type_section types) ≤ size
+    → size < 2 ^ 32
+    → length types.found < 2 ^ 32
+unfolding E.section
+few_types types all size (listed_, bytes) within short =
+    omega (length-map types.found function_type_of, ap length listed_, ap length bytes,
+      each_has_bytes all, length-append start_of_module (type_section types),
+      length-append (E.number (length (E.vector (length types.found) types.bytes)))
+        (E.vector (length types.found) types.bytes),
+      length-append (E.number (length types.found)) types.bytes, within, short)
