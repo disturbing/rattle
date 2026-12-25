@@ -15,6 +15,11 @@ Supports:
   - `self-host`: full 2-stage native ARM64 Linux self-host verifying byte-for-byte fixed point
                  (`stage1/rattle == stage2/rattle` and `stage1/antt.shims == stage2/antt.shims`)
 
+A static self-host compares `rattle.dynamic` and the shims instead. They are all that a stage gives the join, and hold all
+of Rattle's code. The rest of the file is AnTT, musl and the start code, by the same Rust compiler from the same sources,
+so stage 2 isn't joined, and stage 1's file is the result. Two joins in different folders have the same code and data,
+but rustc puts a hash of the path into a symbol's name, and the build ID changes with that.
+
 Examples:
   # Native 2-stage fixed-point self-host on ARM64 Linux (or inside linux/arm64 Docker):
   python3 rattle/bootstrap/linux-arm64/build_rattle_linux.py self-host \
@@ -199,10 +204,12 @@ def compile_stage(
     offline: bool,
     skip_existing: bool,
     is_static: bool = False,
+    is_joined: bool = True,
 ) -> tuple[Path, Path | None, Path]:
     """Compile all 210 crates, generate `antt.shims`, ensure `libantt_facade.so`, and link `rattle`.
 
-    A static `rattle` has the facade in it, so there is no `libantt_facade.so`.
+    A static `rattle` has the facade in it, so there is no `libantt_facade.so`. Unless it `is_joined`, this gives
+    `rattle.dynamic`, the program that would go into it.
     """
     stage_dir.mkdir(parents=True, exist_ok=True)
     compiler = compiler.resolve()
@@ -266,7 +273,7 @@ def compile_stage(
     res = subprocess.run(cmd, cwd=RATTLE_DIR, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"arm64-link failed:\n{res.stdout}\n{res.stderr}")
-    if is_static:
+    if is_static and is_joined:
         program, out_bin = out_bin, stage_dir / "rattle"
         static_image.join_compiler(program, shims_file, out_bin, stage_dir / "static", jobs, offline)
     out_bin.chmod(0o755)
@@ -441,12 +448,15 @@ def main() -> None:
         args.offline,
         False,
         args.static,
+        is_joined=False,
     )
 
-    h1, h2 = sha256_file(bin1), sha256_file(bin2)
+    # A static stage 2 isn't joined, so this compares what goes into the joins.
+    own1 = bin1.with_name("rattle.dynamic") if args.static else bin1
+    h1, h2 = sha256_file(own1), sha256_file(bin2)
     s1, s2 = sha256_file(shims1), sha256_file(shims2)
-    print(f"[fixed-point] stage1 rattle: {h1}", flush=True)
-    print(f"[fixed-point] stage2 rattle: {h2}", flush=True)
+    print(f"[fixed-point] stage1 {own1.name}: {h1}", flush=True)
+    print(f"[fixed-point] stage2 {bin2.name}: {h2}", flush=True)
     print(f"[fixed-point] stage1 shims : {s1}", flush=True)
     print(f"[fixed-point] stage2 shims : {s2}", flush=True)
     if h1 != h2 or s1 != s2:
@@ -456,12 +466,12 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     final_bin = args.out_dir / "rattle"
     final_so = args.out_dir / "libantt_facade.so"
-    shutil.copy2(bin2, final_bin)
+    shutil.copy2(bin1 if args.static else bin2, final_bin)
     if so1 is not None:
         shutil.copy2(so1, final_so)
     if not args.no_verify:
-        verify_linux_binary(final_bin, emitted=bin2.with_name("rattle.dynamic") if args.static else None)
-    print(f"[DONE] installed fixed-point {final_bin}{'' if so1 is None else f' + {final_so}'} (sha256={h2})", flush=True)
+        verify_linux_binary(final_bin, emitted=bin2 if args.static else None)
+    print(f"[DONE] installed fixed-point {final_bin}{'' if so1 is None else f' + {final_so}'} (sha256={sha256_file(final_bin)})", flush=True)
 
 
 if __name__ == "__main__":
