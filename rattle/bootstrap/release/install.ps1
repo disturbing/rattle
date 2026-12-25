@@ -51,9 +51,6 @@
             foreach ($crate in $crates) { $words += "$crate=$final/lib/$($target.Name)/$crate.rti" }
             [IO.File]::WriteAllText((Join-Path $target.FullName 'std.crates'), ($words -join "`n") + "`n", $utf8)
         }
-        # A module of WebAssembly is made from the files of the library for Linux.
-        New-Item -ItemType Directory -Path (Join-Path $at 'lib\wasm32') | Out-Null
-        Copy-Item -LiteralPath (Join-Path $at 'lib\x86_64-linux\std.crates') -Destination (Join-Path $at 'lib\wasm32\std.crates')
 
         $words = @('--logic-hashes', "$final/logic.hashes")
         foreach ($line in [IO.File]::ReadAllLines((Join-Path $at 'logic.hashes'))) {

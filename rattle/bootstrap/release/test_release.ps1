@@ -129,6 +129,63 @@ if ($kept.Count -eq 1) { Pass "the library's units are kept in $($kept[0].Direct
 $whole = $sources -replace '=library/(\w+)/src/lib.rt', "=$folder\library\`$1\src\lib.rt"
 Test-Module 'hello.sources.wasm' 'hello' $whole $work "$programs\hello.rt"
 
+# ---- Sessions, which build again after an edit. Each module has to be a fresh build's.
+
+# A `rattle build` that keeps running, whose answers and orders go through pipes.
+function Start-Session([string[]]$words) {
+    $info = New-Object Diagnostics.ProcessStartInfo $rattle
+    $info.Arguments = (@(foreach ($word in $words) { if ($word -match '\s') { '"' + $word + '"' } else { $word } }) -join ' ')
+    $info.WorkingDirectory = $work
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $session = [Diagnostics.Process]::Start($info)
+    @{ Process = $session; Errors = $session.StandardError.ReadToEndAsync() }
+}
+# The next answer, or 'none' after a minute.
+function Read-Answer($session) {
+    $line = $session.Process.StandardOutput.ReadLineAsync()
+    if ($line.Wait(60000)) { $line.Result } else { 'none' }
+}
+$utf8 = New-Object Text.UTF8Encoding $false
+$first = "#[unconfined]`nfn main() {`n    println!(`"one`");`n}`n"
+$edits = @(
+    @('another text', $first.Replace('one', 'two')),
+    @('more code', $first.Replace('println!("one");', 'let it = vec![1u8, 2, 3]; println!("{} {}", it.len(), (it.len() as f64).sqrt());')),
+    @('an error', $first.Replace('println!("one");', 'missing();')),
+    @('the first text again', $first)
+)
+foreach ($mode in '--incremental', '--watch') {
+    [IO.File]::WriteAllText("$work\live.rt", $first, $utf8)
+    $common = @('build', '--unproved', '--target', 'wasm32', '--crate-name', 'live') + $library + 'live=live.rt,core,std'
+    Remove-Item "$work\live.wasm" -ErrorAction SilentlyContinue
+    $session = Start-Session ($common + @($mode, '--output', 'live.wasm'))
+    try {
+        $answer = Read-Answer $session
+        if ($answer -ne 'ok') { Fail "$mode for wasm32 starts with '$answer'"; continue }
+        foreach ($edit in $edits) {
+            # In one step, so that a session which watches never sees half a file.
+            [IO.File]::WriteAllText("$work\live.new", $edit[1], $utf8)
+            [IO.File]::Replace("$work\live.new", "$work\live.rt", $null)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            if ($mode -eq '--incremental') { $session.Process.StandardInput.Write("`n"); $session.Process.StandardInput.Flush() }
+            $answer = Read-Answer $session
+            $time = $watch.ElapsedMilliseconds
+            $fresh = Run $rattle ($common + @('--output', 'fresh.wasm'))
+            $right = if ($fresh.Code -ne 0) { $answer -eq 'failed' -and -not (Test-Path "$work\live.wasm") }
+                else { $answer -eq 'ok' -and (Same "$work\live.wasm" "$work\fresh.wasm") }
+            $what = "$mode for wasm32, $($edit[0]): '$answer' in $time ms, and a fresh build in $($fresh.Time) ms"
+            if ($right) { Pass $what } else { Fail $what }
+        }
+        if ($mode -eq '--incremental') {
+            $session.Process.StandardInput.Close()
+            if ($session.Process.WaitForExit(20000) -and $session.Errors.Result -match 'missing') { Pass "$mode ends with its input, and has named the error" }
+            else { Fail "$mode doesn't end with its input, or didn't name the error" }
+        }
+    } finally {
+        if (-not $session.Process.HasExited) { $session.Process.Kill(); $session.Process.WaitForExit() }
+    }
+}
+
 # ---- What it refuses
 
 foreach ($case in @(@('-O3'), 'takes no .-O3'), @(@('--incremental'), 'takes neither')) {

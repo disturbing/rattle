@@ -20,18 +20,17 @@ trap 'rm -rf "$work"' EXIT
 
 cp "$tree/tests/programs/hello/src/main.rt" "$out/programs/hello.rt"
 echo hello > "$out/programs/hello.stdout"
-# The backend can't compile some others of these yet, such as those that take a square root.
-for name in game_of_life rpn word_frequency fraction_arithmetic sequences life library_loans search_tree todo; do
+for name in shapes game_of_life rpn word_frequency fraction_arithmetic sequences life library_loans search_tree todo; do
   cp "$tree/tests/first_programs/$name/src/main.rt" "$out/programs/$name.rt"
   cp "$tree/tests/first_programs/$name/expected.txt" "$out/programs/$name.stdout"
 done
-for name in numbers collections dispatch widening lossy_casts; do
+for name in numbers collections dispatch widening lossy_casts float_ops; do
   cp "$tree/compiler/backend/wasm/tests/wasm/$name/main.rt" "$out/programs/$name.rt"
 done
 
 libraries=core,os,access,global,alloc,heap,std
 files=() sources=()
-for crate in core os access global alloc heap std; do files+=("$crate=lib/x86_64-linux/$crate.rti"); done
+for crate in core os access global alloc heap std; do files+=("$crate=lib/wasm32/$crate.rti"); done
 for crate in core os,core access,core,os global,core alloc,core,global heap,core,os,access,alloc \
   std,core,os,access,heap,global,alloc; do
   sources+=("${crate%%,*}=library/${crate%%,*}/src/lib.rt$(echo "$crate," | sed 's/^[a-z]*//; s/,$//')")
