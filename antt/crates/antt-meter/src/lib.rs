@@ -560,6 +560,8 @@ mod tests {
         let _alone = alone_with_what_is_resident();
         let before = resident().expect("the system says");
         let held = vec![1u8; 64 << 20];
+        // Keep the allocation and its writes observable in release builds.
+        std::hint::black_box(&held);
         let after = resident().expect("the system says");
         assert!(after >= before + (48 << 20), "{before} {after}");
         drop(held);
@@ -602,6 +604,8 @@ mod tests {
         ready.send(()).expect("the thread waits");
         idle.join().expect("no panic");
         let held = vec![1u8; 64 << 20];
+        // Keep the allocation and its writes observable in release builds.
+        std::hint::black_box(&held);
         let after = resident().expect("the system says");
         assert!(after >= before + (48 << 20), "{before} {after}");
         drop(held);

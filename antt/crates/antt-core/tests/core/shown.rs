@@ -199,9 +199,18 @@ fn a_constructor_whose_name_another_shares_is_shown_with_its_sort() {
 #[test]
 fn a_print_that_cannot_be_written_is_no_yes() {
     let dir = Scratch::new("full");
+    // Linux has a device with no room. Elsewhere it is a pipe whose reader has gone.
+    let nowhere: std::process::Stdio = if cfg!(target_os = "linux") {
+        let full = std::fs::File::create("/dev/full");
+        full.expect("it opens").into()
+    } else {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        writer.into()
+    };
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_antt-core"))
         .args(["--allow-axioms", "far", &dir.put("t.core.antt", TEXT)])
-        .stdout(std::fs::File::create("/dev/full").expect("it opens"))
+        .stdout(nowhere)
         .status();
     assert_eq!(run.expect("it runs").code(), Some(2));
 }

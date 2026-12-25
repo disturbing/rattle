@@ -236,9 +236,24 @@ pub fn unreadable_name(name: &std::ffi::OsStr) -> Option<String> {
 /// Says what stands at a path, as [`what_is_at`] does, or did earlier in the run.
 pub(crate) type Look<'a> = dyn FnMut(&Path) -> Option<std::fs::FileType> + 'a;
 
-/// What stands at `p`; a link there is not followed.
+/// What stands at `p`; a link there is not followed. The file of a child `lib` is no [`ROOT_FILE`].
 pub(crate) fn what_is_at(p: &Path) -> Option<std::fs::FileType> {
-    p.symlink_metadata().ok().map(|it| it.file_type())
+    let it = p.symlink_metadata().ok()?.file_type();
+    (!is_named_otherwise(p)).then_some(it)
+}
+
+/// Whether `p`, at which something stands, asks for a [`ROOT_FILE`] and met a file whose name has other letter cases. Windows and
+/// macOS find `lib.antt`, the file of a child `lib`, when `Lib.antt` is asked for: a module beside that folder would have two files.
+fn is_named_otherwise(p: &Path) -> bool {
+    let is_root = |name: &std::ffi::OsStr| {
+        (name.to_str()).is_some_and(|it| it.strip_suffix(".antt") == Some(ROOT_FILE))
+    };
+    if !cfg!(any(target_os = "macos", windows)) || !p.file_name().is_some_and(is_root) {
+        return false;
+    }
+    // (a folder that cannot be listed says nothing against the name)
+    let listed = p.parent().and_then(|folder| folder.read_dir().ok());
+    listed.is_some_and(|all| !all.flatten().any(|it| is_root(&it.file_name())))
 }
 
 /// The text of a module's file at `path`, as a check reads it. A module's file may be a symbolic link to a regular file anywhere

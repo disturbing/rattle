@@ -749,7 +749,9 @@ fn a_limit_refuses_dear_work_for_a_blank_as_a_limit() {
     };
     let g2 = "abbrev g2 : ℕ → ℕ → ℕ\ng2 zero b = b\ng2 (suc a) b = g2 a (suc (g2 a b))\n\n";
     let blank = |b: char| format!("take (F (g 14 {b})) _");
-    let deep = 200_000;
+    // (A call in a call takes some 5 KB of the 1 GiB stack in this build on Linux, which has room for 219,000. Frames are larger on Windows:
+    // 200,000 meet the stack's limit there. A release build of `antt` takes 170,000 on Linux and 152,000 on Windows.)
+    let deep = if cfg!(windows) { 100_000 } else { 200_000 };
     for (text, want) in [
         (universe(14, "take ℕ (keep (idf y) zero)"), Status::Admitted),
         (universe(2, "take ℕ (keep y zero)"), Status::Admitted),
