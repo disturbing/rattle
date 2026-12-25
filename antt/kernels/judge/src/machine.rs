@@ -193,6 +193,18 @@ const STACK: usize = 1 << 30;
 /// it writes; the rest of what is written before the part's place is raised is a word at a time.
 const STACK_AHEAD: usize = 8 * MOST_SLOTS as usize;
 
+/// Whether the machine counts what is committed of the stack. The tests do everywhere, so that they can refuse it.
+const STACK_LAZY: bool = LAZY || cfg!(test);
+
+/// [`ensure`] for more of the stack.
+fn stack_ensured(words: &[Cell<u64>]) -> bool {
+    #[cfg(test)]
+    if tests::REFUSED.get() {
+        return false;
+    }
+    ensure(words)
+}
+
 /// The places of a stack of so many words that are committed at first: the checker's part below `len / 16`, and evaluation's above.
 fn stack_first(len: usize) -> [Range<usize>; 2] {
     let context = len / 16;
@@ -1086,10 +1098,11 @@ impl<'h> Machine<'h> {
             if to > self.ends[1].0 {
                 limit(self.ends[1].1)
             }
-            self.high = to;
-            if LAZY && to + STACK_AHEAD > self.stacked[1] {
+            // (before `high`, up to which `reset` gives the stack back: a refusal leaves here, with nothing committed)
+            if STACK_LAZY && to + STACK_AHEAD > self.stacked[1] {
                 self.more_stack(1, to);
             }
+            self.high = to;
             self.pay_rent(1, to);
         }
     }
@@ -1101,7 +1114,7 @@ impl<'h> Machine<'h> {
         let (from, end) = [(0, self.context), (self.context, self.stack.all().len())][part];
         let have = self.stacked[part];
         let want = (to + STACK_AHEAD).max(have + (have - from)).min(end);
-        if LAZY && !ensure(&self.stack.all()[have..want]) {
+        if !stack_ensured(&self.stack.all()[have..want]) {
             limit(Limit::Memory)
         }
         self.stacked[part] = want;
@@ -1220,5 +1233,42 @@ impl<'h> Machine<'h> {
             let each = 1 + self.terms.levels(args).len() / 16;
             self.meter.tick(words as u64 / 64 * each as u64);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    thread_local! {
+        /// Whether the system refuses to commit more of the stack.
+        pub(super) static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `reset` gives the stack back up to `high`. Pages that were never committed can't be given back: on Windows that ends the process.
+    #[test]
+    fn a_refused_stack_counts_nothing_that_was_not_committed() {
+        let (g, memory) = (Globals::new(1 << 16), Memory::new(1 << 20).expect("room"));
+        let mut m = Machine::new(&g, &memory);
+        m.begin(1 << 30, 1 << 30, 0);
+        let to = m.context + 3 * STACK_AHEAD;
+        let had = (m.high, m.stacked[1]);
+        assert!(to > had.1 + STACK_AHEAD);
+        REFUSED.set(true);
+        let met = catch_unwind(AssertUnwindSafe(|| m.raise_sp(to)));
+        REFUSED.set(false);
+        assert!(met.is_err_and(|it| it.downcast_ref() == Some(&Limit::Memory)));
+        assert_eq!((m.high, m.stacked[1]), had);
+        m.reset();
+        // the machine is as good as new
+        m.raise_sp(to);
+        assert!(m.high == to && m.stacked[1] >= to);
+        m.slot(to - 1).set(7);
+        m.reset();
+        assert_eq!(
+            (m.sp, m.high, m.slot(to - 1).get()),
+            (m.context, m.context, 0)
+        );
     }
 }
