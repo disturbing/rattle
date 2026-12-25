@@ -11,12 +11,12 @@ use super::Failure;
 use super::whole;
 use crate::config;
 use backend::Generator;
-use base::Name;
+use base::{ItemId, Name};
 use cli::arguments::{Arguments, Target};
 use cli::disk;
 use cli::header::Kind;
 use codegen::Unit;
-use driver::{KeptBodies, Scratches, Session};
+use driver::{Diagnostic, KeptBodies, Scratches, Session};
 use engine::Mode;
 use limits::CompilationConfig;
 use link_versions::Versions;
@@ -182,6 +182,18 @@ impl Kept {
             Origin::Source(session) => self.sources.look_at(range, session, root),
             Origin::Built(files) if files.stamps_now() != files.stamps => vec![(0, Finding::Moved)],
             Origin::Built(_) => Vec::new(),
+        }
+    }
+
+    /// See `Session::error_at_call`. A built crate has no source.
+    #[never_panics]
+    pub fn error_at_call(&self, caller: ItemId, callees: &[ItemId], text: &str) -> Option<(&Session, Vec<Diagnostic>)> {
+        match &self.origin {
+            Origin::Source(session) => {
+                let found = session.error_at_call(caller, callees, text);
+                if found.is_empty() { None } else { Some((&**session, found)) }
+            }
+            Origin::Built(_) => None,
         }
     }
 

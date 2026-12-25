@@ -53,6 +53,10 @@ impl Files for Place {
                 if !is_inside {
                     return Err(OUTSIDE.into());
                 }
+                // A pipe or a device could keep a read waiting forever. A folder gives the disk's own error.
+                if fs::metadata(&real).is_ok_and(|it| !it.is_file() && !it.is_dir()) {
+                    return Err(ErrorKind::Unsupported.into());
+                }
                 Disk.read(real.to_str().unwrap_or(""))
             }
         }

@@ -14,6 +14,7 @@ mod incremental;
 mod jobs;
 mod kept;
 mod place;
+mod places;
 mod round;
 mod schedule;
 pub mod serve;
@@ -129,7 +130,14 @@ fn build_listed<'a>(
             let exports = wasm_library::exports_in_bodies(arguments, &build.bodies)?;
             build.bodies.push(wasm_library::first_bodies(arguments, &exports));
         }
-        whole::write_executable(arguments, &build.bodies, pool)?;
+        if let Err(unmade) = whole::write_executable(arguments, &build.bodies, pool) {
+            // Only a report has room for the places.
+            return Err(if arguments.json_diagnostics || arguments.about_output.is_some() {
+                places::failure_afresh(arguments, listed, unmade, pool)
+            } else {
+                Failure::from(unmade.text)
+            });
+        }
         return note_unproved().map_err(Failure::from);
     }
 
@@ -143,7 +151,7 @@ fn build_listed<'a>(
             // This compiles the built crates too, so the size of the source doesn't tell its work.
             pool.grow(most_threads, started);
             pool.set_brief(false);
-            whole::write_executable(arguments, &build.bodies, pool)?;
+            whole::write_executable(arguments, &build.bodies, pool).map_err(|it| it.text)?;
         }
     }
     note_unproved().map_err(Failure::from)

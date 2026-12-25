@@ -179,7 +179,8 @@ answer = service.build("c")
 check("back to one that works", answer["result"] == "ok" and answer["unchanged"], answer)
 write("d", {**GAME, "game/main.rt": MAIN.replace("println!", "std::thread::spawn(|| ()); println!")})
 answer = service.build("d")
-check("what can't be compiled", answer["result"] == "failed" and answer["errors"][0]["code"] == "build", answer)
+check("what can't be compiled", answer["result"] == "failed" and answer["errors"][0]["code"] == "build"
+      and answer["errors"][0]["file"] == "game/main.rt" and answer["errors"][0]["line"] == 6, answer)
 answer = service.build("nowhere")
 check("no folder", answer["result"] == "failed", answer)
 answer = service.build("c", output=f"{folder}/nowhere/out.wasm")
@@ -238,6 +239,12 @@ escapes("#[path] to a link", {"game/main.rs": MAIN.split("\n", 1)[1].replace("mo
 for written in ["../../outside/text", f"{folder}/outside/text"]:
     escapes(f"include_str! {written[:12]}", {"game/ship.rt": SHIP + f'pub const T: &str = include_str!("{written}");\n'})
 escapes("include_str! of a link", {"game/ship.rt": SHIP + 'pub const T: &str = include_str!("t");\n'}, ("game/t", f"{folder}/outside/text"))
+shutil.rmtree(f"{folder}/e", ignore_errors=True)
+write("e", {**GAME, "game/main.rt": SECRET})
+os.mkfifo(f"{folder}/e/game/secret.rt")
+answer = service.build("e")
+check("a pipe isn't read", answer["result"] == "failed" and answer["errors"][0]["file"] == "game/secret.rt", answer)
+shutil.rmtree(f"{folder}/e")
 write("e", GAME)
 os.makedirs(f"{folder}/links", exist_ok=True)
 if not os.path.lexists(f"{folder}/links/c"):
@@ -328,10 +335,51 @@ answer = service.build("l", **{**library, "level": "o3"})
 check("a library with -O3", answer["result"] == "ok" and answer.get("exports") and read(f"{folder}/library.wasm") == library_of("l", "-O3"), answer)
 answer = service.build("l", **{**library, "module": {"stack": 5}})
 check("a stack that can't be", answer["result"] == "failed" and "multiple of 16" in answer["errors"][0]["text"], answer)
-write("l", {"game/lib.rt": LIBRARY.replace("frame.len() as u64", 'println!("x"); frame.len() as u64')})
+PRINTING = LIBRARY.replace("frame.len() as u64", 'println!("x");\n    frame.len() as u64')
+
+
+def LIBRARY_LINE(number):
+    return ([""] + PRINTING.split("\n"))[number]
+
+
+write("l", {"game/lib.rt": PRINTING})
 answer = service.build("l", **library)
-check("a system call in a library", answer["result"] == "failed", answer)
-print("   ", answer["errors"][0]["text"][:200] if answer.get("errors") else answer, flush=True)
+it = answer.get("errors", [{}])[0]
+check("a system call in a library", answer["result"] == "failed" and it.get("code") == "build" and it.get("file") == "game/lib.rt"
+      and LIBRARY_LINE(it.get("line", 0)).startswith("    println!("), answer)
+print("   ", it, flush=True)
+for options, level in ([], "dev"), (["-O3"], "o3"):
+    done = subprocess.run(
+        [compiler, "build", "--unproved", "--target", "wasm32", "--threads", threads, "--wasm-library", "--diagnostic-format", "json", *options,
+         "--library-crates", ",".join(names), "--crate-name", "game", "--output", f"{folder}/none.wasm", *listed,
+         ",".join(["constants=constants/lib.rt", *below]), ",".join(["game=game/lib.rt", *below, "constants"])],
+        cwd=f"{folder}/l", env={**os.environ, "RATTLE_CACHE": f"{folder}/cache"}, capture_output=True, text=True)
+    report = json.loads(done.stdout)
+    place = (report["diagnostics"][0].get("location") or {})
+    check(f"the place in a single build's report, {level}", done.returncode != 0 and report["error_count"] == 1
+          and report["diagnostics"][0]["kind"] == "build" and place.get("file") == "game/lib.rt"
+          and PRINTING.encode()[place["start_byte"]:place["end_byte"]].startswith(b"println!"), report)
+write("l", {"game/ship.rt": """#![dialect(Rust)]
+pub struct Ship { pub x: f64 }
+impl Ship {
+    pub fn place(&self) -> f64 {
+        let near = |by: f64| {
+            (self.x + by)
+                .round()
+        };
+        near(0.5)
+    }
+}
+pub trait Shown { fn show(&self) -> u64; }
+impl Shown for Ship { fn show(&self) -> u64 { self.x.round() as u64 } }
+""", "game/lib.rt": LIBRARY.replace("static mut_free", "mod ship;\nuse ship::Shown;\nstatic mut_free").replace(
+    "frame.len() as u64", "let s = ship::Ship { x: 1.5 };\n    let b: &dyn Shown = &s;\n    frame.len() as u64 + s.place() as u64 + b.show()")})
+for level in ("dev", "o3"):
+    answer = service.build("l", **{**library, "level": level})
+    places = {(it.get("file"), it.get("line"), it.get("column")) for it in answer.get("errors", [])}
+    check(f"the places of what can't be compiled, {level}", answer["result"] == "failed" and ("game/ship.rt", 7, 18) in places
+          and ("game/ship.rt", 13, 54) in places, answer)
+write("l", {"constants/lib.rt": CONSTANTS, "game/lib.rt": LIBRARY.replace("frame.len() as u64", 'println!("x"); frame.len() as u64')})
 answer = service.build("b")
 check("a program after it", answer["result"] == "ok" and "exports" not in answer and read(out) == fresh("b"), answer)
 time.sleep(0.5)
