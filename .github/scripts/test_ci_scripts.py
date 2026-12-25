@@ -676,29 +676,63 @@ class Riding(unittest.TestCase):
         self.assertEqual(train.window_of([]), train.FIRST)
 
     def pull(self, number, **other):
-        return {"number": number, "title": "", "head": "c0ffee", "draft": False, "base": "main", "from": "o/r", "labels": ["train"],
-                "files": ["rattle/a.rt"], "check": "success"} | other
+        return {"number": number, "title": "", "head": "c0ffee", "draft": False, "base": "main", "from": "o/r", "labels": [],
+                "files": ["rattle/a.rt"], "check": "success", "reviewed": False, "has_left": False} | other
+
+    TRUSTED = train.trusted_base("### Trusted base → `X`\n\n```\nrattle/logic/**\nlib/**/specs/**\none.sh\n```\n")
 
     def test_who_may_ride(self):
         pulls = [self.pull(9), self.pull(1), self.pull(2, draft=True), self.pull(3, **{"from": "else/r"}), self.pull(4, **{"from": None}),
                  self.pull(5, check="failure"), self.pull(6, files=[".github/workflows/ci.yml"]), self.pull(7, files=[train.LIST]),
-                 self.pull(8, base="other"), self.pull(10, labels=["train", train.FIXES])]
-        riders, waiting = train.board(pulls, "o/r", 3, True)
+                 self.pull(8, base="other"), self.pull(10, labels=[train.FIXES])]
+        riders, waiting = train.board(pulls, "o/r", 3, True, self.TRUSTED)
         self.assertEqual([it["number"] for it in riders], [1, 7, 9])
         self.assertEqual([it["number"] for it in waiting], [2, 3, 4, 5, 6, 8, 10])
-        self.assertEqual([it["number"] for it in train.board(pulls, "o/r", 3, False)[0]], [10])
+        self.assertEqual([it["number"] for it in train.board(pulls, "o/r", 3, False, self.TRUSTED)[0]], [10])
+
+    def test_the_trusted_base_is_what_the_rules_list(self):
+        for path, is_trusted in {"rattle/logic/a/b.rt": True, "lib/specs/a": True, "lib/x/y/specs/a": True, "one.sh": True,
+                                 "rattle/logical/a": False, "lib/x/specsheet": False, "a/one.sh": False, "onexsh": False}.items():
+            self.assertEqual(bool(self.TRUSTED.fullmatch(path)), is_trusted, path)
+        real = train.trusted_base(train.RULES.read_text(encoding="utf-8"))
+        self.assertTrue(real.fullmatch("rattle/compiler/driver/specs/Allows.antt"))
+        self.assertFalse(real.fullmatch("README.md"))
+        with self.assertRaisesRegex(train.Stop, "no trusted base"):
+            train.trusted_base("# Rules")
+
+    def test_only_what_asks_for_a_person_waits_for_one(self):
+        asks, touches, ok = {"title": "NEEDS_TRUSTED_BASE_REVIEW: t"}, {"files": ["a", "one.sh"]}, {"labels": [train.REVIEWED], "reviewed": True}
+        for pull, reason in [({}, None), (asks, "its title asks"), (touches, "it touches the trusted base"), (asks | ok, None), (touches | ok, None),
+                             (touches | ok | {"reviewed": False}, "pushed to after"), (touches | {"reviewed": True}, "has to put the label"),
+                             (ok | {"title": "REJECT_POLICY: t"}, "against it"), ({"has_left": True}, "after a push")]:
+            found = train.why_not(self.pull(1, **pull), "o/r", self.TRUSTED)
+            self.assertIn(reason, found) if reason else self.assertIsNone(found)
+        riders, _ = train.board([self.pull(1), self.pull(2, **touches, **ok)], "o/r", 3, True, self.TRUSTED)
+        self.assertEqual([it["asks"] for it in riders], [False, True])
 
     def test_what_ci_said_last_counts(self):
         def gh(*words):
             if "check-runs" in words[1]:
                 return "\n".join(json.dumps(it) for it in [{"at": "2", "is": "failure"}, {"at": "1", "is": "success"}])
+            if "/events" in words[1]:
+                return "\n".join(json.dumps(it) for it in labeled)
+            if "/comments" in words[1]:
+                return json.dumps("\n\n".join(train.letter({"after": [], "failures": {}}, told, "main", "run")))
             if "/files" in words[1]:
                 return '"a"\n"b"'
-            if "/issues" in words[1]:
+            if "/pulls?" in words[1]:
                 return "7"
             return json.dumps({"head": {"sha": "h", "repo": None}, "title": "t", "draft": False, "base": {"ref": "main"}, "labels": []})
 
-        found = list(train.ready("o/r", lambda *words: gh(*(words if words[0] == "--paginate" else ("", *words)))))
+        def ready():
+            return list(train.ready("o/r", lambda *words: gh(*(words if words[0] == "--paginate" else ("", *words)))))
+
+        labeled, told = [], "other"
+        found = ready()
+        self.assertEqual((found[0]["reviewed"], found[0]["has_left"]), (False, False))
+        # A second run of the check doesn't undo a review, and a push does.
+        for labeled, told, both in [(["1.5"], "h", (True, True)), (["0.5"], "h", (False, True))]:
+            self.assertEqual((ready()[0]["reviewed"], ready()[0]["has_left"]), both)
         self.assertEqual((found[0]["check"], found[0]["files"], found[0]["from"]), ("failure", ["a", "b"], None))
 
 
@@ -713,7 +747,7 @@ class Landing(Tree):
 
     def rider(self, number, files):
         self.git("checkout", "--quiet", "-B", f"p{number}", self.main)
-        return {"number": number, "title": f"t{number}", "head": self.commit(files)}
+        return {"number": number, "title": f"t{number}", "head": self.commit(files), "asks": False}
 
     def gh(self, *words, body=None):
         self.calls.append((words, body))
@@ -729,7 +763,8 @@ class Landing(Tree):
             return json.dumps({"tree": {"sha": self.tree(address.rpartition("/")[2])}})
         if "/pulls/" in address:
             rider = next(it for it in self.riders if address.endswith(f"/{it['number']}"))
-            return json.dumps({"head": {"sha": rider.get("now", rider["head"])}, "state": "open", "title": rider["title"], "labels": [{"name": "train"}]})
+            return json.dumps({"head": {"sha": rider.get("now", rider["head"])}, "state": "open", "title": rider["title"], "draft": False,
+                               "base": {"ref": "main"}, "labels": rider.get("labels", [])} | rider.get("since", {}))
         return ""
 
     def tree(self, commit):
@@ -756,7 +791,7 @@ class Landing(Tree):
         text = next(body["body"] for words, body in self.calls if words[-1].endswith("/issues/3/comments"))
         self.assertIn("together with #1, #2", text)
         self.assertIn("```\nbad @someone\n```", text)
-        self.assertTrue(any(words[-1].endswith("/issues/3/labels/train") for words, _ in self.calls))
+        self.assertIn(train.mark(self.riders[2]["head"]), text)
 
     def test_it_lands_nothing_else_than_what_passed(self):
         with self.assertRaisesRegex(train.Stop, "not what this would land"):
@@ -767,7 +802,17 @@ class Landing(Tree):
         self.at, self.riders[1]["now"] = self.main, "pushed since"
         with self.assertRaisesRegex(train.Stop, "#2 changed"):
             self.land([2])
+        del self.riders[1]["now"]
+        for since in [{"draft": True}, {"base": {"ref": "other"}}, {"state": "closed"}, {"title": "NEEDS_TRUSTED_BASE_REVIEW: t"}, {"title": "REJECT_POLICY: t"}]:
+            self.riders[1]["since"] = since
+            with self.assertRaisesRegex(train.Stop, "#2 changed"):
+                self.land([2])
+        self.riders[1] |= {"since": {}, "asks": True}
+        with self.assertRaisesRegex(train.Stop, "#2 changed"):
+            self.land([2])
         self.assertEqual(self.merges(), [])
+        self.riders[1]["labels"] = [{"name": train.REVIEWED}]
+        self.assertEqual(self.land([2]), [2])
 
 
 class Trial(Tree):
