@@ -1,0 +1,127 @@
+# Tries jobs pack and release of windows-e2e.yml with what run 51635432162 built from the same sources. Not for merging.
+
+name: windows-pack-try
+
+on:
+  push:
+    branches: [work/win-pack-try]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-pack-try
+  cancel-in-progress: true
+
+jobs:
+  pack:
+    name: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the Linux compiler and the notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-pack
+          path: in
+          run-id: 51635432162
+          github-token: ${{ github.token }}
+
+      - name: Take rattle.exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-rattle
+          path: windows
+          run-id: 51635432162
+          github-token: ${{ github.token }}
+
+      # Twice, since the same compiler has to give the same archive.
+      - name: Pack it
+        run: |
+          set -euo pipefail
+          mkdir -p rattle/build
+          tar --extract --gzip --file in/pack.tar.gz --directory in
+          mv in/rattle in/call-table rattle/build/
+          for folder in dist again; do
+            python3 -B rattle/bootstrap/release/package.py pack --system x86_64-windows --compiler windows/rattle.exe \
+              --library-compiler rattle/build/rattle --notices in/notices "$folder"
+          done
+          cmp dist/*.zip again/*.zip
+          python3 -B rattle/bootstrap/release/package.py finish dist
+          { echo 'Packed, not published:'; echo '```'; cat dist/SHA256SUMS; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Make the test's modules with the Linux compiler and the archive's library
+        run: |
+          set -euo pipefail
+          newest=$(find "$RUNNER_TOOL_CACHE/node" -path '*/bin/node' | sort -V | tail -1)
+          [ -z "$newest" ] || export PATH="${newest%/node}:$PATH"
+          node --version
+          unzip -q dist/*.zip -d unpacked
+          # No path of Windows' older programs may be longer than 260 characters, and a user's folder takes some 60.
+          longest=$(find unpacked -type f -printf '%P\n' | awk 'length > n { n = length } END { print n }')
+          echo "the longest path has $longest characters"
+          [ "$longest" -lt 195 ]
+          rattle/bootstrap/release/wasm_reference.sh rattle/build/rattle unpacked/rattle-* reference
+
+      - name: Hand on the archive, the installer and the checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Hand the reference to job release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release-reference
+          path: reference
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  release:
+    name: release
+    needs: pack
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out line endings as they are
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Take the reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-release-reference
+          path: reference
+
+      - name: Install it and use it
+        shell: powershell
+        run: |
+          # WebAssembly needs a recent Node, which the runner keeps beside its default one.
+          $node = Get-ChildItem "$env:RUNNER_TOOL_CACHE\node\*\x64\node.exe" | Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          & $node.FullName --version
+          powershell -NoProfile -ExecutionPolicy Bypass -File rattle\bootstrap\release\test_release.ps1 -Dist dist -Reference reference -Work "$env:RUNNER_TEMP\release" -Node $node.FullName | Tee-Object test.log
+          $status = $LASTEXITCODE
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Select-String '^(ok|FAILED|\d+ failed)' test.log | ForEach-Object Line | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          exit $status
