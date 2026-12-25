@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""affected.py PUBLISHED OWN BASE [HEAD]: writes two Bazel queries, for the tests of a pull request that changes the compiler.
+"""affected.py PUBLISHED OWN BASE [HEAD]: writes two Bazel queries, for the tests of a pull request.
 affected.py --wasm BASE [HEAD]: prints whether the change reaches the wasm32 backend's own AnTT project (wasm-check.sh).
 
-Every action has the compiler as an input, so when that changes, Bazel's cache has no result for any test or proof.
-All of them take hours. So the light check of a pull request, and of the train, has two parts:
+Every action has the compiler as an input, so when that changes, Bazel's cache has no result for any test or proof,
+until full.yml has run them on main. All of them take hours. So the light check of a pull request, and of the train, has two parts:
 
 - PUBLISHED runs with the compiler that main published last, so what hasn't changed comes from the cache. It has the
   tests and the proofs of each package of the compiler and the library that the change touches, and the tests, without
   proofs, of the crates that name one.
-- OWN runs with the compiler that the change makes. It has SMOKE, a small fixed suite, and the tests in each other
+- OWN runs with the compiler that the change makes, or the published one if it changes none. It has SMOKE, a small fixed suite, and the tests in each other
   package that the change touches.
 
-full.yml runs all the others on main, within the hour. When the compiler is the published one, ci.yml doesn't use this:
-it asks for every test and proof, and Bazel runs those whose inputs changed.
+full.yml runs all the others on main, within the hour.
 """
 
 import subprocess
