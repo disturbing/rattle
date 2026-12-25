@@ -51,6 +51,11 @@ of the module stays the same, byte for byte. A generic function's instances all 
 `mul_add`, and `sin`, `cos`, `exp`, `ln`, `powf` and the other elementary functions built on it, give the same bits as on every
 other target. WebAssembly has no fused multiply-add with one defined result, so `library/core/src/num/fused.wasm32.rt` does it
 in software. That is exact but not proved, and makes these functions 5 to 30 times slower than native ones.
+
+Those of `f32` don't need it for nearly every input, so they are much faster. There, `a * b + c` is rounded twice in the
+first estimate, and nothing proves that the result stays the same. For the 21 functions of one `f32`, **every input was
+compared** with the exact ones: `tests/native/every_f32.sh` does it natively in 16 minutes, for whoever changes them.
+`powf` and `atan2` have two arguments, so only samples of them were compared.
 `tests/native/elementary.rt` prints hashes of their results, to compare a module with a native program.
 ### A library module
 
