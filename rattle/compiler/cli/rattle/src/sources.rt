@@ -9,7 +9,7 @@ use cli::arguments::name_and_path;
 use cli::messages::{allocator_advice, compile_error};
 use cli::{disk, render};
 use driver::{Session, Tests};
-use prover::{Chain, Computed, Crate, Error};
+use prover::{Chain, Computed, Crate, Error, Report};
 use resolve::Expansion;
 use std::collections::BTreeMap;
 
@@ -62,6 +62,11 @@ impl<'a> Sources<'a> {
         &self.krate
     }
 
+    #[never_panics]
+    pub fn ask_about_contracts(&mut self) {
+        self.krate.ask_about_contracts();
+    }
+
     /// Reads a library, whose files are each given as `NAME=PATH`.
     #[never_panics]
     #[unconfined]
@@ -111,7 +116,7 @@ impl<'a> Sources<'a> {
         for error in errors.iter().take(limits::MAX_PRINTED_ERRORS) {
             report.push_str(&match error {
                 Error::Antt(
-                    antt::Error::Rejected { location, message }
+                    antt::Error::Rejected { location, message, .. }
                     | antt::Error::Undefined { location, message },
                 ) => self.diagnostic(*location, message),
                 Error::Antt(antt::Error::Other { message }) => format!("error: {message}\n\n"),
@@ -341,6 +346,96 @@ impl<'a> Sources<'a> {
             });
         }
         render::with_count(&report, errors.len())
+    }
+
+    /// What the `questions` step shows, and the report that it writes. The report has no time, and its lines
+    /// are sorted, so that the same crate gives the same report. With the `folder` of the questions' files, a
+    /// line for each question and each contract left out is shown too.
+    #[never_panics]
+    pub fn questions_report(&self, report: &Report, folder: Option<&str>) -> (String, String) {
+        let (mut shown, mut lines) = (String::new(), Vec::new());
+        for it in &report.warned {
+            let message = it.message();
+            shown.push_str(&self.warning("weak-contract", it.location, &message));
+            let place = self.place_of(it.location);
+            lines.push(format!("warned\t{}\t{place}\t{message}", it.key()));
+        }
+        for it in &report.failed {
+            let why = it.why.lines().next().unwrap_or("");
+            let key = it.weak.key();
+            let message = format!("`{}`: a question failed: {why}", it.weak.function);
+            shown.push_str(&self.warning("question-failed", it.weak.location, &message));
+            let place = self.place_of(it.weak.location);
+            lines.push(format!("failed\t{key}\t{place}\t{why}"));
+        }
+        for it in &report.at_a_limit {
+            let (key, place) = (it.key(), self.place_of(it.location));
+            shown.push_str(&format!(
+                "weak-contracts: {place}: antt gave up at a limit, so this may or may not hold: {key}\n"
+            ));
+            lines.push(format!("at-a-limit\t{key}\t{place}"));
+        }
+        for it in &report.skipped {
+            let place = self.place_of(it.location);
+            lines.push(format!("skipped\t{}\t{place}\t{}", it.function, it.reason));
+        }
+        lines.push(String::from(
+            "note\tno question reads a `panics_only_if`, `total_if`, `io`, starred or `spec` clause, and \
+             none is asked about test code",
+        ));
+        lines.push(format!("summary\t{}", report.summary));
+        lines.sort();
+
+        if let Some(folder) = folder {
+            for it in &report.explained {
+                let place = self.place_of(it.location);
+                shown.push_str(&format!("weak-contracts: explain: {place}: {}", it.line));
+                if let Some((name, _)) = &it.file {
+                    shown.push_str(&format!(" ({folder}/{name})"));
+                }
+                shown.push_str("\n");
+            }
+            for it in &report.skipped {
+                let place = self.place_of(it.location);
+                shown.push_str(&format!(
+                    "weak-contracts: explain: {place}: `{}`: skipped: {}\n",
+                    it.function, it.reason
+                ));
+            }
+        }
+        shown.push_str(&report.summary);
+        shown.push_str("\n");
+
+        let mut written = String::from("weak-contracts report 1\n");
+        for line in lines {
+            written.push_str(&line);
+            written.push_str("\n");
+        }
+        (shown, written)
+    }
+
+    /// A warning with the source that it is about.
+    #[never_panics]
+    fn warning(&self, tag: &str, location: Location, message: &str) -> String {
+        let location = self.krate.place(location);
+        match self.files.get(&location.file()) {
+            Some((path, source)) => {
+                let span = location.span();
+                let shown = render::warning(tag, path, source, span, message);
+                format!("{}\n\n", shown.trim_end())
+            }
+            None => format!("warning[{tag}]: {message}\n\n"),
+        }
+    }
+
+    /// `path:line` of a location, as the report gives it.
+    #[never_panics]
+    fn place_of(&self, location: Location) -> String {
+        let location = self.krate.place(location);
+        match self.files.get(&location.file()) {
+            Some((path, source)) => format!("{path}:{}", source.line(0, location.span())),
+            None => String::from("?"),
+        }
     }
 
     /// The first line of `message` goes above the source, and the others below it.

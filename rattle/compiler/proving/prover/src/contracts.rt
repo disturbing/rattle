@@ -31,6 +31,7 @@ use crate::hiding::{Hiding, Private, Taking, split};
 use crate::layouts::closure_headers;
 use crate::layouts::typing::define_headers;
 use crate::prover::FOR_TESTS;
+use crate::questions::{self, Answer, Inquiry, Materials};
 use crate::select::is_left_out;
 use crate::verdict::owners;
 use crate::{Crate, Error, Layouts, Prover};
@@ -104,6 +105,8 @@ impl Prover {
     ///
     /// An unsupported item is left out, with those that need it. It is an error here only if a clause
     /// names it, and otherwise in the crate's theorem.
+    ///
+    /// With an `inquiry`, which only the `questions` step has, it then asks its questions about the contracts.
     pub fn check_contracts(
         &self,
         source: &Crate<'_>,
@@ -115,8 +118,9 @@ impl Prover {
         below: &[Contracts],
         interfaces: &Interfaces,
         specs: Vec<File>,
+        inquiry: Option<Inquiry<'_>>,
         pool: &Pool,
-    ) -> Result<Checked, Vec<Error>>
+    ) -> Result<(Checked, Option<Answer>), Vec<Error>>
         panics_only_if { AnttMayPanic }
     {
         let krate = source.name;
@@ -132,19 +136,20 @@ impl Prover {
         let mut private = split(krate, closed, &mut stated, pool);
         reader_laws::state(closed, &specs, below, &mut stated, &mut private);
 
-        // Only the theorem step reads these, and antt needs the memory.
-        parallel::drop_all(pool, private.definitions.take_definitions());
-        parallel::drop_all(pool, stated.private_contracts.take_definitions());
+        // Only the theorem step and questions read these, and antt needs the memory.
+        if inquiry.is_none() {
+            parallel::drop_all(pool, private.definitions.take_definitions());
+            parallel::drop_all(pool, stated.private_contracts.take_definitions());
+        }
         parallel::drop_all(pool, validation.checks.take_definitions());
 
-        let Private {
-            types: hidden_types,
-            parts: hidden_parts,
-            ..
-        } = private;
+        let (hidden_types, hidden_parts) = (private.types.clone(), private.parts.clone());
         let Stated {
             mut values,
             mut contracts,
+            private_contracts,
+            questions,
+            unasked,
             owed: all_owed,
             declared,
             derives_on_models,
@@ -174,11 +179,22 @@ impl Prover {
         let Exported { items, summaries } = exported(&headers, &hidden_types)?;
         let typing_headers = define_headers(&mut mir, headers.definitions.items(), &items)?;
 
+        let mut spec_modules = Vec::new();
+        if inquiry.is_some() {
+            spec_modules = questions::spec_modules(&specs);
+        }
         let written = owed::Written::new(specs);
         let debts = owed::Debts::new(all_owed, &written)?;
         let for_tests = written.for_tests(krate);
 
         let mut project = self.project_over(below, interfaces, Step::Contracts);
+        // Questions cite the private contracts, which are checked apart with the same names withheld.
+        let mut beside = None;
+        if inquiry.is_some() {
+            let mut other = self.project_over(below, interfaces, Step::Contracts);
+            declared.withhold_again(&mut other);
+            beside = Some((other, declared.imports().to_vec()));
+        }
         declared.withhold_in(&mut project);
         gather_parts(&mut project, below, krate, "contracts");
         project.add_module(goals::Library::Mir.path(krate), mir);
@@ -232,6 +248,28 @@ impl Prover {
                 let found = with_causes(debts.explain(found), headers.definitions.items(), &errors);
                 with_models(found, &derives_on_models)
             })?;
+        let mut answer = None;
+        if let Some(inquiry) = inquiry
+            && let Some((project, imports)) = beside
+        {
+            let materials = Materials {
+                krate,
+                project,
+                private,
+                private_contracts,
+                questions,
+                unasked,
+                hiding,
+                below,
+                interfaces,
+                checked: &interface,
+                valued: headers.valued.crates.as_slice(),
+                items: headers.definitions.items(),
+                imports,
+                spec_modules,
+            };
+            answer = Some(questions::ask(self, inquiry, materials, pool)?);
+        }
         let private_fields = own_types::private_fields(&headers, &hidden_types)?;
         let checked = Contracts {
             krate: Name::new(krate),
@@ -254,12 +292,13 @@ impl Prover {
             claimed: IdVec::from_vec(claimed.of_definitions().to_vec()),
             specified: IdVec::from_vec(specified(&headers)),
         };
-        Ok((
+        let checked = (
             checked,
             interface,
             passed,
             Layouts::new(krate, layouts, typing_headers, of_closures),
-        ))
+        );
+        Ok((checked, answer))
     }
 
     pub(crate) fn project_over(

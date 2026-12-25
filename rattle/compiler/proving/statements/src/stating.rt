@@ -21,7 +21,7 @@ use crate::{
     Closure, Declared, Error, Feature, Flaw, Ghost, Summaries, Summary, data, functions, opaque,
     traits,
 };
-use antt::{Factor, Location, Module, Signature, Snippet, Term};
+use antt::{Factor, Fields, Location, Module, Signature, Snippet, Term};
 use base::{ItemId, ItemPath, Name, Span, checked};
 use pool::Pool;
 use std::collections::BTreeMap;
@@ -55,6 +55,122 @@ pub struct Stated {
     pub errors: Vec<(ItemId, Location, Error)>,
     /// The crate's own.
     pub marks: Marks,
+    /// Whether to add `questions` and `unasked`, which only the `questions` step reads.
+    pub asks: Asking,
+    /// What the `questions` step asks of the contracts. Nothing cites them.
+    pub questions: Vec<Question>,
+    /// The contracts that the questions leave out, wholly or in part.
+    pub unasked: Vec<Unasked>,
+}
+
+/// What a step needs stated beside the contracts. Only the `questions` step asks.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Asking {
+    Nothing,
+    Questions,
+}
+
+/// The file of each claim that `rattle` writes in a question, until the question gets a number of its own.
+pub const QUESTION_FILE: u32 = u32::MAX - 1;
+
+/// Statements that hold only if a contract says less than it seems to. No module of it has anything else.
+#[derive(Drop)]
+pub struct Question {
+    /// Each statement, with `grind_qf` for its proof. antt accepts it only if the contract is weak.
+    pub module: Module,
+    /// The same again, to confirm a proof with other proofs, and alone. A check takes the module that it reads.
+    pub again: Module,
+    pub alone: Module,
+    /// The function whose contract it is about.
+    pub item: ItemId,
+    pub location: Location,
+    pub weakness: Weakness,
+    /// What the function's clauses name in `specs`. `rattle` unfolds each that antt lets it.
+    pub specs: Vec<Name>,
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum Weakness {
+    /// No arguments meet the function's `requires`.
+    NeverMet,
+    /// This `ensures` holds of any result. It has the clause's name if it has one.
+    AnyResult(Option<Name>),
+    /// No result meets all the `ensures` clauses together. With whether the function has several.
+    NoResult(bool),
+    /// No result meets a `result ≡ E` clause at some arguments that meet the `requires`.
+    NoResultAt {
+        /// As they are said, like "`x` = 255".
+        arguments: String,
+        /// Whether they are the largest of their types, and not zero.
+        takes_largest: bool,
+        /// The clause's name, if it has one.
+        clause: Option<Name>,
+    },
+}
+
+/// The proof of each statement of a question.
+pub(crate) fn grind_qf() -> Term {
+    Term::Tactic(Name::new("grind_qf"), Box::new(Fields::Empty))
+}
+
+/// The modules of one question.
+#[derive(Drop)]
+pub(crate) struct Posed {
+    pub(crate) module: Module,
+    pub(crate) again: Module,
+    pub(crate) alone: Module,
+}
+
+/// A function with a contract that some or all of the questions leave out.
+#[derive(Drop)]
+pub struct Unasked {
+    pub item: ItemId,
+    pub location: Location,
+    pub reason: Omission,
+}
+
+/// Why a question wasn't asked.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Omission {
+    Spec,
+    Async,
+    TraitMethod,
+    Main,
+    Constant,
+    Upcast,
+    OpaqueType,
+    Diverges,
+    NotStated,
+    SpecialClause,
+    ValuesOfAnEnding,
+    ValuesOfThisType,
+    /// `rattle` failed to state a question.
+    Failed,
+}
+
+impl Omission {
+    #[never_panics]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Omission::Spec => "its contract is a `spec`, which no question reads",
+            Omission::Async => "it is `async`",
+            Omission::TraitMethod => "it is a trait's method",
+            Omission::Main => "it is `main`",
+            Omission::Constant => "it is a constant",
+            Omission::Upcast => "it is an upcast",
+            Omission::OpaqueType => "its signature has an opaque type",
+            Omission::Diverges => "it returns `!`, so no question is about its `ensures`",
+            Omission::NotStated => "its `requires` or `ensures` has no statement of its own",
+            Omission::SpecialClause => "no question reads a starred or `io` clause",
+            Omission::ValuesOfAnEnding => {
+                "`result ≡ E` isn't tried at the largest and zero arguments, as it says when it panics or ends"
+            }
+            Omission::ValuesOfThisType => {
+                "`result ≡ E` isn't tried at the largest and zero arguments, as only a `u8` to `u128` result is"
+            }
+            Omission::Failed => "rattle couldn't state the question",
+        }
+    }
 }
 
 /// What an impl claims, and its crate's `proofs/` has to prove.
@@ -121,6 +237,7 @@ pub fn state_crate<'a>(
     mentions: &Mentions,
     marks: crate::summary::Marks,
     summaries: &mut Summaries,
+    asks: Asking,
     pool: &Pool,
 ) -> Stated
     panics_only_if { AnttMayPanic }
@@ -150,7 +267,7 @@ pub fn state_crate<'a>(
     data::pins::find_pin_sources(all, summaries);
 
     let reading_ends = data::ends::find_readers(all, summaries);
-    state_items(krate, written, marks, reading_ends, summaries, pool)
+    state_items(krate, written, marks, reading_ends, summaries, asks, pool)
 }
 
 /// States some of the items again, once `state_crate` has summarized them all.
@@ -160,6 +277,7 @@ pub fn state_items<'a>(
     marks: crate::summary::Marks,
     reading_ends: Vec<ItemId>,
     summaries: &Summaries,
+    asks: Asking,
     pool: &Pool,
 ) -> Stated
     panics_only_if { AnttMayPanic }
@@ -197,6 +315,9 @@ pub fn state_items<'a>(
         shared: None,
         declared: Declared::new(),
         errors,
+        asks,
+        questions: Vec::new(),
+        unasked: Vec::new(),
     };
     stated.values.take_level();
     stated
@@ -574,6 +695,14 @@ pub fn take_target(generated: &mut Module) {
     generated.take_instance(module, "ThisTarget");
 }
 
+/// A module of a question, which is checked beside the crate's contracts, public and private.
+pub fn module_for_questions(krate: &str) -> Module {
+    let mut generated = module_for_clauses(krate);
+    generated.use_module(Library::Contracts.path(krate));
+    generated.use_module(Library::PrivateContracts.path(krate));
+    generated
+}
+
 /// Only the prelude is open, so what an author exports reaches a clause only if the source names it.
 pub fn module_for_clauses(krate: &str) -> Module {
     let mut generated = module_for_any_target();
@@ -790,6 +919,57 @@ impl<'a> Written<'a> {
     fn as_written(&self, text: &str, column: usize, span: Span) -> Term {
         let in_file = Span::new(self.origin().saturating_add(span.start()), span.len());
         let snippet = Snippet::new(text, column, Location::new(self.file, in_file));
+        Term::Snippet(snippet.naming_level(level_in(self.item)))
+    }
+
+    /// Adds a statement of a question, with `by` for its proof.
+    pub(crate) fn require_proof(
+        &self,
+        module: &mut Module,
+        part: &str,
+        binders: Named,
+        ty: Term,
+        by: Term,
+        location: Location,
+    ) {
+        let body = binders.lambdas(by);
+        module.set_signature(signature_with(self.item, self.item));
+        module.define_opaque(
+            &Library::PrivateContracts.name_in(self.item, part),
+            binders.into_pis(ty),
+            body,
+            Some(location),
+        );
+    }
+
+    /// Asks whether antt proves all the statements of `posed`.
+    pub(crate) fn ask(
+        &self,
+        stated: &mut Stated,
+        posed: Posed,
+        specs: Vec<Name>,
+        location: Location,
+        weakness: Weakness,
+    ) {
+        let Posed {
+            module,
+            again,
+            alone,
+        } = posed;
+        stated.questions.push(Question {
+            module,
+            again,
+            alone,
+            item: self.item.id(),
+            location,
+            weakness,
+            specs,
+        });
+    }
+
+    /// A claim that `rattle` writes, and not the author, in the item's scope.
+    pub(crate) fn fact(&self, text: &str) -> Term {
+        let snippet = Snippet::new(text, 0, Location::new(QUESTION_FILE, Span::new(0, 0)));
         Term::Snippet(snippet.naming_level(level_in(self.item)))
     }
 

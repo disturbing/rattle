@@ -12,6 +12,7 @@ use antt::Location;
 use base::{ItemId, Name, SourceFile, Span, checked};
 use expansion::Binding;
 use resolve::Expansion;
+use statements::Asking;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use syntax::{KeptItem, ParsedFile};
@@ -21,6 +22,8 @@ use syntax::{KeptItem, ParsedFile};
 pub struct Crate<'a> {
     pub(crate) name: &'a str,
     pub(crate) computed: Computed,
+    /// Whether to state questions about its contracts too, which only the `questions` step does.
+    pub(crate) asks: Asking,
     files: Vec<File>,
     /// The file of each module, and of each expansion outside a body.
     numbers: BTreeMap<ItemId, u32>,
@@ -47,10 +50,16 @@ impl<'a> Crate<'a> {
         Crate {
             name,
             computed,
+            asks: Asking::Nothing,
             files: Vec::new(),
             numbers: BTreeMap::new(),
             bodies: BTreeMap::new(),
         }
+    }
+
+    #[never_panics]
+    pub fn ask_about_contracts(&mut self) {
+        self.asks = Asking::Questions;
     }
 
     /// The root comes first.

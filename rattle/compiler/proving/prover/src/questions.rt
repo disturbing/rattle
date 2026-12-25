@@ -1,0 +1,1085 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `questions` step: whether antt proves that a contract says less than it seems to. The contracts alone
+//! are asked, before any proof, in modules that nothing else cites, so no question can change what a crate
+//! proves. An answer rests only on a proof that antt accepted.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+mod printer;
+
+use crate::code::antt_name;
+use crate::contracts::{Contracts, Interfaces, gather_parts};
+use crate::hiding::{Hiding, Private};
+use crate::{Error, Prover};
+use antt::{
+    Class, File, Import, Interface, Later, Location, Module, Project, SubtermsMut, Term,
+};
+use base::{ItemId, ItemPath, Name, Span};
+use pool::Pool;
+use statements::{Omission, QUESTION_FILE, Question, Unasked, Weakness};
+use std::collections::BTreeSet;
+use types::Items;
+
+/// The file of the first module of a check. No source's file has so high a number.
+const FIRST_FILE: u32 = 1 << 30;
+
+/// What the `questions` step wants of a crate's contracts.
+#[derive(Clone, Copy)]
+pub struct Inquiry<'a> {
+    /// As the theorem step's `--only`: the functions whose names begin so.
+    pub only: &'a [&'a str],
+    /// Whether to write each question as a file.
+    pub explains: bool,
+    /// How many questions one check takes.
+    pub per_batch: usize,
+    /// A file to check beside the contracts, instead of asking.
+    pub file: Option<&'a str>,
+    /// Proves the questions instead of `grind_qf`, so that tests can see questions fail.
+    pub tactic: Option<&'a str>,
+    /// Confirms each proof in a check of its own, so that tests can see that way too.
+    pub confirms_alone: bool,
+}
+
+#[derive(Drop)]
+pub enum Answer {
+    Report(Report),
+    /// What antt says against `Inquiry::file`, each with its line there. Empty if antt accepts it.
+    File(Vec<(usize, String)>),
+}
+
+/// What the step needs of the check of the crate's contracts.
+pub(crate) struct Materials<'a> {
+    pub(crate) krate: &'a str,
+    /// A project over the crates below, with the names that the crate's snippets may not use.
+    pub(crate) project: Project,
+    pub(crate) private: Private,
+    pub(crate) private_contracts: Module,
+    pub(crate) questions: Vec<Question>,
+    pub(crate) unasked: Vec<Unasked>,
+    pub(crate) hiding: Hiding,
+    pub(crate) below: &'a [Contracts],
+    pub(crate) interfaces: &'a Interfaces,
+    /// What the check of the contracts exported.
+    pub(crate) checked: &'a Interface,
+    /// The crates whose constants and values are restated.
+    pub(crate) valued: &'a [Name],
+    pub(crate) items: &'a Items,
+    pub(crate) imports: Vec<Import>,
+    /// The path of each module of `specs/`, from `specs`.
+    pub(crate) spec_modules: Vec<SpecModule>,
+}
+
+/// A contract that antt proved says nothing, or one of which a question didn't come to an answer.
+#[derive(Drop)]
+pub struct Weak {
+    pub location: Location,
+    /// As `--only` takes it.
+    pub function: String,
+    pub weakness: Weakness,
+}
+
+impl Weak {
+    /// What names this finding in a report, and in a crate's list of accepted warnings.
+    #[never_panics]
+    pub fn key(&self) -> String {
+        let kind = match &self.weakness {
+            Weakness::NeverMet => String::from("never met"),
+            Weakness::AnyResult(Some(name)) => format!("any result: {}", name.as_str()),
+            Weakness::AnyResult(None) => String::from("any result"),
+            Weakness::NoResult(_) => String::from("no result"),
+            Weakness::NoResultAt {
+                takes_largest,
+                clause,
+                ..
+            } => {
+                let values = if *takes_largest { "largest" } else { "zero" };
+                match clause {
+                    Some(name) => format!("no result at {values}: {}", name.as_str()),
+                    None => format!("no result at {values}"),
+                }
+            }
+        };
+        format!("{}: {kind}", self.function.as_str())
+    }
+
+    #[never_panics]
+    pub fn message(&self) -> String {
+        let what = match &self.weakness {
+            Weakness::NeverMet => String::from(
+                "no arguments meet this `requires`, so each `ensures` of the function holds of any result",
+            ),
+            Weakness::AnyResult(Some(name)) => format!(
+                "`{}` holds of any result, so it says nothing about what the function returns",
+                name.as_str()
+            ),
+            Weakness::AnyResult(None) => String::from(
+                "this `ensures` holds of any result, so it says nothing about what the function returns",
+            ),
+            Weakness::NoResult(false) => String::from("no result can meet this `ensures`"),
+            Weakness::NoResult(true) => String::from(
+                "no result can meet this `ensures` together with the function's other `ensures` clauses",
+            ),
+            Weakness::NoResultAt { arguments, .. } => format!(
+                "no result meets this `ensures` where {}, so it says the function doesn't return there",
+                arguments.as_str()
+            ),
+        };
+        format!("`{}`: {what}", self.function.as_str())
+    }
+
+    /// What the question asked.
+    #[never_panics]
+    fn asks(&self) -> String {
+        match &self.weakness {
+            Weakness::NeverMet => String::from("whether no arguments meet `requires`"),
+            Weakness::AnyResult(Some(name)) => {
+                format!("whether `{}` holds of any result", name.as_str())
+            }
+            Weakness::AnyResult(None) => String::from("whether this `ensures` holds of any result"),
+            Weakness::NoResult(_) => String::from("whether no result meets `ensures`"),
+            Weakness::NoResultAt { arguments, .. } => format!(
+                "whether no result meets this `ensures` where {}",
+                arguments.as_str()
+            ),
+        }
+    }
+}
+
+/// A question that couldn't be read or checked.
+#[derive(Drop)]
+pub struct Failure {
+    pub weak: Weak,
+    pub why: String,
+}
+
+/// A contract that wasn't asked about, wholly or in part.
+#[derive(Drop)]
+pub struct Skipped {
+    pub location: Location,
+    pub function: String,
+    pub reason: &'static str,
+}
+
+/// One question, for a reader who wants to see each.
+#[derive(Drop)]
+pub struct Explained {
+    pub location: Location,
+    pub line: String,
+    /// A file's name and text: the question, as antt reads it.
+    pub file: Option<(String, String)>,
+}
+
+/// What one run of the step found.
+#[derive(Drop)]
+pub struct Report {
+    /// The warnings. One says what any further one about the same function would.
+    pub warned: Vec<Weak>,
+    /// Questions that antt gave up on, so it may or may not have a proof of them.
+    pub at_a_limit: Vec<Weak>,
+    pub failed: Vec<Failure>,
+    pub skipped: Vec<Skipped>,
+    /// When explaining, one for each question.
+    pub explained: Vec<Explained>,
+    /// The line that says how much was asked and how much wasn't.
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Outcome {
+    Warned,
+    NotProved,
+    AtALimit,
+    /// antt couldn't read or check the question for a reason other than that it has no proof.
+    Failed,
+}
+
+/// What antt said against a module.
+#[derive(Drop)]
+struct Refusal {
+    /// The made-up file of the module, if the error is in one.
+    file: Option<u32>,
+    /// `None` of an error that isn't a rejection.
+    class: Option<Class>,
+    message: String,
+}
+
+#[derive(Drop)]
+struct Answered {
+    item: ItemId,
+    location: Location,
+    weakness: Weakness,
+    outcome: Outcome,
+    why: String,
+    file: Option<String>,
+}
+
+/// A question that antt has proved once, with the modules that may confirm it.
+#[derive(Drop)]
+struct Candidate {
+    at: usize,
+    file: u32,
+    again: Module,
+    alone: Module,
+    unfolded: Vec<(ItemPath, Name)>,
+}
+
+/// What each question is checked beside.
+#[derive(Drop)]
+struct Asker<'a> {
+    prover: &'a Prover,
+    krate: &'a str,
+    interfaces: &'a Interfaces,
+    below: &'a [Contracts],
+    checked: &'a Interface,
+    /// The crate's private contracts and hidden parts.
+    statements: &'a Interface,
+    hiding: Hiding,
+    /// The modules of the checks go under this.
+    root: ItemPath,
+    pool: &'a Pool,
+}
+
+pub(crate) fn ask(
+    prover: &Prover,
+    inquiry: Inquiry<'_>,
+    materials: Materials<'_>,
+    pool: &Pool,
+) -> Result<Answer, Vec<Error>>
+    panics_only_if { AnttMayPanic }
+{
+    let Materials {
+        krate,
+        mut project,
+        private,
+        private_contracts,
+        questions,
+        unasked,
+        mut hiding,
+        below,
+        interfaces,
+        checked,
+        valued,
+        items,
+        imports,
+        spec_modules,
+    } = materials;
+    let (questions, unasked) = chosen(questions, unasked, items, inquiry.only)?;
+
+    // The private contracts and hidden parts, once, for every question to cite.
+    let stated = statements::Library::PrivateContracts.path(krate);
+    project.add_interface(checked);
+    gather_parts(&mut project, below, krate, "questions");
+    hiding.reveal(&mut project, krate, private);
+    hiding.restate(valued);
+    hiding.add_on(&mut project, stated.clone(), private_contracts, pool);
+    project.export(&goals::Library::Private.path(krate));
+    project.export(&stated);
+    let statements = prover.check_on(project, pool)?;
+
+    let mut asker = Asker {
+        prover,
+        krate,
+        interfaces,
+        below,
+        checked,
+        statements: &statements,
+        hiding,
+        root: stated.child("questions"),
+        pool,
+    };
+    if let Some(text) = inquiry.file {
+        return Ok(Answer::File(asker.check_file(text)));
+    }
+
+    let specs = asker.unfoldable(&questions, &spec_modules);
+
+    let mut answers = Vec::new();
+    let mut waiting = Vec::new();
+    for question in questions {
+        waiting.push(question);
+        if waiting.len() >= inquiry.per_batch {
+            let batch = std::mem::replace(&mut waiting, Vec::new());
+            asker.batch(batch, &specs, &imports, inquiry, &mut answers);
+        }
+    }
+    asker.batch(waiting, &specs, &imports, inquiry, &mut answers);
+    Ok(Answer::Report(report(answers, unasked, items)))
+}
+
+/// With `--only`, only the functions so named are asked about, as their author is editing them.
+fn chosen(
+    questions: Vec<Question>,
+    unasked: Vec<Unasked>,
+    items: &Items,
+    only: &[&str],
+) -> Result<(Vec<Question>, Vec<Unasked>), Vec<Error>> {
+    if only.is_empty() {
+        return Ok((questions, unasked));
+    }
+    let (mut asked, mut left_out) = (Vec::new(), Vec::new());
+    for question in questions {
+        if is_named(question.item, items, only) {
+            asked.push(question);
+        }
+    }
+    for it in unasked {
+        if is_named(it.item, items, only) {
+            left_out.push(it);
+        }
+    }
+    // Saying nothing would look like finding nothing.
+    if asked.is_empty()
+        && left_out.is_empty()
+        && let Some(first) = only.first()
+    {
+        return Err(vec![Error::NoSuchFunction(Name::new(*first))]);
+    }
+    Ok((asked, left_out))
+}
+
+#[never_panics]
+fn is_named(id: ItemId, items: &Items, only: &[&str]) -> bool {
+    let name = name_of(items, id);
+    only.iter().any(|it| name.starts_with(*it))
+}
+
+impl<'a> Asker<'a> {
+    /// A project that has what the modules of a check cite.
+    fn project(&self) -> Project
+        panics_only_if { AnttMayPanic }
+    {
+        let mut project = self.prover.project();
+        for (below, interface) in self.interfaces {
+            if below.as_str() != self.krate {
+                project.add_stored(interface, Later::Shared);
+            }
+        }
+        project.add_interface(self.checked);
+        project.add_interface(self.statements);
+        // What a crate between passed on is found where `statements` found it.
+        gather_parts(&mut project, self.below, self.krate, "questions");
+        project
+    }
+
+    /// What antt says against the modules of `project`, if anything.
+    fn check(&self, mut project: Project) -> Result<(), Vec<Refusal>>
+        panics_only_if { AnttMayPanic }
+    {
+        // A check that exports nothing at all would need every crate's records.
+        let empty = self.root.child("none");
+        project.export(&empty);
+        project.add_module(empty, Module::new());
+        match self.prover.check_on(project, self.pool) {
+            Ok(_) => Ok(()),
+            Err(errors) => Err(refusals(&errors)),
+        }
+    }
+
+    fn check_file(&self, text: &str) -> Vec<(usize, String)>
+        panics_only_if { AnttMayPanic }
+    {
+        let location = Location::new(FIRST_FILE, Span::new(0, text.len().try_into().unwrap_or(0)));
+        let mut project = self.project();
+        project.export(&self.root);
+        project.add_files(self.root.clone(), vec![File::new("Lib.antt", text, location)]);
+        let mut said = Vec::new();
+        if let Err(errors) = self.prover.check_on(project, self.pool) {
+            for error in &errors {
+                match error {
+                    Error::Antt(
+                        antt::Error::Rejected {
+                            location, message, ..
+                        }
+                        | antt::Error::Undefined { location, message },
+                    ) if location.file() == FIRST_FILE => {
+                        let line = line_at(text, location.span().start());
+                        said.push((line, message.clone()));
+                    }
+                    Error::Antt(
+                        antt::Error::Rejected { message, .. }
+                        | antt::Error::Undefined { message, .. }
+                        | antt::Error::Other { message },
+                    ) => said.push((0, message.clone())),
+                    _ => said.push((0, String::from("rattle couldn't check the file"))),
+                }
+            }
+        }
+        said
+    }
+
+    /// Of what the clauses name in `specs`, the definitions that are `unfoldable`, each with the name that
+    /// named it. `specs.a.b` may be `b` of the module `a`, or a field of `a`.
+    fn unfoldable(
+        &mut self,
+        questions: &[Question],
+        spec_modules: &[SpecModule],
+    ) -> Vec<(Name, ItemPath, Name)>
+        panics_only_if { AnttMayPanic }
+    {
+        let mut named = BTreeSet::new();
+        for question in questions {
+            for spec in &question.specs {
+                named.insert(spec.clone());
+            }
+        }
+        let library = statements::Library::Specs.path(self.krate);
+        let mut candidates = Vec::new();
+        for spec in named {
+            readings(&library, spec_modules, &spec, &mut candidates);
+        }
+        if candidates.is_empty() {
+            return candidates;
+        }
+
+        // antt takes an `unfolding` line only for an `unfoldable` definition. All at once, it says which
+        // modules it refuses.
+        let mut project = self.project();
+        for (number, (_, module, item)) in candidates.iter().enumerate() {
+            let probe = probe(module, item, file_of(number));
+            project.add_module(self.root.child(&format!("probe{number}")), probe);
+        }
+        let Err(refused) = self.check(project) else {
+            return candidates;
+        };
+        let is_placed = refused.iter().all(|it| it.file.is_some());
+
+        let mut found = Vec::new();
+        for (number, candidate) in candidates.into_iter().enumerate() {
+            let file = file_of(number);
+            let is_refused = if is_placed {
+                refused.iter().any(|it| it.file == Some(file))
+            } else {
+                let mut project = self.project();
+                let probe = probe(&candidate.1, &candidate.2, file);
+                project.add_module(self.root.child("probe"), probe);
+                self.check(project).is_err()
+            };
+            if !is_refused {
+                found.push(candidate);
+            }
+        }
+        found
+    }
+
+    /// Asks each of `batch` in one check, and confirms what antt proved in another, which it has to accept
+    /// whole. Only that proof makes a warning.
+    fn batch(
+        &mut self,
+        batch: Vec<Question>,
+        specs: &[(Name, ItemPath, Name)],
+        imports: &[Import],
+        inquiry: Inquiry<'_>,
+        answers: &mut Vec<Answered>,
+    )
+        panics_only_if { AnttMayPanic }
+    {
+        if batch.is_empty() {
+            return;
+        }
+        let before = answers.len();
+        let mut project = self.project();
+        let mut waiting = Vec::new();
+        for (number, question) in batch.into_iter().enumerate() {
+            let Question {
+                module,
+                again,
+                alone,
+                item,
+                location,
+                weakness,
+                specs: named,
+                ..
+            } = question;
+            let mut unfolded = Vec::new();
+            for (spec, path, name) in specs {
+                if named.contains(spec) {
+                    unfolded.push((path.clone(), name.clone()));
+                }
+            }
+            let file = file_of(number);
+            let mut module = self.prepare(module, file, &unfolded, inquiry.tactic);
+            let path = self.root.child(&format!("q{number}"));
+            self.hiding.rewrite_on(&path, &mut module, self.pool);
+            let mut text = None;
+            if inquiry.explains {
+                let definitions = module.take_definitions();
+                let own = statements::Library::PrivateContracts.path(self.krate);
+                text = Some(printer::file(own, &definitions, &unfolded, imports, FIRST_FILE));
+                for definition in definitions {
+                    module.add(definition);
+                }
+            }
+            project.add_module(path, module);
+            answers.push(Answered {
+                item,
+                location,
+                weakness,
+                outcome: Outcome::Warned,
+                why: String::new(),
+                file: text,
+            });
+            waiting.push(Candidate {
+                at: before.saturating_add(number),
+                file,
+                again,
+                alone,
+                unfolded,
+            });
+        }
+
+        let refused = match self.check(project) {
+            Ok(()) => Vec::new(),
+            Err(refused) => refused,
+        };
+        // An error that is in no module of the batch may be why any of them has none.
+        let mut stray = None;
+        for refusal in &refused {
+            let mut is_placed = false;
+            for candidate in &waiting {
+                is_placed = is_placed || refusal.file == Some(candidate.file);
+            }
+            if !is_placed {
+                stray = Some(refusal.message.clone());
+            }
+        }
+
+        let mut candidates = Vec::new();
+        for candidate in waiting {
+            let Some(answer) = answers.get_mut(candidate.at) else {
+                continue;
+            };
+            if let Some(why) = &stray {
+                answer.outcome = Outcome::Failed;
+                answer.why = why.clone();
+                continue;
+            }
+            let own = Vec::from_iter(refused.iter().filter(|it| it.file == Some(candidate.file)));
+            if own.is_empty() {
+                candidates.push(candidate);
+            } else {
+                let (outcome, why) = outcome_of(&own);
+                answer.outcome = outcome;
+                answer.why = why;
+            }
+        }
+        self.confirm(candidates, inquiry, answers);
+    }
+
+    fn confirm(
+        &mut self,
+        candidates: Vec<Candidate>,
+        inquiry: Inquiry<'_>,
+        answers: &mut [Answered],
+    )
+        panics_only_if { AnttMayPanic }
+    {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut project = self.project();
+        let mut alone = Vec::new();
+        for (number, candidate) in candidates.into_iter().enumerate() {
+            let Candidate {
+                at,
+                file,
+                again,
+                alone: by_itself,
+                unfolded,
+            } = candidate;
+            let mut module = self.prepare(again, file, &unfolded, inquiry.tactic);
+            let path = self.root.child(&format!("again{number}"));
+            self.hiding.rewrite_on(&path, &mut module, self.pool);
+            project.add_module(path, module);
+            alone.push((at, file, by_itself, unfolded));
+        }
+        if !inquiry.confirms_alone && self.check(project).is_ok() {
+            return;
+        }
+
+        // Each by itself, so that one that antt refuses takes no other with it.
+        for (at, file, module, unfolded) in alone {
+            let mut module = self.prepare(module, file, &unfolded, inquiry.tactic);
+            let path = self.root.child("alone");
+            self.hiding.rewrite_on(&path, &mut module, self.pool);
+            let mut project = self.project();
+            project.add_module(path, module);
+            if let Err(refused) = self.check(project)
+                && let Some(answer) = answers.get_mut(at)
+            {
+                let (outcome, why) = outcome_of(&Vec::from_iter(refused.iter()));
+                answer.outcome = outcome;
+                answer.why = why;
+            }
+        }
+    }
+
+    /// Gives a question's module its own made-up file, so that each error of a check says whose it is.
+    fn prepare(
+        &self,
+        mut module: Module,
+        file: u32,
+        unfolded: &[(ItemPath, Name)],
+        tactic: Option<&str>,
+    ) -> Module {
+        let here = Location::new(file, Span::new(0, 1));
+        let mut moved = statements::module_for_questions(self.krate);
+        for mut definition in module.take_definitions() {
+            definition.location = Some(here);
+            move_to(&mut definition.ty, here, tactic);
+            move_to(&mut definition.body, here, tactic);
+            moved.add(definition);
+        }
+        for (path, name) in unfolded {
+            moved.unfold(path.clone(), name.as_str());
+        }
+        moved
+    }
+}
+
+/// The made-up file of the module at `number` in a check.
+#[never_panics]
+fn file_of(number: usize) -> u32 {
+    FIRST_FILE.saturating_add(number.try_into().unwrap_or(0))
+}
+
+/// Moves what `rattle` wrote of a question into its file.
+fn move_to(term: &mut Term, here: Location, tactic: Option<&str>) {
+    let mut subterms = SubtermsMut::of(term);
+    while let Some(term) = subterms.next() {
+        match term {
+            Term::Snippet(snippet) => {
+                if snippet.location().file() == QUESTION_FILE {
+                    snippet.move_to(here);
+                }
+            }
+            Term::Tactic(name, _) => {
+                if let Some(tactic) = tactic {
+                    *name = Name::new(tactic);
+                }
+            }
+            _ => subterms.enter(term),
+        }
+    }
+}
+
+/// A module of `specs/`, with what its header gives other names or passes on.
+#[derive(Drop)]
+pub(crate) struct SpecModule {
+    /// Its path below `specs`, which is empty for `Lib.antt`.
+    path: Vec<Name>,
+    /// Each `pub use MODULE as NAME` line, as `NAME` and the parts of `MODULE`.
+    aliases: Vec<(Name, Vec<Name>)>,
+    /// Each name of a `pub from MODULE use` line, with the parts of `MODULE` and the item's name there.
+    passed: Vec<(Name, Vec<Name>, Name)>,
+}
+
+impl SpecModule {
+    /// Reads one statement of a header, which may run over lines.
+    #[never_panics]
+    fn read(&mut self, words: &[&str]) {
+        let words = match words {
+            ["unfoldable", rest @ ..] => rest,
+            _ => words,
+        };
+        match words {
+            ["pub", "use", target, "as", name] => {
+                self.aliases.push((Name::new(name), parts_of(target)));
+            }
+            ["pub", "from", target, rest @ ..] => {
+                let mut items = rest.iter().skip_while(|it| **it != "use").skip(1);
+                let mut next = items.next();
+                while let Some(item) = next {
+                    let mut given = *item;
+                    next = items.next();
+                    if next == Some(&"as")
+                        && let Some(name) = items.next()
+                    {
+                        given = *name;
+                        next = items.next();
+                    }
+                    let passed = (Name::new(given), parts_of(target), Name::new(item));
+                    self.passed.push(passed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[never_panics]
+fn parts_of(module: &str) -> Vec<Name> {
+    let mut parts = Vec::new();
+    for part in module.split(".") {
+        parts.push(Name::new(part));
+    }
+    parts
+}
+
+/// Only the header lines that give a name anew are read, so a missed one leaves a spec folded.
+#[never_panics]
+pub(crate) fn spec_modules(specs: &[File]) -> Vec<SpecModule> {
+    let mut modules = Vec::new();
+    for file in specs {
+        let Some(path) = file.path().strip_suffix(".antt") else {
+            continue;
+        };
+        let mut module = SpecModule {
+            path: Vec::new(),
+            aliases: Vec::new(),
+            passed: Vec::new(),
+        };
+        if path != "Lib" {
+            for part in path.split("/") {
+                module.path.push(Name::new(part));
+            }
+        }
+        // A statement starts at the margin, and its further lines don't.
+        let mut statement = Vec::new();
+        for line in file.text().lines() {
+            let code = line.split("--").next().unwrap_or("");
+            if !code.starts_with(" ") {
+                module.read(&statement);
+                statement.clear();
+            }
+            for word in code.split_whitespace() {
+                for name in word.split(",") {
+                    if !name.is_empty() {
+                        statement.push(name);
+                    }
+                }
+            }
+        }
+        module.read(&statement);
+        modules.push(module);
+    }
+    modules
+}
+
+/// The module below `specs` that `parts` name, if they are those of a module of this crate's specs.
+#[never_panics]
+fn own_module<'a>(library: &ItemPath, parts: &'a [Name]) -> Option<&'a [Name]> {
+    parts.strip_prefix(library.names())
+}
+
+#[never_panics]
+fn path_below(library: &ItemPath, below: &[Name]) -> ItemPath {
+    let mut path = library.clone();
+    for name in below {
+        path = path.child(name.as_str());
+    }
+    path
+}
+
+/// Adds each way to read `spec`, as `a.b` of `specs.a.b`, as an item of a module of the crate's specs: through
+/// the names that the headers give modules, as a contract reaches them, to the module that defines the item,
+/// since a line that passes it on may not let it be unfolded.
+#[never_panics]
+fn readings(
+    library: &ItemPath,
+    modules: &[SpecModule],
+    spec: &Name,
+    found: &mut Vec<(Name, ItemPath, Name)>,
+) {
+    let mut below = &[][..];
+    for part in spec.as_str().split(".") {
+        let Some(here) = modules.iter().find(|it| it.path.as_slice() == below) else {
+            return;
+        };
+        let part = Name::new(part);
+
+        let (mut home, mut item, mut at) = (below, part.clone(), here);
+        for _ in 0..modules.len() {
+            let Some((_, from, name)) = at.passed.iter().find(|(given, ..)| *given == item) else {
+                break;
+            };
+            let Some(from) = own_module(library, from) else {
+                break;
+            };
+            let Some(next) = modules.iter().find(|it| it.path.as_slice() == from) else {
+                break;
+            };
+            (home, item, at) = (from, name.clone(), next);
+        }
+        found.push((spec.clone(), path_below(library, home), item));
+
+        // Only a module of this crate's specs is read further.
+        let alias = here.aliases.iter().find(|(name, _)| *name == part);
+        let Some(target) = alias.and_then(|(_, target)| own_module(library, target)) else {
+            return;
+        };
+        below = target;
+    }
+}
+
+/// A module that antt accepts only if `item` of `module` is `unfoldable`.
+fn probe(module: &ItemPath, item: &Name, file: u32) -> Module {
+    let mut probe = Module::new();
+    probe.unfold(module.clone(), item.as_str());
+    let location = Location::new(file, Span::new(0, 1));
+    probe.define("unfolds", Term::Universe(1), Term::Universe(0), Some(location));
+    probe
+}
+
+#[never_panics]
+fn refusals(errors: &[Error]) -> Vec<Refusal> {
+    let mut found = Vec::new();
+    for error in errors {
+        found.push(match error {
+            Error::Antt(antt::Error::Rejected {
+                location,
+                message,
+                class,
+            }) => Refusal {
+                file: Some(location.file()),
+                class: Some(*class),
+                message: message.clone(),
+            },
+            Error::Antt(antt::Error::Undefined { location, message }) => Refusal {
+                file: Some(location.file()),
+                class: None,
+                message: message.clone(),
+            },
+            Error::Antt(antt::Error::Other { message }) => Refusal {
+                file: None,
+                class: None,
+                message: message.clone(),
+            },
+            _ => Refusal {
+                file: None,
+                class: None,
+                message: String::from("rattle couldn't check the question"),
+            },
+        });
+    }
+    found
+}
+
+/// Of a module that antt refused: it failed if antt couldn't read some of it, and else it isn't proved if a
+/// tactic found no proof of some of it. Else antt gave up, or it refused nothing that it could say.
+#[never_panics]
+fn outcome_of(refused: &[&Refusal]) -> (Outcome, String) {
+    let (mut unread, mut unproved, mut bound) = (None, None, None);
+    for refusal in refused {
+        match refusal.class {
+            Some(Class::NothingFound) => unproved = Some(&refusal.message),
+            Some(Class::BoundMet) => bound = Some(&refusal.message),
+            Some(Class::Other) | None => unread = Some(&refusal.message),
+        }
+    }
+    if let Some(why) = unread {
+        (Outcome::Failed, why.clone())
+    } else if let Some(why) = unproved {
+        (Outcome::NotProved, why.clone())
+    } else if let Some(why) = bound {
+        (Outcome::AtALimit, why.clone())
+    } else {
+        (Outcome::Failed, String::from("antt refused it and didn't say why"))
+    }
+}
+
+fn report(answers: Vec<Answered>, unasked: Vec<Unasked>, items: &Items) -> Report {
+    let mut found: Vec<(ItemId, Weak)> = Vec::new();
+    let (mut at_a_limit, mut failed, mut explained) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut asked, mut skipped_functions) = (BTreeSet::new(), BTreeSet::new());
+    let (mut not_proved, mut number) = (0usize, 0usize);
+    for answer in answers {
+        let Answered {
+            item,
+            location,
+            weakness,
+            outcome,
+            why,
+            file,
+        } = answer;
+        let weak = Weak {
+            location,
+            function: name_of(items, item),
+            weakness,
+        };
+        number = number.saturating_add(1);
+        // The questions about some arguments come last, so what makes one needless is known by then. A
+        // failure is told either way.
+        let is_needless = outcome != Outcome::Failed && says_more(&found, item, &weak);
+        if let Some(text) = file {
+            let mut said = match outcome {
+                Outcome::Warned => String::from("warned"),
+                Outcome::NotProved => String::from("not proved"),
+                Outcome::AtALimit => String::from("antt gave up at a limit"),
+                Outcome::Failed => format!("failed: {}", first_line(&why)),
+            };
+            if is_needless {
+                said.push_str(", and another warning says what it would");
+            }
+            let name = format!("{number}-{}.antt", file_name(&weak.function));
+            let header = format!(
+                "-- {}: {}: {said}\n-- antt said: {}\n\n",
+                weak.function.as_str(),
+                weak.asks(),
+                commented(&why)
+            );
+            explained.push(Explained {
+                location,
+                line: format!("`{}`: {}: {said}: {name}", weak.function.as_str(), weak.asks()),
+                file: Some((name, header + &text)),
+            });
+        }
+        if is_needless {
+            continue;
+        }
+        asked.insert(item);
+        match outcome {
+            Outcome::Warned => found.push((item, weak)),
+            Outcome::NotProved => not_proved = not_proved.saturating_add(1),
+            Outcome::AtALimit => at_a_limit.push(weak),
+            Outcome::Failed => failed.push(Failure { weak, why }),
+        }
+    }
+
+    let mut skipped = Vec::new();
+    let mut noted: Vec<(ItemId, Omission)> = Vec::new();
+    for Unasked {
+        item,
+        location,
+        reason,
+    } in unasked
+    {
+        // A method is stated once for each bound that names it.
+        let mut is_new = true;
+        for &(of, why) in &noted {
+            is_new = is_new && (of != item || why != reason);
+        }
+        if !is_new {
+            continue;
+        }
+        noted.push((item, reason));
+
+        let function = name_of(items, item);
+        if reason == Omission::Failed {
+            asked.insert(item);
+            let weak = Weak {
+                location,
+                function,
+                weakness: Weakness::NoResult(false),
+            };
+            failed.push(Failure {
+                weak,
+                why: String::from(reason.reason()),
+            });
+        } else {
+            skipped_functions.insert(item);
+            skipped.push(Skipped {
+                location,
+                function,
+                reason: reason.reason(),
+            });
+        }
+    }
+
+    let mut warned = Vec::new();
+    for (_, it) in found {
+        warned.push(it);
+    }
+    let questions = warned
+        .len()
+        .saturating_add(not_proved)
+        .saturating_add(at_a_limit.len())
+        .saturating_add(failed.len());
+    let summary = format!(
+        "weak-contracts: {} on {}: {} warned, {not_proved} not proved, {} at a limit, {} failed, {} skipped",
+        counted(questions, "question"),
+        counted(asked.len(), "function"),
+        warned.len(),
+        at_a_limit.len(),
+        failed.len(),
+        counted(skipped_functions.len(), "function"),
+    );
+    Report {
+        warned,
+        at_a_limit,
+        failed,
+        skipped,
+        explained,
+        summary,
+    }
+}
+
+#[never_panics]
+fn name_of(items: &Items, id: ItemId) -> String {
+    match items.find(id) {
+        Some(item) => antt_name(&Name::new(item.path().as_str())),
+        None => String::from("?"),
+    }
+}
+
+#[never_panics]
+fn counted(count: usize, noun: &str) -> String {
+    let ending = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{ending}")
+}
+
+#[never_panics]
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("")
+}
+
+/// `text` for a comment of antt's, on as many lines as it has.
+#[never_panics]
+fn commented(text: &str) -> String {
+    let mut commented = String::new();
+    for (number, line) in text.lines().enumerate() {
+        if number > 0 {
+            commented.push_str("\n-- ");
+        }
+        commented.push_str(line);
+    }
+    commented
+}
+
+/// A function's name, of which a file's name can be made.
+#[never_panics]
+fn file_name(function: &str) -> String {
+    let mut name = String::new();
+    for it in function.chars() {
+        name.push(if it.is_ascii_alphanumeric() || it == '-' || it == '_' {
+            it
+        } else {
+            '_'
+        });
+    }
+    name
+}
+
+#[never_panics]
+fn line_at(text: &str, byte: u32) -> usize {
+    let mut line = 1usize;
+    for (at, it) in text.bytes().enumerate() {
+        if it == b'\n' && at < byte as usize {
+            line = line.saturating_add(1);
+        }
+    }
+    line
+}
+
+/// Whether what is already proved says all that a question would find: that no arguments meet the `requires`,
+/// which makes each `ensures` hold of any result, or, of some arguments, that no result meets the `ensures` at any
+/// or that others meet none of this clause.
+#[never_panics]
+fn says_more(found: &[(ItemId, Weak)], item: ItemId, weak: &Weak) -> bool {
+    let is_of_values = matches!(weak.weakness, Weakness::NoResultAt { .. });
+    for (of, earlier) in found {
+        if *of == item {
+            let says = match &earlier.weakness {
+                Weakness::NeverMet => true,
+                Weakness::NoResult(_) => is_of_values,
+                Weakness::NoResultAt { .. } => is_of_values && earlier.location == weak.location,
+                Weakness::AnyResult(_) => false,
+            };
+            if says {
+                return true;
+            }
+        }
+    }
+    false
+}

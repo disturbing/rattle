@@ -12,16 +12,41 @@ Read `rattle/docs/GUIDE.md` once (5,000 tokens). This page adds what the guide l
 
 ## The loop
 
-1. Write the spec, the code and its contracts. Put the default tactic's line in `proofs/Lib.antt`.
+1. Write the spec and the contracts, with `{ loop {} }` for each body, and run `RATTLE_DEV_WEAK_CONTRACTS=only bazel run //PACKAGE:NAME.dev`. It asks whether a contract [says nothing](#weak-contracts), which needs no proof. Mend what it warns of, then write the bodies. Put the default tactic's line in `proofs/Lib.antt`.
 2. From your Bazel module's root, run `bazel run //PACKAGE:NAME.dev`, adding `-- --only PREFIX` for some functions. A small crate takes seconds, so run it after each edit.
-3. The output names each open goal, the facts that it may use, and the text to paste. Never guess a name: copy it. For long output, first filter with `grep -E '^error|^    goal'`.
+3. The output names each open goal, the facts that it may use, and the text to paste. Never guess a name: copy it. For long output, first filter with `2>&1 | grep -E -A4 '^(error|warning)|^    goal|^weak-contracts:'`, which keeps the [weak contracts](#weak-contracts).
 4. Give every loop its invariant first. Then see what the tactic leaves.
 5. For each goal that is left, ask whether it is true from the printed facts. If not, strengthen an invariant or a callee's `ensures`, since a caller never sees a body. If so, add a lemma to the tactic's rule set, or answer that one goal.
-6. You are done when `bazel build` exits with 0. `.dev` gives no verdict, and leaves tests to `NAME.tests.dev`.
+6. You are done when `bazel build` exits with 0, and so does `bazel test //PACKAGE:NAME.weak_contracts_test`. `.dev` gives no verdict, and leaves tests to `NAME.tests.dev`. Then break the body on purpose and check that the build refuses it.
 
 Open goals are normal, and most proofs come to a few short lemmas by induction. A missing library lemma is no dead end: state it and prove it. Close goals one at a time, and expect twenty runs or more. Under a time limit, read the clock with `date` instead of guessing, and use the time that is left.
 
 Never get a pass by weakening a contract, strengthening a `requires`, or adding `proved = False`, `unproved` or `axioms`, unless you were asked to. If a claim can't be proved, say which goal is open and why.
+
+## Weak contracts
+
+A contract can prove and still say nothing. With `RATTLE_DEV_WEAK_CONTRACTS=only`, `.dev` asks each contract whether it does, and warns where AnTT proves it, with `--only` just of the chosen functions. Run it whenever you write or change a contract. An ordinary `.dev` run asks nothing, since an edit of a body can't change the answer. It reads the contracts alone, so a body may be `{ loop {} }` or have no proof yet:
+
+```
+warning[weak-contract]: `half`: this `ensures` holds of any result, so it says nothing about what the function returns
+weak-contracts: 14 questions on 6 functions: 1 warned, 13 not proved, 0 at a limit, 0 failed, 2 functions skipped
+```
+
+| Warning | What it means | Fix |
+|---|---|---|
+| ``this `ensures` holds of any result`` | A caller learns nothing, as from `result ≤ 255` of a `u8` | Say what the result is, or bound it by the arguments |
+| ``no arguments meet this `requires` `` | No caller can call it, so every `ensures` is empty | Two bounds clash, or one clashes with a type. Correct the wrong one |
+| ``no result can meet this `ensures` `` (also `together with` the others) | It can't return, so only a body that never returns proves it | Correct the clause that is wrong. A function that never returns says so with `-> !` |
+| ``no result meets this `ensures` where `x` = 255`` | In `result ≡ E`, `E` doesn't fit the result's type there | Say what happens there: another `E`, a wider result type, or `panics_only_if` if it panics. A `requires` puts the duty on every caller, so add one only if you mean that |
+
+Never silence one by weakening the contract, `proved = False` or `unproved`.
+
+- **The summary line** ends the output again when something was warned or failed. `not proved` is the answer you want. `at a limit` means AnTT gave up, so the clause may or may not hold, and a line says which. `failed` should be 0: AnTT couldn't read a question, so report it with its file. `skipped` counts functions with a contract, or part of one, that isn't asked about. A closure's contract is neither asked about nor counted, since it is in a body.
+- **A warning that looks wrong, or one that you expected and didn't get.** Run with `RATTLE_DEV_WEAK_CONTRACTS=explain`. It prints a line for each question and each contract left out, with what came of it, and writes each question to the file that its line names. `RATTLE_DEV_ASK=FILE bazel run //PACKAGE:NAME.dev` asks one such file again, as you edit it: with `grind_qf` replaced by `?` it shows what is left to prove.
+- **Other settings.** `on` asks and then proves, and `off` leaves out the line that says nothing was asked. `-- --deny-weak-contracts` asks too, and stops before the proofs if anything is warned or failed.
+- **`bazel test //PACKAGE:NAME.weak_contracts_test`** is what CI runs each night, so run it yourself before you send a change. It needs no proof. It fails on a warning and on a failed question. A warning that is meant, as `requires { ⊥ }` on a function that must never be called, goes in the crate's rule with why: `weak_contracts = {"FUNCTION: QUESTION": "why"}`, with the key that the test prints. Whether one is meant is for whoever asked for the contract to say, so ask before you accept your own. A plain `bazel build` asks nothing.
+
+**No warning doesn't mean that a contract is strong.** A function that halves its argument passes with `result ≤ 200`. It asks only `grind_qf`, which misses most non-linear facts. Of your specs it opens only the `unfoldable` ones that a clause names as `specs.item`. It reads no contract of a trait's method, an `async fn`, a closure, a constant or `main`, and no `panics_only_if`, `total_if`, `spec`, starred or `io` clause. The last row's question tries only every unsigned argument at its largest, or at zero, in `u8` to `u128`, and skips a function with `panics_only_if` or `total_if`. So still break the body on purpose.
 
 ## A whole crate
 

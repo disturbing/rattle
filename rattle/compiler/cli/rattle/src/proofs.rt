@@ -13,7 +13,7 @@ use crate::inputs::{Inputs, StoredInputs};
 use crate::sources::Sources;
 use antt::{Interface, StoredInterface};
 use base::{IdVec, Name};
-use cli::arguments::{Arguments, name_and_path};
+use cli::arguments::{Arguments, Step, name_and_path};
 use cli::disk::Summed;
 use cli::header::{self, Kind};
 use cli::steps::{open_summed, whole_crate};
@@ -26,11 +26,15 @@ use limits::{CompilationConfig, DEFAULT_STACK_BYTES, DEFAULT_TABLE_SPACE_BYTES};
 use link_versions::Versions;
 use pool::Pool;
 use prover::{
-    Computed, Contracts, Interfaces, Layers, Layouts, Logic, Prover, Selection, Theorem, all_layers,
+    Answer, Computed, Contracts, Inquiry, Interfaces, Layers, Layouts, Logic, Prover, Selection,
+    Theorem, all_layers,
 };
 use resolve::Expansion;
 use runtime::RuntimeConfig;
 use types::Items;
+
+/// How many questions the `questions` step asks in one check.
+const QUESTIONS_PER_BATCH: usize = 128;
 
 /// An interface with no records begins with its checksum, which ties it to the rest of its file.
 const CHECKSUM_BYTES: usize = 16;
@@ -73,6 +77,8 @@ fn list_in(checked: &str) -> String {
     format!("{checked}/libraries")
 }
 
+/// The `contracts` step, or the `questions` step, which checks the contracts the same way and then asks about
+/// them instead of writing them.
 #[unconfined]
 pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     panics_only_if { AnttMayPanic }
@@ -113,7 +119,34 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
         )?;
     }
 
-    let (contracts, interface, passed, layouts) = prover
+    let asked_file = match arguments.asked_file {
+        Some(path) => Some(
+            String::from_utf8(disk::read(path)?)
+                .map_err(
+                    |_|
+                        panics_only_if { ⊥ }
+                    { format!("error: {path} isn't UTF-8") },
+                )?,
+        ),
+        None => None,
+    };
+    let mut inquiry = None;
+    if matches!(arguments.step, Step::Questions) {
+        sources.ask_about_contracts();
+        inquiry = Some(Inquiry {
+            only: arguments.only.as_slice(),
+            explains: arguments.explain_weak_contracts.is_some(),
+            per_batch: match arguments.questions_per_batch {
+                0 => QUESTIONS_PER_BATCH,
+                given => given,
+            },
+            file: asked_file.as_deref(),
+            tactic: arguments.questions_tactic,
+            confirms_alone: arguments.confirms_alone,
+        });
+    }
+
+    let ((contracts, interface, passed, layouts), answer) = prover
         .check_contracts(
             sources.krate(),
             session.take_definitions(),
@@ -124,6 +157,7 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
             &below,
             &interfaces,
             specs,
+            inquiry,
             pool,
         )
         .map_err(
@@ -131,6 +165,9 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
                 panics_only_if { ⊥ }
             { sources.render(&errors) },
         )?;
+    if let Some(answer) = answer {
+        return answered(arguments, &sources, answer);
+    }
     Ids::new().with_own()?;
     let passed = IdVec::<(), Contracts>::from_vec(passed);
     beside::write(arguments, &known, beside::PASSED, &passed, &mut inputs)?;
@@ -142,6 +179,54 @@ pub fn contracts(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
     let records = SharedBytes::from_vec(records.to_vec());
     beside::write(arguments, &known, beside::RECORDS, &records, &mut inputs)?;
     write_before(&known, arguments.output, inputs, contracts, rest)
+}
+
+/// Shows and writes what the `questions` step found.
+#[never_panics]
+#[unconfined]
+fn answered(
+    arguments: &Arguments<'_>,
+    sources: &Sources<'_>,
+    answer: Answer,
+) -> Result<(), String> {
+    match answer {
+        Answer::File(said) => {
+            let path = arguments.asked_file.unwrap_or("");
+            let mut text = String::new();
+            for (line, message) in &said {
+                text.push_str(&format!("{path}:{line}: {message}\n"));
+            }
+            let verdict = if said.is_empty() {
+                "accepts it, so what it claims holds"
+            } else {
+                "refuses it"
+            };
+            text.push_str(&format!("weak-contracts: {path}: antt {verdict}\n"));
+            disk::write(arguments.output, text.as_bytes())?;
+            disk::warn(&text)
+        }
+        Answer::Report(report) => {
+            let (shown, written) =
+                sources.questions_report(&report, arguments.explain_weak_contracts);
+            if let Some(folder) = arguments.explain_weak_contracts {
+                for it in &report.explained {
+                    if let Some((name, text)) = &it.file {
+                        disk::write(&format!("{folder}/{name}"), text.as_bytes())?;
+                    }
+                }
+            }
+            disk::write(arguments.output, written.as_bytes())?;
+            disk::warn(&shown)?;
+            if arguments.denies_weak_contracts
+                && !(report.warned.is_empty() && report.failed.is_empty())
+            {
+                return Err(String::from(
+                    "error: `--deny-weak-contracts` was given, and a contract is weak or a question failed",
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[never_panics]

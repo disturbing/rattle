@@ -75,6 +75,10 @@ def is_library(ctx):
 def _library_below(ctx):
     return {name: it for dep in ctx.attr.deps for name, it in dep[ProofInfo].library.items()}
 
+def questions_words(ctx):
+    """The options of a `questions` step that name its crate, which are those of its `contracts` step."""
+    return crate_words(ctx, _library_below(ctx).keys())
+
 def contracts_below(ctx):
     """The contracts that a crate's steps read, each with the File beside it.
 
@@ -105,7 +109,7 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
     """All that an action needs to run a step, but for the compiler itself."""
     common = ctx.actions.args()
     common.add(step)
-    common.add_all(crate_words(ctx, _library_below(ctx).keys() if step == "contracts" else []))
+    common.add_all(crate_words(ctx, _library_below(ctx).keys() if step in ("contracts", "questions") else []))
     common.add("--output", output.path)
 
     # A harness has the attributes of its crate's test, but only a few functions.
@@ -145,7 +149,7 @@ def _prover_action(ctx, step, logic, output, threads, arguments, inputs, other_o
 
 def limits_for(ctx, step):
     """A crate with `needs_type_depth` is proved at that depth, so changing the build's doesn't prove it again."""
-    return limit_words(ctx, ctx.attr.needs_type_depth if step in ("contracts", "theorem") else -1)
+    return limit_words(ctx, ctx.attr.needs_type_depth if step in ("contracts", "questions", "theorem") else -1)
 
 def _checked(target):
     if not target[LogicInfo].checked:
@@ -165,7 +169,10 @@ def _run_step(ctx, step, arguments, inputs, other_outputs = [], extension = None
     # antt trusts the cache beside a step's output. Declaring it has Bazel empty it first.
     cache = ctx.actions.declare_directory(output.basename + ".cache")
     action = _prover_action(ctx, step, logic, output, ctx.attr.threads, arguments, [logic.checked] + inputs, other_outputs + [cache])
-    actions_for(ctx).run(executable = ctx.executable._rattle, **action)
+
+    # No release has a report of the questions, so `--define checked=take` mustn't look for one.
+    actions = ctx.actions if step == "questions" else actions_for(ctx)
+    actions.run(executable = ctx.executable._rattle, **action)
     return output
 
 def _in_package(file):
@@ -283,6 +290,16 @@ def prove_crate(ctx, interfaces, codegen_interfaces, is_shared):
         theorem = theorem,
         theorems = depset([linked], transitive = [dep.theorems for dep in deps], order = "postorder"),
     )
+
+def ask_questions(ctx, interfaces, codegen_interfaces):
+    """The report of which of the crate's contracts say nothing, from the contracts alone.
+
+    No step reads it. Only NAME.weak_contracts and its test ask for it.
+    """
+    specs = read_by_contracts(ctx)
+    direct, passed = contracts_below(ctx).keys(), contracts_below(ctx).values()
+    options = _antt_files(ctx, "--antt", "specs", specs)
+    return _run_crate_step(ctx, "questions", interfaces, codegen_interfaces, direct, options, passed + specs, extension = "report")
 
 def prove_and_compile(ctx, proof, options, bodies, other_inputs = [], other_outputs = []):
     """Checks `main`'s contract of the whole program, and compiles the proved MIR. `bodies` only guide the optimizer. Returns the executable's File."""

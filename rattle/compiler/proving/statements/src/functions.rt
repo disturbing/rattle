@@ -26,23 +26,26 @@ use crate::callable::{
     all_constraints, has_traits_spec, is_raised, method_arguments, parameter_count,
 };
 use crate::clauses::{
-    self, all_clauses, all_of, check_keywords, field_names, fields_of, parameter_name,
-    plain_clauses,
+    self, all_clauses, all_of, check_keywords, field_names, fields_of, has_special_clause,
+    parameter_name, plain_clauses,
 };
 use crate::entry::{self, is_main};
 use crate::names::{Library, Named, list, logic, lowered, quote_bool, quote_id};
 use crate::opaque::{is_apart_from_impl, opaque_type_of};
 use crate::scope::{Shape, Value};
-use crate::stating::{Stated, Written};
+use crate::stating::{
+    Asking, Omission, Posed, Stated, Unasked, Weakness, Written, grind_qf, module_for_questions,
+};
 use crate::terms::{Binding, Selection, Terms};
 use crate::traits::default_bodies::{BY_DEFAULT, relied_defaults};
 use crate::traits::generic_methods::{check_generic_method, is_generic_method, own_arguments};
 use crate::{Error, Feature, Ghost, Summary, special};
-use antt::Term;
+use antt::{Location, Module, Term};
 use base::Name;
 use role::{Role, role_of};
+use syntax::Clause;
 pub(crate) use summarizing::{summarize, summarize_unwritten};
-use types::{FunctionRef, Head, OwnerRef};
+use types::{FunctionRef, Head, IntTy, OwnerRef, Scalar};
 
 /// Whether other crates can reach a function. The compiler may call a private lang item for them.
 pub(crate) fn is_exported(function: FunctionRef<'_>) -> bool {
@@ -148,6 +151,10 @@ pub(crate) fn state_function<'a>(
         }
     }
 
+    if stated.asks != Asking::Nothing && has_special_clause(written.syntax) {
+        function.leave_out(stated, Omission::SpecialClause);
+    }
+
     if is_main(written.item.get()) {
         entry::define_claim(written, summary, stated);
         return Ok(());
@@ -204,6 +211,21 @@ fn check_spec<'a>(
     specs::check_binders(written, header, summary, text)
 }
 
+/// What a question states, as one definition of its modules.
+#[derive(Drop)]
+enum Claim {
+    /// That no arguments meet `requires`.
+    NeverMet,
+    /// That this `ensures` clause's definition holds of any result.
+    Holds(String),
+    /// That no result meets all of these.
+    NoneMeets(Vec<String>),
+    /// That arguments with these values meet this `requires` clause's definition.
+    Met(String, Vec<String>),
+    /// That no result meets this where the arguments have these values.
+    NoneAt(String, Vec<String>),
+}
+
 #[derive(Drop)]
 struct Function<'w, 'a> {
     written: &'w Written<'a>,
@@ -228,6 +250,9 @@ impl<'w, 'a> Function<'w, 'a> {
         if let Some(text) = written_spec
             && summary.has_guarantees
         {
+            if stated.asks != Asking::Nothing {
+                self.leave_out(stated, Omission::Spec);
+            }
             if is_main(self.written.item.get()) {
                 self.define_main_triple(stated, text)?;
             } else if summary.is_locking {
@@ -240,11 +265,24 @@ impl<'w, 'a> Function<'w, 'a> {
                 self.define_rules(stated, text)?;
             }
         } else if let Some(future) = &self.header.future() {
+            let syntax = self.written.syntax;
+            if stated.asks != Asking::Nothing
+                && !(plain_clauses(syntax, "requires").is_empty()
+                    && plain_clauses(syntax, "ensures").is_empty())
+            {
+                self.leave_out(stated, Omission::Async);
+            }
             self.define_triple_clause(stated, "requires")?;
             self.define_promises(stated, future)?;
         } else {
             self.define_triple_clause(stated, "requires")?;
             self.define_triple_clause(stated, "ensures")?;
+            if stated.asks != Asking::Nothing {
+                // A question that can't be stated is only noted, so that the flag changes nothing that proves.
+                if self.ask_about_strength(stated).is_err() {
+                    self.leave_out(stated, Omission::Failed);
+                }
+            }
             self.define_ensures_by_default(stated)?;
             self.define_spec_beside(stated)?;
             self.define_guarantee(stated, "total_if")?;
@@ -405,6 +443,332 @@ impl<'w, 'a> Function<'w, 'a> {
         self.define_clause(stated, keyword, &format!("{keyword}-as-written"), whole)?;
         self.define_raised(stated, keyword, binders, values);
         Ok(())
+    }
+
+    /// For `--weak-contracts`: that no arguments meet `f-requires`, that each `ensures` clause holds of any
+    /// result, and that no result meets all of them together. Nothing cites these, so they can't change what the
+    /// crate proves. A contract that isn't asked about is noted in `unasked`.
+    fn ask_about_strength(&mut self, stated: &mut Stated) -> Result<(), Error> {
+        let written = self.written;
+        let required = plain_clauses(written.syntax, "requires");
+        let ensured = plain_clauses(written.syntax, "ensures");
+        if required.is_empty() && ensured.is_empty() {
+            return Ok(());
+        }
+        if let Some(why) = self.why_not_asked() {
+            self.leave_out(stated, why);
+            return Ok(());
+        }
+        let has_requires =
+            !required.is_empty() && is_raised(written.summaries, self.header, "requires")?;
+        let has_ensures =
+            !ensured.is_empty() && is_raised(written.summaries, self.header, "ensures")?;
+        if !required.is_empty() && !has_requires || !ensured.is_empty() && !has_ensures {
+            self.leave_out(stated, Omission::NotStated);
+        }
+
+        if let Some(first) = required.first()
+            && has_requires
+        {
+            let location = written.location_of(first.text());
+            let claims = vec![(String::from("requires-never_met"), Claim::NeverMet)];
+            let posed = self.pose(&claims, has_requires, None, location)?;
+            let specs = named_specs(&required, &ensured);
+            written.ask(stated, posed, specs, location, Weakness::NeverMet);
+        }
+        if !has_ensures {
+            return Ok(());
+        }
+        if self.returns_never()? {
+            self.leave_out(stated, Omission::Diverges);
+            return Ok(());
+        }
+
+        let (result_type, _) = self
+            .terms
+            .split_signature(self.header, &self.terms.scope.own())?;
+        let names = field_names(written.syntax, "ensures");
+        let mut parts = Vec::new();
+        for (index, clause) in ensured.iter().enumerate() {
+            let part = part_of_clause("ensures", &names, index);
+            parts.push(part.clone());
+            let name = match clause.name() {
+                Some(it) => Some(Name::new(it.as_str())),
+                None => None,
+            };
+            let location = written.location_of(clause.text());
+            let claims = vec![(format!("{part}-for_any_result"), Claim::Holds(part))];
+            let posed = self.pose(&claims, has_requires, Some(&result_type), location)?;
+            let specs = named_specs(&required, &ensured);
+            written.ask(stated, posed, specs, location, Weakness::AnyResult(name));
+        }
+
+        if let Some(first) = ensured.first() {
+            let location = written.location_of(first.text());
+            // No clause's name has a `-`, so this is no clause's definition.
+            let claims = vec![(
+                String::from("ensures-for-no_result"),
+                Claim::NoneMeets(parts),
+            )];
+            let posed = self.pose(&claims, has_requires, Some(&result_type), location)?;
+            let specs = named_specs(&required, &ensured);
+            written.ask(
+                stated,
+                posed,
+                specs,
+                location,
+                Weakness::NoResult(ensured.len() > 1),
+            );
+        }
+        self.ask_whether_values_fit(stated, has_requires, &result_type)
+    }
+
+    /// Why no question reads the function's `requires` and `ensures`, if none does.
+    fn why_not_asked(&self) -> Option<Omission> {
+        let written = self.written;
+        if !matches!(self.role, Role::Function) {
+            Some(Omission::TraitMethod)
+        } else if is_main(written.item.get()) {
+            Some(Omission::Main)
+        } else if self.returns_value() {
+            Some(Omission::Constant)
+        } else if self.header.sheds_only_markers() {
+            Some(Omission::Upcast)
+        } else if self.header.get().is_async() {
+            Some(Omission::Async)
+        } else if !crate::opaque::opaque_types_under(written.summaries, written.item).is_empty() {
+            Some(Omission::OpaqueType)
+        } else {
+            None
+        }
+    }
+
+    /// No value is a result of a function that returns `!`, so each `ensures` of one holds vacuously.
+    fn returns_never(&mut self) -> Result<bool, Error> {
+        let (result_type, _) = self
+            .terms
+            .split_signature(self.header, &self.terms.scope.own())?;
+        Ok(matches!(result_type.shape(), Shape::Built(Head::Never)))
+    }
+
+    /// Notes that some or all of the function's contract isn't asked about.
+    fn leave_out(&self, stated: &mut Stated, reason: Omission) {
+        stated.unasked.push(Unasked {
+            item: self.written.item.id(),
+            location: self.written.location(),
+            reason,
+        });
+    }
+
+    /// For each `result ≡ E` clause: whether no value of the result's type meets it where the unsigned arguments
+    /// are all the largest of their types, or all zero. Only a proof answers, so it asks antt both that such
+    /// arguments meet the `requires` and that no result then meets the clause. A function that states when it
+    /// panics or ends isn't asked about, since it may well do so where `E` doesn't fit.
+    fn ask_whether_values_fit(
+        &mut self,
+        stated: &mut Stated,
+        has_requires: bool,
+        result_type: &Value<'a>,
+    ) -> Result<(), Error> {
+        let written = self.written;
+        let required = plain_clauses(written.syntax, "requires");
+        let ensured = plain_clauses(written.syntax, "ensures");
+        let mut gives_a_result = false;
+        for clause in &ensured {
+            gives_a_result = gives_a_result || gives_the_result(clause.text().as_str());
+        }
+        if !gives_a_result || !is_integer(result_type) {
+            return Ok(());
+        }
+        if states_how_it_ends(written.syntax) {
+            self.leave_out(stated, Omission::ValuesOfAnEnding);
+            return Ok(());
+        }
+        if limit_of_type(result_type).is_none() {
+            self.leave_out(stated, Omission::ValuesOfThisType);
+            return Ok(());
+        }
+
+        let (_, parameters) = self
+            .terms
+            .split_signature(self.header, &self.terms.scope.own())?;
+        let mut arguments = Vec::new();
+        for (index, parameter) in parameters.iter().enumerate() {
+            let name = parameter_name(written.syntax, self.header, index)?;
+            if name != "_"
+                && let Some((_, largest)) = limit_of_type(parameter)
+            {
+                arguments.push((name, largest));
+            }
+        }
+        // Without one, this is the question whether any result meets the clause.
+        if arguments.is_empty() {
+            return Ok(());
+        }
+
+        let required_names = field_names(written.syntax, "requires");
+        let ensured_names = field_names(written.syntax, "ensures");
+        for (index, clause) in ensured.iter().enumerate() {
+            if !gives_the_result(clause.text().as_str()) {
+                continue;
+            }
+            let part = part_of_clause("ensures", &ensured_names, index);
+            let location = written.location_of(clause.text());
+
+            for takes_largest in [true, false] {
+                let (mut values, mut shown) = (Vec::new(), Vec::new());
+                for (name, largest) in &arguments {
+                    let value = if takes_largest { *largest } else { "0" };
+                    values.push(format!("«{name}» ≡ {value}"));
+                    shown.push(format!("`{name}` = {value}"));
+                }
+                let corner = if takes_largest {
+                    "at_largest"
+                } else {
+                    "at_zero"
+                };
+
+                let mut claims = Vec::new();
+                // The arguments meet each `requires`.
+                if has_requires {
+                    for at in 0..required.len() {
+                        let condition = part_of_clause("requires", &required_names, at);
+                        claims.push((
+                            format!("{condition}-{corner}"),
+                            Claim::Met(condition, values.clone()),
+                        ));
+                    }
+                }
+                // And no result then meets the clause.
+                claims.push((
+                    format!("{part}-{corner}"),
+                    Claim::NoneAt(part.clone(), values),
+                ));
+
+                let posed =
+                    self.pose(&claims, has_requires, Some(result_type), location)?;
+                let specs = named_specs(&required, &ensured);
+                let weakness = Weakness::NoResultAt {
+                    arguments: shown.join(" and "),
+                    takes_largest,
+                    clause: clause.name().map(|it| Name::new(it.as_str())),
+                };
+                written.ask(stated, posed, specs, location, weakness);
+            }
+        }
+        Ok(())
+    }
+
+    /// The modules of a question that states each of `claims` under its name.
+    fn pose(
+        &mut self,
+        claims: &[(String, Claim)],
+        has_requires: bool,
+        result: Option<&Value<'a>>,
+        location: Location,
+    ) -> Result<Posed, Error> {
+        let written = self.written;
+        let mut module = module_for_questions(written.item.krate());
+        let mut again = module_for_questions(written.item.krate());
+        let mut alone = module_for_questions(written.item.krate());
+        for (name, claim) in claims {
+            for proved in [&mut module, &mut again, &mut alone] {
+                let (binders, ty) = self.statement(claim, has_requires, result)?;
+                written.require_proof(proved, name, binders, ty, grind_qf(), location);
+            }
+        }
+        Ok(Posed {
+            module,
+            again,
+            alone,
+        })
+    }
+
+    /// The binders and the claim of one statement.
+    fn statement(
+        &mut self,
+        claim: &Claim,
+        has_requires: bool,
+        result: Option<&Value<'a>>,
+    ) -> Result<(Named, Term), Error> {
+        let written = self.written;
+        match claim {
+            Claim::NeverMet => {
+                let (binders, _) = self.question_binders(true, None)?;
+                Ok((binders, logic("⊥")))
+            }
+            Claim::Holds(part) => {
+                let (binders, count) = self.question_binders(has_requires, result)?;
+                Ok((binders, self.applied(part, count.saturating_add(1))))
+            }
+            Claim::NoneMeets(parts) => {
+                // Each clause is a fact of its own, so grind_qf can use one even if it can't read another.
+                let (mut binders, count) = self.question_binders(has_requires, result)?;
+                for part in parts {
+                    push_fact(&mut binders, self.applied(part, count.saturating_add(1)));
+                }
+                Ok((binders, logic("⊥")))
+            }
+            Claim::Met(condition, values) => {
+                let (mut binders, count) = self.question_binders(false, None)?;
+                push_facts(written, &mut binders, values);
+                Ok((binders, self.applied(condition, count)))
+            }
+            Claim::NoneAt(part, values) => {
+                let (mut binders, count) = self.question_binders(has_requires, result)?;
+                push_facts(written, &mut binders, values);
+                push_fact(&mut binders, self.applied(part, count.saturating_add(1)));
+                Ok((binders, logic("⊥")))
+            }
+        }
+    }
+
+    /// The function's definition `part` at the first `count` of a question's binders.
+    fn applied(&self, part: &str, count: usize) -> Term {
+        let mut claim = self.library.cite(self.written.item, &self.name_for(part));
+        for variable in 0..count {
+            claim = claim.apply(Term::Local(variable));
+        }
+        claim
+    }
+
+    /// A question's binders: those of `f-requires`, then `result` if it has one, then the facts of each value's
+    /// range that its type gives, and if `meeting`, that the arguments meet `f-requires`. With how many come
+    /// before `result`. grind_qf reads only the facts that come after every value.
+    /// Each fact has a name of its own, since it reads only the last of those that share one.
+    fn question_binders(
+        &mut self,
+        meeting: bool,
+        result: Option<&Value<'a>>,
+    ) -> Result<(Named, usize), Error> {
+        let (binders, values, _) = self.clause_binders("requires")?;
+        let count = binders.len().saturating_add(values.len());
+        let mut all = binders.then(values);
+        if let Some(ty) = result {
+            all.push("result", self.terms.value_type(ty)?);
+        }
+        let (_, parameters) = self
+            .terms
+            .split_signature(self.header, &self.terms.scope.own())?;
+        for (index, parameter) in parameters.iter().enumerate() {
+            let name = parameter_name(self.written.syntax, self.header, index)?;
+            // The result hides a parameter called `result`, so its range would be said of the result.
+            if (result.is_none() || name != "result")
+                && let Some(fact) = range_of(self.written, name, parameter)
+            {
+                push_fact(&mut all, fact);
+            }
+        }
+        if let Some(ty) = result
+            && let Some(fact) = range_of(self.written, "result", ty)
+        {
+            push_fact(&mut all, fact);
+        }
+        if meeting {
+            let fact = self.applied("requires-as-written", count);
+            push_fact(&mut all, fact);
+        }
+        Ok((all, count))
     }
 
     /// `f-ensures`, at the logic's level, from `f-ensures-as-written`.
@@ -756,4 +1120,116 @@ impl<'w, 'a> Function<'w, 'a> {
             Selection::Plain,
         )
     }
+}
+
+/// Where one of a keyword's clauses is defined. A lone clause with no name has no definition of its own.
+fn part_of_clause(keyword: &str, names: &[Name], index: usize) -> String {
+    match names.get(index) {
+        Some(name) => format!("{keyword}-{}", name.as_str()),
+        None => format!("{keyword}-as-written"),
+    }
+}
+
+/// Whether a clause is written as `result ≡ E`. A wrong answer only changes what is asked, since each question
+/// is about the clause as a whole.
+fn gives_the_result(text: &str) -> bool {
+    match text.trim_start().strip_prefix("result") {
+        Some(rest) => rest.trim_start().starts_with("≡"),
+        None => false,
+    }
+}
+
+/// Whether it says when it panics, or when it neither panics nor runs forever.
+fn states_how_it_ends(item: Option<syntax::Item<'_>>) -> bool {
+    for clause in all_clauses(item) {
+        let keyword = clause.keyword().as_str();
+        if keyword == "panics_only_if" || keyword == "total_if" {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the clauses name in `specs`: of `specs.a.b`, both `a` and `a.b`, since either may be the definition and
+/// what follows it its fields. These are only spelled out, since a step records each `ItemPath` that it makes in
+/// what it writes, and the flag mustn't change that.
+fn named_specs(required: &[Clause<'_>], ensured: &[Clause<'_>]) -> Vec<Name> {
+    let mut found: Vec<Name> = Vec::new();
+    for clauses in [required, ensured] {
+        for clause in clauses {
+            for word in clause.text().as_str().split(|it: char| ends_a_word(it)) {
+                let Some(path) = word.strip_prefix("specs.") else {
+                    continue;
+                };
+                let mut named = String::new();
+                for part in path.split(".") {
+                    if part.is_empty() {
+                        break;
+                    }
+                    if !named.is_empty() {
+                        named.push('.');
+                    }
+                    named.push_str(part);
+                    let spec = Name::new(&named);
+                    if !found.contains(&spec) {
+                        found.push(spec);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn ends_a_word(it: char) -> bool {
+    matches!(
+        it,
+        ' ' | '\n' | '\t' | '\r' | '(' | ')' | '{' | '}' | '[' | ']' | '⟨' | '⟩' | ',' | ';'
+    )
+}
+
+/// Adds a fact of a question under a name of its own, which no name of the source can be.
+fn push_fact(binders: &mut Named, fact: Term) {
+    let name = format!("fact-{}", binders.len());
+    binders.push(&name, fact);
+}
+
+/// Adds each claim as a fact that `rattle` writes.
+fn push_facts(written: &Written<'_>, binders: &mut Named, claims: &[String]) {
+    for claim in claims {
+        push_fact(binders, written.fact(claim));
+    }
+}
+
+fn is_integer(ty: &Value<'_>) -> bool {
+    matches!(ty.shape(), Shape::Built(Head::Scalar(Scalar::Int(_))))
+}
+
+/// Of an unsigned type of fixed width: `2^width` and the largest value. No other type has them here.
+fn limit_of_type(ty: &Value<'_>) -> Option<(&'static str, &'static str)> {
+    let Shape::Built(Head::Scalar(Scalar::Int(int))) = ty.shape() else {
+        return None;
+    };
+    match int {
+        IntTy::U8 => Some(("256", "255")),
+        IntTy::U16 => Some(("65536", "65535")),
+        IntTy::U32 => Some(("4294967296", "4294967295")),
+        IntTy::U64 => Some(("18446744073709551616", "18446744073709551615")),
+        IntTy::U128 => Some((
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211455",
+        )),
+        _ => None,
+    }
+}
+
+/// That a value of an unsigned type of fixed width is below `2^width`, as its type says. Other types give no
+/// fact, which only leaves a question harder to prove.
+fn range_of(written: &Written<'_>, name: &str, ty: &Value<'_>) -> Option<Term> {
+    let (limit, _) = limit_of_type(ty)?;
+    if name == "_" {
+        return None;
+    }
+    // A parameter's name may be a word that antt reserves, such as `open`, so it is escaped.
+    Some(written.fact(&format!("«{name}» < {limit}")))
 }

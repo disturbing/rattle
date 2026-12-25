@@ -899,3 +899,33 @@ fn refuses_a_cache_that_saw_a_fault() {
     std::fs::write(cache.join("fault"), []).unwrap();
     assert!(!is_accepted());
 }
+
+/// Checks a file of `text`, and gives its first error.
+fn refusal(step: &str, text: &str) -> Error {
+    let claims = path(&["First", "claims"]);
+    let mut files = Files::default();
+    let lines = format!("from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌\n{text}\n");
+    files.add("Lib.antt", &lines, PROOF_FILE);
+
+    let mut project = Project::default();
+    project.add_files(&claims, files);
+    project.export(&claims);
+    check(project, step).unwrap_err()
+}
+
+#[test]
+fn says_whether_it_found_no_proof_or_gave_up() {
+    let claim = "claim : (x : ℕ) → x < 8 → x < 4\nclaim = λ x. λ h. grind_qf";
+    let found_none = refusal("false", claim);
+    assert!(found_none.found_nothing() && !found_none.met_a_bound(), "{found_none:?}");
+
+    // It is true, and `grind_qf` isn't let take more than one step.
+    let claim = "claim : (a b c : ℕ) → a < b → b < c → a + 2 ≤ c\n\
+                 claim = λ a. λ b. λ c. λ f. λ g. grind_qf steps 1";
+    let gave_up = refusal("limit", claim);
+    assert!(gave_up.met_a_bound() && !gave_up.found_nothing(), "{gave_up:?}");
+
+    let claim = "claim : (x : ℕ) → x < missing\nclaim = λ x. grind_qf";
+    let unread = refusal("unread", claim);
+    assert!(!unread.found_nothing() && !unread.met_a_bound(), "{unread:?}");
+}
