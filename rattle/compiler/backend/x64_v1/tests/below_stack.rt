@@ -1,0 +1,43 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The link refuses to call a routine where a function keeps something below `rsp`, also if only a jump back leads
+//! there. Built with `x64_v1` and the crates below it, this ends with 0.
+
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Object, Symbol};
+use pool::Pool;
+use x64_v1::Error;
+
+const COUNT: [u8; 5] = [0xF3, 0x48, 0x0F, 0xB8, 0xC7]; // popcnt rax, rdi
+const KEEP: [u8; 5] = [0x48, 0x89, 0x44, 0x24, 0xF8]; // mov [rsp - 8], rax
+const LOWER: [u8; 4] = [0x48, 0x83, 0xEC, 0x10]; // sub rsp, 16
+
+/// `jne` back to the function's first instruction, from this offset.
+fn back(from: u8) -> [u8; 2] {
+    [0x75, 0u8.wrapping_sub(from).wrapping_sub(2)]
+}
+
+/// Whether the link takes the function. It runs off its end, so each register counts as used there, and `popcnt` has
+/// to become a call.
+fn takes(parts: &[&[u8]]) -> bool {
+    let declaration = Declaration::new(Symbol::Function(ItemId::root("f")), Name::new("f"), Vec::new());
+    let code = Contents::Code(Code::new(parts.concat(), Vec::new()));
+    let object = Object::new(vec![Definition::new(declaration, code)], Vec::new());
+    match x64_v1::lower::lower(&[object], &Pool::new(1)) {
+        Ok(_) => true,
+        Err(Error::NoRoom(..)) => false,
+        Err(_) => panic!("another error"),
+    }
+}
+
+fn main() {
+    assert!(takes(&[&COUNT]));
+    assert!(takes(&[&COUNT, &back(5)]));
+    assert!(takes(&[&COUNT, &KEEP]));
+    assert!(!takes(&[&KEEP, &COUNT]));
+    assert!(!takes(&[&COUNT, &KEEP, &back(10)]));
+    assert!(takes(&[&KEEP, &LOWER, &COUNT]));
+    assert!(takes(&[&COUNT, &KEEP, &LOWER, &back(14)]));
+    println!("below_stack: ok");
+}

@@ -35,6 +35,14 @@ echo hello | bazel run //tests/programs/cat   # prove a program that copies its 
 bazel test //tests/runner/stack:stack_test    # run a crate's #[test] functions
 ```
 
+AVX2 is part of the processor, so it can't be installed. Intel has had it since Haswell (2013) and AMD since Excavator (2015), though not in every small or cheap model. The usual compiler, and the programs that it makes for x86-64, need the whole of x86-64-v3: AVX2, BMI1, BMI2, FMA and LZCNT. The compiler checks for them before anything else. **The programs don't check,** because a check would change verified output. On an older processor most of them stop with SIGILL, but some give wrong numbers first, since it takes LZCNT and TZCNT for other instructions. For such processors there is [another build of the compiler](#processors-without-avx2). This prints `avx2` if Linux sees it:
+
+```sh
+grep -o -m 1 -w avx2 /proc/cpuinfo
+```
+
+If the processor has it and this prints nothing, you are probably in a virtual machine that hides it. Have the machine pass the processor's features through, as QEMU does with `-cpu host`.
+
 The first build checks the logic and standard library, which takes about 5 minutes on 12 cores. See [`tests/outside`](tests/outside) for how to use Rattle from your own Bazel module.
 
 ## Building without proofs
@@ -65,6 +73,13 @@ Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of me
 ```
 
 This builds AnTT with Cargo, uses AnTT to build a first compiler, and then rebuilds the compiler with itself four times, checking that the last two builds match byte for byte. The result is in `build/rattle`. A healthy run can be silent for an hour, and it prints a harmless note that some functions aren't compiled. After editing the compiler or the logic, run `./bootstrap.sh build/rattle` to rebuild from your existing compiler in about 45 minutes.
+
+
+### Processors without AVX2
+
+After `./bootstrap.sh`, `bootstrap/x64_v1.sh` makes a second compiler, `build/x64_v1/bin/rattle`, that runs on every x86-64 processor. It takes the same commands. It checks proofs and gives verdicts as the usual one does, and an executable with a verdict still needs x86-64-v3 to run.
+
+Its `build --unproved` and `link --unproved` make programs that run on every x86-64 processor too, unless they get `--cpu x86-64-v3`. No theorem covers those executables, so there is no verdict for them. They are about as fast as a dev build, but fused multiply-adds of `f64` are several times slower, and `exp`, `ln`, `powf`, `sin` and the like, which use them, are 10 to 20 times slower. `-O3` needs `--cpu x86-64-v3`.
 
 ## Testing
 

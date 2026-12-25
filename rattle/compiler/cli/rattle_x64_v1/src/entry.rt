@@ -1,0 +1,58 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The compiler's image starts with a check for AVX2 and the like (bootstrap/image/start.rs), which a program for older
+//! processors has to go without. Its code begins with a jump over a mark, and then comes the jump to libc's start.
+
+const MARK: &[u8] = b"rattle-x64-v3 ";
+/// Where the mark is, and the jump after it.
+const MARK_START: usize = 2;
+const JUMP_START: usize = 16;
+
+/// The field of an ELF header that has the entry's address.
+const ENTRY: usize = 24;
+const SEGMENTS: usize = 32;
+const SEGMENT_COUNT: usize = 56;
+const SEGMENT_BYTES: usize = 56;
+const PT_LOAD: u64 = 1;
+
+/// Makes the second jump the entry. It changes nothing in an image with no such check, or in a damaged one.
+pub fn skip_check(image: &mut [u8]) {
+    let Some(entry) = checked_entry(image) else {
+        return;
+    };
+    let moved = entry.wrapping_add(JUMP_START as u64).to_le_bytes();
+    for index in 0..moved.len() {
+        image[ENTRY.wrapping_add(index)] = moved[index];
+    }
+}
+
+fn checked_entry(image: &[u8]) -> Option<u64> {
+    let entry = number(image, ENTRY, 8)?;
+    let start = number(image, SEGMENTS, 8)?;
+    for index in 0..number(image, SEGMENT_COUNT, 2)? {
+        let segment = usize::try_from(start.checked_add(index.checked_mul(SEGMENT_BYTES as u64)?)?).ok()?;
+        let field = |offset: usize| number(image, segment.checked_add(offset)?, 8);
+        if number(image, segment, 4)? != PT_LOAD {
+            continue;
+        }
+        let (offset, address, size) = (field(8)?, field(16)?, field(32)?);
+        if entry < address || entry.wrapping_sub(address) >= size {
+            continue;
+        }
+        let code = usize::try_from(offset.checked_add(entry.wrapping_sub(address))?).ok()?;
+        let mark = code.checked_add(MARK_START)?;
+        let found = image.get(mark..mark.checked_add(MARK.len())?)?;
+        return if found == MARK { Some(entry) } else { None };
+    }
+    None
+}
+
+/// A number of so many bytes.
+fn number(image: &[u8], start: usize, len: usize) -> Option<u64> {
+    let mut value = 0u64;
+    for &byte in image.get(start..start.checked_add(len)?)?.iter().rev() {
+        value = value << 8 | byte as u64;
+    }
+    Some(value)
+}

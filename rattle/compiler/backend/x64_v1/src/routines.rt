@@ -1,0 +1,224 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Routines that stand for an instruction where its function has no register to lend, or where they are long. Each
+//! changes only the register that the instruction writes, and maybe the flags.
+
+use crate::lanes::{self, Needs, Operation, Rounding};
+use crate::lower::register;
+use crate::writer::{Operand, RAX, RCX, RDX, Writer};
+use crate::{counts, fused, quick};
+use assembler::Precision;
+use base::{ItemId, Name};
+use object::{Code, Contents, Declaration, Definition, Field, Relocation, Runtime, Symbol};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Routine {
+    /// `popcnt` of 64 bits.
+    Ones { to: u8, from: u8 },
+    Lanes { operation: Operation, to: u8, from: u8 },
+    Round { is_double: bool, mode: u8, to: u8, from: u8 },
+    /// `xmm0 = xmm1 * xmm2 + xmm0`, rounded once.
+    MulAdd { is_double: bool },
+    /// The same for any registers, on one float, with these registers lent.
+    Quick { is_double: bool, to: u8, left: u8, right: u8, spare: [u8; 5], general: u8 },
+    /// The same with none lent, and for each lane if it is packed.
+    Fused { is_double: bool, is_packed: bool, to: u8, left: u8, right: u8 },
+}
+
+/// The most that one takes of the stack, with those that it calls and their return addresses.
+pub const STACK_BYTES: u32 = 512;
+
+impl Routine {
+    fn name(&self) -> String {
+        match *self {
+            Routine::Ones { to, from } => format!("x64_v1_popcnt_{to}_{from}"),
+            Routine::Lanes { operation, to, from } => {
+                let Operation { prefix, opcode, is_wide, by } = operation;
+                format!("x64_v1_lanes_{prefix}_{opcode}_{}_{by}_{to}_{from}", is_wide as u8)
+            }
+            Routine::Round { is_double, mode, to, from } => {
+                format!("x64_v1_round{}_{mode}_{to}_{from}", if is_double { "sd" } else { "ss" })
+            }
+            Routine::MulAdd { is_double } => format!("x64_v1_mul_add_{}", if is_double { "sd" } else { "ss" }),
+            Routine::Quick { is_double, to, left, right, spare: [a, b, c, d, e], general } => {
+                let kind = if is_double { "sd" } else { "ss" };
+                format!("x64_v1_quick{kind}_{to}_{left}_{right}_{a}_{b}_{c}_{d}_{e}_{general}")
+            }
+            Routine::Fused { is_double, is_packed, to, left, right } => {
+                let kind = match (is_packed, is_double) {
+                    (false, false) => "ss",
+                    (false, true) => "sd",
+                    (true, false) => "ps",
+                    (true, true) => "pd",
+                };
+                format!("x64_v1_fused{kind}_{to}_{left}_{right}")
+            }
+        }
+    }
+
+    /// Any object may name a runtime's symbol without importing it. No system call has such a name.
+    pub fn symbol(&self) -> Symbol {
+        Symbol::Runtime(Runtime::SystemCall(ItemId::root(&self.name())))
+    }
+
+    /// `None` if there isn't one for these registers.
+    pub fn define(&self) -> Option<(Definition, Vec<Routine>)> {
+        let (code, calls) = match *self {
+            Routine::Ones { to, from } => (counts::count_ones(register(to)?, register(from)?), Vec::new()),
+            Routine::MulAdd { is_double } => {
+                (fused::mul_add(if is_double { Precision::Double } else { Precision::Single }), Vec::new())
+            }
+            Routine::Lanes { operation, to, from } => finish(lanes(&operation, to, from))?,
+            Routine::Round { is_double, mode, to, from } => {
+                finish(round(&Rounding { is_double, is_packed: false, mode }, to, from))?
+            }
+            Routine::Quick { is_double, to, left, right, spare, general } => {
+                let mut out = Writer::new();
+                let jumps = quick::mul_add(&mut out, is_double, (to, left, right), spare, general);
+                out.ret();
+                quick::land(&mut out, &jumps);
+                out.call(Routine::Fused { is_double, is_packed: false, to, left, right });
+                out.ret();
+                finish(out)?
+            }
+            Routine::Fused { is_double, is_packed, to, left, right } => {
+                finish(each_fused(is_double, is_packed, to, left, right))?
+            }
+        };
+        let declaration = Declaration::new(self.symbol(), Name::new(&self.name()), Vec::new());
+        Some((Definition::new(declaration, Contents::Code(code)), calls))
+    }
+}
+
+fn finish(out: Writer) -> Option<(Code, Vec<Routine>)> {
+    let mut calls = Vec::new();
+    let mut relocations = Vec::new();
+    for &(at, routine) in out.calls.iter() {
+        relocations.push(Relocation::new(at as u32, Field::Near, routine.symbol()));
+        calls.push(routine);
+    }
+    Some((Code::checked(&out.bytes, relocations)?, calls))
+}
+
+/// So many vector registers but these two.
+fn others(count: usize, to: u8, from: u8) -> Vec<u8> {
+    (0..16u8).filter(|&it| it != to && it != from).take(count).collect()
+}
+
+const FIRST: u32 = 0;
+const SECOND: u32 = 16;
+const WORDS: u32 = 32;
+const VECTORS: u32 = 56;
+const FRAME: i32 = 136;
+
+/// Saves `vectors` and the first of `rax`, `rcx` and `rdx`, or puts them back.
+fn keep(out: &mut Writer, words: usize, vectors: &[u8], is_done: bool) {
+    let mut at = WORDS;
+    for register in [RAX, RCX, RDX].into_iter().take(words) {
+        if is_done {
+            out.load(true, register, &Operand::on_stack(at));
+        } else {
+            out.store(true, &Operand::on_stack(at), register);
+        }
+        at += 8;
+    }
+    at = VECTORS;
+    for &register in vectors {
+        if is_done {
+            out.load_vector(register, &Operand::on_stack(at));
+        } else {
+            out.store_vector(&Operand::on_stack(at), register);
+        }
+        at += 16;
+    }
+}
+
+fn lanes(operation: &Operation, to: u8, from: u8) -> Writer {
+    let mut out = Writer::new();
+    let count = match lanes::needs(operation) {
+        Needs::Rounding(rounding) => return round(&rounding, to, from),
+        Needs::Memory => 0,
+        Needs::Constant => 2,
+        Needs::Vectors(count) => count,
+    };
+    out.move_stack(FRAME.wrapping_neg());
+    if count == 0 && matches!(lanes::needs(operation), Needs::Memory) {
+        out.store_vector(&Operand::on_stack(FIRST), to);
+        out.store_vector(&Operand::on_stack(SECOND), from);
+        keep(&mut out, 3, &[], false);
+        let result = lanes::write_in_memory(&mut out, operation, FIRST, SECOND);
+        out.load_vector(to, &Operand::on_stack(result));
+        keep(&mut out, 3, &[], true);
+    } else {
+        // One more, for a copy of `from` if the result goes there.
+        let spare = others(count + 1, to, from);
+        keep(&mut out, 1, &spare, false);
+        let source = match spare.get(count) {
+            Some(&copy) if to == from => {
+                out.copy(copy, from);
+                copy
+            }
+            _ => from,
+        };
+        lanes::write(&mut out, operation, to, source, &spare, RAX);
+        keep(&mut out, 1, &spare, true);
+    }
+    out.move_stack(FRAME);
+    out.ret();
+    out
+}
+
+fn round(rounding: &Rounding, to: u8, from: u8) -> Writer {
+    let mut out = Writer::new();
+    let spare = others(4, to, from);
+    out.move_stack(FRAME.wrapping_neg());
+    keep(&mut out, 1, &spare, false);
+    if let [a, b, c, d] = *spare.as_slice() {
+        lanes::round(&mut out, rounding, to, from, [a, b, c, d], RAX);
+    }
+    keep(&mut out, 1, &spare, true);
+    out.move_stack(FRAME);
+    out.ret();
+    out
+}
+
+/// The routine for any floats changes `xmm0`, `xmm1`, `xmm2` and the flags.
+fn each_fused(is_double: bool, is_packed: bool, to: u8, left: u8, right: u8) -> Writer {
+    const THIRD: u32 = 32;
+    const WORD: u32 = 48;
+    const SAVED: u32 = 56;
+    const FRAME: i32 = 184;
+    let mut out = Writer::new();
+    out.move_stack(FRAME.wrapping_neg());
+    for (register, at) in [(to, FIRST), (left, SECOND), (right, THIRD)] {
+        out.store_vector(&Operand::on_stack(at), register);
+    }
+    out.store(true, &Operand::on_stack(WORD), RAX);
+    for index in 0..8u8 {
+        out.store_vector(&Operand::on_stack(SAVED + 16 * index as u32), index);
+    }
+
+    let (prefix, size) = if is_double { (0xF2, 8) } else { (0xF3, 4) };
+    let lanes = if is_packed { 16 / size } else { 1 };
+    for lane in 0..lanes {
+        for (index, at) in [(0u8, FIRST), (1, SECOND), (2, THIRD)] {
+            out.op(prefix, false, 0x0F10, index, &Operand::on_stack(at + lane * size));
+        }
+        let jumps = quick::mul_add(&mut out, is_double, (0, 1, 2), [3, 4, 5, 6, 7], RAX);
+        // Over the call.
+        out.raw(&[0xEB, 5]);
+        quick::land(&mut out, &jumps);
+        out.call(Routine::MulAdd { is_double });
+        out.op(prefix, false, 0x0F11, 0, &Operand::on_stack(FIRST + lane * size));
+    }
+
+    for index in 0..8u8 {
+        out.load_vector(index, &Operand::on_stack(SAVED + 16 * index as u32));
+    }
+    out.load(true, RAX, &Operand::on_stack(WORD));
+    out.load_vector(to, &Operand::on_stack(FIRST));
+    out.move_stack(FRAME);
+    out.ret();
+    out
+}

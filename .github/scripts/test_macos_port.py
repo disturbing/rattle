@@ -65,6 +65,13 @@ class Port(unittest.TestCase):
         self.assertEqual(list(env), wanted)
         self.assertEqual(env["PT_GNU_STACK"], 0x6474E551)
 
+    def test_rattle_x64_v1_has_the_modules_of_rattle(self):
+        # Bazel builds that program only when it is named, so a new module of rattle would break it unseen.
+        folders = [ROOT / "rattle/compiler/cli" / name / "src" for name in ("rattle", "rattle_x64_v1")]
+        usual, older = ({it.relative_to(src) for it in [*src.glob("*.rt"), *src.glob("build/*.rt")]} for src in folders)
+        self.assertGreater(len(usual), 20)
+        self.assertEqual(usual - older, set())
+
 
 if __name__ == "__main__":
     unittest.main()

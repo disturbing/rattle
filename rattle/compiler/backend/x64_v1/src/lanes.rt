@@ -1,0 +1,407 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on the lanes of two vectors with SSE2 alone, which every x86-64 processor has. Each writes only its
+//! result, the registers it is lent, and memory in its frame.
+
+use crate::writer::{Operand, RAX, RCX, RDX, Writer};
+
+/// `to = to op from`, or `to = op from`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Operation {
+    pub prefix: u8,
+    pub opcode: u32,
+    pub is_wide: bool,
+    pub by: u8,
+}
+
+/// What an operation is lent besides its operands.
+#[derive(Clone, Copy)]
+pub enum Needs {
+    /// So many vector registers.
+    Vectors(usize),
+    /// Two vector registers and a general one.
+    Constant,
+    /// `rax`, `rcx`, `rdx`, the flags, and both vectors in memory.
+    Memory,
+    /// `round` does it.
+    Rounding(Rounding),
+}
+
+const ABOVE: u8 = 0x66;
+const ALIGN: u32 = 0x0F_3A0F;
+
+/// Whether SSE2 has it, spelled with no VEX.
+pub const fn is_old(operation: &Operation) -> bool {
+    operation.opcode < 0x1_0000
+}
+
+pub const fn needs(operation: &Operation) -> Needs {
+    match operation.opcode {
+        // `pshufb` and the shifts of each lane by its own count.
+        0x0F_3800 | 0x0F_3845..=0x0F_3847 => Needs::Memory,
+        0x0F_3A08 | 0x0F_3A09 => Needs::Rounding(Rounding {
+            is_double: operation.opcode == 0x0F_3A09,
+            is_packed: true,
+            mode: operation.by,
+        }),
+        0x0F_383B | 0x0F_383F | 0x0F_382B => Needs::Constant,
+        0x0F_381C | 0x0F_381D | 0x0F_3820 | 0x0F_3823 | 0x0F_3858 | 0x0F_3859 | 0x0F_3878 | 0x0F_3879 => {
+            Needs::Vectors(0)
+        }
+        0x0F_3840 | 0x0F_3828 | 0x0F_3837 => Needs::Vectors(2),
+        _ => Needs::Vectors(1),
+    }
+}
+
+const PADDB: u8 = 0xFC;
+const PADDW: u8 = 0xFD;
+const PADDQ: u8 = 0xD4;
+const PSUBB: u8 = 0xF8;
+const PSUBW: u8 = 0xF9;
+const PSUBD: u8 = 0xFA;
+const PSUBQ: u8 = 0xFB;
+const PSUBUSW: u8 = 0xD9;
+const PMINUB: u8 = 0xDA;
+const PMAXSW: u8 = 0xEE;
+const PCMPGTB: u8 = 0x64;
+const PCMPGTD: u8 = 0x66;
+const PCMPEQD: u8 = 0x76;
+const PMULUDQ: u8 = 0xF4;
+const PACKSSDW: u8 = 0x6B;
+const AND: u8 = 0xDB;
+const AND_NOT: u8 = 0xDF;
+const OR: u8 = 0xEB;
+const XOR: u8 = 0xEF;
+
+/// Shifts of whole vectors by a constant, each with its digit.
+const DOUBLES_RIGHT_SIGNED: (u8, u8) = (0x72, 4);
+const WORDS_RIGHT_SIGNED: (u8, u8) = (0x71, 4);
+const QUADS_LEFT: (u8, u8) = (0x73, 6);
+const QUADS_RIGHT: (u8, u8) = (0x73, 2);
+const BYTES_LEFT: (u8, u8) = (0x73, 7);
+const BYTES_RIGHT: (u8, u8) = (0x73, 3);
+
+pub fn shift(out: &mut Writer, (opcode, digit): (u8, u8), to: u8, by: u8) {
+    out.sse_by(ABOVE, opcode, digit, to, by);
+}
+
+fn whole(out: &mut Writer, opcode: u8, to: u8, from: u8) {
+    out.sse(ABOVE, opcode, to, from);
+}
+
+fn clear(out: &mut Writer, to: u8) {
+    whole(out, XOR, to, to);
+}
+
+/// `to` is not `from`, and `spare` has as many registers as `needs` says, other than these.
+pub fn write(out: &mut Writer, operation: &Operation, to: u8, from: u8, spare: &[u8], general: u8) {
+    let one = spare.first().copied().unwrap_or(0);
+    let two = spare.get(1).copied().unwrap_or(0);
+    match operation.opcode {
+        ALIGN => align(out, operation.by, to, from, one),
+        // The smaller of a number and its negative, with no sign.
+        0x0F_381C => {
+            clear(out, to);
+            whole(out, PSUBB, to, from);
+            whole(out, PMINUB, to, from);
+        }
+        0x0F_381D => {
+            clear(out, to);
+            whole(out, PSUBW, to, from);
+            whole(out, PMAXSW, to, from);
+        }
+        0x0F_381E => {
+            out.copy(one, from);
+            shift(out, DOUBLES_RIGHT_SIGNED, one, 31);
+            out.copy(to, from);
+            whole(out, XOR, to, one);
+            whole(out, PSUBD, to, one);
+        }
+        // Extending: each lane in the upper half of a wider one, and then down.
+        0x0F_3820 => {
+            whole(out, 0x60, to, from);
+            shift(out, WORDS_RIGHT_SIGNED, to, 8);
+        }
+        0x0F_3823 => {
+            whole(out, 0x61, to, from);
+            shift(out, DOUBLES_RIGHT_SIGNED, to, 16);
+        }
+        0x0F_3825 => {
+            out.copy(one, from);
+            shift(out, DOUBLES_RIGHT_SIGNED, one, 31);
+            out.copy(to, from);
+            whole(out, 0x62, to, one);
+        }
+        0x0F_3878 | 0x0F_3879 | 0x0F_3858 | 0x0F_3859 => spread(out, operation.opcode, to, from),
+        // The signed product is the other one less each factor times the other's sign.
+        0x0F_3828 => {
+            out.copy(one, to);
+            shift(out, DOUBLES_RIGHT_SIGNED, one, 31);
+            whole(out, AND, one, from);
+            out.copy(two, from);
+            shift(out, DOUBLES_RIGHT_SIGNED, two, 31);
+            whole(out, AND, two, to);
+            whole(out, PADDQ, one, two);
+            shift(out, QUADS_LEFT, one, 32);
+            whole(out, PMULUDQ, to, from);
+            whole(out, PSUBQ, to, one);
+        }
+        0x0F_3829 => {
+            whole(out, PCMPEQD, to, from);
+            out.sse_by(ABOVE, 0x70, one, to, 0xB1);
+            whole(out, AND, to, one);
+        }
+        // The upper halves decide, or if they are equal, the borrow of the difference.
+        0x0F_3837 => {
+            out.copy(one, from);
+            whole(out, PSUBQ, one, to);
+            out.copy(two, to);
+            whole(out, PCMPEQD, two, from);
+            whole(out, AND, one, two);
+            whole(out, PCMPGTD, to, from);
+            whole(out, OR, to, one);
+            out.sse_by(ABOVE, 0x70, to, to, 0xF5);
+        }
+        0x0F_3838 => pick(out, PCMPGTB, from, to, to, from, one),
+        0x0F_3839 => pick(out, PCMPGTD, from, to, to, from, one),
+        0x0F_383C => pick(out, PCMPGTB, to, from, to, from, one),
+        0x0F_383D => pick(out, PCMPGTD, to, from, to, from, one),
+        0x0F_383A => {
+            out.copy(one, to);
+            whole(out, PSUBUSW, one, from);
+            whole(out, PSUBW, to, one);
+        }
+        0x0F_383E => {
+            whole(out, PSUBUSW, to, from);
+            whole(out, PADDW, to, from);
+        }
+        0x0F_383B | 0x0F_383F => {
+            // Flipping the top bits makes the signed order the other one.
+            out.small_constant(general, 0x8000_0000);
+            out.op(ABOVE, false, 0x0F6E, two, &Operand::register(general));
+            out.sse_by(ABOVE, 0x70, two, two, 0);
+            let is_least = operation.opcode == 0x0F_383B;
+            let (large, small) = if is_least { (from, to) } else { (to, from) };
+            out.copy(one, two);
+            whole(out, XOR, one, large);
+            whole(out, XOR, two, small);
+            whole(out, PCMPGTD, one, two);
+            choose(out, to, from, one);
+        }
+        // Negative ones become 0. Packing with signs clamps the rest if they are 2^15 lower meanwhile.
+        0x0F_382B => {
+            out.copy(one, to);
+            shift(out, DOUBLES_RIGHT_SIGNED, one, 31);
+            whole(out, AND_NOT, one, to);
+            out.copy(two, from);
+            shift(out, DOUBLES_RIGHT_SIGNED, two, 31);
+            whole(out, AND_NOT, two, from);
+            out.small_constant(general, 0x8000);
+            out.op(ABOVE, false, 0x0F6E, to, &Operand::register(general));
+            out.sse_by(ABOVE, 0x70, to, to, 0);
+            whole(out, PSUBD, one, to);
+            whole(out, PSUBD, two, to);
+            whole(out, PACKSSDW, one, two);
+            out.small_constant(general, 0x8000_8000);
+            out.op(ABOVE, false, 0x0F6E, to, &Operand::register(general));
+            out.sse_by(ABOVE, 0x70, to, to, 0);
+            whole(out, PADDW, to, one);
+        }
+        // The products of the even lanes and of the odd ones, woven.
+        0x0F_3840 => {
+            out.copy(one, to);
+            shift(out, QUADS_RIGHT, one, 32);
+            out.copy(two, from);
+            shift(out, QUADS_RIGHT, two, 32);
+            whole(out, PMULUDQ, one, two);
+            whole(out, PMULUDQ, to, from);
+            out.sse_by(ABOVE, 0x70, to, to, 0x08);
+            out.sse_by(ABOVE, 0x70, one, one, 0x08);
+            whole(out, 0x62, to, one);
+        }
+        _ => {}
+    }
+}
+
+/// The bytes of `to:from` from this one on.
+fn align(out: &mut Writer, by: u8, to: u8, from: u8, spare: u8) {
+    if by >= 32 {
+        return clear(out, to);
+    } else if by >= 16 {
+        return shift(out, BYTES_RIGHT, to, by - 16);
+    }
+    out.copy(spare, from);
+    shift(out, BYTES_RIGHT, spare, by);
+    shift(out, BYTES_LEFT, to, 16 - by);
+    whole(out, OR, to, spare);
+}
+
+/// `to` if `large` is the greater, and otherwise `from`.
+fn pick(out: &mut Writer, greater: u8, large: u8, small: u8, to: u8, from: u8, spare: u8) {
+    out.copy(spare, large);
+    whole(out, greater, spare, small);
+    choose(out, to, from, spare);
+}
+
+/// `to` where `mask` is all ones, and `from` where it is 0.
+fn choose(out: &mut Writer, to: u8, from: u8, mask: u8) {
+    whole(out, AND, to, mask);
+    whole(out, AND_NOT, mask, from);
+    whole(out, OR, to, mask);
+}
+
+/// Every lane gets the lowest one. `to` may be `from`.
+pub fn spread(out: &mut Writer, opcode: u32, to: u8, from: u8) {
+    match opcode {
+        0x0F_3859 => out.sse_by(ABOVE, 0x70, to, from, 0x44),
+        0x0F_3858 => out.sse_by(ABOVE, 0x70, to, from, 0),
+        0x0F_3879 => {
+            out.sse_by(0xF2, 0x70, to, from, 0);
+            whole(out, 0x6C, to, to);
+        }
+        _ => {
+            out.copy(to, from);
+            whole(out, 0x60, to, to);
+            out.sse_by(0xF2, 0x70, to, to, 0);
+            whole(out, 0x6C, to, to);
+        }
+    }
+}
+
+/// What to round, and how: `mode` is the instruction's last byte.
+#[derive(Clone, Copy)]
+pub struct Rounding {
+    pub is_double: bool,
+    /// All lanes, or only the lowest.
+    pub is_packed: bool,
+    pub mode: u8,
+}
+
+/// `roundss`, `roundsd`, `roundps` and `roundpd` on `spare` of four registers. A size below 2^23, or 2^52, has no
+/// room for a fraction once that is added, and any other is whole or no number. The result has the number's sign,
+/// also if it is 0. `to` may be `from`.
+pub fn round(out: &mut Writer, rounding: &Rounding, to: u8, from: u8, spare: [u8; 4], general: u8) {
+    let Rounding { is_double, is_packed, mode } = *rounding;
+    let [result, size, limit, other] = spare;
+    let prefix = match (is_double, is_packed) {
+        (false, true) => 0,
+        (true, true) => ABOVE,
+        (false, false) => 0xF3,
+        (true, false) => 0xF2,
+    };
+    let (group, sign_bit) = if is_double { (0x73u8, 63u8) } else { (0x72, 31) };
+    let (ones, one_from) = if is_double { (54, 52) } else { (25, 23) };
+    let (left, right) = ((group, 6), (group, 2));
+
+    // The number without its sign, and the limit.
+    whole(out, PCMPEQD, size, size);
+    shift(out, right, size, 1);
+    whole(out, AND, size, from);
+    out.small_constant(general, if is_double { 0x4330_0000 } else { 0x4B00_0000 });
+    out.op(ABOVE, false, 0x0F6E, limit, &Operand::register(general));
+    out.sse_by(ABOVE, 0x70, limit, limit, 0);
+    if is_double {
+        shift(out, left, limit, 32);
+    }
+    // The size to the nearest, or to the even one between two.
+    out.copy(result, size);
+    out.sse(prefix, 0x58, result, limit);
+    out.sse(prefix, 0x5C, result, limit);
+
+    let sign = |out: &mut Writer| {
+        whole(out, PCMPEQD, other, other);
+        shift(out, left, other, sign_bit);
+        whole(out, AND, other, from);
+        whole(out, OR, result, other);
+    };
+    let mode = mode & 3;
+    if mode != 0 {
+        if mode != 3 {
+            sign(out);
+        }
+        // Where that went the wrong way: up for 1 and 3, down for 2.
+        let (small, large) = match mode {
+            1 => (from, result),
+            2 => (result, from),
+            _ => (size, result),
+        };
+        out.copy(other, small);
+        out.sse_by(prefix, 0xC2, other, large, 1);
+        // All ones become 1.0.
+        shift(out, right, other, ones);
+        shift(out, left, other, one_from);
+        out.sse(prefix, if mode == 2 { 0x58 } else { 0x5C }, result, other);
+    }
+    sign(out);
+
+    // Those not below the limit stay as they are. Taking 0 away makes a signaling one quiet.
+    out.sse_by(prefix, 0xC2, size, limit, 5);
+    whole(out, XOR, limit, limit);
+    out.copy(other, from);
+    out.sse(prefix, 0x5C, other, limit);
+    whole(out, AND, other, size);
+    whole(out, AND_NOT, size, result);
+    whole(out, OR, size, other);
+    if is_packed {
+        out.copy(to, size);
+    } else {
+        out.sse(prefix, 0x10, to, size);
+    }
+}
+
+/// Both vectors are at these offsets from the stack pointer. The result goes over one of them, and this says which.
+pub fn write_in_memory(out: &mut Writer, operation: &Operation, first: u32, second: u32) -> u32 {
+    if operation.opcode == 0x0F_3800 {
+        pick_bytes(out, first, second);
+        return second;
+    }
+    let (is_wide, digit) = (operation.is_wide, match operation.opcode {
+        0x0F_3845 => 5,
+        0x0F_3846 => 7,
+        _ => 4,
+    });
+    let bits = if is_wide { 64u32 } else { 32 };
+    for lane in 0..128 / bits {
+        let at = lane * bits / 8;
+        out.load(is_wide, RAX, &Operand::on_stack(first + at));
+        out.load(is_wide, RCX, &Operand::on_stack(second + at));
+        if digit == 7 {
+            // From the width on, only the sign is left.
+            out.small_constant(RDX, bits - 1);
+            out.op(0, is_wide, 0x3B, RCX, &Operand::register(RDX));
+            out.op(0, is_wide, 0x0F47, RCX, &Operand::register(RDX));
+            out.op(0, is_wide, 0xD3, digit, &Operand::register(RAX));
+        } else {
+            out.small_constant(RDX, 0);
+            out.op(0, is_wide, 0xD3, digit, &Operand::register(RAX));
+            out.op(0, is_wide, 0x83, 7, &Operand::register(RCX));
+            out.raw(&[bits as u8]);
+            out.op(0, is_wide, 0x0F43, RAX, &Operand::register(RDX));
+        }
+        out.store(is_wide, &Operand::on_stack(first + at), RAX);
+    }
+    first
+}
+
+/// `pshufb`: each byte of the second names one of the first's by its low bits, or 0 by its top bit.
+/// The result goes over the second, each byte after its last use.
+fn pick_bytes(out: &mut Writer, first: u32, second: u32) {
+    for index in 0..16u32 {
+        out.op(0, false, 0x0FB6, RCX, &Operand::on_stack(second + index));
+        out.op(0, false, 0x8B, RDX, &Operand::register(RCX));
+        out.op(0, false, 0x83, 4, &Operand::register(RCX));
+        out.raw(&[15]);
+        // `movzx eax, byte [rsp + rcx + first]`.
+        let [a, b, c, d] = first.to_le_bytes();
+        out.op(0, false, 0x0FB6, RAX, &Operand::new(&[0x84, 0x0C, a, b, c, d], 0));
+        // The top bit, over all bits, is the mask to take off.
+        out.op(0, false, 0xC1, 4, &Operand::register(RDX));
+        out.raw(&[24]);
+        out.op(0, false, 0xC1, 7, &Operand::register(RDX));
+        out.raw(&[31]);
+        out.op(0, false, 0xF7, 2, &Operand::register(RDX));
+        out.op(0, false, 0x23, RAX, &Operand::register(RDX));
+        out.op(0, false, 0x88, RAX, &Operand::on_stack(second + index));
+    }
+}

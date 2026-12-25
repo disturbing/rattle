@@ -1,0 +1,49 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The executable of an incremental build. `rattle`'s own patches it with a dev build's code as it is. Here each link
+//! writes it anew.
+
+use crate::linker;
+use cli::arguments::Arguments;
+use cli::disk;
+use cli::stored::Input;
+use object::Object;
+use pool::Pool;
+use std::sync::Arc;
+
+#[derive(Drop)]
+pub struct Executable {
+    path: String,
+}
+
+impl Executable {
+    pub fn new(path: &str) -> Self {
+        Executable { path: String::from(path) }
+    }
+
+    /// Call this first, so that the old executable can't pass for that of a build that fails or crashes.
+    #[unconfined]
+    pub fn set_aside(&self) -> Result<(), String> {
+        disk::remove_old(&self.path)
+    }
+
+    #[unconfined]
+    pub fn link(
+        &mut self,
+        objects: Vec<Arc<Object>>,
+        arguments: &Arguments<'_>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let mut inputs = Vec::new();
+        for it in objects.iter() {
+            inputs.push(Input::Loaded(Object::from_batches(it.batches().to_vec(), it.imports().to_vec())));
+        }
+        linker::link_inputs(arguments, inputs, pool)
+    }
+
+    /// There is nothing beside the executable.
+    pub fn clean_up(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
