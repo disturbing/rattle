@@ -1,0 +1,58 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Encoded::of` ensures is what `IsModule` asks of a function. So that premise is met by calls of
+-- `Encoded::of`, and by nothing weaker than its own contract.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Gives {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm32.contracts {𝓁} as contracts
+from Rattle.wasm32.crate.proofs.Functions use IsWritten, is_function_from
+from Rattle.wasm32.specs.Encoded use Fits, TypesFit
+from Rattle.wasm32.specs.Whole use IsFunction
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, syntax-Function as Function
+from RattleDescriptions.Calls use ThisCall
+from RattleLemmas.Quantifiers use All, AllZip
+from RattleOwnership.References use RefValue
+use Wasm.Syntax as W
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+
+pub gives : (m : Module) (piece : Piece) (f : RefValue Function) (it : W.Function) {call : ThisCall}
+    → contracts.encoder-impl-Encoded-of-ensures tt call f piece.code.now
+    → IsWritten m piece f.now it
+    → All Fits f.now.body
+    → TypesFit piece.code.now
+    → IsFunction m piece it
+gives m piece f it ensured written fits types =
+    let (same_type, code) = ensured.lower.value in
+    let (holes, bytes) = code fits types in
+    is_function_from m piece f.now it written same_type ensured.lower.types holes bytes
+
+-- A piece whose code `Encoded::of` gave, for some function that is the same as AnTT's.
+pub record IsGiven (m : Module) (piece : Piece) (it : W.Function) : Type 𝓁 where
+  pub f : RefValue Function
+  pub call : ThisCall
+  pub ensured : contracts.encoder-impl-Encoded-of-ensures tt call f piece.code.now
+  pub written : IsWritten m piece f.now it
+  pub fits : All Fits f.now.body
+  pub types : TypesFit piece.code.now
+
+-- One such piece for each function, in order.
+abbrev pub AllGiven : Module → List Piece → List W.Function → Type 𝓁
+AllGiven m [] [] = Unit {𝓁}
+AllGiven m [] (_ ∷ _) = Lift {0, 𝓁} ⊥
+AllGiven m (_ ∷ _) [] = Lift {0, 𝓁} ⊥
+AllGiven m (piece ∷ pieces) (it ∷ its) = IsGiven m piece it × AllGiven m pieces its
+
+-- `IsModule.functions`.
+pub all_given : (m : Module) (pieces : List Piece) (its : List W.Function)
+    → AllGiven m pieces its
+    → AllZip (IsFunction m) pieces its
+all_given m [] [] _ = tt
+all_given m [] (_ ∷ _) never = absurd never.lower
+all_given m (_ ∷ _) [] never = absurd never.lower
+all_given m (piece ∷ pieces) (it ∷ its) (first, others) =
+    (gives m piece first.f it {call = first.call} first.ensured first.written first.fits first.types,
+      all_given m pieces its others)

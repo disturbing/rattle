@@ -1,0 +1,90 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The types that a module and a function name.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Listing {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.core.specs.Lemmas.Traits.Listing as listing
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Listing use distinct-is, types_bytes-then
+from Rattle.wasm32.crate.proofs.Same {𝓁} use function_type_eq, same_function_type
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Whole use all_types, types_named, types_of
+from Rattle.wasm32.types use syntax-FunctionType as FunctionType
+from RattleLanguage.Options use all
+use Wasm.Encoder as E
+from Wasm.Step use same_type
+use Wasm.Syntax as W
+from std.Bool use Bool, false, not, true
+from std.List use List, [], append-nil, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+none_same : (found : List FunctionType) (ty : W.FunctionType)
+    → all (λ it. not (same_type (function_type_of it) ty)) found
+      ≡ not (E.is_among (types_of found) ty)
+unfolding E.is_among all
+none_same [] ty = refl
+none_same (first ∷ rest) ty = by (same_type (function_type_of first) ty) refl (none_same rest ty)
+  where
+    by : (b : Bool)
+        → same_type (function_type_of first) ty ≡ b
+        → all (λ it. not (same_type (function_type_of it) ty)) rest
+          ≡ not (E.is_among (types_of rest) ty)
+        → all (λ it. not (same_type (function_type_of it) ty)) (first ∷ rest)
+          ≡ not (E.is_among (types_of (first ∷ rest)) ty)
+    by true is after = grind (is, after)
+    by false is after = grind (is, after)
+
+one_more_type : (found : List W.FunctionType) (ty : W.FunctionType)
+    → E.function_types found ++ E.function_type ty ≡ E.function_types (found ++ [ ty ])
+unfolding E.function_types
+one_more_type found ty = sym (
+    types_bytes-then found [ ty ]
+    ∙ ap (λ it. E.function_types found ++ it) (append-nil (E.function_type ty)))
+
+pub encoder-impl-Types-add-returns : goal.encoder-impl-Types-add-returns-goal
+encoder-impl-Types-add-returns known found (listed, bytes) =
+    let ty = function_type_of known.args.ty.now in
+    let old = known.args.self.old in
+    let asked : known.all.result ≡ all (λ it. not (same_type (function_type_of it) ty)) old.found =
+      listing.all_pass {test = λ it. not (same_type (function_type_of it) ty)}
+        known.all.ensures.value (listing.items known.iter.ensures.value)
+        (grind (usual, function_type_eq))
+      ∙ ap (all λ it. not (same_type (function_type_of it) ty)) (grind usual) in
+    let answer : known.all.result ≡ not (E.is_among found ty) =
+      asked ∙ none_same old.found ty ∙ ap (λ it. not (E.is_among it ty)) listed in
+    elim known.if-all.branch [
+      | inl way ↦
+          let new_ : E.is_among found ty ≡ false = grind (answer, way.if-all.is) in
+          let copy = same_function_type _ _ way.clone.ensures.value in
+          let pushed : known.args.self.new.found ≡ old.found ++ [ known.args.ty.now ] =
+            grind (usual, copy) in
+          let written : known.args.self.new.bytes ≡ old.bytes ++ E.function_type ty = grind usual in
+          (ap types_of pushed
+              ∙ map-append function_type_of old.found [ known.args.ty.now ]
+              ∙ rw (listed, new_) refl,
+            written ∙ rw (bytes, new_) (one_more_type found ty))
+      | inr way ↦
+          let there : E.is_among found ty ≡ true = grind (answer, way.if-all.is) in
+          (grind (usual, there, listed), grind (usual, there, bytes))
+    ]
+
+pub encoder-impl-Types-of-loop-ty-init : goal.encoder-impl-Types-of-loop-ty-init-goal
+unfolding E.function_types
+encoder-impl-Types-of-loop-ty-init known = grind usual
+
+pub encoder-impl-Types-of-returns : goal.encoder-impl-Types-of-returns-goal
+encoder-impl-Types-of-returns known =
+    let ((_, bytes), whole) = known.loop-f-2.invariant in
+    let all = distinct-is (all_types known.args.m.now) in
+    let found : types_of known.loop-f-2.types.found ≡ E.distinct [] (all_types known.args.m.now) =
+      grind (usual, whole, all) in
+    (found, bytes ∙ ap E.function_types found)
+
+pub encoder-impl-Encoded-of-returns-clause-types :
+    goal.encoder-impl-Encoded-of-returns-clause-types-goal
+encoder-impl-Encoded-of-returns-clause-types known =
+    grind (usual, distinct-is (types_named known.args.f.now.body))

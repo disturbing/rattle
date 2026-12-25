@@ -13,10 +13,12 @@ from Rattle.wasm32.crate.proofs.Closing use
 from Rattle.wasm32.crate.proofs.HoleLaws use reaches
 from Rattle.wasm32.specs.Closing use all_inside, ends_from
 from Rattle.wasm32.specs.Emitted use function_type_of
-from Rattle.wasm32.specs.Encoded use NamesType, bytes_in, index_at, index_in, names_in, with_length
+from Rattle.wasm32.specs.Encoded use NamesType, bytes_in, filled, index_at, index_in, names_in
 from Rattle.wasm32.specs.Holes use filled_from
-from Rattle.wasm32.types use encoder-Types as Types, syntax-FunctionType as FunctionType
-from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, encoder-Types as Types,
+    syntax-FunctionType as FunctionType
+from RattleLemmas.Proofs.Quantifiers use All-tail
 use Wasm.Encoder as E
 from native.List use drop, drop-take, get_elem?, length, length-append, length-map, take
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
@@ -98,7 +100,7 @@ encoder-close-loop-hole-preserved known holes small =
 
 pub encoder-close-loop-at-init : goal.encoder-close-loop-at-init-goal
 unfolding E.number
-encoder-close-loop-at-init known holes small whole_fits =
+encoder-close-loop-at-init known holes small =
     let code = known.args.piece.code.now in
     let inside =
       bytes_in (names_in known.args.m.now known.args.piece) (index_in known.args.types.now)
@@ -115,15 +117,15 @@ encoder-close-loop-at-init known holes small whole_fits =
     let sizes =
       all_inside-length inside {IsGood = NamesType (length code.types)} 0 code.bytes code.holes
         holes in
-    let size : known.saturating_add-2.result ≡ length whole =
-      grind (usual, sizes, ap length numbers) in
-    let begun : known.borrow-u32-2.new ≡ known.args.out.old ++ E.number (length whole) =
-      grind (usual, size) in
-    rw (left, right) (holes, ends, ap length numbers ∙ omega, numbers,
-        rw begun (append_assoc known.args.out.old (E.number (length whole)) whole))
+    let written = known.saturating_add-2.result in
+    let size : length whole < 2 ^ 64 → written ≡ length whole =
+      λ whole_fits. grind (usual, sizes, ap length numbers) in
+    let begun : known.borrow-u32-2.new ≡ known.args.out.old ++ E.number written = grind usual in
+    rw (left, right) (holes, ends, ap length numbers ∙ omega, numbers, written, size,
+        rw begun (append_assoc known.args.out.old (E.number written) whole))
 
 pub encoder-close-loop-at-preserved : goal.encoder-close-loop-at-preserved-goal
-encoder-close-loop-at-preserved known holes small whole_fits =
+encoder-close-loop-at-preserved known holes small =
     let code = known.args.piece.code.now in
     let inside =
       bytes_in (names_in known.args.m.now known.args.piece) (index_in known.args.types.now)
@@ -137,8 +139,8 @@ encoder-close-loop-at-preserved known holes small whole_fits =
     let left : known.loop-at.at-iterator.left ≡ (at, hole) ∷ rest = grind usual in
     let right : known.loop-at.at-iterator.right ≡ end ∷ known.borrow-next-3.new.right =
       grind usual in
-    let (in_order, ends, size, numbers_left, so_far) =
-      rw left at (known.loop-at.invariant holes small whole_fits) in
+    let (in_order, ends, size, numbers_left, written, written_is, so_far) =
+      rw left at (known.loop-at.invariant holes small) in
     let both : end ∷ known.borrow-next-3.new.right
         ≡ (start + length (inside hole)) ∷ ends_from inside (start + length (inside hole)) rest =
       sym right ∙ ends in
@@ -164,4 +166,19 @@ encoder-close-loop-at-preserved known holes small whole_fits =
     let (after_2, size_2, numbers_2, whole) =
       next_hole inside {IsGood = NamesType (length code.types)} code.bytes numbers known.loop-at.out
         from start at hole rest in_order size numbers_left so_far first second new in
-    rw end_is (after_2, ends_left, size_2, numbers_2, whole)
+    rw end_is (after_2, ends_left, size_2, numbers_2, written, written_is, whole)
+
+-- What is written in the end, whatever number stands before it.
+close-whole : {m : Module} {types : Types} {piece : Piece} {out new : List ℕ} (written : ℕ)
+    → new ≡ out ++ (E.number written ++ filled (names_in m piece) (index_in types) piece.code.now)
+    → length out + length (filled (names_in m piece) (index_in types) piece.code.now) ≤ length new
+close-whole {m} {types} {piece} {out} written is =
+    let whole = filled (names_in m piece) (index_in types) piece.code.now in
+    omega (ap length is, length-append out (E.number written ++ whole),
+      length-append (E.number written) whole)
+
+pub encoder-close-returns-clause-grows : goal.encoder-close-returns-clause-grows-goal
+encoder-close-returns-clause-grows known holes small =
+    let (_, _, _, _, written, _, so_far) = known.loop-at.invariant holes small in
+    close-whole {m = known.args.m.now} {types = known.args.types.now} {piece = known.args.piece}
+      written (grind (usual, append_assoc, so_far))

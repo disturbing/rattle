@@ -1,0 +1,206 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Listing each type once: one at a time here, and by `distinct` in AnTT's encoder.
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.wasm32.specs.Whole use adding, adding_all
+use Wasm.Encoder as E
+from Wasm.Step use same_ty, same_type, same_types
+use Wasm.Syntax as W
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- `same_type` is equality
+
+one_ty : (a b : W.ValueTy) → same_ty a b ≡ true → a ≡ b
+one_ty (W.int W.i32) (W.int W.i32) _ = refl
+one_ty (W.int W.i64) (W.int W.i64) _ = refl
+one_ty (W.float W.f32) (W.float W.f32) _ = refl
+one_ty (W.float W.f64) (W.float W.f64) _ = refl
+one_ty (W.int W.i32) (W.int W.i64) same = absurd (cc only same)
+one_ty (W.int W.i32) (W.float _) same = absurd (cc only same)
+one_ty (W.int W.i64) (W.int W.i32) same = absurd (cc only same)
+one_ty (W.int W.i64) (W.float _) same = absurd (cc only same)
+one_ty (W.float W.f32) (W.int _) same = absurd (cc only same)
+one_ty (W.float W.f32) (W.float W.f64) same = absurd (cc only same)
+one_ty (W.float W.f64) (W.int _) same = absurd (cc only same)
+one_ty (W.float W.f64) (W.float W.f32) same = absurd (cc only same)
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false is = absurd (cc is)
+both false _ is = absurd (cc is)
+
+one_list : (a b : List W.ValueTy) → same_types a b ≡ true → a ≡ b
+one_list [] [] _ = refl
+one_list [] (_ ∷ _) same = absurd (cc same)
+one_list (_ ∷ _) [] same = absurd (cc same)
+one_list (a ∷ rest) (b ∷ others) same =
+    let (first, after) = both (same_ty a b) (same_types rest others) same in
+    rw (one_ty a b first, one_list rest others after) refl
+
+pub one_type : (a b : W.FunctionType) → same_type a b ≡ true → a ≡ b
+one_type a b same =
+    let (first, after) =
+      both (same_types a.parameters b.parameters) (same_types a.results b.results) same in
+    grind only (one_list a.parameters b.parameters first, one_list a.results b.results after)
+
+itself_ty : (a : W.ValueTy) → same_ty a a ≡ true
+itself_ty (W.int W.i32) = refl
+itself_ty (W.int W.i64) = refl
+itself_ty (W.float W.f32) = refl
+itself_ty (W.float W.f64) = refl
+
+itself_list : (a : List W.ValueTy) → same_types a a ≡ true
+itself_list [] = refl
+itself_list (a ∷ rest) = rw (itself_ty a, itself_list rest) refl
+
+pub itself : (a : W.FunctionType) → same_type a a ≡ true
+itself a = rw (itself_list a.parameters, itself_list a.results) refl
+
+-- ---- What is among what is listed
+
+pub among-then : (a b : List W.FunctionType) (ty : W.FunctionType)
+    → E.is_among (a ++ b) ty ≡ cond (E.is_among a ty) true (E.is_among b ty)
+unfolding E.is_among
+among-then [] b ty = refl
+among-then (first ∷ a) b ty = by (same_type first ty) refl (among-then a b ty)
+  where
+    by : (is : Bool)
+        → same_type first ty ≡ is
+        → E.is_among (a ++ b) ty ≡ cond (E.is_among a ty) true (E.is_among b ty)
+        → cond (same_type first ty) true (E.is_among (a ++ b) ty)
+          ≡ cond (cond (same_type first ty) true (E.is_among a ty)) true (E.is_among b ty)
+    by true is _ = rw is refl
+    by false is after = rw is after
+
+stays : (found : List W.FunctionType) (ty it : W.FunctionType)
+    → E.is_among found it ≡ true
+    → E.is_among (adding found ty) it ≡ true
+unfolding E.is_among
+stays found ty it is = by (E.is_among found ty) refl
+  where
+    by : (b : Bool)
+        → E.is_among found ty ≡ b
+        → E.is_among (cond (E.is_among found ty) found (found ++ [ ty ])) it ≡ true
+    by true so = rw so is
+    by false other = rw other (rw (among-then found [ ty ] it, is) refl)
+
+pub all-stay : (found types : List W.FunctionType) (it : W.FunctionType)
+    → E.is_among found it ≡ true
+    → E.is_among (adding_all found types) it ≡ true
+unfolding E.is_among
+all-stay found [] it is = is
+all-stay found (ty ∷ rest) it is = all-stay (adding found ty) rest it (stays found ty it is)
+
+is_there :
+    (found : List W.FunctionType) (ty : W.FunctionType) → E.is_among (adding found ty) ty ≡ true
+unfolding E.is_among
+is_there found ty = by (E.is_among found ty) refl
+  where
+    by : (b : Bool)
+        → E.is_among found ty ≡ b
+        → E.is_among (cond (E.is_among found ty) found (found ++ [ ty ])) ty ≡ true
+    by true so = rw so so
+    by false other = rw other (rw (among-then found [ ty ] ty, other, itself ty) refl)
+
+-- Whatever is asked to be listed is.
+pub listed : (found types : List W.FunctionType) (it : W.FunctionType)
+    → E.is_among types it ≡ true
+    → E.is_among (adding_all found types) it ≡ true
+unfolding E.is_among
+listed found [] it is = absurd (cc is)
+listed found (ty ∷ rest) it is = by (same_type ty it) refl (listed (adding found ty) rest it)
+  where
+    by : (b : Bool)
+        → same_type ty it ≡ b
+        → (E.is_among rest it ≡ true → E.is_among (adding_all (adding found ty) rest) it ≡ true)
+        → E.is_among (adding_all (adding found ty) rest) it ≡ true
+    by true same _ =
+        all-stay (adding found ty) rest it (rw (one_type ty it same) (is_there found it))
+    by false other after = after (subst (λ b. cond b true (E.is_among rest it) ≡ true) other is)
+
+-- ---- In steps
+
+pub types-then : (found a b : List W.FunctionType)
+    → adding_all found (a ++ b) ≡ adding_all (adding_all found a) b
+types-then found [] b = refl
+types-then found (ty ∷ a) b = types-then (adding found ty) a b
+
+-- What was listed once by itself can be listed again elsewhere.
+pub types-of-types : (found others types : List W.FunctionType)
+    → adding_all found (adding_all others types) ≡ adding_all (adding_all found others) types
+types-of-types found others [] = refl
+types-of-types found others (ty ∷ rest) =
+    types-of-types found (adding others ty) rest
+    ∙ ap (λ it. adding_all it rest) (one (E.is_among others ty) refl)
+  where
+    one : (b : Bool)
+        → E.is_among others ty ≡ b
+        → adding_all found (cond (E.is_among others ty) others (others ++ [ ty ]))
+          ≡ adding (adding_all found others) ty
+    one true so = rw (so, listed found others ty so) refl
+    one false other = rw other (types-then found others [ ty ])
+
+-- ---- `distinct`
+
+abbrev SameMembers : (a b : List W.FunctionType) → Type 0
+SameMembers a b = (it : W.FunctionType) → E.is_among a it ≡ E.is_among b it
+
+distinct-from : (found before types : List W.FunctionType)
+    → SameMembers found before
+    → adding_all found types ≡ found ++ E.distinct before types
+unfolding E.distinct E.is_among
+distinct-from found before [] same = sym (std.List.append-nil found)
+distinct-from found before (ty ∷ rest) same =
+    by (E.is_among before ty) refl (distinct-from found before rest same)
+      (distinct-from (found ++ [ ty ]) (ty ∷ before) rest longer)
+  where
+    longer : SameMembers (found ++ [ ty ]) (ty ∷ before)
+    longer it =
+        swap (E.is_among before it) (same_type ty it)
+          (among-then found [ ty ] it ∙ ap (λ b. cond b true (E.is_among [ ty ] it)) (same it))
+      where
+        swap : (a b : Bool) {c : Bool} → c ≡ cond a true (cond b true false) → c ≡ cond b true a
+        swap true true is = is
+        swap true false is = is
+        swap false true is = is
+        swap false false is = is
+
+    by : (b : Bool)
+        → E.is_among before ty ≡ b
+        → adding_all found rest ≡ found ++ E.distinct before rest
+        → adding_all (found ++ [ ty ]) rest ≡ (found ++ [ ty ]) ++ E.distinct (ty ∷ before) rest
+        → adding_all (cond (E.is_among found ty) found (found ++ [ ty ])) rest
+          ≡ found
+            ++ cond
+                (E.is_among before ty)
+                (E.distinct before rest)
+                (ty ∷ E.distinct (ty ∷ before) rest)
+    by true so there _ = rw (same ty, so) there
+    by false other _ added =
+        rw (same ty, other) (added ∙ append_assoc found [ ty ] (E.distinct (ty ∷ before) rest))
+
+pub distinct-is : (types : List W.FunctionType) → adding_all [] types ≡ E.distinct [] types
+distinct-is types = distinct-from [] [] types λ _. refl
+
+-- ---- Their bytes
+
+pub types_bytes-then : (a b : List W.FunctionType)
+    → E.function_types (a ++ b) ≡ E.function_types a ++ E.function_types b
+unfolding E.function_types E.function_type
+types_bytes-then [] b = refl
+types_bytes-then (ty ∷ a) b =
+    rw (types_bytes-then a b)
+      (sym (append_assoc (E.function_type ty) (E.function_types a) (E.function_types b)))
+
+pub each_has_bytes : (types : List W.FunctionType) → length types ≤ length (E.function_types types)
+unfolding E.function_types E.function_type
+each_has_bytes [] = omega only
+each_has_bytes (ty ∷ rest) =
+    let more = each_has_bytes rest in
+    let size = length-append (E.function_type ty) (E.function_types rest) in
+    let first : 1 ≤ length (E.function_type ty) = omega only in omega only (more, size, first)
