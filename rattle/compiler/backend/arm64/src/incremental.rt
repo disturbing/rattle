@@ -21,6 +21,7 @@ use crate::c_entry::{self, ThreadSlots};
 use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{self, EncodedData, Interner};
 use crate::emit;
+use crate::handles;
 use crate::linux_elf;
 use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
@@ -101,11 +102,11 @@ impl CanonTypes {
                 waiting.pop();
                 continue;
             }
-            let view = types.view(top);
+            let view = handles::view(types, top, "from_concrete")?;
             let parts = match view {
                 View::Scalar(_) | View::Const(_) => Vec::new(),
                 View::Array(part, _) | View::Simd(part, _) | View::MaybeUninit(part) => vec![part],
-                View::Instance(_) | View::Witness(_) => types.arguments_of(top),
+                View::Instance(_) | View::Witness(_) => handles::arguments_of(types, top, "from_concrete")?,
             };
             let (mut ids, mut missing) = (Vec::with_capacity(parts.len()), Vec::new());
             for part in parts {
@@ -222,8 +223,7 @@ impl CanonTypes {
             parameter_count: 0,
             terms: buf.as_list(),
         };
-        let env = types
-            .instantiate(&generics, &[])
+        let env = handles::instantiate(types, &generics, &[], "to_concrete")?
             .map_err(|_| String::from("arm64: materialize canonical type failed"))?;
         for &(cid, tidx) in &emitted {
             if let Ok(c) = env.lookup(tidx) {
@@ -1595,7 +1595,7 @@ impl Arm64Incremental {
                         )?;
                         let mut tmp = Interner::new();
                         let enc = data::encode_table(&mut types, concrete, &mut tmp)?;
-                        if let Some(trait_bits) = data::trait_of(&types, concrete) {
+                        if let Some(trait_bits) = data::trait_of(&types, concrete)? {
                             self.table_traits.insert(ctid, trait_bits);
                         }
                         let cdata = translate_encoded_data(
@@ -1731,14 +1731,12 @@ impl Arm64Incremental {
                                 parameter_count: 0,
                                 terms: tl.terms.clone(),
                             };
-                            let env = types
-                                .instantiate(&generics, &[])
+                            let env = handles::instantiate(&mut types, &generics, &[], "link_round")?
                                 .map_err(|_| String::from("arm64: thread_local instantiate failed"))?;
                             let ty = env
                                 .resolve(tl.ty)
                                 .map_err(|_| String::from("arm64: thread_local ty resolve failed"))?;
-                            let l = types
-                                .layout(ty)
+                            let l = handles::layout(&mut types, ty, "link_round")?
                                 .map_err(|_| String::from("arm64: thread_local layout failed"))?;
                             self.local_cache.insert(
                                 lid_bits,

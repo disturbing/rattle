@@ -152,6 +152,30 @@ def check_casts(compiler, folder, args):
         print(f'casts {source} {args[0]} OK', flush=True)
 
 
+def check_many_variants(compiler, folder, args):
+    """An enum with a variant whose number has more than 16 bits, and tags that aren't the numbers."""
+    last = 65536
+    source, binary = folder / 'many.rt', folder / 'many'
+    source.write_text('#[repr(u32)]\nenum Many { V0 = 1, ' + ', '.join(f'V{it}' for it in range(1, last + 1)) + f''' }}
+
+#[inline(never)]
+fn last(it: &Many) -> bool {{
+    match it {{ Many::V{last} => true, _ => false }}
+}}
+
+fn main() {{
+    std::process::exit(if last(&Many::V{last}) && !last(&Many::V0) && !last(&Many::V1) {{ 42 }} else {{ 1 }});
+}}
+''')
+    sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+            '--crate-name', 'app', '--output', binary, *library_crates(),
+            f'app={source},core,os,std'], cwd=folder, check=True, timeout=90)
+    run = sp.run([binary], cwd=folder, capture_output=True, timeout=30)
+    if run.returncode != 42:
+        raise SystemExit(f'many_variants {args}: exit={run.returncode}, {run.stderr!r}')
+    print(f'many_variants {args[0]} OK', flush=True)
+
+
 C_POINTERS = TESTS / 'c_pointers'
 
 
@@ -274,6 +298,7 @@ def main():
             check_sockets(compiler, Path(temp), args)
             check_thread_stack(compiler, Path(temp), args)
             check_casts(compiler, Path(temp), args)
+            check_many_variants(compiler, Path(temp), args)
             check_c_pointers(compiler, Path(temp), args)
             check_frames([compiler], temp, *args)
         check_c_pointers_again(compiler, Path(temp))

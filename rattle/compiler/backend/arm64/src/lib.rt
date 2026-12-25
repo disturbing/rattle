@@ -17,6 +17,7 @@ mod c_entry;
 mod darwin;
 mod data;
 mod emit;
+mod handles;
 mod incremental;
 mod linux_elf;
 mod linux_runtime;
@@ -735,7 +736,7 @@ fn emit_image(
                 return Err(String::from("arm64: internal missing table in interner"));
             };
             let enc = data::encode_table(&mut types, target, &mut interner)?;
-            if let Some(trait_bits) = data::trait_of(&types, target) {
+            if let Some(trait_bits) = data::trait_of(&types, target)? {
                 tables_of.entry(trait_bits).or_insert_with(Vec::new).push(target);
             }
             if enc.relocs.is_empty() {
@@ -774,14 +775,12 @@ fn emit_image(
                     parameter_count: 0,
                     terms: tl.terms.clone(),
                 };
-                let env = types
-                    .instantiate(&generics, &[])
+                let env = handles::instantiate(&mut types, &generics, &[], "emit_image")?
                     .map_err(|_| String::from("arm64: thread_local instantiate failed"))?;
                 let ty = env
                     .resolve(tl.ty)
                     .map_err(|_| String::from("arm64: thread_local ty resolve failed"))?;
-                let l = types
-                    .layout(ty)
+                let l = handles::layout(&mut types, ty, "emit_image")?
                     .map_err(|_| String::from("arm64: thread_local layout failed"))?;
                 local_items.push((key, l.size().max(1), l.align().max(1)));
             }
