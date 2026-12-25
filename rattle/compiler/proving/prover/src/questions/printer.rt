@@ -31,6 +31,18 @@ struct Printer<'a> {
     text: String,
 }
 
+/// What is left to write. A term can be deep, so this is a list and no recursion.
+#[derive(Drop)]
+enum Step<'t> {
+    /// In parentheses if it is an argument that needs them.
+    Term(&'t Term, bool),
+    Text(&'static str),
+    Field(&'t Name),
+    /// The scope of a binder with this name begins.
+    Enter(String),
+    Leave,
+}
+
 /// The file of one question. `unfolded` are the specs that its proofs see through.
 pub(super) fn file(
     own: ItemPath,
@@ -175,21 +187,45 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn pi(&mut self, open: &str, name: &Name, domain: &Term, close: &str, codomain: &Term) {
+    fn pi<'t>(
+        &mut self,
+        steps: &mut Vec<Step<'t>>,
+        (open, close): (&'static str, &'static str),
+        name: &Name,
+        domain: &'t Term,
+        codomain: &'t Term,
+    ) {
         let name = self.bind(name);
         self.put_str(open);
         self.put_str(&name);
         self.put_str(" : ");
-        self.put(domain, false);
-        self.put_str(close);
-        self.put_str("\n    → ");
-        self.scope.push(name);
-        self.put(codomain, false);
-        let _ = self.scope.pop();
+        steps.push(Step::Leave);
+        steps.push(Step::Term(codomain, false));
+        steps.push(Step::Enter(name));
+        steps.push(Step::Text("\n    → "));
+        steps.push(Step::Text(close));
+        steps.push(Step::Term(domain, false));
     }
 
     /// Writes `term`, in parentheses if it is an argument that needs them.
     fn put(&mut self, term: &Term, is_argument: bool) {
+        let mut steps = Vec::new();
+        steps.push(Step::Term(term, is_argument));
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Term(term, is_argument) => self.start(&mut steps, term, is_argument),
+                Step::Text(text) => self.put_str(text),
+                Step::Field(name) => self.put_str(&usable(name)),
+                Step::Enter(name) => self.scope.push(name),
+                Step::Leave => {
+                    let _ = self.scope.pop();
+                }
+            }
+        }
+    }
+
+    /// Writes the start of `term`, and leaves the rest in `steps`, the last first.
+    fn start<'t>(&mut self, steps: &mut Vec<Step<'t>>, term: &'t Term, is_argument: bool) {
         // A global with its levels is wrapped, so that they aren't read as another's.
         let takes_levels = match term {
             Term::Global(_, name) => is_ghosts(name),
@@ -214,6 +250,7 @@ impl<'a> Printer<'a> {
         let is_wrapped = is_argument && !is_atom;
         if is_wrapped {
             self.put_str("(");
+            steps.push(Step::Text(")"));
         }
         match term {
             Term::Global(module, name) => {
@@ -249,22 +286,24 @@ impl<'a> Printer<'a> {
             Term::WideNumber(number) => self.put_str(&format!("{number}")),
             Term::Apply(function, argument) => {
                 // A call's head needs no parentheses.
-                self.put(function, !matches!(&**function, Term::Apply(..)));
-                self.put_str(" ");
-                self.put(argument, true);
+                steps.push(Step::Term(argument, true));
+                steps.push(Step::Text(" "));
+                steps.push(Step::Term(function, !matches!(&**function, Term::Apply(..))));
             }
             Term::Lambda(name, body) => {
                 let name = self.bind(name);
                 self.put_str("λ ");
                 self.put_str(&name);
                 self.put_str(". ");
-                self.scope.push(name);
-                self.put(body, false);
-                let _ = self.scope.pop();
+                steps.push(Step::Leave);
+                steps.push(Step::Term(body, false));
+                steps.push(Step::Enter(name));
             }
-            Term::Pi(name, domain, codomain) => self.pi("(", name, domain, ")", codomain),
+            Term::Pi(name, domain, codomain) => {
+                self.pi(steps, ("(", ")"), name, domain, codomain)
+            }
             Term::InstancePi(name, domain, codomain) if !name.as_str().is_empty() => {
-                self.pi("⦃", name, domain, "⦄", codomain)
+                self.pi(steps, ("⦃", "⦄"), name, domain, codomain)
             }
             Term::Snippet(snippet) => {
                 let location = snippet.location();
@@ -285,15 +324,15 @@ impl<'a> Printer<'a> {
             }
             Term::Pair(first, second) => {
                 self.put_str("(");
-                self.put(first, false);
-                self.put_str(", ");
-                self.put(second, false);
-                self.put_str(")");
+                steps.push(Step::Text(")"));
+                steps.push(Step::Term(second, false));
+                steps.push(Step::Text(", "));
+                steps.push(Step::Term(first, false));
             }
             Term::Project(of, field) => {
-                self.put(of, true);
-                self.put_str(".");
-                self.put_str(&usable(field));
+                steps.push(Step::Field(field));
+                steps.push(Step::Text("."));
+                steps.push(Step::Term(of, true));
             }
             Term::Universe(number) => self.put_str(&format!("Type {number}")),
             Term::UniverseAboveLevel(0) => self.put_str("Type 𝓁"),
@@ -305,9 +344,6 @@ impl<'a> Printer<'a> {
             }
             Term::UniverseOfBody => self.put_str("Type _"),
             _ => self.put_str(UNPRINTED),
-        }
-        if is_wrapped {
-            self.put_str(")");
         }
     }
 }
