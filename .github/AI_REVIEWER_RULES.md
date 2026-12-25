@@ -75,7 +75,7 @@ arm64-model/**
 
 Also `NEEDS_TRUSTED_BASE_REVIEW` when the diff changes proof axioms, `proved = False`, `unproved`, `--allow-axioms`, native extensions, or kernel limits, even if the path is not in the list.
 
-Also `NEEDS_TRUSTED_BASE_REVIEW` when the diff adds or changes an OS, kernel, or ISA process model (Windows, macOS, wasm32, or other), or `rattle/logic` TCB for those targets. Explicit human soundness review is required; AI review may not approve these alone. The named reviewer for processor models is Coop.
+Also `NEEDS_TRUSTED_BASE_REVIEW` when the diff adds or changes an OS, kernel, or ISA process model (Windows, macOS, ARM64, wasm32, or other), or `rattle/logic` TCB for those targets. Explicit human soundness review is required; AI review may not approve these alone. The named reviewer for processor models is Coop.
 
 ### Core Language (candidate for `ACCEPT_CANDIDATE` if gates pass)
 
@@ -103,7 +103,8 @@ Restrict to changes whose **purpose** is one of:
 - security hardening
 - minimal core language primitive or stdlib API with contracts
 - reproducible build, release, or CI verification, including multi-platform release SHA-256 checksums
-- multi-OS host and cross-target support (Windows x86-64 host/target, macOS host/AnTT) that keeps Linux x86-64 verified output byte-identical and labels unverified targets `--unproved`
+- multi-OS host and cross-target support (host and target: Windows x86-64, macOS on Apple silicon, macOS on Intel, ARM64 Linux; AnTT on each of these hosts) that keeps Linux x86-64 verified output byte-identical and labels unverified targets `--unproved`
+- a baseline x86-64 target for processors without AVX2, as a separate `--unproved` choice that no proof step takes and that leaves the default x86-64-v3 output byte-identical. A proved one is `NEEDS_TRUSTED_BASE_REVIEW`
 - a native code generator for another processor, ARM64 first, with its optimizer and processor model, that keeps Linux x86-64 verified output byte-identical and labels code without a theorem `--unproved`. Its speed claims need matched before/after benchmarks on that processor
 - WASM compiler target / verified translation checking (core wasm32 models; evaluation of Apache-2.0 efforts such as `davesnx/rattle-wasm`). Browser/web-app products are not this bullet
 
@@ -134,7 +135,7 @@ Reject on **criteria** even without those paths:
 - web framework, HTTP app stack, browser UI, or WASM-as-web-app-product (a wasm32 **compiler target** and verified translation checking are Core; a web app is not)
 - UI, GPU, or game framework
 - package manager, package registry, or `cargo-rattle`
-- non-essential platform product outside the prioritized multi-OS track: iOS, Android, or kitchen-sink ports. Windows x86-64, macOS host/AnTT, code generators for other processors, and wasm32 compiler-target work are Core, provided Linux x86-64 verified output stays byte-identical and unverified targets stay `--unproved`
+- non-essential platform product outside the prioritized multi-OS track: iOS, Android, or kitchen-sink ports. Windows x86-64, macOS (Apple silicon and Intel), ARM64 Linux, code generators for other processors, and wasm32 compiler-target work are Core, provided Linux x86-64 verified output stays byte-identical and unverified targets stay `--unproved`
 - a port or backend change that alters Linux x86-64 verified (byte-identical) output
 - third-party SaaS, chat, cloud, or telemetry integration in the toolchain
 - new surface syntax, edition, or macro sugar without matched compile-time, runtime, or soundness measurements

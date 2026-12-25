@@ -23,7 +23,8 @@ Take these when they improve the compiler, proofs, or the compile/runtime loop, 
 | Security hardening | Closing holes listed in [the threat model](rattle/docs/THREAT_MODEL.md), cache isolation, bootstrap integrity |
 | Minimal core primitives / stdlib | Small `core` / `alloc` / `std` APIs needed by the compiler or by verified systems programs, with contracts |
 | Reproducible build / release / CI | Pinning, verification of `bazel test` and bootstrap, Battleship CI, provenance of cherry-picks, multi-platform release artifacts with SHA-256 checksums |
-| Multi-OS host and cross-target | Windows x86-64 host/target, macOS host/AnTT, cross compilation that does not change Linux x86-64 verified bytes. Unverified targets stay explicitly `--unproved` |
+| Multi-OS host and cross-target | Host and target: Windows x86-64, macOS on Apple silicon, macOS on Intel, ARM64 Linux. AnTT on each of these hosts, and cross compilation, that do not change Linux x86-64 verified bytes. Unverified targets stay explicitly `--unproved` |
+| Baseline x86-64 target | Programs, and a compiler, for x86-64 processors without AVX2. It is a separate `--unproved` choice that no proof step takes, and it leaves the default x86-64-v3 output byte-identical. A proved baseline changes the theorem's processor model, so it is a trusted-base change |
 | More processor types | A native code generator for another processor, ARM64 first (Apple silicon, then ARM64 Linux): instructions, registers, calling convention, the shared optimizer behind it, and a processor model for its proofs. Linux x86-64 verified output stays byte-identical. Code that no theorem covers stays explicitly `--unproved` |
 | WASM compiler target | Evaluating Apache-2.0 compiler-target work such as [`davesnx/rattle-wasm`](https://github.com/davesnx/rattle-wasm), core wasm32 models, and verified translation checking. Browser/web-app products are still Extensions |
 
@@ -38,7 +39,7 @@ Reject these, or ask the author to keep them in a separate repository. Pointing 
 | Web frameworks / web-app stacks | HTTP servers, browser UI, `stack/`-style application monorepos, WASM-as-web-app-product. A wasm32 **compiler target** is Core; a web app that compiles to WASM is not |
 | UI / GPU / game frameworks | GPU runtimes, game engines, windowing, Metal/CUDA/Vulkan product layers |
 | Package managers / registries | Crates.io-like registries, lockfile ecosystems, `cargo-rattle`, extra package managers besides Bazel as used today |
-| Non-essential platform products | iOS, Android, or kitchen-sink ports outside the Windows / macOS host / more processor types / wasm32 compiler-target tracks. A code generator for another processor is Core; an app platform built around it is not. A port that changes Linux x86-64 verified bytes is also rejected |
+| Non-essential platform products | iOS, Android, or kitchen-sink ports outside the Windows / macOS / ARM64 Linux / more processor types / wasm32 compiler-target tracks. A code generator for another processor is Core; an app platform built around it is not. A port that changes Linux x86-64 verified bytes is also rejected |
 | Third-party service integrations | Cloud, Discord, telemetry, billing, or other hosted services wired into the toolchain |
 | Speculative syntax sugar | New surface syntax, editions, or macros that do not come with matched benchmarks or a soundness argument |
 
@@ -48,7 +49,7 @@ Open questions in the upstream README (effects systems, extra targets, package r
 
 Every Core candidate must still pass these. Failure is `REJECT_POLICY` (or `NEEDS_TRUSTED_BASE_REVIEW` for the first item).
 
-1. **Trusted base.** Any touch to AnTT kernels, proof logic, backend proofs, `x86-model`, `arm64-model`, or a new OS/kernel/ISA model (Windows, macOS, wasm32, …) requires **explicit human soundness review** and a **written soundness justification** in the pull request. See [Trusted base paths](#trusted-base-paths). AI review may not approve these alone. `rattle/logic` TCB changes for a wasm32 or other target are in this bucket.
+1. **Trusted base.** Any touch to AnTT kernels, proof logic, backend proofs, `x86-model`, `arm64-model`, or a new OS/kernel/ISA model (Windows, macOS, ARM64, wasm32, …) requires **explicit human soundness review** and a **written soundness justification** in the pull request. See [Trusted base paths](#trusted-base-paths). AI review may not approve these alone. `rattle/logic` TCB changes for a wasm32 or other target are in this bucket.
 2. **Apache-2.0 only.** Reject license changes, additional licenses on Core files, and Contributor License Agreements. Third-party code stays in existing `third_party/` trees with their notices. [`NOTICE`](NOTICE) and [`LICENSE`](LICENSE) remain the Anthropic Apache-2.0 grant plus listed third-party notices.
 3. **Provenance.** Cherry-picks from `anthropics/rattle` or `openrattleorg/rattle` (or any other tree) must record upstream URL, commit SHA, original author, and what was changed after the pick.
 4. **No unreviewed dependencies or build-time code execution.** New Cargo/Bazel dependencies, `build.rs` behavior, generative build steps, or downloaded toolchains need a human dependency review. AnTT already treat `[workspace.dependencies]` as an allowlist ([`antt/Cargo.toml`](antt/Cargo.toml)); do not bypass it.
@@ -73,7 +74,7 @@ These match [What is trusted](rattle/docs/THREAT_MODEL.md#what-is-trusted) and [
 | `rattle/bazel/`, `rattle/MODULE.bazel`, `rattle/.bazelrc` | Build rules and caches |
 | `x86-model/` | Processor and Linux process model |
 | `arm64-model/` | ARM64 processor model |
-| New OS / kernel / ISA models | A Windows, macOS, wasm32, or other process/processor model is trusted the same way, even before it has a stable path in this table |
+| New OS / kernel / ISA models | A Windows, macOS, ARM64, wasm32, or other process/processor model is trusted the same way, even before it has a stable path in this table |
 
 The borrow checker and proof generator are **not** trusted ([threat model](rattle/docs/THREAT_MODEL.md#what-is-trusted)): a bug there should fail a check, not prove `false`. Changes there can still be Core.
 
