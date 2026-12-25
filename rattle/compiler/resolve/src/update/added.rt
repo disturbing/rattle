@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Resolving the items that an edit adds to a file whose other items keep their text.
+//! Resolving the items that an edit adds to a file whose other items keep their text, but for bodies.
 
 use crate::collect::Source;
 use crate::names::NAMESPACES;
@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use syntax::{ItemIn, ItemKind};
 
 impl Definitions {
-    /// Like [`Self::update_file`], for an edit that only adds items next to each other. The others may
-    /// have macros and computed constants, since they stay as they are.
+    /// Like [`Self::update_file`], for an edit that adds items next to each other. The others may have
+    /// macros and computed constants, since they stay as they are, except that [`Self::update_functions`]
+    /// would take the same changes to their bodies.
     pub fn add_items<'s>(
         &mut self,
         old: Source<'_>,
@@ -26,13 +27,18 @@ impl Definitions {
         new: Source<'s>,
         pool: &Pool,
     ) -> Option<(Changes, Vec<Location<'s>>)> {
-        let (start, end) = added_between(old, new)?;
+        let Added {
+            start,
+            end,
+            has_new_bodies,
+        } = Added::between(old, new)?;
         let added = new.with_only(start, end);
-        let contents = Contents::of(added)?;
+        let (before, contents) = (Contents::of(old)?, Contents::of(added)?);
         if self.is_core()
             || self.changes_claim(new)
             || self.depends_on_reach
             || !self.places.is_empty()
+            || (has_new_bodies && (self.depends_on_macros(old) || before.has_extern_block()))
             || self.depends_on_macros(new)
             || contents.has_macros(added)
             || !contents.crate_wide().is_empty()
@@ -41,7 +47,7 @@ impl Definitions {
         {
             return None;
         }
-        let mut locations = moved(old, located, new, start, end)?;
+        let mut locations = moved(&before, located, new, start, end)?;
 
         let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
         let found = resolve_file(self, added, pool);
@@ -80,32 +86,66 @@ impl Definitions {
     }
 }
 
-/// The positions of the first new item and of the one after the last.
-fn added_between(old: Source<'_>, new: Source<'_>) -> Option<(usize, usize)> {
-    let (before, after) = (old.items(), new.items());
-    let count = after.len().checked_sub(before.len())?;
-    let start = before
-        .iter()
-        .zip(after.iter())
-        .take_while(|(a, b)| a.item().written().as_str() == b.item().written().as_str())
-        .count();
-    let is_rest_same = before
-        .iter()
-        .skip(start)
-        .zip(after.iter().skip(start.saturating_add(count)))
-        .all(|(a, b)| a.item().written().as_str() == b.item().written().as_str());
-    (count > 0 && is_rest_same).then_some((start, start.saturating_add(count)))
+#[derive(Drop)]
+struct Added {
+    /// The positions of the first new item and of the one after the last.
+    start: usize,
+    end: usize,
+    /// Whether another item's body has changed.
+    has_new_bodies: bool,
+}
+
+impl Added {
+    fn between(old: Source<'_>, new: Source<'_>) -> Option<Added> {
+        let (before, after) = (old.items(), new.items());
+        let count = after.len().checked_sub(before.len())?;
+        let is_same = |a: usize, b: usize| match (before.get(a), after.get(b)) {
+            (Some(a), Some(b)) => a.item().written().as_str() == b.item().written().as_str(),
+            _ => false,
+        };
+        let is_kept = |a: usize, b: usize| match (before.get(a), after.get(b)) {
+            (Some(x), Some(y)) => is_same(a, b) || differ_in_bodies((old, *x), (new, *y)),
+            _ => false,
+        };
+
+        let start = (0..before.len()).take_while(|it| is_kept(*it, *it)).count();
+        let end = start.saturating_add(count);
+        let has_new_bodies = !(0..start).all(|it| is_same(it, it))
+            || !(start..before.len()).all(|it| is_same(it, it.saturating_add(count)));
+        let is_rest_kept = (start..before.len()).all(|it| is_kept(it, it.saturating_add(count)));
+        (count > 0 && is_rest_kept).then_some(Added {
+            start,
+            end,
+            has_new_bodies,
+        })
+    }
+}
+
+/// Whether the two are the same but for the bodies of functions that aren't `const`.
+fn differ_in_bodies<'a, 'b>(old: (Source<'a>, ItemIn<'a>), new: (Source<'b>, ItemIn<'b>)) -> bool {
+    let (Some(before), Some(after)) = (
+        Contents::of_items(old.0, vec![old.1]),
+        Contents::of_items(new.0, vec![new.1]),
+    ) else {
+        return false;
+    };
+    before.match_others(&after).is_some()
+        && before.functions.len() == after.functions.len()
+        && before
+            .functions
+            .iter()
+            .zip(after.functions.iter())
+            .all(|(a, b)| a.key() == b.key())
 }
 
 /// Where the old items are now.
 fn moved<'s>(
-    old: Source<'_>,
+    before: &Contents<'_>,
     located: &[(ItemId, Span)],
     new: Source<'s>,
     start: usize,
     end: usize,
 ) -> Option<Vec<Location<'s>>> {
-    let before = Contents::of(old)?;
     let (first, last) = (
         Contents::of(new.with_only(0, start))?,
         Contents::of(new.with_only(end, usize::MAX))?,

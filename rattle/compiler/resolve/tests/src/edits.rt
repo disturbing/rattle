@@ -103,6 +103,41 @@ fn updates_file(from: &str, to: &str) -> bool {
     is_updated
 }
 
+/// The same for resolving only what is new, from `before`. It says what that touches.
+fn adds_to(before: &str, edits: &[(&str, &str)]) -> Option<Changes> {
+    let mut text = String::from(before);
+    for (from, to) in edits {
+        assert!(text.contains(from));
+        text = text.replace(from, to);
+    }
+    let (old_file, new_file) = (
+        crate::fixture::parsed(before),
+        crate::fixture::parsed(&text),
+    );
+
+    let mut resolved = resolve_source("app", source(&old_file), &[core()]);
+    let updated = resolved.definitions.add_items(
+        source(&old_file),
+        &spans(&resolved.locations),
+        source(&new_file),
+        &Pool::new(1),
+    );
+    let Some((changes, locations)) = updated else {
+        assert_same_items(&resolved.definitions, &app(before));
+        return None;
+    };
+
+    let clean = resolve_source("app", source(&new_file), &[core()]);
+    assert!(clean.errors.is_empty());
+    assert_same_items(&resolved.definitions, &clean.definitions);
+    assert!(spans(&locations) == spans(&clean.locations));
+    Some(changes)
+}
+
+fn adds(edits: &[(&str, &str)]) -> bool {
+    adds_to(BEFORE, edits).is_some()
+}
+
 /// The same for a crate that depends on the edited one. It says whether its own interface may change.
 fn update_dependency(from: &str, to: &str) -> Option<bool> {
     let (library, user) = (
@@ -184,6 +219,36 @@ fn a_file_resolves_alone_unless_other_headers_could_tell() {
     assert!(!updates_file("count: u8", "count: *const u8"));
     assert!(!updates_file("count: u8", "count: Tally"));
     assert!(!updates_file("// item", "impl Show for Tree {}"));
+}
+
+#[test]
+fn new_items_resolve_alone_while_bodies_change() {
+    let new = ("// item", "struct New; impl Show for New {} fn added(x: New) {}");
+    assert!(adds(&[new]));
+    assert!(adds(&[new, ("fn other(x: u8) {}", "fn other(x: u8) { let y = x; }")]));
+    assert!(adds(&[new, ("fn size(&self) {}", "fn size(&self) { let y = 1; }")]));
+    assert!(adds(&[new, ("fn imported() {}", "fn imported() { let y = 1; }")]));
+    assert!(adds(&[
+        ("mod inner {", "struct New; mod inner {"),
+        ("fn depth(&self) {}", "fn depth(&self) { let y = 1; }"),
+        ("fn grow(tree: Tree) {}", "fn grow(tree: Tree) { let y = 1; }"),
+    ]));
+}
+
+#[test]
+fn new_items_do_not_resolve_alone_if_more_than_bodies_changes() {
+    let new = ("// item", "struct New;");
+    assert!(!adds(&[new, ("x: u8", "x: u16")]));
+    assert!(!adds(&[new, ("count: u8", "count: u16")]));
+    assert!(!adds(&[new, ("type Out = bool", "type Out = u8")]));
+    assert!(!adds(&[new, ("fn depth(&self) {}", "fn depth(&self) {} fn more(&self) {}")]));
+    assert!(!adds(&[new, ("fn other(x: u8) {}", "fn other(x: u8) { struct Inside; }")]));
+    assert!(!adds(&[("// item", "fn added() {}"), ("use inner", "struct New; use inner")]));
+
+    let constant = "const fn one() -> u8 { 1 } const ONE: u8 = 1; // item";
+    assert!(adds_to(constant, &[new]).is_some());
+    assert!(adds_to(constant, &[new, ("{ 1 }", "{ 2 }")]).is_none());
+    assert!(adds_to(constant, &[new, ("= 1", "= 2")]).is_none());
 }
 
 #[test]
