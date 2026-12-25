@@ -122,8 +122,12 @@ def full(name, workflow):
 def train(name, workflow):
     """The train runs pull requests' code in one job, and may write to main in another."""
     yield from others(name, workflow)
-    if events(workflow) != {"schedule", "workflow_dispatch"}:
-        yield "must start only by its schedule or by hand"
+    if events(workflow) != {"schedule", "workflow_dispatch", "workflow_run"}:
+        yield "must start only by its schedule, by hand or after ci"
+    elif workflow["on"]["workflow_run"] != {"workflows": ["ci"], "types": ["completed"]}:
+        yield "must start after no workflow but ci"
+    if "github.event." in json.dumps(workflow):
+        yield "must not read its event, which a pull request has a say in"
     for job_id, job in workflow["jobs"].items():
         yield from steps_of_full(job_id, job)
         if ON_MAIN not in str(job.get("if")) or "||" in str(job.get("if")):
