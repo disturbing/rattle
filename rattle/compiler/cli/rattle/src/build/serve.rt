@@ -18,7 +18,7 @@ use super::{Failure, places, wasm};
 use crate::kept_library;
 use arm64_macos::sha256::sha256;
 use cli::arguments::{Arguments, Target};
-use cli::{header, render};
+use cli::{header, host, paths, render};
 use driver::Scratches;
 use pool::{Pool, Started};
 use request::{Ask, Build, Request};
@@ -207,7 +207,11 @@ fn fixed(words: &[String]) -> Result<Fixed, String> {
         return Err(String::from("error: `--serve` needs a `--cache` folder"));
     };
 
-    let arguments_of = with_last(&own, false);
+    // On Windows, the roots and the folder may come with `\`, and what reads them splits a path at `/` only.
+    let arguments_of = Arguments::for_this_host(with_last(&own, false))?;
+    own = arguments_of.clone();
+    own.truncate(own.len().saturating_sub(LAST.len()));
+    let folder = if host::splits_at_backslash() { paths::slashed(&folder)? } else { folder };
     let arguments = Arguments::parse(&arguments_of)?;
     if !matches!(arguments.target, Target::Wasm32) {
         return Err(String::from("error: `--serve` needs `--target wasm32`"));

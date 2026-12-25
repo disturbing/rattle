@@ -11,17 +11,21 @@ cancelled build leaves the last module, and two processes that share a cache fol
 import hashlib
 import json
 import os
-import select
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
+is_windows = os.name == "nt"
 compiler = os.path.abspath(sys.argv[1])
 here = os.path.dirname(os.path.abspath(__file__))
 library = os.environ.get("RATTLE_LIBRARY") or os.path.normpath(os.path.join(here, "..", "..", "..", "..", "library"))
 folder = os.path.realpath(sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp())
+if is_windows:  # These go into sources too, where `\` would start an escape. Paths with `\` have checks of their own.
+    folder, library = folder.replace("\\", "/"), library.replace("\\", "/")
 names = "core os access heap global alloc std".split()
 threads = os.environ.get("THREADS", "4")
 listed, below = [], []
@@ -46,8 +50,14 @@ class Service:
             [compiler, "build", "--serve", "--unproved", "--target", "wasm32", "--cache", f"{folder}/{cache}",
              "--threads", threads, "--library-crates", ",".join(names), *listed, *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(f"{folder}/stderr", "a"), cwd=folder)
-        self.left = b""
+        self.lines = queue.Queue()
+        threading.Thread(target=self.listen, daemon=True).start()
         self.hello = self.answer(900)
+
+    def listen(self):
+        for line in self.process.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
 
     def send(self, request):
         text = request if isinstance(request, str) else json.dumps(request)
@@ -55,15 +65,12 @@ class Service:
         self.process.stdin.flush()
 
     def answer(self, limit=300):
-        until = time.time() + limit
-        while b"\n" not in self.left:
-            if not select.select([self.process.stdout], [], [], max(0, until - time.time()))[0]:
-                sys.exit("no answer")
-            read = os.read(self.process.stdout.fileno(), 1 << 20)
-            if not read:
-                sys.exit(f"the process ended: {self.process.wait()}")
-            self.left += read
-        line, _, self.left = self.left.partition(b"\n")
+        try:
+            line = self.lines.get(timeout=limit)
+        except queue.Empty:
+            sys.exit("no answer")
+        if line is None:
+            sys.exit(f"the process ended: {self.process.wait()}")
         return json.loads(line)
 
     def request(self, where, **more):
@@ -86,7 +93,7 @@ def write(sources, files):
     for path, text in files.items():
         path = f"{folder}/{sources}/{path}"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as file:
+        with open(path, "w", encoding="utf-8", newline="\n") as file:
             file.write(text)
 
 
@@ -227,6 +234,9 @@ def own(root):
 escapes("a root with ..", {}, crates=own("../outside/secret.rt"))
 escapes("a root with .. inside", {}, crates=own("game/../../outside/secret.rt"))
 escapes("an absolute root", {}, crates=own(f"{folder}/outside/secret.rt"))
+if is_windows:
+    for root in ("game/.. /.. /outside/secret.rt", "game/../secret.rt.", "game/main.rt::$DATA", "game/..../lib.rt"):
+        escapes(f"a root {root}", {}, crates=own(root))
 escapes("a root that is a link", {}, ("game/other.rt", f"{folder}/outside/secret.rt"), own("game/other.rt"))
 escapes("a mod whose file is a link", {"game/main.rt": SECRET}, ("game/secret.rt", f"{folder}/outside/secret.rt"))
 escapes("a relative link", {"game/main.rt": SECRET}, ("game/secret.rt", "../../outside/secret.rt"))
@@ -240,10 +250,16 @@ for written in ["../../outside/text", f"{folder}/outside/text"]:
     escapes(f"include_str! {written[:12]}", {"game/ship.rt": SHIP + f'pub const T: &str = include_str!("{written}");\n'})
 escapes("include_str! of a link", {"game/ship.rt": SHIP + 'pub const T: &str = include_str!("t");\n'}, ("game/t", f"{folder}/outside/text"))
 shutil.rmtree(f"{folder}/e", ignore_errors=True)
-write("e", {**GAME, "game/main.rt": SECRET})
-os.mkfifo(f"{folder}/e/game/secret.rt")
-answer = service.build("e")
-check("a pipe isn't read", answer["result"] == "failed" and answer["errors"][0]["file"] == "game/secret.rt", answer)
+if is_windows:
+    # No file system there has pipes in a folder, but a device has its name in each.
+    write("e", GAME)
+    answer = service.build("e", crates=own("game/NUL"))
+    check("a device isn't read", answer["result"] == "failed" and answer["errors"], answer)
+else:
+    write("e", {**GAME, "game/main.rt": SECRET})
+    os.mkfifo(f"{folder}/e/game/secret.rt")
+    answer = service.build("e")
+    check("a pipe isn't read", answer["result"] == "failed" and answer["errors"][0]["file"] == "game/secret.rt", answer)
 shutil.rmtree(f"{folder}/e")
 write("e", GAME)
 os.makedirs(f"{folder}/links", exist_ok=True)
@@ -251,6 +267,22 @@ if not os.path.lexists(f"{folder}/links/c"):
     os.symlink(f"{folder}/c", f"{folder}/links/c")
 answer = service.build("links/c")
 check("the folder itself may be a link", answer["result"] == "ok", answer)
+
+# ---- Paths as Windows spells them, and a line that ends as there
+if is_windows:
+    native = folder.replace("/", "\\")
+    for start in ("", "\\\\?\\"):
+        answer = service.build("c", sources=f"{start}{native}\\c", output=f"{start}{native}\\native.wasm")
+        check(f"paths that start with {start or 'a drive'}", answer["result"] == "ok" and read(f"{folder}/native.wasm") == fresh("c"), answer)
+    listed_before, listed[:] = listed[:], [it.replace("/", "\\") for it in listed]
+    other = Service(cache="native\\cache")
+    listed[:] = listed_before
+    answer = other.build("c", output=f"{folder}/native.wasm")
+    check("a library and a cache folder with \\", answer["result"] == "ok" and read(f"{folder}/native.wasm") == fresh("c"), answer)
+    check("the cache folder is used", len(os.listdir(f"{folder}/native/cache")) == 1)
+    check("its end", other.end() == 0)
+service.send(json.dumps(service.request("c")) + "\r")
+check("a line that ends with CR LF", service.answer()["result"] == "ok")
 
 # ---- Cancelling
 first, second = service.request("c"), service.request("b")
@@ -398,11 +430,21 @@ child = int(host.stdout.readline())
 host.stdout.readline()
 host.kill()
 host.wait()
+
+
+def is_running(process):
+    if is_windows:  # `os.kill` would end it.
+        return f'"{process}"' in subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"PID eq {process}"], capture_output=True, text=True).stdout
+    try:
+        os.kill(process, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 for _ in range(100):
     time.sleep(0.05)
-    try:
-        os.kill(child, 0)
-    except ProcessLookupError:
+    if not is_running(child):
         break
 else:
     check("ends when its host is killed", False)
