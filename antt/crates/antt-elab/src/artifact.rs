@@ -452,7 +452,7 @@ fn build_stamp() -> &'static (String, Option<String>) {
 /// a note inside the file ([`build_id_of`]). Read from the file the process was started from:
 /// `/proc/self/exe` opens that file even after a rebuild has put another at its path. `Err`: why
 /// there is none to read, and what to do about it.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn linker_build_id() -> Result<String, String> {
     let mut exe = std::fs::File::open("/proc/self/exe").map_err(|e| {
         format!("it cannot open its own executable to read the build id (/proc/self/exe: {e}). antt finds its executable through /proc, as on Linux: on a system without it there is no cache")
@@ -496,11 +496,65 @@ fn uuid_of(header: &[u8]) -> Option<String> {
     None
 }
 
+/// The running executable's build id on Windows, in hex: the hash of the file that the linker writes into the debug
+/// directory under `/Brepro` ([`repro_hash_of`]). Read from the image the loader mapped, so it is the one of the file the
+/// process was started from, even after a rebuild has put another at its path. `Err`: why there is none to read, and what
+/// to do about it.
+#[cfg(windows)]
+fn linker_build_id() -> Result<String, String> {
+    repro_hash_of(antt_process_sys::own_image).ok_or_else(|| {
+        "its executable has no build id that antt can read, which is the hash that Microsoft's linker writes into a 64-bit program under /Brepro. antt's cargo build asks for it (crates/antt/build.rs); under another build system, pass /Brepro to link.exe".to_string()
+    })
+}
+
+/// The hash in the debug directory of a 64-bit PE image, in hex; `None` when there is none, when it is all zeros, or when
+/// the headers do not hold together. `image` gives so many bytes from a place of the image on, if they are there.
+///
+/// The directory's entry of type 16 (`IMAGE_DEBUG_TYPE_REPRO`) names a length, four little-endian bytes, and so many bytes
+/// of hash. The GUID and age of the PDB in the entry beside it would not do: linked over copies of one PDB, two programs
+/// have the same.
+#[cfg(any(windows, test))]
+fn repro_hash_of(image: impl Fn(u32, usize) -> Option<Vec<u8>>) -> Option<String> {
+    const REPRO: u32 = 16;
+    const ENTRY: usize = 28;
+    let word = |of: &[u8], at: usize| {
+        Some(u32::from_le_bytes(
+            of.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    if image(0, 2)? != b"MZ" {
+        return None;
+    }
+    // (the signature, 20 bytes of file header, then the optional header, whose seventh directory is the debug directory)
+    let headers = image(word(&image(0x3c, 4)?, 0)?, 24 + 112 + 7 * 8)?;
+    if !headers.starts_with(b"PE\0\0")
+        || headers[24..26] != [0x0b, 0x02]
+        || word(&headers, 24 + 108)? < 7
+    {
+        return None;
+    }
+    let (at, size) = (
+        word(&headers, 24 + 160)?,
+        word(&headers, 24 + 164)? as usize,
+    );
+    // (a linker writes a handful)
+    let directory = (size <= 64 * ENTRY).then(|| image(at, size))??;
+    let (entries, _) = directory.as_chunks::<ENTRY>();
+    let entry = (entries.iter()).find(|entry| word(entry.as_slice(), 12) == Some(REPRO))?;
+    let size = word(entry, 16).filter(|size| (4 + 16..=4 + 64).contains(size))? as usize;
+    let found = image(word(entry, 20)?, size)?;
+    let hash = &found[4..];
+    if word(&found, 0)? as usize != hash.len() || hash.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The GNU build id of a 64-bit little-endian ELF file, in hex; `None` for any other file, for one
 /// linked without a build id, and for one whose headers do not hold together. It is the note
 /// named `GNU` of type 3 in a `PT_NOTE` segment. Three reads where the first such segment holds it:
 /// the file header, the table of program headers, the segment.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String> {
     use std::io::SeekFrom;
     let u16_at =
@@ -555,7 +609,7 @@ fn build_id_of(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<String
 
 /// The build id among `notes`. Each note has the lengths of its name and its contents and its type, four bytes each,
 /// then the name and the contents, each followed by padding up to an offset that is a multiple of `to`.
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 fn build_id_among(notes: &[u8], to: usize) -> Option<String> {
     const NT_GNU_BUILD_ID: usize = 3;
     let u32_at =
@@ -6562,6 +6616,81 @@ mod header_tests {
         let mut other = whole;
         other[0] ^= 1; // (32-bit)
         assert_eq!(uuid_of(&other), None);
+    }
+
+    /// The build id on Windows is the hash in the debug directory's entry of type 16, wherever among the entries it stands;
+    /// an entry without one, an all-zero hash, or headers that do not hold together give none.
+    #[test]
+    fn a_build_id_is_read_from_a_repro_entry_and_from_nothing_else() {
+        // an image with these entries, each a kind and its data
+        let image = |entries: &[(u32, &[u8])]| {
+            let mut it = vec![0; 0x400];
+            let mut put = |at: usize, bytes: &[u8]| it[at..at + bytes.len()].copy_from_slice(bytes);
+            put(0, b"MZ");
+            put(0x3c, &0x80u32.to_le_bytes());
+            put(0x80, b"PE\0\0");
+            put(0x98, &[0x0b, 0x02]);
+            put(0x98 + 108, &16u32.to_le_bytes());
+            put(0x98 + 160, &0x200u32.to_le_bytes());
+            put(0x98 + 164, &(28 * entries.len() as u32).to_le_bytes());
+            let mut data = 0x300;
+            for (k, (kind, bytes)) in entries.iter().enumerate() {
+                let entry = 0x200 + 28 * k;
+                put(entry + 12, &kind.to_le_bytes());
+                put(entry + 16, &(bytes.len() as u32).to_le_bytes());
+                put(entry + 20, &(data as u32).to_le_bytes());
+                put(data, bytes);
+                data += bytes.len();
+            }
+            it
+        };
+        let read = |it: &[u8]| {
+            repro_hash_of(|at, len| {
+                Some(
+                    it.get(at as usize..(at as usize).checked_add(len)?)?
+                        .to_vec(),
+                )
+            })
+        };
+        let with_length = |hash: &[u8]| [&(hash.len() as u32).to_le_bytes(), hash].concat();
+        let hash: Vec<u8> = (1..=32).collect();
+        let hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let (repro, pdb) = (with_length(&hash), [b"RSDS".as_slice(), &[7; 20]].concat());
+        // alone, and after the entry that names the PDB
+        assert_eq!(read(&image(&[(16, &repro)])).as_deref(), Some(hex));
+        let good = image(&[(2, &pdb), (16, &repro)]);
+        assert_eq!(read(&good).as_deref(), Some(hex));
+        // no entry, the PDB's alone, one with no data, one of zeros, one shorter than any such hash
+        assert_eq!(read(&image(&[])), None);
+        assert_eq!(read(&image(&[(2, &pdb)])), None);
+        for data in [
+            vec![],
+            with_length(&[0; 32]),
+            with_length(&[1; 8]),
+            // a length that is not the hash's
+            [&9u32.to_le_bytes(), hash.as_slice()].concat(),
+        ] {
+            assert_eq!(read(&image(&[(2, &pdb), (16, &data)])), None, "{data:?}");
+        }
+        // another kind of file, a 32-bit one, one with six directories, and places past the end
+        for (at, bytes) in [
+            (0, b"ZM".to_vec()),
+            (0x80, b"NE\0\0".to_vec()),
+            (0x98, vec![0x0b, 0x01]),
+            (0x98 + 108, 6u32.to_le_bytes().to_vec()),
+            (0x3c, u32::MAX.to_le_bytes().to_vec()),
+            (0x98 + 160, u32::MAX.to_le_bytes().to_vec()),
+            (0x98 + 164, u32::MAX.to_le_bytes().to_vec()),
+            (0x200 + 28 + 16, u32::MAX.to_le_bytes().to_vec()),
+            (0x200 + 28 + 20, u32::MAX.to_le_bytes().to_vec()),
+        ] {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(&bytes);
+            assert_eq!(read(&bad), None, "{at:#x}");
+        }
+        for cut in [0, 1, 0x3e, 0x98, 0x200, good.len() - 0x100] {
+            assert_eq!(read(&good[..cut]), None, "{cut:#x}");
+        }
     }
 
     /// The build's stamp joins a hash of the sources with the executable's build id, and
