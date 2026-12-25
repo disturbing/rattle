@@ -61,8 +61,11 @@ fn are_usual(words: &[String], arguments: &Arguments<'_>) -> bool {
         match word.as_str() {
             // A build that runs again takes the library as it was when it started.
             "--unproved" | "-O3" | "--incremental" | "--watch" => {}
+            // These change the module, and not the crates that it is made from. The first picks other files, so the key
+            // has it.
+            "--wasm-library" | "--wasm-names" | "--wasm-canonical-nans" => {}
             "--target" | "--threads" | "--library-crates" | "--crate-name" | "--output"
-            | "--diagnostic-format" | "--lossy-casts" => {
+            | "--diagnostic-format" | "--lossy-casts" | "--stack-size" | "--wasm-frame" | "--wasm-memory" => {
                 words.next();
             }
             // The value starts with the crate's name.
@@ -122,6 +125,7 @@ fn feed(hasher: &mut DefaultHasher, bytes: &[u8]) {
 fn key_of(library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<String> {
     let mut hasher = DefaultHasher::new();
     feed(&mut hasher, header::compiler());
+    feed(&mut hasher, arguments.twin().unwrap_or("").as_bytes());
     for name in &arguments.library_crates {
         feed(&mut hasher, name.as_bytes());
     }
@@ -234,6 +238,9 @@ fn fill(own: &str, library: &[&Crate<'_>], arguments: &Arguments<'_>) -> Option<
             String::from("--output"),
             format!("{stem}.rtb"),
         ];
+        if arguments.is_wasm_library {
+            words.push(String::from("--wasm-library"));
+        }
         for below in &it.dependencies {
             words.push(String::from("--interface"));
             words.push(format!("{own}/{below}.rti"));

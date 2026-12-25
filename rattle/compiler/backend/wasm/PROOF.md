@@ -106,7 +106,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - otherwise: `locals` (what `ignores` looks at); `learn` (`◌∷◌`, without a copy); `changed_in` (`frees`, for all facts at once); `is_plain` (`plain`); `with_body` (`checked_with`, `sunk_with`)
 - [ ] **`encoder.rt`**
   - as in `Wasm.Encoder`: `ty_code`, `tys`, `function_type`, `unary_code`, `binary_code`, `compare_code`, `base`, `load_code`, `store_code`, `float_unary_code`, `float_binary_code`, `float_compare_code`, `float_base`, `conversion`, `constant`, `type_index`, `block_type`, `code`, `instr`, `vector`, `section`
-  - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `of` (`function_body`, before its numbers are known); `type_number` (`code_names`, for one function); `hole` (`instr`, for a number that isn't known yet); `place_of` (the number that `instr` has); `close` (the rest of `function_body`); `name` (as in the import and export sections); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`)
+  - otherwise: `by_sign` (`is_signed`, added); `add` (`distinct` and `is_among`, a type at a time); `with_number` (cases of `instr`); `of` (`function_body`, before its numbers are known); `type_number` (`code_names`, for one function); `hole` (`instr`, for a number that isn't known yet); `place_of` (the number that `instr` has); `close` (the rest of `function_body`); `name` (as in the import and export sections); `data_entry` (the data section in `encoded_as`); `encoded_as_importing` (`encoded_as true`); `first_section` (the first section of `encoded_as`); `code_and_data` (the last two sections of `encoded_as`); `own_calls` (none: only a library module uses it); `calls_by_table` (none: only a library module uses it); `encoded_library` (none: only a library module uses it)
 - [ ] **`helpers.rt`**
   - as in `WasmBackend.Helpers`: `get`, `put`, `k`, `op`, `division_round`, `division_choice`, `compare_round`, `compare_next`, `compare_answer`, `multiply_high_helper`, `long_division_helper`, `compare_bytes_helper`, `helpers`
   - as in `Wasm.Syntax`: `compare`
@@ -115,7 +115,9 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
   - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**
-  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `compile_again` (`bytes_of`, whatever `kept` holds); `new` (a constructor); `laid_out` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses)
+  - otherwise: `rewritten` (`resumed`, which a coroutine's term applies, and then `swept`); `swept` (`sink_function` (Sinking), then `check_function` (Checks)); `starts_thread` (none: it only refuses); `builds_tables` (none: it only refuses); `compile` (`bytes_of`); `compile_with_layout` (`bytes_of`); `compile_again` (`bytes_of`, whatever `kept` holds); `new` (a constructor); `laid_out` (`bytes_of` of `source_of … (with_inputs …)`); `answer` (none: it only refuses); `compile_library` (none: the way in to `library.rt`); `system_calls` (none: only a library module is refused for them)
+- [ ] **`library.rt`**
+  - otherwise: `check_slices` (none: only a library module uses it, and no proof of a program needs it); `compare` (the same); `element_size` (the same); `end` (the same); `float_type` (the same); `function_made` (the same); `functions` (the same); `give` (the same); `host_function` (the same); `int` (the same); `int_size` (the same); `is_not_empty` (the same); `map_code` (the same); `mode_of` (the same); `module_of` (the same); `number_passing` (the same); `op` (the same); `order_callees` (the same); `outside_of` (the same); `pages_for` (the same); `panics` (the same); `parameter` (the same); `passing` (the same); `reason_of` (the same); `refused` (the same); `signature_of` (the same); `store` (the same); `term_of` (the same); `types` (the same); `word` (the same); `wrapper` (the same)
 - [ ] **`listing.rt`**
   - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `arguments_text`, `callee_text`
   - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `layout_text` (none: only the comparison uses it)
@@ -171,9 +173,11 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - otherwise: `byte_count` (`bytes`); `low_word` (a half in `literal`); `high_word` (a half in `literal`)
 - [ ] **`names.rt`**
   - otherwise: `vector` (as in `encoder.rt`); `name_section` (none: only `--wasm-names` uses it, after the module)
+- [ ] **`nans.rt`**
+  - otherwise: `canonical` (none: only a library module with `--wasm-canonical-nans` uses it); `changed` (the same); `makes` (the same); `takes_any` (the same); `with_canonical_nans` (the same)
 - [ ] **`program.rt`**
   - as in `WasmBackend.Program`: `datum_of`, `laid`, `data_bytes`, `main_is_first`, `pieces_of` (whose steps are those of before), `module_of`, `entry`
-  - otherwise: `text` (a message); `fmt` (a message); `describe` (a message); `size_of` (`total`); `set_place` (how `numbered` and `laid` add places); `place_of` (`find`)
+  - otherwise: `text` (a message); `fmt` (a message); `describe` (a message); `size_of` (`total`); `set_place` (how `numbered` and `laid` add places); `place_of` (`find`); `mode_of` (the stack's end is a constant there)
 - [ ] **`resume.rt`**
   - otherwise: `from_label` (as in `RattleDenotation.Coroutine`); `inside` (as there, with `inside_arms`); `resumed` (as there, with `entries` and `or_abort`)
 - [ ] **`selecting.rt`**

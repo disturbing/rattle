@@ -50,6 +50,12 @@ const UNMAPS: u64 = 4;
 
 const REMAPS: u64 = 5;
 
+/// In a program it is `OVERFLOWS`: its host tells them apart no more than the AnTT backend does.
+const LACKS_MEMORY: u64 = 10;
+
+/// What the code's numbers of the host's functions, and of the helpers, are in a program.
+pub const IN_A_PROGRAM: [u64; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, OVERFLOWS];
+
 /// The first function of the program's own.
 pub const FIRST_OWN: u64 = 9;
 
@@ -74,6 +80,7 @@ fn stops(out: &mut Code, host: u64) {
 fn trap_host(kind: AbortKind) -> u64 {
     match kind {
         AbortKind::UserAbort => PANICS,
+        AbortKind::HeapOverflow => LACKS_MEMORY,
         _ => OVERFLOWS,
     }
 }
@@ -747,7 +754,7 @@ impl<'c, 'a> Inside<'c, 'a> {
         parameters: u64,
     ) -> Option<()> {
         out.push(Instr::LocalGet(FRAME_POINTER));
-        number_code(out, self.plan.size.saturating_add(MARGIN + crate::program::STACK_BOTTOM));
+        number_code(out, self.plan.size.saturating_add(MARGIN).saturating_add(self.program.stack_bottom));
         out.push(Instr::Compare(Ty::I64, Comparison::Lt(Sign::Unsigned)));
         let mut overflow = Vec::new();
         stops(&mut overflow, OVERFLOWS);

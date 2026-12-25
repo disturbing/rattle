@@ -15,10 +15,12 @@ mod checks;
 mod encoder;
 mod helpers;
 mod leb;
+mod library;
 mod listing;
 mod loading;
 mod mini;
 mod names;
+mod nans;
 mod program;
 mod resume;
 mod selecting;
@@ -29,8 +31,10 @@ mod syntax;
 mod table;
 mod words;
 
+pub use library::{About, Export, Exported, Library, Parameter, Step};
 pub use names::name_section;
 pub use program::Error;
+pub use syntax::{FloatTy, Ty, ValueTy};
 
 use base::ItemId;
 use limits::CompilationConfig;
@@ -61,6 +65,10 @@ pub struct Compiled {
     pub functions: usize,
     /// Each function that isn't the backend's own, with its number in the module, in the order of the numbers.
     pub numbers: Vec<(u64, ItemId)>,
+    /// For a library module.
+    pub about: Option<About>,
+    /// What a library module reaches and can't have, with all that leads there. The exports come first.
+    pub refused: Vec<Step>,
 }
 
 /// Which of the backend's own rewrites run before it. The AnTT backend has a theorem for the first and the last.
@@ -69,6 +77,15 @@ pub enum Rewrites {
     None,
     Sinking,
     SinkingAndChecks,
+}
+
+/// All that a function's code depends on, beside the function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mode {
+    rewrites: Rewrites,
+    stack_bottom: u64,
+    /// Whether each new NaN gets the same bits (`nans.rt`).
+    has_canonical_nans: bool,
 }
 
 /// `None` if the function stays as it is.
@@ -123,10 +140,26 @@ fn builds_tables(function: &PackedFunction) -> bool {
     false
 }
 
+/// The names of the system calls that it makes, each once.
+fn system_calls(function: &PackedFunction) -> Vec<String> {
+    let f = function.get();
+    let (mut found, mut walk) = (Vec::new(), Preorder::new(f.body, ()));
+    while let Some(statement) = &walk.next_untagged() {
+        if let Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::SystemCall(call), _)) = statement {
+            let name = String::from_utf8_lossy(call.name()).into_owned();
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+        walk.enter(statement, ());
+    }
+    found
+}
+
 /// What earlier builds of a program have made, for the next one.
 #[derive(Drop)]
 pub struct Kept {
-    setting: Option<(u32, Rewrites)>,
+    setting: Option<(u32, Mode)>,
     things: Things,
 }
 
@@ -152,16 +185,40 @@ pub fn compile_again(
     kept: &mut Kept,
     pool: &Pool,
 ) -> Result<Compiled, Error> {
-    let setting = Some((source.limits.max_type_depth(), rewrites));
-    if kept.setting != setting {
-        *kept = Kept { setting, things: Things::new() };
+    kept.compile(source, program::mode_of(rewrites), None, pool)
+}
+
+/// A module whose functions a host calls: `library.rt` says what it has. `source.main` isn't in it, unless an export
+/// reaches it.
+pub fn compile_library(
+    source: &Source<'_>,
+    library: &Library<'_>,
+    rewrites: Rewrites,
+    kept: &mut Kept,
+    pool: &Pool,
+) -> Result<Compiled, Error> {
+    kept.compile(source, library::mode_of(library, rewrites), Some(library), pool)
+}
+
+impl Kept {
+    fn compile(
+        &mut self,
+        source: &Source<'_>,
+        mode: Mode,
+        library: Option<&Library<'_>>,
+        pool: &Pool,
+    ) -> Result<Compiled, Error> {
+        let setting = Some((source.limits.max_type_depth(), mode));
+        if self.setting != setting {
+            *self = Kept { setting, things: Things::new() };
+        }
+        let (layout, compiled) = laid_out(source, mode, library, &mut self.things, pool)?;
+        let wanted = layout.callees.len().saturating_add(layout.datums.len());
+        if self.things.table.things().len() > wanted.saturating_mul(MOST_KEPT).max(FEW_THINGS) {
+            *self = Kept::new();
+        }
+        Ok(compiled)
     }
-    let (layout, compiled) = laid_out(source, rewrites, &mut kept.things, pool)?;
-    let wanted = layout.callees.len().saturating_add(layout.datums.len());
-    if kept.things.table.things().len() > wanted.saturating_mul(MOST_KEPT).max(FEW_THINGS) {
-        *kept = Kept::new();
-    }
-    Ok(compiled)
 }
 
 /// Also gives the layout as an AnTT term, for a comparison with the AnTT backend.
@@ -171,13 +228,14 @@ pub fn compile_with_layout(
     pool: &Pool,
 ) -> Result<(Compiled, String), Error> {
     let mut things = Things::new();
-    let (layout, compiled) = laid_out(source, rewrites, &mut things, pool)?;
+    let (layout, compiled) = laid_out(source, program::mode_of(rewrites), None, &mut things, pool)?;
     Ok((compiled, listing::layout_text(&things.table, &layout)))
 }
 
 fn laid_out(
     source: &Source<'_>,
-    rewrites: Rewrites,
+    mode: Mode,
+    library: Option<&Library<'_>>,
     things: &mut Things,
     pool: &Pool,
 ) -> Result<(program::Layout, Compiled), Error> {
@@ -197,14 +255,33 @@ fn laid_out(
         listed.push(*id);
     }
     things.sources.take(source, &inputs, &things.table);
-    let shared = Shared { source, rewrites, statics, listed: listed.iter().copied().collect() };
-    let layout = things.survey(&shared, source.main, &listed, pool)?;
+    let shared = Shared { source, mode, statics, listed: listed.iter().copied().collect() };
+    if let Some(library) = library {
+        let firsts = library.functions();
+        let mut layout = things.survey(&shared, &firsts, &[], pool)?;
+        let callees = layout.callees.iter().copied().take(firsts.len()).collect();
+        let refused = library::refused(things, &layout.callees, firsts.len());
+        let made = library::module_of(things, library, &mut layout)?;
+        let mut compiled = answer(things, &layout, callees, made.first_own, made.bytes)?;
+        compiled.about = Some(made.about);
+        compiled.refused = refused;
+        return Ok((layout, compiled));
+    }
+    let layout = things.survey(&shared, &[source.main], &listed, pool)?;
     let module = program::module_of(&shared, things, source.main, &layout)?;
-    let compiled = answer(things, &layout, module)?;
+    let firsts = layout.callees.iter().copied().take(1).collect();
+    let compiled = answer(things, &layout, firsts, bodies::FIRST_OWN, module)?;
     Ok((layout, compiled))
 }
 
-fn answer(things: &Things, layout: &program::Layout, module: Vec<u8>) -> Result<Compiled, Error> {
+/// `firsts` are those that a host or the entry calls, and `first_own` is the number of the first of `layout.callees`.
+fn answer(
+    things: &Things,
+    layout: &program::Layout,
+    firsts: Vec<u32>,
+    first_own: u64,
+    module: Vec<u8>,
+) -> Result<Compiled, Error> {
     let mut compiled = Compiled {
         module,
         reachable_stubs: Vec::new(),
@@ -212,13 +289,14 @@ fn answer(things: &Things, layout: &program::Layout, module: Vec<u8>) -> Result<
         starting_threads: Vec::new(),
         functions: layout.callees.len(),
         numbers: Vec::new(),
+        about: None,
+        refused: Vec::new(),
     };
-    let first = layout.callees.first().ok_or(Error::Main)?;
-    let (reached, mut marks) = (things.reached_from(*first), Marks::new());
+    let (reached, mut marks) = (things.reached_from(&firsts), Marks::new());
     for it in &reached {
         marks.mark(*it);
     }
-    let mut number = bodies::FIRST_OWN;
+    let mut number = first_own;
     for it in &layout.callees {
         let Some(Thing::Function(id, _)) = things.table.thing(*it) else {
             return Err(Error::Main);

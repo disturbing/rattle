@@ -1,0 +1,63 @@
+//! The bits of each operation on floats, from bits.
+#![dialect(Rust)]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn single(which: u32, a: u32, b: u32) -> u32 {
+    let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+    let answer = match which {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        4 => a.sqrt(),
+        5 => a.floor(),
+        6 => a.ceil(),
+        7 => a.trunc(),
+        8 => a.min(b),
+        9 => a.max(b),
+        10 => a * b + a,
+        11 => a as f64 as f32,
+        12 => -a,
+        13 => a.abs(),
+        14 => a.copysign(b),
+        _ => a,
+    };
+    answer.to_bits()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn double(which: u32, a: u64, b: u64) -> u64 {
+    let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+    let answer = match which {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        4 => a.sqrt(),
+        5 => a.floor(),
+        6 => a.ceil(),
+        7 => a.trunc(),
+        8 => a.min(b),
+        9 => a.max(b),
+        10 => a * b + a,
+        11 => a as f32 as f64,
+        12 => -a,
+        13 => a.abs(),
+        14 => a.copysign(b),
+        _ => a,
+    };
+    answer.to_bits()
+}
+
+/// Of numbers that the optimizer knows.
+#[unsafe(no_mangle)]
+pub extern "C" fn known() -> u64 {
+    let zero = 0.0f64;
+    (zero / zero).to_bits()
+}
+
+/// A NaN that is only compared or cast is any NaN.
+#[unsafe(no_mangle)]
+pub extern "C" fn unseen(a: f64) -> i32 {
+    (a / a) as i32 * 2 + if a / a == 1.0 { 1 } else { 0 }
+}

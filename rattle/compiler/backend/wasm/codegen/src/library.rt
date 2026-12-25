@@ -1,0 +1,892 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A module whose functions a host calls: no `main`, a memory of its own that never grows, and one import, which takes a
+//! panic's text. Nothing here is in the AnTT backend, and no proof covers it. The code of the program's own functions
+//! comes from the rest of this crate, but for the addresses in it.
+//!
+//! The memory, from the low end: 1 KiB that nothing uses, the stack, the constants and statics, the texts of this file,
+//! the frame, which the host writes and reads, and the rest for the heap. The module has no global that changes, since each function takes the
+//! stack's pointer from its caller. So a call leaves nothing behind but the memory.
+
+use crate::encoder::{Encoded, Module, Outside, Piece, encoded_library};
+use crate::helpers::helpers;
+use crate::mini::frames::{round_up, spare_depth};
+use crate::program::{Error, Layout, data_bytes, datum_of, laid, pieces_of, set_place};
+use crate::survey::{Contents, Made, Things};
+use crate::syntax::{
+    BinaryOp, Code, Comparison, Conversion, FloatTy, Function, FunctionType, Instr, Segment, Sign, Ty, Value,
+    ValueTy, WORD, Width, plain,
+};
+use crate::table::Thing;
+use crate::{Mode, Rewrites};
+use base::ItemId;
+use mir::{Format, Generics, IntTy, PackedFunction, Term, Ty as MirTy};
+use std::collections::{HashMap, HashSet};
+
+/// The module and the name of the import: `(address: i32, bytes: i32)`, of a text in UTF-8.
+const IMPORT: (&str, &str) = ("rattle", "panic");
+
+/// A read or write through a null pointer, or a little past one, meets nothing.
+const FIRST_BYTE: u64 = 1024;
+
+const PAGE: u64 = 65536;
+
+/// A 32-bit memory has no more.
+const MOST_PAGES: u64 = 65536;
+
+/// What a host has to have room for.
+const MOST_ENTRIES: usize = 4096;
+
+/// How many functions code calls by a number: six of a program's host, three helpers, the import, and the one for a lack of
+/// memory. See `bodies.rt`.
+const OWN_FUNCTIONS: usize = 11;
+
+const HELPERS: core::ops::Range<usize> = 6..9;
+
+/// How many words of a call are WebAssembly's arguments, and how many are in the callee's frame.
+const IN_ARGUMENTS: usize = 4;
+
+const IN_REGISTERS: usize = 6;
+
+#[derive(Clone, Copy)]
+pub struct Export<'a> {
+    pub name: &'a str,
+    pub function: ItemId,
+}
+
+#[derive(Clone, Copy)]
+pub struct Library<'a> {
+    pub exports: &'a [Export<'a>],
+    /// In bytes, as the next.
+    pub stack: u64,
+    pub frame: u64,
+    /// The whole memory. `None` for the least that everything fits in.
+    pub memory: Option<u64>,
+    /// Whether the bits of each NaN that arithmetic makes are the same in every engine.
+    pub has_canonical_nans: bool,
+}
+
+impl<'a> Library<'a> {
+    pub fn functions(&self) -> Vec<ItemId> {
+        let mut found = Vec::new();
+        for it in self.exports {
+            found.push(it.function);
+        }
+        found
+    }
+}
+
+pub fn mode_of(library: &Library<'_>, rewrites: Rewrites) -> Mode {
+    Mode { rewrites, stack_bottom: FIRST_BYTE, has_canonical_nans: library.has_canonical_nans }
+}
+
+/// How a parameter comes from the host.
+#[derive(Clone, Copy)]
+enum Passing {
+    Bool,
+    Int32,
+    Word,
+    Float(FloatTy),
+    /// An address and a number of elements, each in 64 bits.
+    Slice { element: u64, is_unique: bool },
+}
+
+impl Passing {
+    fn parameter(self) -> Parameter {
+        match self {
+            Passing::Bool | Passing::Int32 => Parameter::Number(ValueTy::Int(Ty::I32)),
+            Passing::Word => Parameter::Number(WORD),
+            Passing::Float(ty) => Parameter::Number(ValueTy::Float(ty)),
+            Passing::Slice { element, is_unique } => Parameter::Slice { element, is_unique },
+        }
+    }
+
+    fn types(self, out: &mut Vec<ValueTy>) {
+        match self {
+            Passing::Bool | Passing::Int32 => out.push(ValueTy::Int(Ty::I32)),
+            Passing::Word => out.push(WORD),
+            Passing::Float(ty) => out.push(ValueTy::Float(ty)),
+            Passing::Slice { .. } => out.extend_from_slice(&[WORD, WORD]),
+        }
+    }
+}
+
+fn float_type(format: Format) -> FloatTy {
+    match format {
+        Format::Binary32 => FloatTy::F32,
+        Format::Binary64 => FloatTy::F64,
+    }
+}
+
+/// `None` for more than 8 bytes.
+fn int_size(ty: IntTy) -> Option<u64> {
+    match ty {
+        IntTy::U8 | IntTy::I8 => Some(1),
+        IntTy::U16 | IntTy::I16 => Some(2),
+        IntTy::U32 | IntTy::I32 => Some(4),
+        IntTy::U64 | IntTy::I64 => Some(8),
+        _ => None,
+    }
+}
+
+/// The size of a slice's elements, which are numbers: any bits are a value of theirs.
+fn element_size(ty: MirTy) -> Option<u64> {
+    match ty {
+        MirTy::Int(own) => int_size(own),
+        MirTy::Usize | MirTy::Isize => Some(8),
+        MirTy::Float(format) | MirTy::MaybeNan(format) => match format {
+            Format::Binary32 => Some(4),
+            Format::Binary64 => Some(8),
+        },
+        _ => None,
+    }
+}
+
+fn term_of<'t>(generics: &Generics<'t>, index: u32) -> Option<Term<'t>> {
+    let position = index.checked_sub(generics.parameter_count)?;
+    generics.terms.clone().nth(position as usize)
+}
+
+/// A number, by its MIR type.
+fn number_passing(ty: MirTy) -> Option<Passing> {
+    match ty {
+        MirTy::Bool => Some(Passing::Bool),
+        MirTy::Int(own) => match int_size(own)? {
+            8 => Some(Passing::Word),
+            _ => Some(Passing::Int32),
+        },
+        MirTy::Usize | MirTy::Isize | MirTy::RawPointer => Some(Passing::Word),
+        MirTy::Float(format) | MirTy::MaybeNan(format) => Some(Passing::Float(float_type(format))),
+        _ => None,
+    }
+}
+
+fn passing(generics: &Generics<'_>, ty: MirTy) -> Option<Passing> {
+    let MirTy::Term(index) = ty else {
+        return number_passing(ty);
+    };
+    let Term::Named(id, arguments) = term_of(generics, index)? else {
+        return None;
+    };
+    let slice = ItemId::root("core").child("slice");
+    let is_unique = id == slice.child("MutSlice");
+    if !is_unique && id != slice.child("RefSlice") {
+        return None;
+    }
+    let Term::Type(element) = term_of(generics, arguments.clone().next()?)? else {
+        return None;
+    };
+    Some(Passing::Slice { element: element_size(element)?, is_unique })
+}
+
+/// What a build says of a library module.
+#[derive(Drop)]
+pub struct About {
+    pub exports: Vec<Exported>,
+    /// The frame's address and its size, in bytes.
+    pub frame: (u64, u64),
+    /// Of 64 KiB, of the whole memory.
+    pub pages: u64,
+}
+
+#[derive(Drop)]
+pub struct Exported {
+    pub name: String,
+    pub parameters: Vec<Parameter>,
+    pub result: Option<ValueTy>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Parameter {
+    Number(ValueTy),
+    /// Two numbers of 64 bits, the address and how many elements of this size there are. The function may change them if
+    /// `is_unique`.
+    Slice { element: u64, is_unique: bool },
+}
+
+/// What an exported function takes and gives.
+#[derive(Drop)]
+struct Signature {
+    parameters: Vec<Passing>,
+    result: MirTy,
+}
+
+const TAKES: &str = "takes something else than numbers, `bool`, raw pointers and slices of numbers";
+
+fn signature_of(id: ItemId, function: Option<&PackedFunction>) -> Result<Signature, Error> {
+    let refused = |text: &str| Err(Error::Export(id, String::from(text)));
+    let Some(found) = function else {
+        return refused("has no code");
+    };
+    let f = found.get();
+    if f.generics.parameter_count != 0 {
+        return refused("is generic");
+    }
+    let mut parameters = Vec::new();
+    for ty in f.parameters.clone() {
+        match passing(&f.generics, ty) {
+            Some(it) => parameters.push(it),
+            None => return refused(TAKES),
+        }
+    }
+    if f.result != MirTy::Unit && number_passing(f.result).is_none() {
+        return refused("gives something else than a number, `bool`, a raw pointer or nothing");
+    }
+    Ok(Signature { parameters, result: f.result })
+}
+
+/// The texts that this file's code gives the host, which come after the image.
+#[derive(Drop)]
+struct Texts {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl Texts {
+    /// Code that ends the call with a text like that of a panic.
+    fn panics(&mut self, out: &mut Code, text: &str) {
+        let at = self.start.saturating_add(self.bytes.len() as u64);
+        let whole = format!("panicked: {text}\n");
+        self.bytes.extend_from_slice(whole.as_bytes());
+        out.push(int(at));
+        out.push(int(whole.len() as u64));
+        out.push(Instr::Call(PANIC));
+        out.push(Instr::Unreachable);
+    }
+}
+
+/// How the code of this file calls the import. In a program this number is `main`'s, which only the entry calls.
+const PANIC: u64 = 9;
+
+fn int(n: u64) -> Instr {
+    Instr::Const(Value::I32Of(n))
+}
+
+fn word(n: u64) -> Instr {
+    Instr::Const(Value::I64Of(n))
+}
+
+fn op(it: BinaryOp) -> Instr {
+    Instr::Binary(Ty::I64, it)
+}
+
+fn compare(it: Comparison) -> Instr {
+    Instr::Compare(Ty::I64, it)
+}
+
+const BELOW: Comparison = Comparison::Lt(Sign::Unsigned);
+
+const ABOVE: Comparison = Comparison::Gt(Sign::Unsigned);
+
+const EITHER: Instr = Instr::Binary(Ty::I32, BinaryOp::Or);
+
+const BOTH: Instr = Instr::Binary(Ty::I32, BinaryOp::And);
+
+const EXTEND: Instr = Instr::Change(Conversion::ExtendI32(Sign::Unsigned));
+
+const WRAP: Instr = Instr::Change(Conversion::WrapI64);
+
+/// Where the memory for the heap is. Its state is 8 bytes of memory, so that a host that puts the memory back empties the
+/// heap: where the next piece starts, or 0 for the first.
+#[derive(Clone, Copy)]
+struct Heap {
+    state: u64,
+    start: u64,
+    end: u64,
+}
+
+/// Takes a number of bytes, and gives the address of as many new ones, or 0. Each piece starts where the last one ended, or
+/// up to 15 bytes later. That is all that `library/heap/src/lib.wasm32-library.rt` needs: it isn't on a page of its own.
+fn map_code(heap: Heap) -> Code {
+    let (size, start, end) = (Instr::LocalGet(0), 1, 2);
+    let fails = vec![word(0), Instr::Return];
+    vec![
+        int(heap.state),
+        Instr::Load(Ty::I64, Width::Bits64, Sign::Unsigned, 0),
+        Instr::LocalTee(start),
+        word(heap.start),
+        Instr::LocalGet(start),
+        Instr::Eqz(Ty::I64),
+        Instr::Eqz(Ty::I32),
+        Instr::Select,
+        Instr::LocalSet(start),
+        size.clone(),
+        word(heap.end),
+        compare(ABOVE),
+        Instr::If(plain(), fails.clone(), Vec::new()),
+        Instr::LocalGet(start),
+        size,
+        op(BinaryOp::Add),
+        word(15),
+        op(BinaryOp::Add),
+        word(!15),
+        op(BinaryOp::And),
+        Instr::LocalTee(end),
+        word(heap.end),
+        compare(ABOVE),
+        Instr::If(plain(), fails, Vec::new()),
+        int(heap.state),
+        Instr::LocalGet(end),
+        Instr::Store(Ty::I64, Width::Bits64, 0),
+        Instr::LocalGet(start),
+    ]
+}
+
+/// What stands here for each function that a program has from its host.
+fn host_function(index: usize, texts: &mut Texts, heap: Heap) -> Function {
+    let mut locals = Vec::new();
+    let mut body = Vec::new();
+    let (parameters, results) = match index {
+        0 => {
+            texts.panics(&mut body, "the stack is full, perhaps while it held another panic's text: `--stack-size` gives it more");
+            (0, 0)
+        }
+        1 => {
+            texts.panics(&mut body, "aborted");
+            (0, 0)
+        }
+        // The one system call that is left is a panic's text: its address and its length.
+        2 => {
+            body.extend_from_slice(&[Instr::LocalGet(1), WRAP, Instr::LocalGet(2), WRAP]);
+            body.extend_from_slice(&[Instr::Call(PANIC), Instr::Unreachable]);
+            (7, 1)
+        }
+        3 => {
+            body = map_code(heap);
+            locals = vec![WORD; 2];
+            (1, 1)
+        }
+        // Nothing goes back, and nothing moves.
+        4 => {
+            body.push(word(0));
+            (2, 1)
+        }
+        5 => {
+            body.push(word(0));
+            (3, 1)
+        }
+        _ => {
+            texts.panics(&mut body, "out of memory (`--wasm-memory` gives more)");
+            (0, 0)
+        }
+    };
+    let ty = FunctionType { parameters: vec![WORD; parameters], results: vec![WORD; results] };
+    Function { ty, locals, body }
+}
+
+/// A slice of an export: the local of its address, whose next is that of its length.
+#[derive(Clone, Copy)]
+struct Given {
+    local: u64,
+    element: u64,
+    is_unique: bool,
+}
+
+impl Given {
+    /// The address of its first byte past the end.
+    fn end(self, out: &mut Code) {
+        out.extend_from_slice(&[
+            Instr::LocalGet(self.local),
+            Instr::LocalGet(self.local.saturating_add(1)),
+            word(self.element),
+            op(BinaryOp::Mul),
+            op(BinaryOp::Add),
+        ]);
+    }
+
+    fn is_not_empty(self, out: &mut Code) {
+        out.extend_from_slice(&[Instr::LocalGet(self.local.saturating_add(1)), word(0), compare(Comparison::Ne)]);
+    }
+}
+
+/// Where a call's words go, and the stack that it leaves to the function.
+#[derive(Clone, Copy)]
+struct Room {
+    stack_end: u64,
+    frame: u64,
+    frame_end: u64,
+}
+
+fn store(out: &mut Code, at: u64, value: Code) {
+    out.push(int(at));
+    out.extend_from_slice(&value);
+    out.push(Instr::Store(Ty::I64, Width::Bits64, 0));
+}
+
+/// Checks that each slice is inside the frame, on a multiple of its elements' size, and apart from the others if the
+/// function may change it. The function takes all that for granted. An empty one gets an address that isn't null.
+fn check_slices(out: &mut Code, texts: &mut Texts, name: &str, slices: &[(usize, Given)], room: Room) {
+    for (index, it) in slices {
+        let (address, count) = (it.local, it.local.saturating_add(1));
+        let mut found = vec![
+            word(it.element),
+            Instr::LocalGet(address),
+            Instr::LocalGet(count),
+            Instr::Eqz(Ty::I64),
+            Instr::Select,
+            Instr::LocalSet(address),
+        ];
+        it.is_not_empty(&mut found);
+        found.extend_from_slice(&[
+            Instr::LocalGet(address),
+            word(it.element.saturating_sub(1)),
+            op(BinaryOp::And),
+            word(0),
+            compare(Comparison::Ne),
+            Instr::LocalGet(address),
+            word(room.frame),
+            compare(BELOW),
+            EITHER,
+            Instr::LocalGet(address),
+            word(room.frame_end),
+            compare(ABOVE),
+            EITHER,
+            Instr::LocalGet(count),
+            word(room.frame_end),
+            Instr::LocalGet(address),
+            op(BinaryOp::Sub),
+            word(it.element),
+            op(BinaryOp::Div(Sign::Unsigned)),
+            compare(ABOVE),
+            EITHER,
+            BOTH,
+        ]);
+        let mut wrong = Vec::new();
+        let number = index.saturating_add(1);
+        let text = format!("argument {number} of `{name}` isn't in the frame, or not on a multiple of {} bytes", it.element);
+        texts.panics(&mut wrong, &text);
+        found.push(Instr::If(plain(), wrong, Vec::new()));
+        out.extend_from_slice(&found);
+    }
+    let (mut tests, mut count) = (Vec::new(), 0usize);
+    for (index, (_, a)) in slices.iter().enumerate() {
+        for (_, b) in slices.iter().skip(index.saturating_add(1)) {
+            if !a.is_unique && !b.is_unique {
+                continue;
+            }
+            a.is_not_empty(&mut tests);
+            b.is_not_empty(&mut tests);
+            tests.push(BOTH);
+            tests.push(Instr::LocalGet(a.local));
+            b.end(&mut tests);
+            tests.push(compare(BELOW));
+            tests.push(BOTH);
+            tests.push(Instr::LocalGet(b.local));
+            a.end(&mut tests);
+            tests.push(compare(BELOW));
+            tests.push(BOTH);
+            if count > 0 {
+                tests.push(EITHER);
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    if count > 0 {
+        let mut wrong = Vec::new();
+        texts.panics(&mut wrong, &format!("`{name}` may change an argument that overlaps another"));
+        tests.push(Instr::If(plain(), wrong, Vec::new()));
+        out.extend_from_slice(&tests);
+    }
+}
+
+/// The function that the host calls: it checks the slices, passes the arguments as the code here takes them
+/// (`bodies.rt`), and gives the result as C does.
+fn wrapper(export: &Export<'_>, own: &Signature, room: Room, texts: &mut Texts) -> Result<Function, Error> {
+    let (mut types, mut slices) = (Vec::new(), Vec::new());
+    for (index, it) in own.parameters.iter().enumerate() {
+        if let Passing::Slice { element, is_unique } = *it {
+            slices.push((index, Given { local: types.len() as u64, element, is_unique }));
+        }
+        it.types(&mut types);
+    }
+
+    // Above the function's frame: 16 bytes, the words past the sixth, and the pairs that slices are here.
+    let spilled = (own.parameters.len().saturating_sub(IN_REGISTERS) as u64).saturating_mul(8);
+    let above = spilled.saturating_add((slices.len() as u64).saturating_mul(16)).saturating_add(16);
+    let above = round_up(above, 16);
+    let below = spare_depth(IN_REGISTERS as u64);
+    if room.stack_end.saturating_sub(FIRST_BYTE) < above.saturating_add(below) {
+        return Err(Error::Room(format!("the stack has no room for the arguments of `{}`", export.name)));
+    }
+    let pointer = room.stack_end.saturating_sub(above);
+    let mut pair = pointer.saturating_add(16).saturating_add(spilled);
+
+    let mut body = Vec::new();
+    check_slices(&mut body, texts, export.name, &slices, room);
+    let (mut local, mut words) = (0u64, Vec::new());
+    for it in &own.parameters {
+        let mut one = vec![Instr::LocalGet(local)];
+        match it {
+            Passing::Bool => one.extend_from_slice(&[EXTEND, word(1), op(BinaryOp::And)]),
+            Passing::Int32 => one.push(EXTEND),
+            Passing::Word => {}
+            Passing::Float(FloatTy::F32) => {
+                one.extend_from_slice(&[Instr::Change(Conversion::ToInt(FloatTy::F32)), EXTEND])
+            }
+            Passing::Float(FloatTy::F64) => one.push(Instr::Change(Conversion::ToInt(FloatTy::F64))),
+            Passing::Slice { .. } => {
+                store(&mut body, pair, one);
+                local = local.saturating_add(1);
+                store(&mut body, pair.saturating_add(8), vec![Instr::LocalGet(local)]);
+                one = vec![word(pair)];
+                pair = pair.saturating_add(16);
+            }
+        }
+        local = local.saturating_add(1);
+        words.push(one);
+    }
+    let mut passed = vec![word(pointer), word(0)];
+    for (index, code) in words.into_iter().enumerate() {
+        if index < IN_ARGUMENTS {
+            passed.extend_from_slice(&code);
+        } else if index < IN_REGISTERS {
+            store(&mut body, pointer.saturating_sub(spare_depth(index as u64)), code);
+        } else {
+            let place = (index.saturating_sub(IN_REGISTERS) as u64).saturating_mul(8).saturating_add(16);
+            store(&mut body, pointer.saturating_add(place), code);
+        }
+    }
+    body.extend_from_slice(&passed);
+    for _ in own.parameters.len()..IN_ARGUMENTS {
+        body.push(word(0));
+    }
+    // The one function that it names.
+    body.push(Instr::CallNamed(0));
+    body.push(Instr::Drop);
+    let results = give(&mut body, own.result);
+    Ok(Function { ty: FunctionType { parameters: types, results }, locals: Vec::new(), body })
+}
+
+/// The result, from the word on the stack, whose bits past the type's own may be anything.
+fn give(out: &mut Code, ty: MirTy) -> Vec<ValueTy> {
+    let int32 = |out: &mut Code, own: Instr, more: &[Instr]| {
+        out.push(own);
+        out.extend_from_slice(more);
+        vec![ValueTy::Int(Ty::I32)]
+    };
+    let mask = |n: u64| [int(n), BOTH];
+    let low = |w: Width| [Instr::Change(Conversion::ExtendLow(Ty::I32, w))];
+    match ty {
+        MirTy::Unit => {
+            out.push(Instr::Drop);
+            Vec::new()
+        }
+        MirTy::Bool => int32(out, WRAP, &mask(1)),
+        MirTy::Int(IntTy::U8) => int32(out, WRAP, &mask(0xff)),
+        MirTy::Int(IntTy::U16) => int32(out, WRAP, &mask(0xffff)),
+        MirTy::Int(IntTy::I8) => int32(out, WRAP, &low(Width::Bits8)),
+        MirTy::Int(IntTy::I16) => int32(out, WRAP, &low(Width::Bits16)),
+        MirTy::Int(IntTy::U32 | IntTy::I32) => int32(out, WRAP, &[]),
+        MirTy::Float(format) | MirTy::MaybeNan(format) => {
+            let own = float_type(format);
+            if let FloatTy::F32 = own {
+                out.push(WRAP);
+            }
+            out.push(Instr::Change(Conversion::ToFloat(own)));
+            vec![ValueTy::Float(own)]
+        }
+        _ => vec![WORD],
+    }
+}
+
+fn function_made(things: &Things, thing: u32) -> Result<(&Encoded, &[u32]), Error> {
+    match things.made(thing) {
+        Some(Made { contents: Contents::Function { code, .. }, names, .. }) => Ok((code, names.as_slice())),
+        _ => Err(Error::Main),
+    }
+}
+
+/// Puts the functions that pointers name first, so that the table has no others, and gives their number.
+fn order_callees(things: &Things, layout: &mut Layout) -> usize {
+    let mut pointed = Vec::new();
+    for datum in &layout.datums {
+        if let (Some(Thing::Descriptor(..)), Some(made)) = (things.table.thing(*datum), things.made(*datum)) {
+            pointed.extend_from_slice(&made.names);
+        }
+    }
+    pointed.sort_unstable();
+    pointed.dedup();
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for it in &layout.callees {
+        if pointed.binary_search(it).is_ok() {
+            first.push(*it);
+        } else {
+            rest.push(*it);
+        }
+    }
+    let count = first.len();
+    first.append(&mut rest);
+    layout.callees = first;
+    count
+}
+
+/// Whether all fits, and the number of pages.
+fn pages_for(library: &Library<'_>, end: u64) -> Result<u64, Error> {
+    let needed = round_up(end, PAGE) / PAGE;
+    let pages = match library.memory {
+        Some(bytes) => bytes / PAGE,
+        None => needed,
+    };
+    if needed > MOST_PAGES {
+        return Err(Error::Room(format!("the module needs {end} bytes of memory, and it can have at most 4 GiB")));
+    }
+    if needed > pages {
+        let whole = needed.saturating_mul(PAGE);
+        return Err(Error::Room(format!(
+            "the module needs {end} bytes of memory, with a stack of {} and a frame of {}: `--wasm-memory {whole}` is enough",
+            library.stack, library.frame
+        )));
+    }
+    Ok(pages)
+}
+
+/// The one system call that a library module can make: it gives the host a panic's text.
+const REPORT: &str = "report";
+
+/// Something that leads to what a module can't have, or that is it.
+#[derive(Drop)]
+pub struct Step {
+    /// `None` for a table or a static.
+    pub function: Option<ItemId>,
+    /// Why the module can't have it, if it is one: as in "it makes the system call `write`".
+    pub reason: Option<String>,
+    /// Those of the steps that it names, by their places.
+    pub next: Vec<usize>,
+}
+
+fn reason_of(made: &Made) -> Option<String> {
+    let Contents::Function { is_stub, starts_thread, builds_tables, system_calls, .. } = &made.contents else {
+        return None;
+    };
+    let others: Vec<&str> = system_calls.iter().map(|it| it.as_str()).filter(|it| *it != REPORT).collect();
+    if *is_stub || *builds_tables {
+        Some(String::from("`--target wasm32` can't compile it yet"))
+    } else if *starts_thread {
+        Some(String::from("it starts a thread"))
+    } else if let Some(first) = others.first() {
+        Some(format!("it makes the system call `{first}`"))
+    } else {
+        None
+    }
+}
+
+/// All that lies between the first of these, which are the exports, and what the module can't have. It is empty if there
+/// is no such thing.
+pub fn refused(things: &Things, callees: &[u32], exports: usize) -> Vec<Step> {
+    let firsts: Vec<u32> = callees.iter().copied().take(exports).collect();
+    let reached = things.reached_from(&firsts);
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    let (mut leads, mut waiting) = (HashSet::new(), Vec::new());
+    for it in &reached {
+        let Some(made) = things.made(*it) else { continue };
+        for name in &made.names {
+            callers.entry(*name).or_insert(Vec::new()).push(*it);
+        }
+        if reason_of(made).is_some() {
+            waiting.push(*it);
+        }
+    }
+    if waiting.is_empty() {
+        return Vec::new();
+    }
+    while let Some(it) = waiting.pop() {
+        if leads.insert(it) {
+            if let Some(all) = callers.get(&it) {
+                waiting.extend_from_slice(all);
+            }
+        }
+    }
+
+    // The exports that lead nowhere stay, so that they are the first ones.
+    let mut listed = firsts.clone();
+    for it in &reached {
+        if leads.contains(it) && !firsts.contains(it) {
+            listed.push(*it);
+        }
+    }
+    let mut places = HashMap::new();
+    for (place, it) in listed.iter().enumerate() {
+        places.insert(*it, place);
+    }
+    let mut steps = Vec::new();
+    for it in &listed {
+        let function = match things.table.thing(*it) {
+            Some(Thing::Function(id, _)) => Some(*id),
+            _ => None,
+        };
+        let (mut reason, mut next) = (None, Vec::new());
+        if let Some(made) = things.made(*it) {
+            reason = reason_of(made);
+            for name in &made.names {
+                if let (true, Some(place)) = (leads.contains(name), places.get(name)) {
+                    next.push(*place);
+                }
+            }
+        }
+        steps.push(Step { function, reason, next });
+    }
+    steps
+}
+
+/// The functions that this file makes.
+#[derive(Drop)]
+struct Beside {
+    before: Vec<Encoded>,
+    /// What each number of `OWN_FUNCTIONS` is in the module.
+    own: Vec<u64>,
+    wrappers: Vec<Function>,
+}
+
+fn outside_of(
+    library: &Library<'_>,
+    signatures: &[Signature],
+    is_wanted: &[bool],
+    room: Room,
+    heap: Heap,
+    texts: &mut Texts,
+) -> Result<Beside, Error> {
+    let (mut before, mut own, mut helpers) = (Vec::new(), Vec::new(), helpers().into_iter());
+    for (index, wanted) in is_wanted.iter().enumerate() {
+        if index as u64 == PANIC {
+            own.push(0);
+            continue;
+        }
+        own.push((before.len() as u64).saturating_add(1));
+        let helper = if HELPERS.contains(&index) { helpers.next() } else { None };
+        if *wanted {
+            before.push(Encoded::of(&match helper {
+                Some(it) => it,
+                None => host_function(index, texts, heap),
+            }));
+        }
+    }
+    let mut wrappers = Vec::new();
+    for (it, signature) in library.exports.iter().zip(signatures) {
+        wrappers.push(wrapper(it, signature, room, texts)?);
+    }
+    Ok(Beside { before, own, wrappers })
+}
+
+/// The module's bytes, and what they are made of.
+#[derive(Drop)]
+pub struct Finished {
+    pub bytes: Vec<u8>,
+    /// The number of the first of `layout.callees`.
+    pub first_own: u64,
+    pub about: About,
+}
+
+/// This puts `layout.callees` in another order.
+pub fn module_of(things: &Things, library: &Library<'_>, layout: &mut Layout) -> Result<Finished, Error> {
+    let mut signatures = Vec::new();
+    for it in library.exports {
+        signatures.push(signature_of(it.function, things.sources.function_at(it.function))?);
+    }
+    let firsts: Vec<u32> = layout.callees.iter().copied().take(library.exports.len()).collect();
+    let pointed = order_callees(things, layout);
+    let mut places = vec![0u64; things.table.things().len()];
+    let mut index: u64 = 0;
+    for callee in &layout.callees {
+        set_place(&mut places, *callee, index);
+        index = index.saturating_add(1);
+    }
+    let size = laid(things, layout, &mut places)?;
+    let mut align: u64 = 16;
+    for it in &layout.datums {
+        align = align.max(datum_of(things, *it)?.1);
+    }
+    let stack_end = FIRST_BYTE.saturating_add(library.stack);
+    let image = round_up(stack_end, align);
+    let mut texts = Texts { start: image.saturating_add(size), bytes: Vec::new() };
+    if texts.start >= 1 << 31 {
+        return Err(Error::TooLarge);
+    }
+
+    let mut is_wanted = vec![false; OWN_FUNCTIONS];
+    let mut calls_by_table = false;
+    for it in &layout.callees {
+        let (code, _) = function_made(things, *it)?;
+        calls_by_table |= code.calls_by_table();
+        for number in code.own_calls() {
+            if let Some(slot) = is_wanted.get_mut(number as usize) {
+                *slot = true;
+            }
+        }
+    }
+    if calls_by_table && pointed > MOST_ENTRIES {
+        return Err(Error::Room(format!(
+            "the module has pointers to {pointed} functions, and its table can have at most {MOST_ENTRIES}"
+        )));
+    }
+
+    // The frame comes after the texts of this file's code, and the heap after the frame, but that code has their places. The
+    // texts don't, so a first round tells how long they are.
+    let mut room = Room { stack_end, frame: 0, frame_end: 0 };
+    let mut heap = Heap { state: 0, start: 0, end: 0 };
+    outside_of(library, &signatures, &is_wanted, room, heap, &mut texts)?;
+    let state = round_up(texts.start.saturating_add(texts.bytes.len() as u64), 8);
+    room.frame = round_up(state.saturating_add(8), 16);
+    room.frame_end = room.frame.saturating_add(library.frame);
+    let pages = pages_for(library, room.frame_end)?;
+    heap = Heap { state, start: round_up(room.frame_end, 16), end: pages.saturating_mul(PAGE) };
+    texts.bytes.clear();
+    let Beside { before, own, wrappers } = outside_of(library, &signatures, &is_wanted, room, heap, &mut texts)?;
+
+    // The import has the number 0.
+    let first_own = (before.len() as u64).saturating_add(1);
+    let (mut exports, mut listed) = (Vec::new(), Vec::new());
+    let first_wrapper = first_own.saturating_add(layout.callees.len() as u64);
+    let mut codes = Vec::new();
+    for ((it, signature), made) in library.exports.iter().zip(&signatures).zip(&wrappers) {
+        exports.push((it.name, first_wrapper.saturating_add(codes.len() as u64)));
+        listed.push(Exported {
+            name: String::from(it.name),
+            parameters: signature.parameters.iter().map(|it| it.parameter()).collect(),
+            result: made.ty.results.first().copied(),
+        });
+        codes.push(Encoded::of(made));
+    }
+
+    let mut bytes = data_bytes(things, layout, &places, image)?;
+    bytes.resize(size as usize, 0);
+    bytes.extend_from_slice(&texts.bytes);
+    let data_segments: Vec<Segment> = pieces_of(image, &bytes);
+
+    let mut functions = Vec::new();
+    for code in &before {
+        functions.push(Piece { code, names: &[] });
+    }
+    for callee in &layout.callees {
+        let (code, names) = function_made(things, *callee)?;
+        functions.push(Piece { code, names });
+    }
+    for (code, first) in codes.iter().zip(&firsts) {
+        functions.push(Piece { code, names: std::slice::from_ref(first) });
+    }
+    let mut table = Vec::new();
+    if calls_by_table {
+        for index in 0..pointed as u64 {
+            table.push(first_own.saturating_add(index));
+        }
+    }
+    let int32 = ValueTy::Int(Ty::I32);
+    let module = Module {
+        imports: vec![FunctionType { parameters: vec![int32, int32], results: Vec::new() }],
+        functions,
+        places: &places,
+        image,
+        first_own,
+        own: &own,
+        table,
+        pages,
+        max_pages: pages,
+        data_segments,
+    };
+    let frame = if library.frame > 0 { Some(room.frame) } else { None };
+    Ok(Finished {
+        bytes: encoded_library(&module, &Outside { import: IMPORT, exports, frame }),
+        first_own,
+        about: About { exports: listed, frame: (room.frame, library.frame), pages },
+    })
+}

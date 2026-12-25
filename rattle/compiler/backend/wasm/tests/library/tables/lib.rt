@@ -1,0 +1,42 @@
+//! Calls through pointers, for which a module has a table, and a panic's text that is longer than the host gets.
+#![dialect(Rust)]
+
+trait Shape {
+    fn area(&self) -> u64;
+}
+
+struct Square(u64);
+
+struct Row(u64, u64);
+
+impl Shape for Square {
+    fn area(&self) -> u64 { self.0 * self.0 }
+}
+
+impl Shape for Row {
+    fn area(&self) -> u64 { self.0 * self.1 }
+}
+
+static MOVES: [fn(u64) -> u64; 3] = [doubled, squared, |n| n + 100];
+
+fn doubled(n: u64) -> u64 { n * 2 }
+
+fn squared(n: u64) -> u64 { n * n }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn areas(n: u64) -> u64 {
+    let all: Vec<Box<dyn Shape>> = vec![Box::new(Square(n)), Box::new(Row(n, 3))];
+    let sum: u64 = all.iter().map(|it| it.area()).sum();
+    sum * 1000 + MOVES[(n % 3) as usize](n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn long(n: u32) -> u32 {
+    let text = "\u{e9}".repeat(n as usize);
+    panic!("{text}")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hook() {
+    std::panic::set_hook(Box::new(|_| {}));
+}

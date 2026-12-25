@@ -1,0 +1,41 @@
+//! A game with a step and a picture: a frame that lasts, and room for what `draw` gives beside it.
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WEAR: [i32; 8] = [3, -1, 4, 1, 5, 9, 2, 6];
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn step(frame: &mut [u64], control: u64) -> u64 {
+    if frame.len() < 2 { return 1; }
+    let mut i = 1;
+    while i < frame.len() {
+        frame[i] = (frame[i].wrapping_mul(6364136223846793005) ^ control).wrapping_add(WEAR[i % 8] as i64 as u64);
+        i += 1;
+    }
+    frame[0] = frame[0].wrapping_add(1);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn draw(before: &[u64], now: &[u64], view: &mut [u64], packet: &mut [u64]) -> u64 {
+    let mut boxes = Vec::new();
+    for (old, new) in before.iter().zip(now) {
+        if old != new { boxes.push((*old, *new)); }
+    }
+    boxes.sort();
+    let mut count = 0;
+    for (index, (old, new)) in boxes.iter().enumerate() {
+        if index < view.len() { view[index] = old ^ new; count += 1; }
+    }
+    packet[0] = boxes.len() as u64;
+    count
+}
+
+/// Each call starts from the first memory, if the host puts it back.
+#[unsafe(no_mangle)]
+pub extern "C" fn calls() -> u64 {
+    CALLS.fetch_add(1, Ordering::SeqCst) + 1
+}

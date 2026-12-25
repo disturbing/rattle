@@ -1,0 +1,349 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What `--wasm-library` takes from the source: the functions that the crate exports, and a first function to keep them.
+
+use base::{ItemId, Name};
+use cli::arguments::Arguments;
+use codegen::{Named, Unit};
+use foreign::{Abi, Crossing, Role};
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, FunctionRef, Generics, IntTy, Intrinsic, List, Operand,
+    PackedDeclaration, PackedFunction, Rvalue, Statement, SystemCall, Ty,
+};
+use mir_library::{Bodies, Defined, Hint, Source};
+use std::collections::{HashMap, HashSet, VecDeque};
+use wasm32::Step;
+
+/// Names that the module has for itself.
+const TAKEN: [&str; 2] = ["memory", "frame"];
+
+const NO_EXPORTS: &str = "error: `--wasm-library` needs a function that the crate exports, like `#[unsafe(no_mangle)] pub extern \"C\" fn step(frame: &mut [u64], control: u64) -> u64`";
+
+/// A function that a host calls by `symbol`.
+#[derive(Clone, Drop)]
+pub struct Exported {
+    pub symbol: Name,
+    pub function: ItemId,
+}
+
+/// Those of one crate, found among its items.
+#[derive(Drop)]
+pub struct Search {
+    prefix: String,
+    found: Vec<Exported>,
+    refused: Option<String>,
+}
+
+impl Search {
+    #[never_panics]
+    pub fn new(arguments: &Arguments<'_>) -> Self {
+        Search { prefix: format!("{}::", arguments.crate_name), found: Vec::new(), refused: None }
+    }
+
+    /// The constant that says how a function crosses the border, if it may be one of the crate's.
+    #[never_panics]
+    pub fn constant_of(&self, function: ItemId, name: &Name) -> Option<ItemId> {
+        if name.as_str().starts_with(self.prefix.as_str()) { Some(Crossing::constant_of(function)) } else { None }
+    }
+
+    #[never_panics]
+    pub fn take(&mut self, constant: &PackedDeclaration) {
+        let Declaration::Static(own) = constant.get() else {
+            return;
+        };
+        let Constant::Aggregate(_, _, fields) = &own.initial else {
+            return;
+        };
+        let Some(crossing) = fields.as_bytes().and_then(|bytes| Crossing::from_bytes(bytes)) else {
+            return;
+        };
+        let (Role::Entry, Some(symbol)) = (crossing.role(), crossing.symbol()) else {
+            return;
+        };
+        if let Abi::Win64 = crossing.abi() {
+            self.refused = Some(format!("error: `{}` has to be `extern \"C\"` for `--target wasm32`", symbol.as_str()));
+        }
+        self.found.push(Exported { symbol: symbol.clone(), function: crossing.function() });
+    }
+
+    /// In the order of their names, so that nothing else about the source decides it.
+    #[never_panics]
+    pub fn finish(self) -> Result<Vec<Exported>, String> {
+        let Search { mut found, refused, .. } = self;
+        if let Some(text) = refused {
+            return Err(text);
+        }
+        if found.is_empty() {
+            return Err(String::from(NO_EXPORTS));
+        }
+        found.sort_by(|a, b| a.symbol.as_str().cmp(b.symbol.as_str()));
+        let mut seen = HashSet::new();
+        for it in &found {
+            let symbol = it.symbol.as_str();
+            if TAKEN.contains(&symbol) {
+                return Err(format!("error: the module exports its own `{symbol}`, so no function can have that name"));
+            }
+            if !seen.insert(symbol) {
+                return Err(format!("error: the crate exports two functions with the name `{symbol}`"));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The id of the first function. It isn't in the module.
+#[never_panics]
+pub fn first_id(arguments: &Arguments<'_>) -> ItemId {
+    ItemId::root(arguments.crate_name).child("main").child("wasm-library")
+}
+
+/// A function that gives a pointer to each export to a system call. So whatever drops or changes functions, knowing
+/// `main`, leaves these as they are.
+#[never_panics]
+fn first_function(exports: &[Exported]) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    for it in exports {
+        let named = FunctionRef::Function(it.function, List::empty());
+        body.push(&Statement::Assign(0, Rvalue::FunctionPointer(named)));
+        let operands = [Operand::Copy(0), Operand::Constant(Ty::Usize, 1)];
+        let call = Intrinsic::SystemCall(SystemCall::new("report".as_bytes()));
+        body.push(&Statement::Assign(1, Rvalue::Intrinsic(call, List::new(&operands))));
+    }
+    let byte = Ty::Int(IntTy::U8);
+    body.push(&Statement::Return(Operand::Constant(byte, 0)));
+    PackedFunction::new(&Function {
+        generics: Generics { parameter_count: 0, terms: List::empty() },
+        parameters: List::empty(),
+        result: byte,
+        variables: List::new(&[Ty::NonNull, Ty::Isize]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// A crate with only the first function.
+#[never_panics]
+pub fn first_unit(arguments: &Arguments<'_>, exports: &[Exported]) -> Unit {
+    let name = Name::new("wasm-library");
+    Unit::new(vec![Named::new(first_id(arguments), name, first_function(exports))], Vec::new())
+}
+
+#[never_panics]
+pub fn first_bodies(arguments: &Arguments<'_>, exports: &[Exported]) -> Bodies {
+    let first = Defined {
+        id: first_id(arguments),
+        name: Name::new("wasm-library"),
+        header: None,
+        source: Some(Source::new(first_function(exports), Hint::NEVER)),
+    };
+    Bodies::new(vec![first], Vec::new(), Vec::new())
+}
+
+#[never_panics]
+pub fn exports_in_bodies(arguments: &Arguments<'_>, all: &[Bodies]) -> Result<Vec<Exported>, String> {
+    let mut search = Search::new(arguments);
+    for bodies in all {
+        let mut wanted = HashSet::new();
+        for it in bodies.functions() {
+            wanted.extend(search.constant_of(it.id, &it.name));
+        }
+        if !wanted.is_empty() {
+            for it in bodies.declarations() {
+                if wanted.contains(&it.id) {
+                    search.take(&it.declaration);
+                }
+            }
+        }
+    }
+    search.finish()
+}
+
+#[never_panics]
+pub fn exports_in_units<'u>(
+    arguments: &Arguments<'_>,
+    all: impl Iterator<Item = &'u Unit> + Drop,
+) -> Result<Vec<Exported>, String> {
+    let mut search = Search::new(arguments);
+    for unit in all {
+        let mut wanted = HashSet::new();
+        for it in unit.functions() {
+            wanted.extend(search.constant_of(it.id(), it.name()));
+        }
+        if !wanted.is_empty() {
+            for it in unit.declarations() {
+                if wanted.contains(&it.id()) {
+                    search.take(it.item());
+                }
+            }
+        }
+    }
+    search.finish()
+}
+
+/// How the message about that starts.
+pub const REFUSED: &str = "error: a module that `--wasm-library` makes can compute and panic";
+
+/// How many places a message names.
+const MOST_PLACES: usize = 10;
+
+/// What a module can't have, as the crates' functions lead to it.
+#[derive(Drop)]
+struct Ways<'s> {
+    steps: &'s [Step],
+    names: Vec<&'s str>,
+    /// Whether each is one of the library's functions.
+    is_library: Vec<bool>,
+}
+
+impl<'s> Ways<'s> {
+    /// The steps from `from` to the nearest that `is_wanted`, through those that `may_pass`. Both ends are among them.
+    #[never_panics]
+    fn way(
+        &self,
+        from: &[usize],
+        may_pass: &impl Fn(usize) -> bool,
+        is_wanted: &impl Fn(usize) -> bool,
+    ) -> Option<Vec<usize>> {
+        let (mut before, mut waiting) = (HashMap::new(), VecDeque::new());
+        for it in from {
+            if before.insert(*it, *it).is_none() {
+                waiting.push_back(*it);
+            }
+        }
+        while let Some(it) = waiting.pop_front() {
+            if is_wanted(it) {
+                let (mut all, mut at) = (vec![it], it);
+                while let Some(earlier) = before.get(&at)
+                    && *earlier != at
+                {
+                    at = *earlier;
+                    all.push(at);
+                }
+                all.reverse();
+                return Some(all);
+            }
+            let Some(step) = self.steps.get(it) else { continue };
+            for next in &step.next {
+                if may_pass(*next) && !before.contains_key(next) {
+                    before.insert(*next, it);
+                    waiting.push_back(*next);
+                }
+            }
+        }
+        None
+    }
+
+    #[never_panics]
+    fn is_library(&self, step: usize) -> bool {
+        self.is_library.get(step).copied().unwrap_or(false)
+    }
+
+    #[never_panics]
+    fn is_table(&self, step: usize) -> bool {
+        matches!(self.steps.get(step), Some(it) if it.function.is_none())
+    }
+
+    #[never_panics]
+    fn reason(&self, step: usize) -> Option<&'s str> {
+        self.steps.get(step)?.reason.as_ref().map(|it| it.as_str())
+    }
+
+    #[never_panics]
+    fn name(&self, step: usize) -> &'s str {
+        self.names.get(step).copied().unwrap_or("?")
+    }
+
+    /// The names of these functions, without tables, and of the library's last ones only the first and the last.
+    #[never_panics]
+    fn shown(&self, way: &[usize]) -> String {
+        let mut functions: Vec<usize> = way.iter().copied().filter(|it| !self.is_table(*it)).collect();
+        let own = functions.iter().rposition(|it| !self.is_library(*it)).map_or(0, |it| it.saturating_add(1));
+        let mut text = String::new();
+        let last = functions.pop();
+        for (index, it) in functions.iter().enumerate() {
+            if index <= own {
+                text.push_str(self.name(*it));
+                text.push_str(" > ");
+            }
+        }
+        if functions.len() > own.saturating_add(1) {
+            text.push_str(".. > ");
+        }
+        text.push_str(last.map_or("?", |it| self.name(it)));
+        text
+    }
+}
+
+/// What programs mostly do with a system call, for a reader who doesn't know it.
+#[never_panics]
+fn explained(reason: &str) -> &'static str {
+    for (call, text) in [
+        ("`write`", ", as printing does"),
+        ("`clock_gettime`", ", which reads a clock"),
+        ("`getrandom`", ", which gives random numbers"),
+        ("`openat`", ", which opens a file"),
+    ] {
+        if reason.ends_with(call) {
+            return text;
+        }
+    }
+    ""
+}
+
+/// Names each function outside the library that uses something that the module can't have, itself or through nothing but
+/// the library, with the calls from an export to it. Two things that it uses for the same reason count as one, and so do two
+/// reasons not to have one thing. `None` if there is nothing.
+#[never_panics]
+pub fn refusal(arguments: &Arguments<'_>, steps: &[Step], exports: usize, texts: &HashMap<ItemId, &str>) -> Option<String> {
+    let (mut names, mut is_library) = (Vec::new(), Vec::new());
+    for it in steps {
+        let name = it.function.and_then(|id| texts.get(&id).copied()).unwrap_or("?");
+        let krate = name.split("::").next().unwrap_or(name);
+        names.push(name);
+        is_library.push(it.function.is_some() && arguments.library_crates.contains(&krate));
+    }
+    let search = Ways { steps, names, is_library };
+    let firsts: Vec<usize> = (0..exports.min(steps.len())).collect();
+    let (mut text, mut count) = (String::new(), 0usize);
+    for step in 0..steps.len() {
+        if search.is_library(step) || search.is_table(step) {
+            continue;
+        }
+        let Some(before) = search.way(&firsts, &|_| true, &|it| it == step) else {
+            continue;
+        };
+        let (mut reasons, mut used): (Vec<&str>, Vec<usize>) = (Vec::new(), vec![step]);
+        while let Some(after) = search.way(
+            &[step],
+            &|it| (search.is_library(it) || search.is_table(it)) && !used.contains(&it),
+            &|it| matches!(search.reason(it), Some(reason) if !reasons.contains(&reason)),
+        ) {
+            let last = after.last().copied().unwrap_or(step);
+            let reason = search.reason(last).unwrap_or("");
+            reasons.push(reason);
+            let first = after.iter().copied().find(|it| *it != step && !search.is_table(*it)).unwrap_or(step);
+            used.push(first);
+            count = count.saturating_add(1);
+            if count > MOST_PLACES {
+                continue;
+            }
+            let mut way = before.clone();
+            way.extend(after.iter().copied().skip(1));
+            let (own, more) = (search.name(step), explained(reason));
+            if first == step {
+                text.push_str(&format!("\n  `{own}`: {reason}{more}"));
+            } else {
+                text.push_str(&format!("\n  `{own}` uses `{}`: {reason}{more}", search.name(first)));
+            }
+            text.push_str(&format!("\n    by {}", search.shown(&way)));
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if count > MOST_PLACES {
+        text.push_str(&format!("\n  and {} more", count.saturating_sub(MOST_PLACES)));
+    }
+    Some(format!("{REFUSED}, but it can't ask its host for anything else:{text}"))
+}

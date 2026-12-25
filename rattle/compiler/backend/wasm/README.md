@@ -51,6 +51,76 @@ of the module stays the same, byte for byte. A generic function's instances all 
 other target. WebAssembly has no fused multiply-add with one defined result, so `library/core/src/num/fused.wasm32.rt` does it
 in software. That is exact but not proved, and makes these functions 5 to 30 times slower than native ones.
 `tests/native/elementary.rt` prints hashes of their results, to compare a module with a native program.
+### A library module
+
+`--wasm-library` makes a module without `main`, for a host that calls its functions: a game engine or a page, for
+example. It is a mode of this command only. Nothing in `backend/` is like it, and no proof or comparison covers what it
+adds: `codegen/src/library.rt` says what that is. The code of the functions comes from the same code generator.
+
+```rattle
+#![dialect(Rust)]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn step(frame: &mut [u64], control: u64) -> u64 { .. }
+```
+
+```sh
+rattle build --unproved --target wasm32 -O3 --wasm-library --wasm-frame 65536 --wasm-memory 262144 ..
+```
+
+**Exports.** Each function of the crate being built that has `#[unsafe(no_mangle)]` or `#[unsafe(export_name = "..")]` is
+exported under that name. Those of other crates aren't. The module also exports `memory`, and `frame` if it has a frame, so
+no function can have these names. Only what the exports reach is in the module.
+
+| Parameter | In WebAssembly |
+|---|---|
+| `u64`, `i64`, `usize`, `isize`, a raw pointer | one `i64` |
+| `u32`, `i32` and smaller integers, `bool` | one `i32` |
+| `f32`, `f64` | the same |
+| `&[T]` or `&mut [T]`, with `T` a number of at most 8 bytes | two `i64`: the address, and how many elements |
+
+A result is one number or `bool`, in the same way, or nothing. A smaller integer comes back extended to 32 bits as its type
+says. Anything else is refused, with the name of the export.
+
+**Memory.** The module has its own, and its size never changes. From the low end: 1 KiB that nothing uses, the stack, the
+constants and statics, the frame, and the rest for the heap.
+
+| Option | Default | |
+|---|---|---|
+| `--stack-size BYTES` | 65,536 | A multiple of 16, at least 1,024. A game wants 16,384 or more, for its panics |
+| `--wasm-frame BYTES` | 0 | Room for all slices that the host passes at one time. It takes nothing in the file |
+| `--wasm-memory BYTES` | the least that fits | A multiple of 65,536. What is left is the heap's |
+
+The host writes its slices into the frame, whose address is the constant global `frame`, a multiple of 16. The address can be
+another in each build. Every call checks each slice: that it is in the frame, on a multiple of its elements' size, and
+that one that the function may change overlaps no other. If not, the call ends in a panic. An empty slice may have any
+address.
+
+No global changes, so a call leaves nothing behind but the memory. A host that puts all memory outside of the frame back
+to what it was after loading makes each call start afresh, with first statics and an empty heap.
+
+**NaNs.** WebAssembly lets each engine choose the bits of a NaN that arithmetic makes. `--wasm-canonical-nans` gives each the
+canonical bits, by six more instructions after each operation whose NaN could be seen. In a test that does little but
+arithmetic on floats, that was a fifth more instructions and about a tenth more time. A copy or a change of sign keeps the bits that it gets.
+There is never a fused multiply-add: `mul_add` is computed in software (Floats, above).
+
+**Panics.** The only import is `"rattle" "panic" (address: i32, bytes: i32)`. It gets the text that a program prints, in UTF-8,
+at most 1,024 bytes: `panicked at src/step.rt:12:9:`, a new line and the message. It must not return normally: if it does, the
+module stops with `unreachable`. To make a text takes up to about 10 KB of the
+stack, so with less a bad index can say that the stack is full. A full stack, a full memory and a wrong slice give a text without a place. After any of these the host should make a new instance.
+
+**What the module can't do.** A program that can reach a system call from an export is refused: printing, the clock, files,
+random numbers and threads. The error names the function, the system call and the calls that lead there. Panic hooks
+don't exist: `set_hook` panics.
+
+**The table.** A module has a table only if some function in it calls through a pointer: a `dyn` or a `fn` value.
+Ordinary closures need none. It isn't exported, never changes, and has at most 4,096 entries.
+
+**The heap** is a small one, `library/heap/src/lib.wasm32-library.rt`, which takes the place of the usual one and isn't proved.
+A crate can't choose another with `#[global_allocator]`.
+
+`tests/library.mjs COMPILER WORK` tests all this in Node: the crates of `tests/library` as library modules and as programs that
+call the same functions, whose answers and panics' texts have to be the same, and an edit in a running `--incremental` build.
 
 ### Write programs for it in the Rust dialect
 

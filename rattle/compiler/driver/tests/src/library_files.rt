@@ -1,0 +1,82 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! For a target `wasm32-library`, `NAME.wasm32-library.rt` stands in for `NAME.rt`, or else `NAME.wasm32.rt` does. It is the
+//! only one whose crates can have another root.
+
+use driver::Session;
+use engine::Mode;
+use files::Memory;
+use limits::{CompilationConfig, EffortConfig};
+use pool::Pool;
+
+/// The path of each module's file, in the order of loading, or that of the error.
+fn paths_of(files: &[(&str, &str)], twin: Option<&'static str>) -> Vec<String> {
+    let mut memory = Memory::new();
+    for (path, text) in files {
+        memory.insert(path, text.as_bytes().to_vec());
+    }
+    let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+    let mut session = Session::new(Mode::OneShot, "app", limits, effort, Vec::new(), &[]);
+    session.set_twin(twin);
+    match session.load(&memory, "src/lib.rt", &Pool::new(1)) {
+        Ok(()) => session.modules().iter().map(|it| String::from(it.path())).collect(),
+        Err((path, error)) => vec![path, format!("{error:?}")],
+    }
+}
+
+const LIBRARY: Option<&str> = Some("wasm32-library");
+
+#[test]
+fn the_nearest_file_is_taken() {
+    let all = [
+        ("src/lib.rt", "mod a; mod b; mod c;"),
+        ("src/a.rt", ""),
+        ("src/a.wasm32.rt", ""),
+        ("src/a.wasm32-library.rt", ""),
+        ("src/b.rt", ""),
+        ("src/b.wasm32.rt", ""),
+        ("src/c.rt", ""),
+    ];
+    assert_eq!(paths_of(&all, None), ["src/lib.rt", "src/a.rt", "src/b.rt", "src/c.rt"]);
+    assert_eq!(
+        paths_of(&all, Some("wasm32")),
+        ["src/lib.rt", "src/a.wasm32.rt", "src/b.wasm32.rt", "src/c.rt"]
+    );
+    assert_eq!(
+        paths_of(&all, LIBRARY),
+        ["src/lib.rt", "src/a.wasm32-library.rt", "src/b.wasm32.rt", "src/c.rt"]
+    );
+}
+
+#[test]
+fn a_library_module_may_have_its_own_root() {
+    let all = [
+        ("src/lib.rt", "mod a;"),
+        ("src/lib.wasm32.rt", "mod wrong;"),
+        ("src/lib.wasm32-library.rt", "mod b;"),
+        ("src/a.rt", ""),
+        ("src/b.rt", ""),
+    ];
+    assert_eq!(paths_of(&all, None), ["src/lib.rt", "src/a.rt"]);
+    assert_eq!(paths_of(&all, Some("wasm32")), ["src/lib.rt", "src/a.rt"]);
+    assert_eq!(paths_of(&all, LIBRARY), ["src/lib.wasm32-library.rt", "src/b.rt"]);
+}
+
+#[test]
+fn a_second_file_is_an_error() {
+    let all = [("src/lib.rt", "mod a;"), ("src/a.rs", ""), ("src/a.wasm32-library.rt", "")];
+    assert_eq!(paths_of(&all, LIBRARY), ["src/a.wasm32-library.rt", "TwoFiles"]);
+    assert_eq!(paths_of(&all, Some("wasm32")), ["src/lib.rt", "src/a.rs"]);
+}
+
+#[test]
+fn another_target_with_two_words_is_no_library() {
+    let all = [
+        ("src/lib.rt", "mod a;"),
+        ("src/lib.arm64-macos.rt", "mod wrong;"),
+        ("src/a.rt", ""),
+        ("src/a.arm64.rt", ""),
+    ];
+    assert_eq!(paths_of(&all, Some("arm64-macos")), ["src/lib.rt", "src/a.rt"]);
+}

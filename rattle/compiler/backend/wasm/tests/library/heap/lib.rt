@@ -1,0 +1,49 @@
+//! Collections in a module's own memory, and how much of it they use.
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, HashMap};
+
+/// A mix of the uses of a heap, whose answer doesn't depend on which one it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn work(rounds: u64, seed: u64) -> u64 {
+    let (mut state, mut hash) = (seed, 0u64);
+    let mut next = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); state >> 33 };
+    let (mut lists, mut tree, mut texts): (Vec<Vec<u64>>, BTreeMap<u64, String>, HashMap<u64, u64>) =
+        (Vec::new(), BTreeMap::new(), HashMap::new());
+    for round in 0..rounds {
+        let n = next();
+        match n % 6 {
+            0 => lists.push((0..n % 200).collect()),
+            1 => if !lists.is_empty() { let at = (n / 7) as usize % lists.len(); lists.swap_remove(at); },
+            2 => { tree.insert(n % 97, format!("{round}:{n}")); }
+            3 => { if let Some(text) = tree.remove(&(n % 97)) { hash = hash.wrapping_mul(31).wrapping_add(text.len() as u64); } }
+            4 => { *texts.entry(n % 53).or_insert(0) += n; }
+            _ => if let Some(list) = lists.last_mut() { list.extend(0..n % 50); list.shrink_to_fit(); },
+        }
+        if lists.len() > 40 { lists.clear(); }
+    }
+    for list in &lists { for x in list { hash = hash.wrapping_mul(31).wrapping_add(*x); } }
+    for (key, text) in &tree { hash = hash.wrapping_mul(31).wrapping_add(*key); for b in text.bytes() { hash = hash.wrapping_mul(31).wrapping_add(b as u64); } }
+    let zeros = vec![0u64; 100];
+    let mut total = 0u64;
+    for (_, sum) in &texts { total = total.wrapping_add(*sum); }
+    hash.wrapping_add(total).wrapping_add(zeros.iter().sum::<u64>())
+}
+
+/// One block that grows to this many words.
+#[unsafe(no_mangle)]
+pub extern "C" fn grow(words: u64) -> u64 {
+    let mut all = Vec::new();
+    for n in 0..words { all.push(n); }
+    all.iter().sum()
+}
+
+/// Whether blocks of this alignment have it.
+#[unsafe(no_mangle)]
+pub extern "C" fn aligned() -> bool {
+    #[repr(align(64))]
+    struct Line([u8; 64]);
+    let mut kept = Vec::new();
+    for n in 0..20u8 { kept.push((Box::new(n), Box::new(Line([n; 64])))); }
+    kept.iter().all(|(n, line)| (&raw const **line) as usize % 64 == 0 && line.0[63] == **n)
+}

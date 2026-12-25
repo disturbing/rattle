@@ -3,13 +3,11 @@
 
 //! The binary format. The counterpart of `Wasm.Encoder`, whose functions give lists. These append to a buffer.
 
-use crate::bodies::FIRST_OWN;
 use crate::leb::{s32, s33, s64, u32 as number};
 use crate::syntax::{
     BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
     FunctionType, Instr, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
 };
-use crate::words::IMAGE;
 
 fn ty_code(ty: ValueTy) -> u8 {
     match ty {
@@ -201,6 +199,29 @@ struct Types {
 }
 
 impl Types {
+    fn of(m: &Module<'_>) -> Types {
+        let mut types = Types { found: Vec::new(), bytes: Vec::new() };
+        for ty in &m.imports {
+            types.add(ty);
+        }
+        for f in &m.functions {
+            types.add(&f.code.ty);
+        }
+        for f in &m.functions {
+            for ty in &f.code.types {
+                types.add(ty);
+            }
+        }
+        types
+    }
+
+    /// The start of a module, and the section with these.
+    fn first_section(&self) -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        section(&mut out, 1, self.found.len() as u64, &self.bytes);
+        out
+    }
+
     fn add(&mut self, ty: &FunctionType) {
         if self.found.iter().all(|it| *it != *ty) {
             function_type(&mut self.bytes, ty);
@@ -227,6 +248,8 @@ enum Hole {
     /// The address of an item that the function names, and the function's number.
     Address(u32),
     Callee(u32),
+    /// One of the host's functions, or of the backend's own, by its number in a program.
+    Own(u64),
     /// The number of one of the function's `types`, after `call_indirect` and in a block.
     Type(u32),
     BlockType(u32),
@@ -261,6 +284,21 @@ impl Encoded {
         it.code(&f.body);
         it.bytes.push(0x0b);
         it
+    }
+
+    /// The functions that it calls by the numbers that they have in a program.
+    pub fn own_calls(&self) -> Vec<u64> {
+        let mut found = Vec::new();
+        for (_, hole) in &self.holes {
+            if let Hole::Own(x) = hole {
+                found.push(*x);
+            }
+        }
+        found
+    }
+
+    pub fn calls_by_table(&self) -> bool {
+        self.holes.iter().any(|it| matches!(&it.1, Hole::Type(_)))
     }
 
     fn type_number(&mut self, ty: &FunctionType) -> u32 {
@@ -358,7 +396,10 @@ impl Encoded {
             Instr::Br(depth) => with_number(out, 0x0c, *depth),
             Instr::BrIf(depth) => with_number(out, 0x0d, *depth),
             Instr::Return => out.push(0x0f),
-            Instr::Call(x) => with_number(out, 0x10, *x),
+            Instr::Call(x) => {
+                out.push(0x10);
+                self.hole(Hole::Own(*x));
+            }
             Instr::Drop => out.push(0x1a),
             Instr::Select => out.push(0x1b),
             Instr::LocalGet(x) => with_number(out, 0x20, *x),
@@ -436,6 +477,13 @@ pub struct Module<'a> {
     pub functions: Vec<Piece<'a>>,
     /// For each item, a function's place in the table, or a datum's offset in the image.
     pub places: &'a [u64],
+    /// Where the image starts.
+    pub image: u64,
+    /// The number of the function whose place is 0.
+    pub first_own: u64,
+    /// The numbers here of the functions that code calls by the numbers that they have in a program. A number that this
+    /// lacks stays as it is.
+    pub own: &'a [u64],
     pub table: Vec<u64>,
     pub pages: u64,
     pub max_pages: u64,
@@ -464,8 +512,9 @@ fn close(
     }
     for (_, hole) in &piece.code.holes {
         match *hole {
-            Hole::Address(item) => s64(numbers, IMAGE.saturating_add(place_of(m, piece, item))),
-            Hole::Callee(item) => number(numbers, FIRST_OWN.saturating_add(place_of(m, piece, item))),
+            Hole::Address(item) => s64(numbers, m.image.saturating_add(place_of(m, piece, item))),
+            Hole::Callee(item) => number(numbers, m.first_own.saturating_add(place_of(m, piece, item))),
+            Hole::Own(x) => number(numbers, m.own.get(x as usize).copied().unwrap_or(x)),
             Hole::Type(index) => number(numbers, own_types.get(index as usize).copied().unwrap_or(0)),
             Hole::BlockType(index) => s33(numbers, own_types.get(index as usize).copied().unwrap_or(0)),
         }
@@ -487,24 +536,8 @@ fn close(
 /// The module, with its memory from the host: `encoded_as true`.
 pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
     let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
-    let mut types = Types {
-        found: Vec::new(),
-        bytes: Vec::new(),
-    };
-    for ty in &m.imports {
-        types.add(ty);
-    }
-    for f in &m.functions {
-        types.add(&f.code.ty);
-    }
-    for f in &m.functions {
-        for ty in &f.code.types {
-            types.add(ty);
-        }
-    }
-
-    let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    section(&mut out, 1, types.found.len() as u64, &types.bytes);
+    let types = Types::of(m);
+    let mut out = types.first_section();
 
     let mut imports = Vec::new();
     let mut index = 0u64;
@@ -552,16 +585,99 @@ pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
     }
     section(&mut out, 9, m.table.len() as u64, &elements);
 
+    code_and_data(&mut out, m, &types);
+    out
+}
+
+/// The last two sections.
+fn code_and_data(out: &mut Vec<u8>, m: &Module<'_>, types: &Types) {
     let (mut bodies, mut numbers, mut ends) = (Vec::new(), Vec::new(), Vec::new());
     for f in &m.functions {
-        close(&mut bodies, m, &types, *f, &mut numbers, &mut ends);
+        close(&mut bodies, m, types, *f, &mut numbers, &mut ends);
     }
-    section(&mut out, 10, count, &bodies);
+    section(out, 10, m.functions.len() as u64, &bodies);
 
     let mut data = Vec::new();
     for it in &m.data_segments {
         data_entry(&mut data, it);
     }
-    section(&mut out, 11, m.data_segments.len() as u64, &data);
+    section(out, 11, m.data_segments.len() as u64, &data);
+}
+
+/// What a library module gives its host, beside its functions and its memory.
+#[derive(Drop)]
+pub struct Outside<'a> {
+    /// The module and the name of its one import, if it has it.
+    pub import: (&'a str, &'a str),
+    /// Each exported function's name and number.
+    pub exports: Vec<(&'a str, u64)>,
+    /// The frame's address.
+    pub frame: Option<u64>,
+}
+
+/// A module with a memory of its own, whose size never changes. It has a table only if `m.table` isn't empty. Nothing in
+/// the AnTT backend is like this.
+pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>) -> Vec<u8> {
+    let types = Types::of(m);
+    let mut out = types.first_section();
+    if !m.imports.is_empty() {
+        let mut imports = Vec::new();
+        for ty in &m.imports {
+            name(&mut imports, outside.import.0);
+            name(&mut imports, outside.import.1);
+            with_number(&mut imports, 0x00, types.type_index(ty));
+        }
+        section(&mut out, 2, m.imports.len() as u64, &imports);
+    }
+
+    let mut indices = Vec::new();
+    for f in &m.functions {
+        number(&mut indices, types.type_index(&f.code.ty));
+    }
+    section(&mut out, 3, m.functions.len() as u64, &indices);
+
+    if !m.table.is_empty() {
+        let mut table = vec![0x70, 0x01];
+        number(&mut table, m.table.len() as u64);
+        number(&mut table, m.table.len() as u64);
+        section(&mut out, 4, 1, &table);
+    }
+    let mut memory = vec![0x01];
+    number(&mut memory, m.pages);
+    number(&mut memory, m.max_pages);
+    section(&mut out, 5, 1, &memory);
+    let mut count = (outside.exports.len() as u64).saturating_add(1);
+    if let Some(address) = outside.frame {
+        let mut global = vec![0x7f, 0x00];
+        constant(&mut global, Value::I32Of(address));
+        global.push(0x0b);
+        section(&mut out, 6, 1, &global);
+        count = count.saturating_add(1);
+    }
+
+    let mut exports = Vec::new();
+    name(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0x00]);
+    if outside.frame.is_some() {
+        name(&mut exports, "frame");
+        exports.extend_from_slice(&[0x03, 0x00]);
+    }
+    for (text, index) in &outside.exports {
+        name(&mut exports, *text);
+        with_number(&mut exports, 0x00, *index);
+    }
+    section(&mut out, 7, count, &exports);
+
+    if !m.table.is_empty() {
+        let mut elements = vec![0x00];
+        constant(&mut elements, Value::I32Of(0));
+        elements.push(0x0b);
+        number(&mut elements, m.table.len() as u64);
+        for x in &m.table {
+            number(&mut elements, *x);
+        }
+        section(&mut out, 9, 1, &elements);
+    }
+    code_and_data(&mut out, m, &types);
     out
 }

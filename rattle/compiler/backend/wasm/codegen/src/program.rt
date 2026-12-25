@@ -4,7 +4,7 @@
 //! The whole program, as one module. The counterpart of `WasmBackend.Program`, which says what is where in
 //! memory.
 
-use crate::bodies::{CALLS_SYSTEM, FIRST_OWN, host_types};
+use crate::bodies::{CALLS_SYSTEM, FIRST_OWN, IN_A_PROGRAM, host_types};
 use crate::calls::EXIT_NUMBER;
 use crate::encoder::{Encoded, Module, Piece, encoded_as_importing};
 use crate::helpers::helpers;
@@ -12,13 +12,14 @@ use crate::mini::frames::round_up;
 use crate::survey::{Contents, Made, Part, Shared, Things};
 use crate::syntax::{Function, Instr, Segment, plain};
 use crate::table::Thing;
+use crate::{Mode, Rewrites};
 use crate::words::{IMAGE, number_code};
 use base::ItemId;
 use mir::{IntTy, Ty};
 use std::collections::HashSet;
 use std::fmt;
 
-pub const STACK_BOTTOM: u64 = 65536;
+const STACK_BOTTOM: u64 = 65536;
 
 /// The frame pointer that `main` starts with.
 const FIRST_FRAME: u64 = IMAGE - 16;
@@ -28,7 +29,12 @@ const PAGE: u64 = 65536;
 /// A new memory is all zeros, so a run of this many or more is left out of the module.
 const SHORTEST_GAP: usize = 16;
 
-/// The functions, `main` first, and the data, by number, in the order to lay them out.
+/// What a program's code depends on.
+pub fn mode_of(rewrites: Rewrites) -> Mode {
+    Mode { rewrites, stack_bottom: STACK_BOTTOM, has_canonical_nans: false }
+}
+
+/// The functions, those that a host or the entry calls first, and the data, by number, in the order to lay them out.
 #[derive(Drop)]
 pub struct Layout {
     pub callees: Vec<u32>,
@@ -49,6 +55,10 @@ pub enum Error {
     TooLarge,
     /// The datum has to be aligned to more than the image is.
     Alignment,
+    /// Why a host can't call this function.
+    Export(ItemId, String),
+    /// What doesn't fit in a library module.
+    Room(String),
 }
 
 impl Error {
@@ -60,6 +70,7 @@ impl Error {
             Error::Static(id) => format!("the static {} isn't there once", id.to_bits()),
             Error::TooLarge => String::from("it is too large for a 32-bit memory"),
             Error::Alignment => String::from("a static has to be aligned to more than 64 KiB"),
+            Error::Export(_, text) | Error::Room(text) => text.clone(),
         }
     }
 }
@@ -85,7 +96,7 @@ fn main_is_first(things: &Things, main: ItemId, layout: &Layout) -> bool {
 }
 
 /// A datum's parts, and their alignment.
-fn datum_of<'t>(things: &'t Things, thing: u32) -> Result<(&'t [Part], u64), Error> {
+pub fn datum_of<'t>(things: &'t Things, thing: u32) -> Result<(&'t [Part], u64), Error> {
     match things.made(thing) {
         Some(Made { contents: Contents::Datum { parts, align }, .. }) => Ok((parts.as_slice(), *align)),
         _ => Err(Error::Datum(describe(things.table.thing(thing)))),
@@ -105,7 +116,7 @@ fn size_of(parts: &[Part]) -> u64 {
 }
 
 /// Every datum after the last. It gives where the last ends.
-fn laid(things: &Things, layout: &Layout, places: &mut Vec<u64>) -> Result<u64, Error> {
+pub fn laid(things: &Things, layout: &Layout, places: &mut Vec<u64>) -> Result<u64, Error> {
     let mut offset = 0;
     for thing in &layout.datums {
         let (parts, align) = datum_of(things, *thing)?;
@@ -116,7 +127,7 @@ fn laid(things: &Things, layout: &Layout, places: &mut Vec<u64>) -> Result<u64, 
     Ok(offset)
 }
 
-fn set_place(places: &mut Vec<u64>, thing: u32, place: u64) {
+pub fn set_place(places: &mut Vec<u64>, thing: u32, place: u64) {
     if let Some(slot) = places.get_mut(thing as usize) {
         *slot = place;
     }
@@ -127,12 +138,12 @@ fn place_of(places: &[u64], thing: u32) -> u64 {
     places.get(thing as usize).copied().unwrap_or(0)
 }
 
-fn data_bytes(things: &Things, layout: &Layout, places: &[u64]) -> Result<Vec<u8>, Error> {
+pub fn data_bytes(things: &Things, layout: &Layout, places: &[u64], image: u64) -> Result<Vec<u8>, Error> {
     let mut found = Vec::new();
     for thing in &layout.datums {
         let (parts, align) = datum_of(things, *thing)?;
         let at = place_of(places, *thing);
-        if IMAGE.saturating_add(at).checked_rem(align.max(1)) != Some(0) {
+        if image.saturating_add(at).checked_rem(align.max(1)) != Some(0) {
             return Err(Error::Alignment);
         }
         found.resize(at as usize, 0);
@@ -141,7 +152,7 @@ fn data_bytes(things: &Things, layout: &Layout, places: &[u64]) -> Result<Vec<u8
                 Part::Literal(bytes) => found.extend_from_slice(bytes),
                 Part::Zeros(size) => found.resize(found.len().saturating_add(*size as usize), 0),
                 Part::Pointer(target, addend) => {
-                    let address = IMAGE.saturating_add(place_of(places, *target)).saturating_add(*addend);
+                    let address = image.saturating_add(place_of(places, *target)).saturating_add(*addend);
                     found.extend_from_slice(&address.to_le_bytes());
                 }
                 Part::Index(function) => {
@@ -174,7 +185,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
     if !main_is_first(things, main, layout) {
         return Err(Error::Main);
     }
-    let bytes = data_bytes(things, layout, &places)?;
+    let bytes = data_bytes(things, layout, &places, IMAGE)?;
 
     let (mut before, mut table) = (Vec::new(), Vec::new());
     for it in &helpers() {
@@ -198,6 +209,9 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
         imports: host_types(),
         functions,
         places: &places,
+        image: IMAGE,
+        first_own: FIRST_OWN,
+        own: &IN_A_PROGRAM,
         table,
         pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
         max_pages: PAGE,
@@ -207,7 +221,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
 
 /// The data in pieces between long runs of zeros. A piece starts and ends with a byte that isn't 0. The AnTT function
 /// goes from the last byte to the first, and gives the same pieces.
-fn pieces_of(start: u64, bytes: &[u8]) -> Vec<Segment> {
+pub fn pieces_of(start: u64, bytes: &[u8]) -> Vec<Segment> {
     let mut found = Vec::new();
     let (mut from, mut contents) = (start, Vec::new());
     let (mut at, mut zeros) = (start, 0usize);

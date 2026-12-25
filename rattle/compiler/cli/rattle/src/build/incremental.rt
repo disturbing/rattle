@@ -11,7 +11,7 @@ use super::executable::Executable;
 use super::kept::Kept;
 use super::round::{self, Bases};
 use super::specialized::Export;
-use super::wasm;
+use super::{wasm, wasm_library};
 use backend::Program;
 use base::{ItemId, Name};
 use cli::arguments::{Arguments, Target};
@@ -241,12 +241,16 @@ fn module_afresh(
         crate::foreign::check_ids(unit, foreign)?;
         crates.push(copy_of(unit));
     }
+    if arguments.is_wasm_library {
+        let exports = wasm_library::exports_in_units(arguments, crates.iter())?;
+        crates.push(wasm_library::first_unit(arguments, &exports));
+    }
     steps::check_ids(&crates, arguments.crate_name)?;
     let program = Program {
         crates: &crates,
         hints: &[],
         assembly: &[],
-        main: ItemId::root(arguments.crate_name).child("main"),
+        main: wasm::first_of(arguments),
         limits: arguments.limits,
         runtime: arguments.runtime(),
     };

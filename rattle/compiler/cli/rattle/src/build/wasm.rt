@@ -4,6 +4,7 @@
 //! A whole program as a module of WebAssembly. No theorem covers its code yet: `backend/wasm/PROOF.md` has what is
 //! left to prove.
 
+use super::wasm_library;
 use crate::proved::worded;
 use backend::Program;
 use base::{ItemId, Name};
@@ -13,7 +14,7 @@ use codegen::Unit;
 use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use wasm32::{Error, Rewrites, Source, name_section};
+use wasm32::{Error, Export, Library, Rewrites, Source, name_section};
 
 /// How many functions a message names.
 const MOST_NAMED: usize = 10;
@@ -69,7 +70,27 @@ fn named(names: Names<'_>, ids: &[ItemId]) -> String {
 #[never_panics]
 #[unconfined]
 pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Vec<u8>, String> {
-    let units = worded(arguments, wasm32_input::units(program, is_o3(arguments), pool))?;
+    let outcome = module_from(arguments, program, is_o3(arguments), pool);
+    // The optimizer has put some functions into others, so the way to a refused call is clearer without it.
+    if is_o3(arguments)
+        && let Err(text) = &outcome
+        && text.starts_with(wasm_library::REFUSED)
+        && let Err(clearer) = module_from(arguments, program, false, pool)
+    {
+        return Err(clearer);
+    }
+    outcome
+}
+
+#[never_panics]
+#[unconfined]
+fn module_from(
+    arguments: &Arguments<'_>,
+    program: Program<'_>,
+    is_optimized: bool,
+    pool: &Pool,
+) -> Result<Vec<u8>, String> {
+    let units = worded(arguments, wasm32_input::units(program, is_optimized, pool))?;
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for unit in &units {
         for it in unit.functions() {
@@ -80,7 +101,22 @@ pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> R
         }
     }
     let source = Source { limits: program.limits, main: program.main, functions, declarations };
-    finished(arguments, &source, Names::In(&units), &mut wasm32::Kept::new(), pool)
+    let exports = if arguments.is_wasm_library {
+        wasm_library::exports_in_units(arguments, program.crates.iter())?
+    } else {
+        Vec::new()
+    };
+    finished(arguments, &source, &exports, Names::In(&units), &mut wasm32::Kept::new(), pool)
+}
+
+/// What all the rest is reached from.
+#[never_panics]
+pub fn first_of(arguments: &Arguments<'_>) -> ItemId {
+    if arguments.is_wasm_library {
+        wasm_library::first_id(arguments)
+    } else {
+        ItemId::root(arguments.crate_name).child("main")
+    }
 }
 
 #[never_panics]
@@ -93,12 +129,14 @@ fn is_o3(arguments: &Arguments<'_>) -> bool {
 pub struct State {
     input: wasm32_input::Kept,
     code: wasm32::Kept,
+    /// A library module's first function, and the ids of the exports that it names.
+    first: Option<(Vec<ItemId>, Arc<Unit>)>,
 }
 
 impl State {
     #[never_panics]
     pub fn new() -> Self {
-        State { input: wasm32_input::Kept::new(), code: wasm32::Kept::new() }
+        State { input: wasm32_input::Kept::new(), code: wasm32::Kept::new(), first: None }
     }
 
     /// The module that `module` would give for these crates, with its notes and errors. `None` if the program has to go
@@ -112,12 +150,24 @@ impl State {
         foreign: &[Name],
         pool: &Pool,
     ) -> Option<Result<Vec<u8>, String>> {
-        let main = ItemId::root(arguments.crate_name).child("main");
-        if is_o3(arguments) || !self.input.take(crates, main, arguments.limits, pool) {
+        if is_o3(arguments) {
+            return None;
+        }
+        let main = first_of(arguments);
+        let (mut all, mut exports) = (crates.to_vec(), Vec::new());
+        if arguments.is_wasm_library {
+            exports = match wasm_library::exports_in_units(arguments, crates.iter().map(|it| &**it)) {
+                Ok(found) => found,
+                Err(text) => return Some(Err(text)),
+            };
+            all.push(self.first_unit(arguments, &exports));
+        }
+        if !self.input.take(&all, main, arguments.limits, pool) {
             return None;
         }
         // No two items have one id, so what is left of `steps::check_ids` is the name that `main` has to have.
-        if matches!(self.input.name_of(main), Some(name) if name != format!("{}::main", arguments.crate_name))
+        if !arguments.is_wasm_library
+            && matches!(self.input.name_of(main), Some(name) if name != format!("{}::main", arguments.crate_name))
             || foreign.iter().any(|it| self.input.has(object::foreign_id(it.as_str())))
         {
             return None;
@@ -129,7 +179,26 @@ impl State {
             functions: items.functions,
             declarations: items.declarations,
         };
-        Some(finished(arguments, &source, Names::Kept(&self.input), &mut self.code, pool))
+        Some(finished(arguments, &source, &exports, Names::Kept(&self.input), &mut self.code, pool))
+    }
+}
+
+impl State {
+    /// The same one while the exports are the same, so that nothing looks changed.
+    #[never_panics]
+    fn first_unit(&mut self, arguments: &Arguments<'_>, exports: &[wasm_library::Exported]) -> Arc<Unit> {
+        let mut ids = Vec::new();
+        for it in exports {
+            ids.push(it.function);
+        }
+        if let Some((old, unit)) = &self.first
+            && *old == ids
+        {
+            return Arc::clone(unit);
+        }
+        let unit = Arc::new(wasm_library::first_unit(arguments, exports));
+        self.first = Some((ids, Arc::clone(&unit)));
+        unit
     }
 }
 
@@ -139,19 +208,49 @@ impl State {
 fn finished(
     arguments: &Arguments<'_>,
     source: &Source<'_>,
+    exports: &[wasm_library::Exported],
     texts: Names<'_>,
     kept: &mut wasm32::Kept,
     pool: &Pool,
 ) -> Result<Vec<u8>, String> {
     let rewrites = if is_o3(arguments) { Rewrites::SinkingAndChecks } else { Rewrites::None };
-    let built = match wasm32::compile_again(source, rewrites, kept, pool) {
+    let mut listed = Vec::new();
+    for it in exports {
+        listed.push(Export { name: it.symbol.as_str(), function: it.function });
+    }
+    let outcome = if arguments.is_wasm_library {
+        let library = Library {
+            exports: &listed,
+            stack: arguments.stack_size,
+            frame: arguments.wasm_frame,
+            memory: arguments.wasm_memory,
+            has_canonical_nans: arguments.has_canonical_nans,
+        };
+        wasm32::compile_library(source, &library, rewrites, kept, pool)
+    } else {
+        wasm32::compile_again(source, rewrites, kept, pool)
+    };
+    let built = match outcome {
         Ok(built) => built,
         Err(Error::Main) => {
             let main = format!("{}::main", arguments.crate_name);
             return Err(format!("error: {}", messages::no_main(&main)));
         }
+        Err(Error::Export(id, text)) => {
+            let symbol = exports.iter().find(|it| it.function == id).map_or("", |it| it.symbol.as_str());
+            return Err(format!("error: no host can call `{symbol}` in a module of WebAssembly: it {text}"));
+        }
         Err(error) => return Err(format!("error: no module of WebAssembly: {}", error.text())),
     };
+    if !built.refused.is_empty() {
+        let mut ids = Vec::new();
+        for it in &built.refused {
+            ids.extend(it.function);
+        }
+        if let Some(text) = wasm_library::refusal(arguments, &built.refused, exports.len(), &texts.all_of(&ids)) {
+            return Err(text);
+        }
+    }
     if !built.reachable_stubs.is_empty() {
         let names = named(texts, &built.reachable_stubs);
         return Err(format!(

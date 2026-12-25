@@ -1,0 +1,56 @@
+//! Every kind of parameter and result, more parameters than go in a call's own words, and slices of each size.
+#![dialect(Rust)]
+
+use std::fmt::Debug;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mixed(a: u8, b: i16, c: u32, d: i64, e: f32, f: f64, g: bool, h: usize, i: i8) -> i64 {
+    a as i64 + 2 * b as i64 + 3 * c as i64 + 5 * d + (e * 8.0) as i64 + (f * 16.0) as i64
+        + if g { 1000 } else { 0 } + 7 * h as i64 + 11 * i as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn low_u8(a: u32) -> u8 { (a % 256) as u8 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn low_i8(a: u32) -> i8 { (a % 256) as u8 as i8 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn low_u16(a: u32) -> u16 { (a % 65536) as u16 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn low_i16(a: u32) -> i16 { (a % 65536) as u16 as i16 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn negated(a: i32) -> i32 { a.wrapping_neg() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn is_odd(a: u64) -> bool { a % 2 == 1 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn half(a: f32) -> f32 { a / 2.0 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn root(a: f64) -> f64 { a.sqrt() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nothing() {}
+
+#[unsafe(export_name = "bytes_of")]
+pub extern "C" fn sum_bytes(some: &[u8], words: &mut [u32]) -> u64 {
+    let mut sum = 0;
+    for (index, byte) in some.iter().enumerate() {
+        sum += *byte as u64;
+        if index < words.len() { words[index] = sum as u32; }
+    }
+    sum
+}
+
+/// Slices past the sixth word of a call.
+#[unsafe(no_mangle)]
+pub extern "C" fn late(a: u64, b: u64, c: u64, d: u64, e: &[u64], f: &[i16], g: &mut [f32], h: &[f64]) -> u64 {
+    g[0] = h[0] as f32;
+    a + 2 * b + 3 * c + 4 * d + e[e.len() - 1] + (f[1] as i64 + 100) as u64
+}
+
+pub fn shown<T: Debug>(it: T) -> String { format!("{it:?}") }

@@ -1,0 +1,226 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A small heap for one thread, which takes this crate's place in a module that `build --wasm-library` makes. No proof
+//! covers it: the ghost items only name what `lib.rt` proves, and no step that proves anything reads this file.
+//!
+//! Such a module has a memory that never grows, and its host may put all of it back to zeros after a call. So all that
+//! the heap knows is in memory, and all zeros mean an empty heap. New blocks are cut from the memory after the last one.
+//! A freed block goes to a list for its size, and a later one of that size takes it. Sizes go up in quarters of a power
+//! of two, so a block has at most a quarter more than it needs, or 15 bytes. The last block grows and shrinks in place.
+
+#![total]
+
+use core::alloc::{AllocError, Allocator, write_zeros};
+use core::cell::UnsafeCell;
+use core::marker::Owns;
+use core::operations::{addr, copy_nonoverlapping, load, map_pages, store, with_addr};
+
+/// Each block starts at a multiple of this, and its size is one.
+const UNIT: usize = 16;
+
+/// A block that needs more alignment is cut from new memory, and no list takes it.
+const USUAL_ALIGN: usize = UNIT;
+
+/// More units than a block can have.
+const MOST_UNITS: usize = 1 << 28;
+
+/// How much memory the heap takes at once if there is as much.
+const MOST_AHEAD: usize = 4096;
+
+/// Where the next block starts, where the memory that the heap has taken ends, and the lists.
+const NEXT: usize = 0;
+const END: usize = 1;
+const LISTS: usize = 2;
+
+#[derive(Drop)]
+struct State(UnsafeCell<[usize; 112]>);
+
+unsafe impl Owns for State {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.heap_definition Self-mir };
+}
+
+#[thread_local]
+static STATE: State;
+
+fn place(index: usize) -> *mut usize {
+    unsafe {
+        let start = &raw const STATE.0 as *mut usize;
+        with_addr(start, addr(start) + index * 8)
+    }
+}
+
+fn get(index: usize) -> usize {
+    unsafe { load(place(index)) }
+}
+
+fn set(index: usize, value: usize) {
+    unsafe { store(place(index), value) }
+}
+
+/// The list for blocks of at least this many units, and how many those have.
+fn class_of(units: usize) -> (usize, usize) {
+    if units <= 4 {
+        return (LISTS + units - 1, units);
+    }
+    // The quarter that the last unit is in, of the numbers from one power of two to the next.
+    let (mut shift, mut quarter) = (0, units - 1);
+    while quarter >= 8 {
+        quarter = quarter >> 1;
+        shift += 1;
+    }
+    (LISTS + 4 * shift + quarter, (quarter + 1) << shift)
+}
+
+/// 0 for a size that no block can have.
+fn units_of(size: usize) -> usize {
+    if size > MOST_UNITS * UNIT { 0 } else { (size + (UNIT - 1)) / UNIT }
+}
+
+/// Whether there are this many bytes after the last block, once the heap has taken what it lacks.
+fn has_room(size: usize) -> bool {
+    let (next, end) = (get(NEXT), get(END));
+    if size <= end - next {
+        return true;
+    }
+    let lacks = size - (end - next);
+    let mut taken = if lacks < MOST_AHEAD { MOST_AHEAD } else { lacks };
+    let mut start = unsafe { addr(map_pages(taken)) };
+    if start == 0 && taken > lacks {
+        taken = lacks;
+        start = unsafe { addr(map_pages(taken)) };
+    }
+    if start == 0 {
+        return false;
+    }
+    // The memory goes on where the last piece ended, unless something else took some, or this is the first.
+    if start != end {
+        set(NEXT, start);
+    }
+    set(END, start + taken);
+    size <= get(END) - get(NEXT) || has_room(size)
+}
+
+fn pointer(address: usize) -> *mut u8 {
+    unsafe { with_addr(0 as *const u8, address) }
+}
+
+/// New memory for this many bytes, whole units, or 0.
+fn cut(size: usize) -> usize {
+    if !has_room(size) {
+        return 0;
+    }
+    let start = get(NEXT);
+    set(NEXT, start + size);
+    start
+}
+
+fn allocate(size: usize, align: usize) -> *mut u8 {
+    if size == 0 {
+        return pointer(align);
+    }
+    let units = units_of(size);
+    if units == 0 {
+        return pointer(0);
+    }
+    if align > USUAL_ALIGN {
+        if align > MOST_UNITS {
+            return pointer(0);
+        }
+        let start = cut(units * UNIT + align);
+        return pointer(if start == 0 { 0 } else { (start + align) & !(align - 1) });
+    }
+    let (list, units) = class_of(units);
+    let first = get(list);
+    if first != 0 {
+        set(list, unsafe { load(pointer(first) as *mut usize) });
+        return pointer(first);
+    }
+    pointer(cut(units * UNIT))
+}
+
+unsafe fn deallocate(block: *mut u8, size: usize, align: usize) {
+    if size == 0 || align > USUAL_ALIGN {
+        return;
+    }
+    let (list, units) = class_of(units_of(size));
+    let start = unsafe { addr(block) };
+    if start + units * UNIT == get(NEXT) {
+        set(NEXT, start);
+        return;
+    }
+    unsafe { store(block as *mut usize, get(list)) };
+    set(list, start);
+}
+
+/// Whether the block has the new size without moving.
+fn resizes(start: usize, size: usize, new_size: usize) -> bool {
+    let new_units = units_of(new_size);
+    if new_units == 0 {
+        return false;
+    }
+    let (old, new) = (class_of(units_of(size)).1 * UNIT, class_of(new_units).1 * UNIT);
+    if new == old {
+        return true;
+    }
+    if start + old != get(NEXT) || new > old && !has_room(new - old) || start + old != get(NEXT) {
+        return false;
+    }
+    set(NEXT, start + new);
+    true
+}
+
+/// It gives `Err` if the module's memory is full.
+#[derive(Clone, Copy)]
+pub struct Heap;
+
+unsafe impl Allocator for Heap {
+    ghost heap = { λ _. specs.alloc.the_heap };
+    ghost Extra = { specs.alloc.Rest };
+
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let block = allocate(size, align);
+        if unsafe { addr(block) } == 0 { Err(AllocError) } else { Ok(block) }
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { deallocate(block, size, align) }
+    }
+
+    /// New memory isn't all zeros, since the last block gives its own back to it.
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let block = allocate(size, align);
+        if unsafe { addr(block) } == 0 {
+            return Err(AllocError);
+        }
+        unsafe { write_zeros(block, size) };
+        Ok(block)
+    }
+
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        if size != 0 && new_size != 0 && align <= USUAL_ALIGN && resizes(unsafe { addr(block) }, size, new_size) {
+            return Ok(block);
+        }
+        let new = allocate(new_size, align);
+        if unsafe { addr(new) } == 0 {
+            return Err(AllocError);
+        }
+        unsafe {
+            copy_nonoverlapping(new, block, if size < new_size { size } else { new_size });
+            deallocate(block, size, align);
+        }
+        Ok(new)
+    }
+}
+
+/// Whether a freed block of about this size waits. Its zeros cost as much as a new one's here.
+pub fn has_kept(_size: usize) -> bool {
+    false
+}
+
+/// There is no one to give memory back to.
+pub fn release_kept() {}
+
+pub fn trim() {}
