@@ -346,7 +346,7 @@ jobs:
     name: pack
     needs: [linux-half, link]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -372,10 +372,13 @@ jobs:
           mkdir -p rattle/build
           tar --extract --gzip --file in/pack.tar.gz --directory in
           mv in/rattle in/call-table rattle/build/
+          jobs=()
           for folder in dist again; do
             python3 -B rattle/bootstrap/release/package.py pack --system x86_64-windows --compiler windows/rattle.exe \
-              --library-compiler rattle/build/rattle --notices in/notices "$folder"
+              --library-compiler rattle/build/rattle --notices in/notices "$folder" &
+            jobs+=($!)
           done
+          for job in "${jobs[@]}"; do wait "$job"; done
           cmp dist/*.zip again/*.zip
           python3 -B rattle/bootstrap/release/package.py finish dist
           { echo 'Packed, not published:'; echo '```'; cat dist/SHA256SUMS; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
