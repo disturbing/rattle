@@ -91,7 +91,7 @@ def main():
         (temp / "all").mkdir()
         (temp / "usual").mkdir()
         world = World(temp / "usual", SUPPORTED)
-        everything = World(temp / "all", [*SUPPORTED, "x86_64-linux-baseline"])
+        everything = World(temp / "all", [*SUPPORTED, "x86_64-linux-baseline", "arm64-linux"])
         for name, system in SUPPORTED.items():
             done, home = world.install(system)
             command = home / "bin/rattle"
@@ -147,6 +147,11 @@ def main():
         folders = [it.name for it in (home / "rattle").glob("*")]
         expect(done.returncode == 0 and folders == [f"rattle-{VERSION}-x86_64-linux"] and "lacks" not in done.stdout,
                "gives a processor with every feature the usual build", done)
+
+        done, home = everything.install(("Linux", "aarch64"))
+        folder = home / f"rattle/rattle-{VERSION}-arm64-linux"
+        expect(done.returncode == 0 and folder.exists() and "--target aarch64-linux " in done.stdout
+               and f"{folder}/lib/aarch64-linux/std.crates" in done.stdout, "installs on arm64-linux once it has an archive", done)
 
         for name, system in UNSUPPORTED.items():
             done, home = world.install(system)
