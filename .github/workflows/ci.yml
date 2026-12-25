@@ -150,6 +150,7 @@ jobs:
     outputs:
       skip_heavy: ${{ steps.classify.outputs.skip_heavy }}
       wasm: ${{ steps.wasm.outputs.wasm }}
+      antt: ${{ steps.wasm.outputs.antt }}
     steps:
       - name: Isolate AnTT and Bazel caches
         run: |
@@ -224,7 +225,7 @@ jobs:
           echo "skip_heavy=${skip_heavy}"
           echo "skip_heavy=${skip_heavy}" >> "$GITHUB_OUTPUT"
 
-      - name: Does it reach the wasm32 backend's own AnTT project?
+      - name: Does it reach the wasm32 backend's own AnTT project, or AnTT itself?
         id: wasm
         run: |
           set -euo pipefail
@@ -234,6 +235,10 @@ jobs:
             *) base=HEAD ;;
           esac
           echo "wasm=$(python3 -I .github/scripts/affected.py --wasm "$base")" | tee -a "$GITHUB_OUTPUT"
+          # The paths of antt.yml. If git fails, the tests run.
+          antt=true
+          if git diff --quiet "$base" HEAD -- antt .github/workflows/antt.yml; then antt=false; fi
+          echo "antt=${antt}" | tee -a "$GITHUB_OUTPUT"
 
       - name: Check caretaker files, workflow pins, YAML, and Windows filenames
         run: |
@@ -338,7 +343,16 @@ jobs:
           trusted = "github.event.pull_request.head.repo.full_name == github.repository"
           event_gate = "github.event_name != 'pull_request'"
 
+          # Of a job that calls a workflow of this commit, that workflow's jobs keep the rules.
+          jobs = {}
           for job_id, job in (wf.get("jobs") or {}).items():
+              called = str(job.get("uses") or "") if isinstance(job, dict) else ""
+              if called.startswith("./.github/workflows/"):
+                  jobs.update((f"{job_id}/{it}", inner) for it, inner in load_yaml(Path(called))["jobs"].items())
+              else:
+                  jobs[job_id] = job
+
+          for job_id, job in jobs.items():
               if not isinstance(job, dict):
                   continue
               runs_on = job.get("runs-on")
@@ -712,9 +726,15 @@ jobs:
           chmod -R u+w "${RUNNER_TEMP}/d-rattle" || true
           rm -rf "${RUNNER_TEMP}/d-rattle"
 
+  # The tests of AnTT's elaborator, which take about 50 minutes, for a change of antt/. Forks get them too.
+  elaborator:
+    needs: hygiene
+    if: github.event_name != 'push' && needs.hygiene.outputs.antt == 'true'
+    uses: ./.github/workflows/antt.yml
+
   result:
     name: ci
-    needs: [contract-guard, hygiene, published-compiler, rattle-tests, wasm-logic]
+    needs: [contract-guard, hygiene, published-compiler, rattle-tests, wasm-logic, elaborator]
     if: always() && github.event_name != 'push' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -748,6 +768,8 @@ jobs:
           SKIP_HEAVY: ${{ needs.hygiene.outputs.skip_heavy }}
           WASM: ${{ needs.hygiene.outputs.wasm }}
           WASM_LOGIC: ${{ needs.wasm-logic.result }}
+          ANTT: ${{ needs.hygiene.outputs.antt }}
+          ELABORATOR: ${{ needs.elaborator.result }}
         run: |
           set -euo pipefail
           fail=0
@@ -758,6 +780,7 @@ jobs:
           need docs-rules-hygiene "$HYGIENE" success
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then need contract-guard "$CONTRACT_GUARD" success; fi
           if [ "$WASM" != false ]; then need wasm-logic "$WASM_LOGIC" success; fi
+          if [ "$ANTT" != false ]; then need elaborator "$ELABORATOR" success; fi
           if [ "$SKIP_HEAVY" = true ]; then
             echo "Only documents and workflows changed, so there is nothing to build."
           else
