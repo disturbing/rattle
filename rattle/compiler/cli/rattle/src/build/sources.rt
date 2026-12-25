@@ -4,6 +4,7 @@
 //! Keeps a session up to date with its crate's files, and reads only those that may have changed.
 
 use super::crates::Crate;
+use super::Failure;
 use super::jobs;
 use super::stamp::Stamp;
 use driver::{Change, Module, Session};
@@ -22,8 +23,12 @@ pub struct Sources {
     files: Vec<Watched>,
     /// Each comes with the modules that a new file in it could be a second file for.
     folders: Vec<(Watched, Vec<usize>)>,
-    error: Option<String>,
+    error: Option<Failure>,
     edited: Option<usize>,
+    /// Whether they are in a folder that the caller names each time. Then no file's times count: the next refresh after
+    /// `ask_again` reads each file, and compares it with what the session has.
+    are_asked: bool,
+    is_unread: bool,
 }
 
 #[derive(Drop)]
@@ -62,7 +67,14 @@ impl Sources {
             folders: Vec::new(),
             error: None,
             edited: None,
+            are_asked: false,
+            is_unread: false,
         }
+    }
+
+    #[never_panics]
+    pub fn ask_again(&mut self) {
+        (self.are_asked, self.is_unread) = (true, true);
     }
 
     /// How many files and folders a look covers.
@@ -141,6 +153,9 @@ impl Sources {
     /// Whether a refresh would read anything.
     #[never_panics]
     pub fn has_suspects(&self) -> bool {
+        if self.are_asked {
+            return self.is_unread || self.error.is_some();
+        }
         self.files.is_empty()
             || self.files.iter().any(|it| it.is_suspect())
             || self.folders.iter().any(|it| it.0.is_suspect())
@@ -151,6 +166,12 @@ impl Sources {
     #[never_panics]
     #[unconfined]
     pub fn refresh(&mut self, session: &mut Session, listed: &Crate<'_>, pool: &Pool) -> bool {
+        if self.are_asked {
+            if std::mem::replace(&mut self.is_unread, false) {
+                self.error = jobs::load(session, listed, pool).err();
+            }
+            return session.take_news() || self.error.is_some();
+        }
         let long_ago = long_ago();
         let has_other_error = self.read_changes(session, listed.path, long_ago) == Change::Structure
             && self.load(session, listed, long_ago, pool);
@@ -160,6 +181,9 @@ impl Sources {
     /// If the session has read other files by itself, the next refresh loads it again.
     #[never_panics]
     pub fn forget_if_moved(&mut self, session: &Session) {
+        if self.are_asked {
+            return;
+        }
         let modules = session.modules();
         if modules.len() != self.files.len()
             || modules
@@ -173,9 +197,9 @@ impl Sources {
 
     /// Whether the last refresh could load the crate.
     #[never_panics]
-    pub fn outcome(&self) -> Result<(), String> {
+    pub fn outcome(&self) -> Result<(), Failure> {
         match &self.error {
-            Some(report) => Err(report.clone()),
+            Some(failure) => Err(failure.clone()),
             None => Ok(()),
         }
     }
@@ -194,7 +218,7 @@ impl Sources {
         if error.is_some() {
             self.files.clear();
             self.error = error;
-            return self.error != earlier;
+            return self.error.as_ref().map(|it| it.text()) != earlier.map(|it| it.text());
         }
 
         self.files = files_of(session.modules());

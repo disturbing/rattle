@@ -41,8 +41,12 @@ pub fn write_executable(
         runtime: arguments.runtime(),
     };
     if matches!(arguments.target, Target::Wasm32) {
-        let bytes = super::wasm::module(arguments, program, pool)?;
-        return disk::write(arguments.output, &bytes);
+        let made = super::wasm::module(arguments, program, pool)?;
+        // `--serve` reads this and removes it.
+        if let Some(path) = arguments.about_output {
+            disk::write(path, made.told().as_bytes())?;
+        }
+        return disk::write(arguments.output, &made.module);
     }
     let arm64_os = match arguments.target {
         Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),

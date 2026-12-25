@@ -1,0 +1,710 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle build --serve`: a process that a host starts and that builds when the host asks, with one JSON object a line in
+//! both directions. `docs/SERVE.md` has the protocol.
+//!
+//! One thread reads the requests, so that it can stop a build that a newer one replaces. The main one builds and
+//! answers. An `-O3` build has a thread of its own: the optimizer can't be stopped, and a dev build mustn't wait for it.
+
+mod request;
+
+use super::crates::{self, Crate};
+use super::incremental::module_afresh;
+use super::kept::Kept;
+use super::place::Place;
+use super::round::{self, Bases, STOPPED};
+use super::{Failure, wasm};
+use crate::kept_library;
+use arm64_macos::sha256::sha256;
+use cli::arguments::{Arguments, Target};
+use cli::{header, render};
+use driver::Scratches;
+use pool::{Pool, Started};
+use request::{Ask, Build, Request};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::UNIX_EPOCH;
+
+/// What the threads share.
+#[derive(Drop)]
+struct Inbox {
+    state: Mutex<State>,
+    /// Something has come in, or an `-O3` build has ended.
+    news: Condvar,
+    /// The dev build that runs has to stop.
+    stop: AtomicBool,
+}
+
+#[derive(Drop)]
+struct State {
+    waiting: Vec<Request>,
+    /// The dev build that runs.
+    running: Option<u64>,
+    optimizing: Option<Optimizing>,
+    is_over: bool,
+}
+
+/// The `-O3` build that has the other thread.
+#[derive(Drop)]
+struct Optimizing {
+    id: u64,
+    build: Build,
+    partial: String,
+    started: u64,
+    /// It has had its answer, so its module is of no use.
+    is_cancelled: bool,
+    outcome: Option<Result<(), Failure>>,
+}
+
+/// The options that stay the same, as words of a command line.
+#[derive(Clone, Drop)]
+struct Fixed {
+    /// Those for a program, and for a library module, which has a standard library of its own. Each is there once a request
+    /// has asked for it.
+    program: Option<Vec<String>>,
+    library: Option<Vec<String>>,
+    /// As the command has them.
+    given: Vec<String>,
+    folder: String,
+    limit: u64,
+    /// How many crates are among them.
+    crates: usize,
+    threads: usize,
+}
+
+#[derive(Drop)]
+struct Session {
+    fixed: Fixed,
+    /// What the crates of the last build were, but for their folder. Another list starts everything over.
+    shape: Vec<String>,
+    crates: Vec<Option<Kept>>,
+    bases: Bases,
+    scratches: Scratches,
+    code: wasm::State,
+    /// The hash of the last module at each output.
+    written: HashMap<String, String>,
+}
+
+/// What an `ok` answer says of the module.
+#[derive(Drop)]
+struct Made {
+    hash: String,
+    bytes: usize,
+    is_unchanged: bool,
+    /// The fields that only a library module has.
+    about: String,
+    milliseconds: Vec<(&'static str, u64)>,
+}
+
+const LARGEST_LINE: usize = 16 << 20;
+
+/// How many bytes the cache folder may have, unless `--cache-limit` says otherwise.
+const MOST_CACHED: u64 = 5 << 30;
+
+#[never_panics]
+#[unconfined]
+pub fn run(words: &[String]) -> Result<(), String> {
+    let fixed = fixed(words)?;
+    let (started, inbox) = (Started::new(), Arc::new(Inbox::new()));
+    let pool = Pool::noting(fixed.threads, &started);
+    let compiler = String::from_utf8_lossy(header::compiler()).into_owned();
+    let mut hello = String::from("{\"protocol\":1,\"compiler\":");
+    render::json_string(&mut hello, &format!("rattle {compiler}"));
+    hello.push_str(",\"ready\":true}");
+    say(&hello)?;
+
+    let own = Arc::clone(&inbox);
+    thread::spawn_detached(move || read_requests(&own));
+
+    let mut session = Session {
+        fixed,
+        shape: Vec::new(),
+        crates: Vec::new(),
+        bases: Bases::new(),
+        scratches: Scratches::new(),
+        code: wasm::State::new(),
+        written: HashMap::new(),
+    };
+    loop {
+        match inbox.next() {
+            Next::Answer(line) => say(&line)?,
+            Next::Dev(id, build) => {
+                let line = session.dev(id, &build, &inbox.stop, &pool);
+                inbox.end_dev();
+                say(&line)?;
+            }
+            Next::Optimize(id, build) => session.start_optimizing(id, build, &inbox)?,
+            Next::Optimized(it) => {
+                if let Some(line) = session.finish_optimizing(it) {
+                    say(&line)?;
+                }
+            }
+            Next::End => {
+                // The process is about to exit, so freeing this would only waste time.
+                std::mem::forget(session);
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[never_panics]
+#[unconfined]
+fn say(line: &str) -> Result<(), String> {
+    let written = io::stdout().write_all(format!("{line}\n").as_bytes());
+    written.map_err(|error| format!("error: can't answer: {error}"))
+}
+
+#[never_panics]
+#[unconfined]
+fn milliseconds() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(time) => u64::try_from(time.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// The words that each request's own come after. The library's sources give way to what the cache folder has of them.
+#[never_panics]
+#[unconfined]
+fn fixed(words: &[String]) -> Result<Fixed, String> {
+    let (mut own, mut folder, mut rest) = (Vec::new(), None, words.iter());
+    let mut limit = MOST_CACHED;
+    while let Some(word) = rest.next() {
+        match word.as_str() {
+            "--serve" => {}
+            "--cache" => {
+                folder = Some(rest.next().ok_or_else(|| String::from("error: `--cache` needs a folder"))?.clone());
+            }
+            "--cache-limit" => {
+                let value = rest.next().and_then(|it| it.parse::<u64>().ok());
+                limit = value.ok_or_else(|| String::from("error: `--cache-limit` needs a number of bytes"))?;
+            }
+            "-O3" | "--crate-name" | "--output" | "--incremental" | "--watch" | "--diagnostic-format" => {
+                return Err(format!("error: `--serve` doesn't take `{word}`, since each request says what it wants"));
+            }
+            _ => own.push(word.clone()),
+        }
+    }
+    let Some(folder) = folder else {
+        return Err(String::from("error: `--serve` needs a `--cache` folder"));
+    };
+
+    let arguments_of = with_last(&own, false);
+    let arguments = Arguments::parse(&arguments_of)?;
+    if !matches!(arguments.target, Target::Wasm32) {
+        return Err(String::from("error: `--serve` needs `--target wasm32`"));
+    }
+    crates::parse(&arguments.inputs, &arguments, &[])?;
+    let processors = thread::available_parallelism().map_or(1, |it| it.get());
+    let threads = arguments.threads.unwrap_or(processors);
+    let crates = arguments.inputs.len().saturating_sub(1);
+    Ok(Fixed { program: None, library: None, given: own, folder, limit, crates, threads })
+}
+
+/// An own crate of no request, since a command line needs one.
+const LAST: [&str; 5] = ["--crate-name", "request", "--output", "request", "request=request.rt"];
+
+#[never_panics]
+fn with_last(given: &[String], is_library: bool) -> Vec<String> {
+    let mut words = given.to_vec();
+    if is_library {
+        words.push(String::from("--wasm-library"));
+    }
+    words.extend(LAST.iter().map(|it| String::from(*it)));
+    words
+}
+
+impl Fixed {
+    /// Compiles the standard library for this kind of module, unless the cache folder has it.
+    #[never_panics]
+    #[unconfined]
+    fn prepare(&mut self, is_library: bool) -> Result<(), String> {
+        let slot = if is_library { &mut self.library } else { &mut self.program };
+        if slot.is_some() {
+            return Ok(());
+        }
+        let own = with_last(&self.given, is_library);
+        let arguments = Arguments::parse(&own)?;
+        let kept = kept_library::words_in(Some(self.folder.clone()), &own, &arguments);
+        let mut words = kept.unwrap_or_else(|| own.clone());
+        kept_library::trim(&self.folder, self.limit);
+        words.truncate(words.len().saturating_sub(LAST.len()));
+        *slot = Some(words);
+        Ok(())
+    }
+
+    /// The command line of a request.
+    #[never_panics]
+    fn with(&self, build: &Build, output: &str) -> Vec<String> {
+        let words = if build.library.is_some() { &self.library } else { &self.program };
+        let mut words = words.clone().unwrap_or_else(|| self.given.clone());
+        if build.is_o3 {
+            words.push(String::from("-O3"));
+        }
+        if let Some(library) = &build.library {
+            if library.has_canonical_nans {
+                words.push(String::from("--wasm-canonical-nans"));
+            }
+            for (option, value) in [
+                ("--stack-size", library.stack),
+                ("--wasm-frame", library.frame),
+                ("--wasm-memory", library.memory),
+            ] {
+                if let Some(value) = value {
+                    words.push(String::from(option));
+                    words.push(format!("{value}"));
+                }
+            }
+        }
+        for (option, value) in [("--crate-name", build.main.as_str()), ("--output", output)] {
+            words.push(String::from(option));
+            words.push(String::from(value));
+        }
+        let mut uses = String::new();
+        for it in &build.crates {
+            uses.clear();
+            for name in self.library().iter().chain(it.uses.iter()) {
+                uses.push(',');
+                uses.push_str(name);
+            }
+            words.push(format!("{}={}{uses}", it.name, it.root));
+        }
+        words
+    }
+
+    /// The names of the library's crates, which every crate can use.
+    #[never_panics]
+    fn library(&self) -> Vec<String> {
+        let mut words = self.given.iter();
+        while let Some(word) = words.next() {
+            if word.as_str() == "--library-crates" {
+                return words.next().map_or(Vec::new(), |it| it.split(",").map(|name| String::from(name)).collect());
+            }
+        }
+        Vec::new()
+    }
+}
+
+enum Next {
+    Answer(String),
+    Dev(u64, Build),
+    Optimize(u64, Build),
+    Optimized(Optimizing),
+    End,
+}
+
+impl Inbox {
+    #[never_panics]
+    fn new() -> Self {
+        Inbox {
+            state: Mutex::new(State { waiting: Vec::new(), running: None, optimizing: None, is_over: false }),
+            news: Condvar::new(),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Waits for something to do.
+    #[never_panics]
+    fn next(&self) -> Next {
+        let mut state = self.state.lock();
+        loop {
+            if state.is_over {
+                return Next::End;
+            }
+            if matches!(&state.optimizing, Some(it) if it.outcome.is_some())
+                && let Some(it) = state.optimizing.take()
+            {
+                return Next::Optimized(it);
+            }
+            // One that was cancelled has its answer now, though its thread still runs.
+            if let Some(first) = state.waiting.first() {
+                let has_to_wait = match (&first.ask, &state.optimizing) {
+                    (Ask::Build(build), Some(it)) => !first.is_cancelled && (build.is_o3 || !it.is_cancelled),
+                    _ => false,
+                };
+                if !has_to_wait {
+                    let it = state.waiting.remove(0);
+                    if it.is_cancelled {
+                        return Next::Answer(cancelled(it.id.unwrap_or(0)));
+                    }
+                    match it.ask {
+                        Ask::Refused(text) => return Next::Answer(refused(it.id, &text)),
+                        Ask::Build(build) if build.is_o3 => return Next::Optimize(it.id.unwrap_or(0), build),
+                        Ask::Build(build) => {
+                            self.stop.store(false, Ordering::Relaxed);
+                            state.running = it.id;
+                            return Next::Dev(it.id.unwrap_or(0), build);
+                        }
+                        // What it was to stop has been told.
+                        Ask::Cancel(_) => {
+                            return Next::Answer(format!("{{\"id\":{},\"result\":\"ok\"}}", it.id.unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+            state = self.news.wait(state);
+        }
+    }
+
+    #[never_panics]
+    fn end_dev(&self) {
+        self.state.lock().running = None;
+    }
+
+    /// Takes a request in, and stops what it replaces.
+    #[never_panics]
+    fn take(&self, request: Request) {
+        let mut state = self.state.lock();
+        let replaces = match &request.ask {
+            Ask::Build(build) if !build.is_after => None,
+            Ask::Cancel(id) => Some(*id),
+            _ => {
+                state.waiting.push(request);
+                self.news.notify_all();
+                return;
+            }
+        };
+        let is_hit = |id: Option<u64>| replaces.is_none() || id == replaces;
+        for it in state.waiting.iter_mut() {
+            if matches!(&it.ask, Ask::Build(_)) && is_hit(it.id) {
+                it.is_cancelled = true;
+            }
+        }
+        if state.running.is_some() && is_hit(state.running) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        let mut answer = None;
+        if let Some(it) = &mut state.optimizing
+            && !it.is_cancelled
+            && it.outcome.is_none()
+            && is_hit(Some(it.id))
+        {
+            it.is_cancelled = true;
+            answer = Some(it.id);
+        }
+        if let Some(id) = answer {
+            state.waiting.insert(0, Request { id: Some(id), ask: Ask::Build(Build::none()), is_cancelled: true });
+        }
+        state.waiting.push(request);
+        self.news.notify_all();
+    }
+
+    #[never_panics]
+    fn end(&self) {
+        self.state.lock().is_over = true;
+        self.stop.store(true, Ordering::Relaxed);
+        self.news.notify_all();
+    }
+}
+
+/// Until the host closes its end, or is gone.
+#[never_panics]
+#[unconfined]
+fn read_requests(inbox: &Inbox) {
+    let (mut line, mut last) = (String::new(), 0);
+    loop {
+        line.clear();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line.trim().is_empty() => {}
+            Ok(size) if size > LARGEST_LINE => inbox.take(Request::refused(None, "the request is too long")),
+            Ok(_) => inbox.take(request::parse(&line, &mut last)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                inbox.take(Request::refused(None, "the request isn't UTF-8"));
+            }
+            Err(_) => break,
+        }
+    }
+    inbox.end();
+}
+
+#[never_panics]
+fn cancelled(id: u64) -> String {
+    format!("{{\"id\":{id},\"result\":\"cancelled\"}}")
+}
+
+#[never_panics]
+fn refused(id: Option<u64>, text: &str) -> String {
+    let mut line = match id {
+        Some(id) => format!("{{\"id\":{id},\"result\":\"refused\",\"text\":"),
+        None => String::from("{\"id\":null,\"result\":\"refused\",\"text\":"),
+    };
+    render::json_string(&mut line, text);
+    line.push('}');
+    line
+}
+
+#[never_panics]
+fn level_of(build: &Build) -> &'static str {
+    if build.is_o3 { "o3" } else { "dev" }
+}
+
+#[never_panics]
+fn failed(id: u64, build: &Build, entries: &[String], count: usize) -> String {
+    format!(
+        "{{\"id\":{id},\"result\":\"failed\",\"level\":\"{}\",\"error_count\":{count},\"warnings\":[],\"errors\":[{}]}}",
+        level_of(build),
+        entries.join(",")
+    )
+}
+
+#[never_panics]
+fn done(id: u64, build: &Build, made: &Made) -> String {
+    let mut line = format!("{{\"id\":{id},\"result\":\"ok\",\"level\":\"{}\",\"output\":", level_of(build));
+    render::json_string(&mut line, &build.output);
+    line.push_str(&format!(
+        ",\"sha256\":\"{}\",\"bytes\":{},\"unchanged\":{},{}\"errors\":[],\"error_count\":0,\"warnings\":[],\"milliseconds\":{{",
+        made.hash, made.bytes, made.is_unchanged, made.about
+    ));
+    for (index, (name, time)) in made.milliseconds.iter().enumerate() {
+        line.push_str(&format!("{}\"{name}\":{time}", if index == 0 { "" } else { "," }));
+    }
+    line.push_str("}}");
+    line
+}
+
+/// A name beside the output for a file that isn't whole yet. No other process has this one.
+#[never_panics]
+#[unconfined]
+fn partial_of(id: u64, build: &Build) -> String {
+    format!("{}.{}.{id}.partial", build.output, process::id())
+}
+
+#[derive(Drop)]
+enum Stop {
+    Cancelled,
+    Failed(Vec<String>, usize),
+}
+
+impl From<String> for Stop {
+    fn from(text: String) -> Self {
+        if text.as_str() == STOPPED {
+            Stop::Cancelled
+        } else {
+            Stop::Failed(vec![render::json_entry("build", &text, None)], 1)
+        }
+    }
+}
+
+/// The crates of a request in its folder.
+#[never_panics]
+fn move_in(listed: &mut Vec<Crate<'_>>, fixed: &Fixed, place: &Place) {
+    for it in listed.iter_mut().skip(fixed.crates) {
+        it.place = place.clone();
+    }
+}
+
+impl Session {
+    #[never_panics]
+    #[unconfined]
+    fn dev(&mut self, id: u64, build: &Build, stop: &AtomicBool, pool: &Pool) -> String {
+        match self.build_dev(id, build, stop, pool) {
+            Ok(made) => done(id, build, &made),
+            Err(Stop::Cancelled) => cancelled(id),
+            Err(Stop::Failed(entries, count)) => failed(id, build, &entries, count),
+        }
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn build_dev(&mut self, id: u64, build: &Build, stop: &AtomicBool, pool: &Pool) -> Result<Made, Stop> {
+        let start = milliseconds();
+        let Some(place) = Place::folder(&build.sources) else {
+            return Err(Stop::from(format!("error: there is no folder {}", build.sources)));
+        };
+        self.fixed.prepare(build.library.is_some())?;
+        let partial = partial_of(id, build);
+        let mut words = self.fixed.with(build, &partial);
+        words.push(String::from("--incremental"));
+        let arguments = Arguments::parse(&words)?;
+        let mut listed = crates::parse(&arguments.inputs, &arguments, &[])?;
+        move_in(&mut listed, &self.fixed, &place);
+        self.prepare(&arguments, &listed);
+
+        // Each file is read and parsed here, so that the time shows.
+        for it in &listed {
+            if let Some(Some(kept)) = self.crates.get_mut(it.position) {
+                kept.failure = None;
+                if it.position >= self.fixed.crates {
+                    kept.sources.ask_again();
+                    kept.look_for_changes(it, pool);
+                }
+            }
+        }
+        round::go_on(Some(stop))?;
+        let read = milliseconds();
+
+        let units = round::run_arm64(&listed, &mut self.crates, &mut self.bases, Some(stop), pool);
+        let (units, foreign_by_crate) = match units {
+            Ok(found) => found,
+            Err(text) => return Err(self.failure(text)),
+        };
+        round::go_on(Some(stop))?;
+        let checked = milliseconds();
+
+        let mut foreign = Vec::new();
+        for names in foreign_by_crate {
+            foreign.extend(names.iter().cloned());
+        }
+        let module = match self.code.module(&arguments, &units, &foreign, Some(stop), pool) {
+            Some(outcome) => outcome?,
+            None => module_afresh(&arguments, &units, &foreign, pool)?,
+        };
+        round::go_on(Some(stop))?;
+        let compiled = milliseconds();
+
+        if let Err(error) = fs::write(&partial, &module.module) {
+            let _ = fs::remove_file(&partial);
+            return Err(Stop::from(format!("error: can't write {partial}: {error}")));
+        }
+        let mut made = self.publish(build, &partial, &module.module, module.told())?;
+        let end = milliseconds();
+        made.milliseconds = vec![
+            ("read", read.saturating_sub(start)),
+            ("check", checked.saturating_sub(read)),
+            ("compile", compiled.saturating_sub(checked)),
+            ("write", end.saturating_sub(compiled)),
+            ("all", end.saturating_sub(start)),
+        ];
+        Ok(made)
+    }
+
+    /// Everything that the crates' errors say, or this text.
+    #[never_panics]
+    fn failure(&mut self, text: String) -> Stop {
+        if text.as_str() == STOPPED {
+            return Stop::Cancelled;
+        }
+        let (mut entries, mut count) = (Vec::new(), 0usize);
+        for kept in self.crates.iter_mut().flatten() {
+            if let Some(failure) = kept.failure.take() {
+                let (own, all) = failure.entries();
+                entries.extend(own.iter().cloned());
+                count = count.saturating_add(all);
+            }
+        }
+        if entries.is_empty() { Stop::from(text) } else { Stop::Failed(entries, count) }
+    }
+
+    /// Starts over if the crates aren't those of the last build.
+    #[never_panics]
+    fn prepare(&mut self, arguments: &Arguments<'_>, listed: &[Crate<'_>]) {
+        let kind = if arguments.is_wasm_library { "library" } else { "program" };
+        let mut shape = vec![String::from(kind), String::from(arguments.crate_name)];
+        for it in listed {
+            shape.push(format!("{}={},{}", it.name, it.path, it.dependencies.join(",")));
+        }
+        if self.shape == shape {
+            return;
+        }
+        (self.shape, self.crates, self.bases) = (shape, Vec::new(), Bases::new());
+        for it in listed {
+            self.crates.push(Some(Kept::new(it, arguments, self.scratches.share())));
+        }
+    }
+
+    /// Gives a whole file its name.
+    #[never_panics]
+    #[unconfined]
+    fn publish(&mut self, build: &Build, partial: &str, bytes: &[u8], about: String) -> Result<Made, Stop> {
+        if let Err(error) = fs::rename(partial, &build.output) {
+            let _ = fs::remove_file(partial);
+            return Err(Stop::from(format!("error: can't write {}: {error}", build.output)));
+        }
+        let mut hash = String::new();
+        for byte in sha256(bytes) {
+            hash.push_str(&format!("{byte:02x}"));
+        }
+        let old = self.written.insert(build.output.clone(), hash.clone());
+        let is_unchanged = old.is_some_and(|it| it == hash);
+        Ok(Made { hash, bytes: bytes.len(), is_unchanged, about, milliseconds: Vec::new() })
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn start_optimizing(&mut self, id: u64, build: Build, inbox: &Arc<Inbox>) -> Result<(), String> {
+        if let Err(text) = self.fixed.prepare(build.library.is_some()) {
+            return say(&refused(Some(id), &text));
+        }
+        let partial = partial_of(id, &build);
+        let (words, count) = (self.fixed.with(&build, &partial), self.fixed.crates);
+        let (threads, sources) = (self.fixed.threads, build.sources.clone());
+        let running = Optimizing {
+            id,
+            build,
+            partial,
+            started: milliseconds(),
+            is_cancelled: false,
+            outcome: None,
+        };
+        inbox.state.lock().optimizing = Some(running);
+        let own = Arc::clone(inbox);
+        thread::spawn_detached_with_stack(limits::WORKER_STACK_BYTES, move || {
+            let outcome = optimize(&words, count, &sources, threads);
+            if let Some(it) = &mut own.state.lock().optimizing {
+                it.outcome = Some(outcome);
+            }
+            own.news.notify_all();
+        });
+        Ok(())
+    }
+
+    /// `None` if it has had its answer.
+    #[never_panics]
+    #[unconfined]
+    fn finish_optimizing(&mut self, it: Optimizing) -> Option<String> {
+        if it.is_cancelled {
+            let _ = fs::remove_file(&it.partial);
+            let _ = fs::remove_file(&format!("{}.about", it.partial));
+            return None;
+        }
+        let outcome = match it.outcome {
+            Some(Err(failure)) => {
+                let (entries, count) = failure.entries();
+                return Some(failed(it.id, &it.build, entries, count));
+            }
+            _ => match fs::read(&it.partial) {
+                Ok(bytes) => {
+                    let about = fs::read_to_string(&format!("{}.about", it.partial)).unwrap_or(String::new());
+                    let _ = fs::remove_file(&format!("{}.about", it.partial));
+                    self.publish(&it.build, &it.partial, &bytes, about)
+                }
+                Err(error) => Err(Stop::from(format!("error: can't read {}: {error}", it.partial))),
+            },
+        };
+        Some(match outcome {
+            Ok(mut made) => {
+                made.milliseconds = vec![("all", milliseconds().saturating_sub(it.started))];
+                done(it.id, &it.build, &made)
+            }
+            Err(Stop::Cancelled) => cancelled(it.id),
+            Err(Stop::Failed(entries, count)) => failed(it.id, &it.build, &entries, count),
+        })
+    }
+}
+
+/// A whole build by itself. It shares nothing with the session.
+#[never_panics]
+#[unconfined]
+fn optimize(words: &[String], fixed: usize, sources: &str, threads: usize) -> Result<(), Failure> {
+    let Some(place) = Place::folder(sources) else {
+        return Err(Failure::from(format!("error: there is no folder {sources}")));
+    };
+    let mut arguments = Arguments::parse(words)?;
+    let about = format!("{}.about", arguments.output);
+    arguments.about_output = Some(about.as_str());
+    let mut listed = crates::parse(&arguments.inputs, &arguments, &[])?;
+    for it in listed.iter_mut().skip(fixed) {
+        it.place = place.clone();
+    }
+    let started = Started::new();
+    let pool = Pool::noting(threads, &started);
+    super::lend_together(&arguments, &listed, &pool, &started, threads)
+}

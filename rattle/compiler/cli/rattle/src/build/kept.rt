@@ -7,6 +7,7 @@ use super::crates::{Crate, Interfaces};
 use super::jobs::{self, Below, Job};
 use super::sources::{Finding, Seen, Sources};
 use super::specialized::{Export, Specialized};
+use super::Failure;
 use super::whole;
 use crate::config;
 use backend::Generator;
@@ -61,6 +62,8 @@ pub struct Kept {
     pub specialized: Option<Specialized>,
     /// Present only for `--target arm64-macos | aarch64-linux | wasm32` incremental builds.
     pub arm64: Option<Arm64Kept>,
+    /// What the last turn that failed found.
+    pub failure: Option<Failure>,
 }
 
 #[derive(Drop)]
@@ -147,6 +150,7 @@ impl Kept {
                 }
             },
             arm64: is_arm64.then(Arm64Kept::new),
+            failure: None,
         }
     }
 
@@ -226,7 +230,8 @@ impl Kept {
         let arm64_unit = self.arm64.as_mut().and_then(|a| a.unit.take());
         let object = self.object.take();
         let had_output = arm64_unit.is_some() || object.is_some();
-        if !self.is_edited(listed, below, pool)? && had_output {
+        let edited = self.is_edited(listed, below, pool);
+        if !self.noted(edited)? && had_output {
             if let Some(arm64) = &mut self.arm64 {
                 arm64.unit = arm64_unit;
             }
@@ -235,9 +240,20 @@ impl Kept {
         }
 
         if listed.is_wanted {
-            self.interfaces = Some(self.export(pool)?);
+            let exported = self.export(pool);
+            self.interfaces = Some(self.noted(exported)?);
         }
         Ok(())
+    }
+
+    /// Keeps a failure, and gives its text.
+    #[never_panics]
+    fn noted<T>(&mut self, outcome: Result<T, Failure>) -> Result<T, String> {
+        outcome.map_err(|failure| {
+            let text = failure.text();
+            self.failure = Some(failure);
+            text
+        })
     }
 
     #[never_panics]
@@ -247,7 +263,7 @@ impl Kept {
         listed: &Crate<'_>,
         below: &Below,
         pool: &Pool,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Failure> {
         match &mut self.origin {
             Origin::Source(session) => {
                 self.sources.refresh(session, listed, pool);
@@ -269,10 +285,10 @@ impl Kept {
 
     #[never_panics]
     #[unconfined]
-    fn export(&mut self, pool: &Pool) -> Result<Interfaces, String> {
+    fn export(&mut self, pool: &Pool) -> Result<Interfaces, Failure> {
         match &mut self.origin {
             Origin::Source(session) => jobs::export(session, pool),
-            Origin::Built(files) => Interfaces::open(&files.stem),
+            Origin::Built(files) => Interfaces::open(&files.stem).map_err(|text| Failure::from(text)),
         }
     }
 
@@ -326,7 +342,14 @@ impl Kept {
         match &mut self.origin {
             Origin::Source(session) => {
                 let outcome = session.bodies_again(&mut arm64.by_batch, pool);
-                let edited = jobs::worded(session, outcome)?;
+                let edited = match jobs::told(session, outcome) {
+                    Ok(edited) => edited,
+                    Err(failure) => {
+                        let text = failure.text();
+                        self.failure = Some(failure);
+                        return Err(text);
+                    }
+                };
                 let new_foreign = edited.rest.foreign().to_vec();
                 if edited.changes.is_empty()
                     && arm64.last_unit.is_some()

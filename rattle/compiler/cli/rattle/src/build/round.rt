@@ -19,6 +19,7 @@ use object::Object;
 use pool::Pool;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Drop)]
 struct Round<'a> {
@@ -108,11 +109,24 @@ pub fn run_arm64(
     listed: &[Crate<'_>],
     crates: &mut Vec<Option<Kept>>,
     bases: &mut Bases,
+    stop: Option<&AtomicBool>,
     pool: &Pool,
 ) -> Result<(Vec<Arc<Unit>>, Vec<Vec<Name>>), String> {
     look(listed, crates, pool);
-    update_arm64(&*listed, crates, bases, pool)?;
+    update_arm64(&*listed, crates, bases, stop, pool)?;
     arm64_units_of(crates)
+}
+
+/// What a build says that was told to stop. It has kept what it had finished.
+pub const STOPPED: &str = "error: the build was told to stop";
+
+/// `stop` is looked at between steps.
+#[never_panics]
+pub fn go_on(stop: Option<&AtomicBool>) -> Result<(), String> {
+    match stop {
+        Some(stop) if stop.load(Ordering::Relaxed) => Err(String::from(STOPPED)),
+        _ => Ok(()),
+    }
 }
 
 /// Finds the files that have changed, in every crate at once.
@@ -206,6 +220,7 @@ fn update_arm64<'a>(
     listed: &'a [Crate<'a>],
     crates: &mut Vec<Option<Kept>>,
     bases: &mut Bases,
+    stop: Option<&AtomicBool>,
     pool: &Pool,
 ) -> Result<(), String> {
     let mut round = Round {
@@ -216,6 +231,7 @@ fn update_arm64<'a>(
     };
 
     loop {
+        go_on(stop)?;
         let wave = round.next_wave(crates, bases);
         if wave.is_empty() {
             break;
@@ -225,6 +241,7 @@ fn update_arm64<'a>(
 
     bases.keep_current(&round.published);
 
+    go_on(stop)?;
     let turns = round.stale_arm64(crates);
     round.take(turns, crates, pool);
     round.note_damage(listed);

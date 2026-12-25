@@ -16,6 +16,7 @@ use crate::{Mode, Rewrites};
 use crate::words::{IMAGE, number_code};
 use base::ItemId;
 use mir::{IntTy, Ty};
+use pool::Pool;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -53,6 +54,8 @@ pub enum Error {
     Static(ItemId),
     /// Its data, or its functions, take more than half of a 32-bit memory.
     TooLarge,
+    /// The caller has set `Source::stop`.
+    Stopped,
     /// The datum has to be aligned to more than the image is.
     Alignment,
     /// Why a host can't call this function.
@@ -68,6 +71,7 @@ impl Error {
             Error::Main => String::from("`main` takes something, or gives no exit status"),
             Error::Datum(item) => format!("there are no bytes for {item}"),
             Error::Static(id) => format!("the static {} isn't there once", id.to_bits()),
+            Error::Stopped => String::from("it was told to stop"),
             Error::TooLarge => String::from("it is too large for a 32-bit memory"),
             Error::Alignment => String::from("a static has to be aligned to more than 64 KiB"),
             Error::Export(_, text) | Error::Room(text) => text.clone(),
@@ -82,9 +86,9 @@ impl fmt::Display for Error {
 }
 
 /// No generic arguments, no parameters, and a `u8` for the exit status.
-fn main_is_first(things: &Things, main: ItemId, layout: &Layout) -> bool {
+fn main_is_first(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &Layout) -> bool {
     let first = layout.callees.first().and_then(|it| things.table.thing(*it));
-    let (Some(Thing::Function(id, generic_args)), Some(found)) = (first, things.sources.function_at(main)) else {
+    let (Some(Thing::Function(id, generic_args)), Some(found)) = (first, shared.function_at(&things.sources, main)) else {
         return false;
     };
     let f = found.get();
@@ -165,7 +169,13 @@ pub fn data_bytes(things: &Things, layout: &Layout, places: &[u64], image: u64) 
 }
 
 /// The module's bytes.
-pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &Layout) -> Result<Vec<u8>, Error> {
+pub fn module_of(
+    shared: &Shared<'_>,
+    things: &Things,
+    main: ItemId,
+    layout: &Layout,
+    pool: &Pool,
+) -> Result<Vec<u8>, Error> {
     let mut listed = HashSet::new();
     for id in &layout.statics {
         if !listed.insert(*id) || !shared.statics.contains_key(id) {
@@ -182,7 +192,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
     if IMAGE.saturating_add(end).saturating_add(index).saturating_add(8) >= 1 << 31 {
         return Err(Error::TooLarge);
     }
-    if !main_is_first(things, main, layout) {
+    if !main_is_first(shared, things, main, layout) {
         return Err(Error::Main);
     }
     let bytes = data_bytes(things, layout, &places, IMAGE)?;
@@ -216,7 +226,7 @@ pub fn module_of(shared: &Shared<'_>, things: &Things, main: ItemId, layout: &La
         pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
         max_pages: PAGE,
         data_segments: pieces_of(IMAGE, &bytes),
-    }))
+    }, pool))
 }
 
 /// The data in pieces between long runs of zeros. A piece starts and ends with a byte that isn't 0. The AnTT function

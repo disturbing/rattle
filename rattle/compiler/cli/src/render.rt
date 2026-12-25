@@ -44,6 +44,71 @@ pub fn json_errors(session: &Session, errors: &[Diagnostic]) -> String {
     report
 }
 
+/// Each error as an object by itself, for `--serve`: where it starts and where it ends, with lines and columns from 1.
+/// A column counts bytes.
+pub fn json_entries(session: &Session, errors: &[Diagnostic]) -> Vec<String> {
+    let mut entries = Vec::new();
+    for found in errors.iter().take(limits::MAX_PRINTED_ERRORS) {
+        let mut entry = String::from("{\"code\":");
+        json_string(&mut entry, error_kind(found.error()));
+        entry.push_str(",\"text\":");
+        json_string(&mut entry, &messages::error_about(found.error(), found.name()));
+        entry.push(',');
+        json_place(&mut entry, session, found.module(), found.span());
+        entry.push_str(",\"macros\":[");
+        for (index, &(module, span)) in found.in_macros().iter().enumerate() {
+            entry.push_str(if index == 0 { "{" } else { ",{" });
+            json_place(&mut entry, session, module, span);
+            entry.push('}');
+        }
+        entry.push_str("]}");
+        entries.push(entry);
+    }
+    entries
+}
+
+/// Of an error that is at no line of a source.
+pub fn json_entry(code: &str, text: &str, file: Option<&str>) -> String {
+    let mut entry = String::from("{\"code\":");
+    json_string(&mut entry, code);
+    entry.push_str(",\"text\":");
+    json_string(&mut entry, text.strip_prefix("error: ").unwrap_or(text));
+    entry.push_str(",\"file\":");
+    match file {
+        Some(path) => json_string(&mut entry, path),
+        None => entry.push_str("null"),
+    }
+    entry.push('}');
+    entry
+}
+
+fn json_place(text: &mut String, session: &Session, id: ItemId, span: Span) {
+    let Some(module) = session.modules().iter().find(|it| it.id() == id) else {
+        text.push_str("\"file\":null");
+        return;
+    };
+    text.push_str("\"file\":");
+    json_string(text, module.path());
+    let (start, source) = (span.start() as usize, module.source().as_str().as_bytes());
+    let (line, column) = line_and_column(source, start);
+    let (end_line, end_column) = line_and_column(source, start.saturating_add(span.len() as usize));
+    text.push_str(&format!(
+        ",\"line\":{line},\"column\":{column},\"end_line\":{end_line},\"end_column\":{end_column}"
+    ));
+}
+
+fn line_and_column(source: &[u8], at: usize) -> (usize, usize) {
+    let (mut line, mut column) = (1usize, 1usize);
+    for byte in source.get(..at).unwrap_or(source) {
+        if *byte == b'\n' {
+            (line, column) = (line.saturating_add(1), 1);
+        } else {
+            column = column.saturating_add(1);
+        }
+    }
+    (line, column)
+}
+
 pub fn json_build_error(text: &str) -> String {
     let mut report = String::from(
         "{\"version\":1,\"error_count\":1,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"build\",\"message\":",
@@ -79,7 +144,7 @@ fn json_location(text: &mut String, session: &Session, id: ItemId, span: Span) {
     text.push_str(&format!(",\"start_byte\":{start},\"end_byte\":{end}}}"));
 }
 
-fn json_string(text: &mut String, value: &str) {
+pub fn json_string(text: &mut String, value: &str) {
     text.push('"');
     for character in value.chars() {
         match character {

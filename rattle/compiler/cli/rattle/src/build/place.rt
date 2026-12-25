@@ -1,0 +1,73 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where a crate's sources are read from.
+
+use driver::LoadError;
+use files::{Disk, Files};
+use std::fs;
+use std::io::{self, ErrorKind};
+
+/// The disk, or a folder that nothing may lead out of. In a folder, all paths are relative to it, so the same files in
+/// another folder give the same program.
+#[derive(Clone, Drop)]
+pub enum Place {
+    Disk,
+    /// Its path, with no links in it.
+    Folder(String),
+}
+
+/// What a path outside the folder gives. No file system gives this for a read.
+const OUTSIDE: ErrorKind = ErrorKind::CrossesDevices;
+
+/// Whether that is why a file couldn't be read.
+#[never_panics]
+pub fn is_outside(error: &LoadError) -> bool {
+    matches!(error, LoadError::Io(error) if error.kind() == OUTSIDE)
+}
+
+impl Files for Place {
+    ghost files = { λ _ _. None };
+
+    ghost is_complete = { λ _. ⊥ };
+
+    #[partial]
+    #[unconfined]
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        match self {
+            Place::Disk => Disk.read(path),
+            Place::Folder(folder) => {
+                // The front end has taken `..` out of the paths in a source, but a root comes as it is.
+                if path.starts_with("/") || path.contains("\\") || path.split('/').any(|part| part == "..") {
+                    return Err(OUTSIDE.into());
+                }
+                let full = format!("{folder}/{path}");
+                let Ok(real) = fs::canonicalize(&full) else {
+                    // It isn't there, or is a link that leads nowhere.
+                    return Disk.read(&full).and_then(|_| Err(ErrorKind::NotFound.into()));
+                };
+                let is_inside = real
+                    .to_str()
+                    .and_then(|it| it.strip_prefix(folder.as_str()))
+                    .is_some_and(|rest| rest.starts_with("/"));
+                if !is_inside {
+                    return Err(OUTSIDE.into());
+                }
+                Disk.read(real.to_str().unwrap_or(""))
+            }
+        }
+    }
+}
+
+impl Place {
+    /// `None` if there is no such folder.
+    #[never_panics]
+    #[unconfined]
+    pub fn folder(path: &str) -> Option<Place> {
+        let real = fs::canonicalize(path).ok()?;
+        if !fs::metadata(&real).ok()?.is_dir() {
+            return None;
+        }
+        Some(Place::Folder(String::from(real.to_str()?)))
+    }
+}
