@@ -105,7 +105,7 @@ line() {
 
 # says PROGRAM CASE TEXT...: it panics, and says these in this order, where its first line begins with the first.
 says() {
-    if "./$1" "$2" > /dev/null 2> said; then echo "$1 goes on after $2"; exit 1; fi
+    if "./$1" ${2:+"$2"} > /dev/null 2> said; then echo "$1 goes on after $2"; exit 1; fi
     local at=0 found
     for part in "${@:3}"; do
         found=$(grep -nF -- "$part" said | head -1 | cut -d: -f1)
@@ -140,6 +140,49 @@ cmp named all
 build without
 build other --callers app
 cmp without other
+
+# A program all in Rattle's own dialect. Its `main`, and what defines a function that another crate declares, have a
+# signature that isn't theirs to change.
+cat > low.rt << 'END'
+unsafe extern "Rattle" {
+    pub safe fn next(value: u32) -> u32;
+}
+
+pub fn after(value: u32) -> u32 {
+    next(value)
+}
+END
+cat > own.rt << 'END'
+#[unsafe(defines(low::next))]
+fn next(value: u32) -> u32 {
+    rules::sum(value, 1) // defines
+}
+
+fn main() {
+    let large = std::hint::black_box(u32::MAX);
+    if std::env::args().len() == 1 {
+        rules::sum(large, 1); // main
+    }
+    low::after(large);
+}
+END
+echo 'fn main() {}' > least.rt
+
+# own CRATE OUTPUT OPTION...
+own() {
+    "$rattle" build --unproved --library-crates $names --crate-name "$1" --output "${@:2}" "${listed[@]}" \
+        "rules=rules/lib.rt$below" "low=low.rt$below" "$1=$1.rt$below,rules,low" 2> errors || { cat errors; exit 1; }
+}
+
+for target in x86_64-linux arm64-macos wasm32; do
+    for given in all least; do own least least-$target --target $target --callers $given; done
+    own own own-$target --target $target --checks all --callers all
+done
+for level in "" -O3; do
+    own own "own$level" --checks all --callers all $level
+    says "own$level" "" "panicked at own.rt:$(line own.rt main):" overflow "at rules/lib.rt:$(line rules/lib.rt sum):"
+    says "own$level" 1 "panicked at own.rt:$(line own.rt defines):" overflow "at rules/lib.rt:$(line rules/lib.rt sum):"
+done
 
 if "$rattle" theorem --callers app --crate-name app --output x app.rt 2> errors; then echo "a proof takes --callers"; exit 1; fi
 grep -q "takes no \`--callers\`" errors || { cat errors; exit 1; }
