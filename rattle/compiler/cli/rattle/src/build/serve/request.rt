@@ -1,0 +1,236 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a host asks for. Nothing that it doesn't know is passed over in silence.
+
+use cli::json::{self, Json};
+
+#[derive(Drop)]
+pub struct Request {
+    pub id: Option<u64>,
+    pub ask: Ask,
+    pub is_cancelled: bool,
+}
+
+#[derive(Drop)]
+pub enum Ask {
+    Build(Build),
+    /// The build with this id.
+    Cancel(u64),
+    Refused(String),
+}
+
+#[derive(Drop)]
+pub struct Build {
+    pub sources: String,
+    pub output: String,
+    pub main: String,
+    pub crates: Vec<Own>,
+    pub is_o3: bool,
+    /// Its options, if it is a module whose host calls the exports.
+    pub library: Option<Library>,
+    /// Whether it lets the build that runs finish.
+    pub is_after: bool,
+}
+
+/// In bytes. `None` where the compiler has a default.
+#[derive(Clone, Copy)]
+pub struct Library {
+    pub stack: Option<u64>,
+    pub frame: Option<u64>,
+    pub memory: Option<u64>,
+    pub has_canonical_nans: bool,
+}
+
+/// One of the host's crates.
+#[derive(Drop)]
+pub struct Own {
+    pub name: String,
+    /// From the sources' folder.
+    pub root: String,
+    pub uses: Vec<String>,
+}
+
+impl Build {
+    #[never_panics]
+    pub fn none() -> Self {
+        Build {
+            sources: String::new(),
+            output: String::new(),
+            main: String::new(),
+            crates: Vec::new(),
+            is_o3: false,
+            library: None,
+            is_after: false,
+        }
+    }
+}
+
+impl Request {
+    #[never_panics]
+    pub fn refused(id: Option<u64>, text: &str) -> Self {
+        Request { id, ask: Ask::Refused(String::from(text)), is_cancelled: false }
+    }
+}
+
+/// `last` is the highest id so far.
+#[never_panics]
+pub fn parse(line: &str, last: &mut u64) -> Request {
+    let request = match json::parse(line) {
+        Ok(request) => request,
+        Err(text) => return Request::refused(None, &text),
+    };
+    let Some(id) = request.get("id").and_then(|it| it.as_number()) else {
+        return Request::refused(None, "a request needs an `id`, a whole number");
+    };
+    if id <= *last {
+        return Request::refused(Some(id), &format!("the `id` has to be higher than {last}"));
+    }
+    *last = id;
+    match asked(&request) {
+        Ok(ask) => Request { id: Some(id), ask, is_cancelled: false },
+        Err(text) => Request::refused(Some(id), &text),
+    }
+}
+
+#[never_panics]
+fn asked(request: &Json) -> Result<Ask, String> {
+    match text(request, "do")? {
+        "build" => Ok(Ask::Build(build_of(request)?)),
+        "cancel" => {
+            check_fields(request, "the request", &["id", "do", "build"])?;
+            match request.get("build").and_then(|it| it.as_number()) {
+                Some(id) => Ok(Ask::Cancel(id)),
+                None => Err(String::from("`build` has to be the id of a build")),
+            }
+        }
+        other => Err(format!("`do` can be `build` or `cancel`, and not `{other}`")),
+    }
+}
+
+#[never_panics]
+fn check_fields(of: &Json, what: &str, known: &[&str]) -> Result<(), String> {
+    let Json::Object(members) = of else {
+        return Err(format!("{what} has to be an object"));
+    };
+    for (name, _) in members {
+        if !known.contains(&name.as_str()) {
+            return Err(format!("this compiler doesn't know the field `{name}` of {what}"));
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn text<'j>(of: &'j Json, name: &str) -> Result<&'j str, String> {
+    match of.get(name).and_then(|it| it.as_text()) {
+        Some(found) if !found.is_empty() => Ok(found),
+        _ => Err(format!("`{name}` has to be a text")),
+    }
+}
+
+/// `false` if it is left out.
+#[never_panics]
+fn flag(of: &Json, name: &str) -> Result<bool, String> {
+    match of.get(name) {
+        None => Ok(false),
+        Some(it) => it.as_bool().ok_or_else(|| format!("`{name}` has to be `true` or `false`")),
+    }
+}
+
+#[never_panics]
+fn build_of(request: &Json) -> Result<Build, String> {
+    let known = ["id", "do", "sources", "output", "level", "kind", "main", "crates", "after", "module"];
+    check_fields(request, "the request", &known)?;
+    let is_o3 = match text(request, "level")? {
+        "dev" => false,
+        "o3" => true,
+        other => return Err(format!("`level` can be `dev` or `o3`, and not `{other}`")),
+    };
+    let library = match text(request, "kind")? {
+        "program" if request.get("module").is_some() => {
+            return Err(String::from("only the `kind` `library` takes a `module`"));
+        }
+        "program" => None,
+        "library" => Some(library_of(request.get("module"))?),
+        other => return Err(format!("`kind` can be `program` or `library`, and not `{other}`")),
+    };
+
+    let mut crates: Vec<Own> = Vec::new();
+    for it in request.get("crates").and_then(|it| it.as_list()).unwrap_or(&[]) {
+        crates.push(own_of(it)?);
+    }
+    let main = String::from(text(request, "main")?);
+    if !crates.iter().any(|it| it.name == main) {
+        return Err(String::from("`main` has to be the name of one of the `crates`"));
+    }
+    Ok(Build {
+        sources: String::from(text(request, "sources")?),
+        output: String::from(text(request, "output")?),
+        main,
+        crates,
+        is_o3,
+        library,
+        is_after: flag(request, "after")?,
+    })
+}
+
+#[never_panics]
+fn library_of(options: Option<&Json>) -> Result<Library, String> {
+    let mut library = Library { stack: None, frame: None, memory: None, has_canonical_nans: true };
+    let Some(options) = options else {
+        return Ok(library);
+    };
+    check_fields(options, "`module`", &["stack", "frame", "memory", "canonical_nans"])?;
+    library.stack = bytes(options, "stack")?;
+    library.frame = bytes(options, "frame")?;
+    library.memory = bytes(options, "memory")?;
+    if options.get("canonical_nans").is_some() {
+        library.has_canonical_nans = flag(options, "canonical_nans")?;
+    }
+    Ok(library)
+}
+
+#[never_panics]
+fn bytes(of: &Json, name: &str) -> Result<Option<u64>, String> {
+    match of.get(name) {
+        None => Ok(None),
+        Some(it) => match it.as_number() {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!("`{name}` has to be a number of bytes")),
+        },
+    }
+}
+
+#[never_panics]
+fn own_of(it: &Json) -> Result<Own, String> {
+    check_fields(it, "a crate", &["name", "root", "uses"])?;
+    let (name, root) = (text(it, "name")?, text(it, "root")?);
+    check_name(name)?;
+    // It goes into a word of a command line, where a comma ends it.
+    if root.contains(",") || !(root.ends_with(".rt") || root.ends_with(".rs")) {
+        return Err(format!("the `root` of `{name}` has to be a `.rt` or `.rs` file, with no comma in its path"));
+    }
+    if root.starts_with("/") || root.contains("\\") || root.split('/').any(|part| part.is_empty() || part == "..") {
+        return Err(format!("the `root` of `{name}` has to be a path inside `sources`"));
+    }
+    let mut uses = Vec::new();
+    for used in it.get("uses").and_then(|it| it.as_list()).unwrap_or(&[]) {
+        let Some(used) = used.as_text() else {
+            return Err(format!("the `uses` of `{name}` have to be names of crates"));
+        };
+        check_name(used)?;
+        uses.push(String::from(used));
+    }
+    Ok(Own { name: String::from(name), root: String::from(root), uses })
+}
+
+#[never_panics]
+fn check_name(name: &str) -> Result<(), String> {
+    let is_plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if is_plain && !name.is_empty() && !name.as_bytes().first().is_some_and(|it| it.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(format!("`{name}` can't be the name of a crate"))
+    }
+}

@@ -230,12 +230,12 @@ impl Arm64State {
 /// The way of a fresh build, for a program that it may refuse.
 #[never_panics]
 #[unconfined]
-fn module_afresh(
+pub fn module_afresh(
     arguments: &Arguments<'_>,
     units: &[Arc<Unit>],
     foreign: &[Name],
     pool: &Pool,
-) -> Result<Vec<u8>, String> {
+) -> Result<wasm::Made, String> {
     let mut crates = Vec::new();
     for unit in units {
         crate::foreign::check_ids(unit, foreign)?;
@@ -432,6 +432,7 @@ impl Build {
             listed,
             &mut self.crates,
             &mut self.bases,
+            None,
             pool,
         )?;
         let Some(state) = &mut self.arm64 else {
@@ -466,17 +467,18 @@ impl Build {
             listed,
             &mut self.crates,
             &mut self.bases,
+            None,
             pool,
         )?;
         let mut foreign = Vec::new();
         for names in foreign_by_crate {
             foreign.extend(names.iter().cloned());
         }
-        let bytes = match self.wasm32.module(arguments, &units, &foreign, pool) {
+        let made = match self.wasm32.module(arguments, &units, &foreign, None, pool) {
             Some(outcome) => outcome?,
             None => module_afresh(arguments, &units, &foreign, pool)?,
         };
-        disk::write(arguments.output, &bytes)?;
+        disk::write(arguments.output, &made.module)?;
         super::note_unproved()
     }
 

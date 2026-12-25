@@ -13,18 +13,27 @@
 //! is made again. If anything fails here, the build goes on as if this module weren't there.
 //!
 //! The entries are in `$RATTLE_CACHE`, or else in `$XDG_CACHE_HOME/rattle`, or in `$HOME/.cache/rattle`. An empty
-//! `RATTLE_CACHE` turns this off. Nothing deletes old entries, and it is safe to delete any of them between builds.
+//! `RATTLE_CACHE` turns this off. Only `--serve` deletes old entries (`trim`), and it is safe to delete any of them
+//! between builds.
 
 use crate::bodies;
 use crate::build::crates::{self, Crate};
 use cli::arguments::{Arguments, Step, Target, has_name};
-use cli::header;
+use cli::{disk, header};
 use pool::Pool;
 use std::hash::{DefaultHasher, Hasher};
+use std::os::unix::fs::MetadataExt;
+use std::time::UNIX_EPOCH;
 use std::{env, fs, process};
 
 /// It has the hash of each file, and is written last.
 const SUMS: &str = "sums";
+
+/// It is written again each time that an entry is used, and only its time counts.
+const USED: &str = "used";
+
+/// An entry stays this long after its last use, since a process that runs may read it again.
+const LEAST_KEPT_SECONDS: i64 = 24 * 60 * 60;
 
 /// How deep the folders of a crate may nest.
 const DEEPEST: usize = 64;
@@ -33,6 +42,18 @@ const DEEPEST: usize = 64;
 #[never_panics]
 #[unconfined]
 pub fn words(words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>> {
+    words_in(folder(), words, arguments, false)
+}
+
+/// The same, with the folder to keep them in. `tells`: with a note if the library has to be compiled, which takes long.
+#[never_panics]
+#[unconfined]
+pub fn words_in(
+    folder: Option<String>,
+    words: &[String],
+    arguments: &Arguments<'_>,
+    tells: bool,
+) -> Option<Vec<String>> {
     if !matches!(arguments.step, Step::Build)
         || !matches!(arguments.target, Target::Wasm32)
         || !are_usual(words, arguments)
@@ -41,16 +62,80 @@ pub fn words(words: &[String], arguments: &Arguments<'_>) -> Option<Vec<String>>
     }
     let listed = crates::parse(&arguments.inputs, arguments, &[]).ok()?;
     let library = library_among(&listed)?;
-    let folder = folder()?;
+    let folder = folder?;
     let key = key_of(&library, arguments)?;
     let entry = format!("{folder}/{key}");
     if !is_whole(&entry, &library) {
+        if tells {
+            let _ = disk::note("compiling the standard library, which takes a while, once for each compiler and cache folder");
+        }
         make(&folder, &key, &library, arguments)?;
         if !is_whole(&entry, &library) {
             return None;
         }
     }
+    let _ = fs::write(&format!("{entry}/{USED}"), &[]);
     Some(replaced(words, &library, &entry))
+}
+
+/// Removes the entries that were used longest ago while all take more than this many bytes.
+#[never_panics]
+#[unconfined]
+pub fn trim(folder: &str, limit: u64) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
+    let (mut all, mut total) = (Vec::new(), 0u64);
+    for entry in entries {
+        let Some(name) = entry.ok().and_then(|it| it.file_name().into_string().ok()) else { continue };
+        // Another file or folder isn't ours to remove.
+        if name.len() != 16 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = format!("{folder}/{name}");
+        let size = size_of(&path);
+        total = total.saturating_add(size);
+        let used = fs::metadata(&format!("{path}/{USED}")).or_else(|_| fs::metadata(&path));
+        all.push((used.map_or(0, |it| it.mtime()), size, path));
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let now = UNIX_EPOCH.try_elapsed().map_or(0, |it| i64::try_from(it.as_secs()).unwrap_or(0));
+    for (used, size, path) in &all {
+        if total <= limit || now.saturating_sub(*used) < LEAST_KEPT_SECONDS {
+            break;
+        }
+        for file in files_in(path) {
+            let _ = fs::remove_file(&format!("{path}/{file}"));
+        }
+        let _ = fs::remove_dir(path);
+        total = total.saturating_sub(*size);
+    }
+}
+
+/// The names of an entry's own files.
+#[never_panics]
+#[unconfined]
+fn files_in(entry: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(files) = fs::read_dir(entry) {
+        for file in files {
+            if let Some(name) = file.ok().and_then(|it| it.file_name().into_string().ok()) {
+                let is_own = [".rti", ".rtc", ".rtb"].iter().any(|ending| name.ends_with(*ending));
+                if is_own || name.as_str() == SUMS || name.as_str() == USED {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[never_panics]
+#[unconfined]
+fn size_of(entry: &str) -> u64 {
+    let mut size = 0u64;
+    for file in files_in(entry) {
+        size = size.saturating_add(fs::metadata(&format!("{entry}/{file}")).map_or(0, |it| it.len()));
+    }
+    size
 }
 
 /// Whether no option changes what the library's crates compile to. One that this doesn't know may.
@@ -281,6 +366,7 @@ fn remove(entry: &str, library: &[&Crate<'_>]) {
         }
     }
     let _ = fs::remove_file(&format!("{entry}/{SUMS}"));
+    let _ = fs::remove_file(&format!("{entry}/{USED}"));
     let _ = fs::remove_dir(entry);
 }
 

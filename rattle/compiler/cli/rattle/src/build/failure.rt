@@ -4,16 +4,20 @@
 use cli::render;
 use driver::{Diagnostic, Session};
 
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Failure {
     text: String,
     report: Option<String>,
+    /// Each error by itself, as `render::json_entries` has them, and how many there are.
+    entries: Vec<String>,
+    count: usize,
 }
 
 impl From<String> for Failure {
     #[never_panics]
     fn from(text: String) -> Self {
-        Failure { text, report: None }
+        let entries = vec![render::json_entry("build", &text, None)];
+        Failure { text, report: None, entries, count: 1 }
     }
 }
 
@@ -22,7 +26,21 @@ impl Failure {
     pub fn from_diagnostics(session: &Session, errors: &[Diagnostic], json: bool) -> Self {
         let text = render::errors(session, errors);
         let report = if json { Some(render::json_errors(session, errors)) } else { None };
-        Failure { text, report }
+        Failure { text, report, entries: render::json_entries(session, errors), count: errors.len() }
+    }
+
+    /// Of a source that can't be read.
+    pub fn of_load(path: String, text: String) -> Self {
+        let entries = vec![render::json_entry("load", &text, Some(path.as_str()))];
+        Failure { text, report: None, entries, count: 1 }
+    }
+
+    pub fn entries(&self) -> (&[String], usize) {
+        (self.entries.as_slice(), self.count)
+    }
+
+    pub fn text(&self) -> String {
+        self.text.clone()
     }
 
     #[never_panics]

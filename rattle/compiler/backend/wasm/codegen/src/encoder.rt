@@ -8,6 +8,7 @@ use crate::syntax::{
     BinaryOp, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function,
     FunctionType, Instr, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width,
 };
+use pool::Pool;
 
 fn ty_code(ty: ValueTy) -> u8 {
     match ty {
@@ -533,8 +534,32 @@ fn close(
     out.extend_from_slice(bytes.get(from..).unwrap_or(&[]));
 }
 
+/// How many functions a thread takes at once.
+const FUNCTIONS_AT_ONCE: usize = 256;
+
+fn closed(m: &Module<'_>, types: &Types, group: &[Piece<'_>]) -> Vec<u8> {
+    let (mut bodies, mut numbers, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    for f in group {
+        close(&mut bodies, m, types, *f, &mut numbers, &mut ends);
+    }
+    bodies
+}
+
+fn decimal(out: &mut Vec<u8>, n: u64) {
+    let (mut left, mut digits) = (n, Vec::new());
+    loop {
+        digits.push(b'0'.saturating_add((left % 10) as u8));
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    out.extend_from_slice(&digits);
+}
+
 /// The module, with its memory from the host: `encoded_as true`.
-pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
+pub fn encoded_as_importing(m: &Module<'_>, pool: &Pool) -> Vec<u8> {
     let (first, count) = (m.imports.len() as u64, m.functions.len() as u64);
     let types = Types::of(m);
     let mut out = types.first_section();
@@ -565,9 +590,12 @@ pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
     section(&mut out, 4, 1, &table);
     section(&mut out, 6, 0, &[]);
 
-    let mut exports = Vec::new();
+    let (mut exports, mut digits) = (Vec::new(), Vec::new());
     for index in 0..count {
-        name(&mut exports, &format!("f{index}"));
+        digits.clear();
+        digits.push(b'f');
+        decimal(&mut digits, index);
+        vector(&mut exports, digits.len() as u64, &digits);
         with_number(&mut exports, 0x00, first + index);
     }
     name(&mut exports, "m");
@@ -585,17 +613,26 @@ pub fn encoded_as_importing(m: &Module<'_>) -> Vec<u8> {
     }
     section(&mut out, 9, m.table.len() as u64, &elements);
 
-    code_and_data(&mut out, m, &types);
+    code_and_data(&mut out, m, &types, pool);
     out
 }
 
 /// The last two sections.
-fn code_and_data(out: &mut Vec<u8>, m: &Module<'_>, types: &Types) {
-    let (mut bodies, mut numbers, mut ends) = (Vec::new(), Vec::new(), Vec::new());
-    for f in &m.functions {
-        close(&mut bodies, m, types, *f, &mut numbers, &mut ends);
+fn code_and_data(out: &mut Vec<u8>, m: &Module<'_>, types: &Types, pool: &Pool) {
+    let groups: Vec<&[Piece<'_>]> = m.functions.chunks(FUNCTIONS_AT_ONCE).collect();
+    let bodies = pool.map(&groups, |group: &&[Piece<'_>]| closed(m, types, *group));
+    let (mut start, mut size) = (Vec::new(), 0usize);
+    number(&mut start, m.functions.len() as u64);
+    for it in &bodies {
+        size = size.saturating_add(it.len());
     }
-    section(out, 10, m.functions.len() as u64, &bodies);
+    out.push(10);
+    number(out, size.saturating_add(start.len()) as u64);
+    out.reserve(size);
+    out.append(&mut start);
+    for it in &bodies {
+        out.extend_from_slice(it);
+    }
 
     let mut data = Vec::new();
     for it in &m.data_segments {
@@ -617,7 +654,7 @@ pub struct Outside<'a> {
 
 /// A module with a memory of its own, whose size never changes. It has a table only if `m.table` isn't empty. Nothing in
 /// the AnTT backend is like this.
-pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>) -> Vec<u8> {
+pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>, pool: &Pool) -> Vec<u8> {
     let types = Types::of(m);
     let mut out = types.first_section();
     if !m.imports.is_empty() {
@@ -678,6 +715,6 @@ pub fn encoded_library(m: &Module<'_>, outside: &Outside<'_>) -> Vec<u8> {
         }
         section(&mut out, 9, 1, &elements);
     }
-    code_and_data(&mut out, m, &types);
+    code_and_data(&mut out, m, &types, pool);
     out
 }

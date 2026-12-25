@@ -12,8 +12,9 @@
 //! It names other functions, statics and tables, and leaves their numbers open. A table, a static and a thread local
 //! depend on the same of their own declarations. A static also depends on whether those that it points to are there.
 //!
-//! So each source has a stamp: the build in which it last changed, by comparing all of its bytes. An item is good as
-//! long as it was made in the latest of its sources' stamps or later.
+//! So each source has a stamp: the build in which it last changed, by its version (`Versions` in `lib.rt`), which the
+//! caller gives by comparing all of its bytes. An item is good as long as it was made in the latest of its sources'
+//! stamps or later.
 
 use crate::Source;
 use crate::table::{Shape, Table, Thing};
@@ -23,16 +24,20 @@ use mir::{
 };
 use std::collections::HashMap;
 
-#[derive(Drop)]
-enum Content {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
     Missing,
-    Function(PackedFunction),
-    Declaration(PackedDeclaration),
+    Function,
+    Declaration,
 }
 
 #[derive(Drop)]
 struct Own {
-    content: Content,
+    kind: Kind,
+    /// `None` if the caller gave none. Then it counts as changed in each build.
+    version: Option<u64>,
+    /// Where a function is in this build's source.
+    position: usize,
     /// The builds in which the content last changed and in which it was last there.
     changed: u64,
     seen: u64,
@@ -70,7 +75,9 @@ impl Sources {
     fn add(&mut self) -> u32 {
         let number = self.all.len() as u32;
         self.all.push(Own {
-            content: Content::Missing,
+            kind: Kind::Missing,
+            version: None,
+            position: 0,
             changed: self.now,
             seen: 0,
             names: Vec::new(),
@@ -106,44 +113,44 @@ impl Sources {
         found
     }
 
-    /// The function's MIR, if it is there.
-    pub fn function_at(&self, id: ItemId) -> Option<&PackedFunction> {
-        match &self.all.get(*self.functions.get(&id)? as usize)?.content {
-            Content::Function(it) => Some(it),
-            _ => None,
-        }
+    /// The function's position in this build's source, if it is there.
+    pub fn function_at(&self, id: ItemId) -> Option<usize> {
+        let own = self.all.get(*self.functions.get(&id)? as usize)?;
+        if own.kind == Kind::Function { Some(own.position) } else { None }
     }
 
     /// Starts the next build, with these sources. The first item with an id is the one that counts.
     pub fn take(&mut self, source: &Source<'_>, inputs: &[(ItemId, PackedDeclaration)], table: &Table) {
         self.now = self.now.saturating_add(1);
         let now = self.now;
-        for (id, it) in &source.functions {
+        for (position, (id, it)) in source.functions.iter().enumerate() {
+            let version = source.versions.as_ref().and_then(|all| all.functions.get(position).copied());
             let number = self.function(*id);
             let Some(own) = self.all.get_mut(number as usize) else { continue };
             if own.seen == now {
                 continue;
             }
-            own.seen = now;
-            if matches!(&own.content, Content::Function(old) if old.is_same(*it)) {
+            (own.seen, own.position) = (now, position);
+            if own.kind == Kind::Function && version.is_some() && own.version == version {
                 continue;
             }
-            own.content = Content::Function((*it).clone());
-            own.changed = now;
+            (own.kind, own.version, own.changed) = (Kind::Function, version, now);
             let names = self.numbers_of(&ids_of_function(*it));
             self.set_names(number, names);
         }
         let mut are_new = false;
         for (id, it) in inputs {
-            are_new |= self.take_declaration(*id, it);
+            // These are the same in every build.
+            are_new |= self.take_declaration(*id, it, Some(0));
         }
-        for (id, it) in &source.declarations {
-            are_new |= self.take_declaration(*id, *it);
+        for (position, (id, it)) in source.declarations.iter().enumerate() {
+            let version = source.versions.as_ref().and_then(|all| all.declarations.get(position).copied());
+            are_new |= self.take_declaration(*id, *it, version);
         }
         for own in self.all.iter_mut() {
-            if own.seen != now && !matches!(&own.content, Content::Missing) {
-                are_new |= matches!(&own.content, Content::Declaration(_));
-                own.content = Content::Missing;
+            if own.seen != now && own.kind != Kind::Missing {
+                are_new |= own.kind == Kind::Declaration;
+                own.kind = Kind::Missing;
                 own.names = Vec::new();
                 own.changed = now;
             }
@@ -162,18 +169,17 @@ impl Sources {
     }
 
     /// Says whether it has changed.
-    fn take_declaration(&mut self, id: ItemId, it: &PackedDeclaration) -> bool {
+    fn take_declaration(&mut self, id: ItemId, it: &PackedDeclaration, version: Option<u64>) -> bool {
         let (number, now) = (self.declaration(id), self.now);
         let Some(own) = self.all.get_mut(number as usize) else { return true };
         if own.seen == now {
             return false;
         }
         own.seen = now;
-        if matches!(&own.content, Content::Declaration(old) if old.is_same(it)) {
+        if own.kind == Kind::Declaration && version.is_some() && own.version == version {
             return false;
         }
-        own.content = Content::Declaration(it.clone());
-        own.changed = now;
+        (own.kind, own.version, own.changed) = (Kind::Declaration, version, now);
         let names = self.numbers_of(&ids_of_declaration(it));
         self.set_names(number, names);
         true
@@ -185,7 +191,7 @@ impl Sources {
         named_by.resize(self.all.len(), Vec::new());
         let mut waiting = Vec::new();
         for (index, own) in self.all.iter().enumerate() {
-            if matches!(&own.content, Content::Function(_)) {
+            if own.kind == Kind::Function {
                 continue;
             }
             for it in &own.names {

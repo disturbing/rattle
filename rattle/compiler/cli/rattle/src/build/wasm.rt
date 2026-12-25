@@ -4,20 +4,80 @@
 //! A whole program as a module of WebAssembly. No theorem covers its code yet: `backend/wasm/PROOF.md` has what is
 //! left to prove.
 
+use super::round::STOPPED;
 use super::wasm_library;
 use crate::proved::worded;
 use backend::Program;
 use base::{ItemId, Name};
 use cli::arguments::{Arguments, Level};
-use cli::{disk, messages};
+use cli::{disk, messages, render};
 use codegen::Unit;
 use pool::Pool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use wasm32::{Error, Export, Library, Rewrites, Source, name_section};
+use std::sync::atomic::AtomicBool;
+use wasm32::{
+    About, Error, Export, FloatTy, Library, Parameter, Rewrites, Source, Ty, ValueTy, Versions, name_section,
+};
 
 /// How many functions a message names.
 const MOST_NAMED: usize = 10;
+
+/// A module, and what a host has to know of it if it is a library.
+#[derive(Drop)]
+pub struct Made {
+    pub module: Vec<u8>,
+    pub about: Option<About>,
+}
+
+impl Made {
+    /// The fields of an answer of `--serve`: the exports, the frame and the pages. Empty for a program.
+    #[never_panics]
+    pub fn told(&self) -> String {
+        let Some(about) = &self.about else {
+            return String::new();
+        };
+        let mut text = String::from("\"exports\":[");
+        for (index, it) in about.exports.iter().enumerate() {
+            text.push_str(if index == 0 { "{\"name\":" } else { ",{\"name\":" });
+            render::json_string(&mut text, &it.name);
+            text.push_str(",\"parameters\":[");
+            for (index, parameter) in it.parameters.iter().enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                match parameter {
+                    Parameter::Number(ty) => text.push_str(&format!("{{\"type\":\"{}\"}}", name_of(*ty))),
+                    Parameter::Slice { element, is_unique } => text.push_str(&format!(
+                        "{{\"slice\":{{\"element_bytes\":{element},\"mutable\":{is_unique}}}}}"
+                    )),
+                }
+            }
+            text.push_str("],\"result\":");
+            match it.result {
+                Some(ty) => text.push_str(&format!("\"{}\"}}", name_of(ty))),
+                None => text.push_str("null}"),
+            }
+        }
+        text.push_str("],\"frame\":");
+        if about.frame.1 == 0 {
+            text.push_str("null");
+        } else {
+            text.push_str(&format!("{{\"address\":{},\"bytes\":{}}}", about.frame.0, about.frame.1));
+        }
+        text.push_str(&format!(",\"pages\":{},", about.pages));
+        text
+    }
+}
+
+fn name_of(ty: ValueTy) -> &'static str {
+    match ty {
+        ValueTy::Int(Ty::I32) => "i32",
+        ValueTy::Int(Ty::I64) => "i64",
+        ValueTy::Float(FloatTy::F32) => "f32",
+        ValueTy::Float(FloatTy::F64) => "f64",
+    }
+}
 
 /// Where the names of the functions are.
 #[derive(Clone, Copy)]
@@ -69,7 +129,7 @@ fn named(names: Names<'_>, ids: &[ItemId]) -> String {
 
 #[never_panics]
 #[unconfined]
-pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Vec<u8>, String> {
+pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Made, String> {
     let outcome = module_from(arguments, program, is_o3(arguments), pool);
     // The optimizer has put some functions into others, so the way to a refused call is clearer without it.
     if is_o3(arguments)
@@ -89,7 +149,7 @@ fn module_from(
     program: Program<'_>,
     is_optimized: bool,
     pool: &Pool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Made, String> {
     let units = worded(arguments, wasm32_input::units(program, is_optimized, pool))?;
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for unit in &units {
@@ -100,7 +160,7 @@ fn module_from(
             declarations.push((it.id(), it.item()));
         }
     }
-    let source = Source { limits: program.limits, main: program.main, functions, declarations };
+    let source = Source { limits: program.limits, main: program.main, functions, declarations, versions: None, stop: None };
     let exports = if arguments.is_wasm_library {
         wasm_library::exports_in_units(arguments, program.crates.iter())?
     } else {
@@ -148,8 +208,9 @@ impl State {
         arguments: &Arguments<'_>,
         crates: &[Arc<Unit>],
         foreign: &[Name],
+        stop: Option<&AtomicBool>,
         pool: &Pool,
-    ) -> Option<Result<Vec<u8>, String>> {
+    ) -> Option<Result<Made, String>> {
         if is_o3(arguments) {
             return None;
         }
@@ -178,6 +239,11 @@ impl State {
             main,
             functions: items.functions,
             declarations: items.declarations,
+            versions: Some(Versions {
+                functions: items.function_versions,
+                declarations: items.declaration_versions,
+            }),
+            stop,
         };
         Some(finished(arguments, &source, &exports, Names::Kept(&self.input), &mut self.code, pool))
     }
@@ -212,7 +278,7 @@ fn finished(
     texts: Names<'_>,
     kept: &mut wasm32::Kept,
     pool: &Pool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Made, String> {
     let rewrites = if is_o3(arguments) { Rewrites::SinkingAndChecks } else { Rewrites::None };
     let mut listed = Vec::new();
     for it in exports {
@@ -236,6 +302,7 @@ fn finished(
             let main = format!("{}::main", arguments.crate_name);
             return Err(format!("error: {}", messages::no_main(&main)));
         }
+        Err(Error::Stopped) => return Err(String::from(STOPPED)),
         Err(Error::Export(id, text)) => {
             let symbol = exports.iter().find(|it| it.function == id).map_or("", |it| it.symbol.as_str());
             return Err(format!("error: no host can call `{symbol}` in a module of WebAssembly: it {text}"));
@@ -285,5 +352,5 @@ fn finished(
         }
         module.extend_from_slice(&name_section(&names));
     }
-    Ok(module)
+    Ok(Made { module, about: built.about })
 }

@@ -41,6 +41,7 @@ use limits::CompilationConfig;
 use mir::{Declaration, Intrinsic, PackedDeclaration, PackedFunction, Preorder, Rvalue, Statement};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use survey::{Contents, Made, Marks, Shared, Things};
 use table::Thing;
 
@@ -51,6 +52,17 @@ pub struct Source<'a> {
     pub main: ItemId,
     pub functions: Vec<(ItemId, &'a PackedFunction)>,
     pub declarations: Vec<(ItemId, &'a PackedDeclaration)>,
+    /// A number for each function and each declaration, if the caller has them. In all the sources that are ever
+    /// compiled with one `Kept`, two with the same id and the same number have to be the same MIR.
+    pub versions: Option<Versions>,
+    /// Once it is set, the compiler gives up with `Error::Stopped` after what it is at. `Kept` stays good.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+#[derive(Drop)]
+pub struct Versions {
+    pub functions: Vec<u64>,
+    pub declarations: Vec<u64>,
 }
 
 #[derive(Drop)]
@@ -261,14 +273,14 @@ fn laid_out(
         let mut layout = things.survey(&shared, &firsts, &[], pool)?;
         let callees = layout.callees.iter().copied().take(firsts.len()).collect();
         let refused = library::refused(things, &layout.callees, firsts.len());
-        let made = library::module_of(things, library, &mut layout)?;
+        let made = library::module_of(&shared, things, library, &mut layout, pool)?;
         let mut compiled = answer(things, &layout, callees, made.first_own, made.bytes)?;
         compiled.about = Some(made.about);
         compiled.refused = refused;
         return Ok((layout, compiled));
     }
     let layout = things.survey(&shared, &[source.main], &listed, pool)?;
-    let module = program::module_of(&shared, things, source.main, &layout)?;
+    let module = program::module_of(&shared, things, source.main, &layout, pool)?;
     let firsts = layout.callees.iter().copied().take(1).collect();
     let compiled = answer(things, &layout, firsts, bodies::FIRST_OWN, module)?;
     Ok((layout, compiled))

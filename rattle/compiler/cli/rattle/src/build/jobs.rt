@@ -5,14 +5,14 @@
 
 use super::crates::{Crate, Interfaces};
 use super::Failure;
+use super::place::is_outside;
 use crate::bodies::read_own;
 use base::ItemId;
 use cli::arguments::Level;
 use cli::exports::Export;
 use cli::{messages, render, stored};
-use driver::{Diagnostic, Loaded, Scratches, Session};
+use driver::{Diagnostic, LoadError, Loaded, Scratches, Session};
 use engine::Mode;
-use files::Disk;
 use limits::{CompilationConfig, EffortConfig};
 use link_versions::Versions;
 use mir_library::{Bodies, Layouts};
@@ -106,7 +106,7 @@ pub fn open<'a>(
 
     let mut session = new_session(Mode::OneShot, listed, limits, effort);
     session.share_scratches(scratches);
-    load(&mut session, listed, pool)?;
+    load(&mut session, listed, pool).map_err(|failure| failure.into_text())?;
     Ok(Opened::Source(Parsed { listed, session }))
 }
 
@@ -132,20 +132,38 @@ pub fn new_session(
 }
 
 #[never_panics]
+fn load_failure(path: String, error: &LoadError) -> Failure {
+    let text = if is_outside(error) {
+        format!("{path} leads out of the folder of the sources")
+    } else {
+        messages::load_error(&path, error)
+    };
+    Failure::of_load(path, format!("error: {text}"))
+}
+
+#[never_panics]
 #[unconfined]
-pub fn load(session: &mut Session, listed: &Crate<'_>, pool: &Pool) -> Result<(), String> {
-    match session.load(&Disk, listed.path, pool) {
+pub fn load(
+    session: &mut Session,
+    listed: &Crate<'_>,
+    pool: &Pool,
+) -> Result<(), Failure> {
+    match session.load(&listed.place, listed.path, pool) {
         Ok(()) => Ok(()),
-        Err((path, error)) => Err(format!("error: {}", messages::load_error(&path, &error))),
+        Err((path, error)) => Err(load_failure(path, &error)),
     }
 }
 
 #[never_panics]
 #[unconfined]
-pub fn load_asked(session: &mut Session, listed: &Crate<'_>, pool: &Pool) -> Result<(), String> {
-    match session.load_asked(&Disk, listed.path, pool) {
+pub fn load_asked(
+    session: &mut Session,
+    listed: &Crate<'_>,
+    pool: &Pool,
+) -> Result<(), Failure> {
+    match session.load_asked(&listed.place, listed.path, pool) {
         Ok(()) => Ok(()),
-        Err((path, error)) => Err(format!("error: {}", messages::load_error(&path, &error))),
+        Err((path, error)) => Err(load_failure(path, &error)),
     }
 }
 
@@ -221,8 +239,8 @@ fn by_kind(all: &[Interfaces]) -> (Vec<Interface>, Vec<Layouts>) {
 }
 
 #[never_panics]
-pub fn export(session: &mut Session, pool: &Pool) -> Result<Interfaces, String> {
-    export_reported(session, pool, false).map_err(|failure| failure.into_text())
+pub fn export(session: &mut Session, pool: &Pool) -> Result<Interfaces, Failure> {
+    export_reported(session, pool, false)
 }
 
 #[never_panics]
@@ -368,4 +386,10 @@ pub fn worded<T>(session: &Session, outcome: Result<T, Vec<Diagnostic>>) -> Resu
         Ok(value) => Ok(value),
         Err(errors) => Err(render::errors(session, &errors)),
     }
+}
+
+/// Likewise, and it keeps what the errors are.
+#[never_panics]
+pub fn told<T>(session: &Session, outcome: Result<T, Vec<Diagnostic>>) -> Result<T, Failure> {
+    outcome.map_err(|errors| Failure::from_diagnostics(session, &errors, false))
 }

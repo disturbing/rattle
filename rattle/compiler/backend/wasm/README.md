@@ -40,7 +40,8 @@ checked before use. `RATTLE_CACHE=` (empty) keeps nothing. Nothing is ever remov
 
 With `--incremental` or `--watch` it keeps running. An edit remakes only the MIR of the crates that it reaches, and compiles
 only the functions that have changed, or whose types have. The module has the bytes of a fresh build, which
-`tests/incremental.py COMPILER` checks after each of many random edits. A session takes the library as it was at its start. `-O3` takes neither option.
+`tests/incremental.py COMPILER` checks after each of many random edits. A session takes the library as it was at its start. `-O3` takes neither option. [`SERVE.md`](SERVE.md) has
+`--serve`, for a host that drives the builds itself.
 
 `--wasm-names` adds a `name` section after the module, with the functions' names for profilers and stack traces. The rest
 of the module stays the same, byte for byte. A generic function's instances all have its one name.

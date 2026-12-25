@@ -22,9 +22,10 @@ use crate::table::{Handles, Numbered, Table, Thing, renumbered};
 use crate::{Mode, Source, builds_tables, rewritten, starts_thread, system_calls};
 use base::ItemId;
 use layout::{ItemMap, Types};
-use mir::{Declaration, PackedDeclaration};
+use mir::{Declaration, PackedDeclaration, PackedFunction};
 use pool::Pool;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 /// The program, as every thread reads it.
 #[derive(Drop)]
@@ -34,6 +35,12 @@ pub struct Shared<'a> {
     pub statics: HashMap<ItemId, &'a PackedDeclaration>,
     /// The ids of the statics.
     pub listed: HashSet<ItemId>,
+}
+
+impl<'a> Shared<'a> {
+    pub fn function_at(&self, sources: &Sources, id: ItemId) -> Option<&'a PackedFunction> {
+        Some(self.source.functions.get(sources.function_at(id)?)?.1)
+    }
 }
 
 /// Part of a datum, with the thing that a pointer is to.
@@ -84,15 +91,15 @@ const LEAST_AT_ONCE: usize = 4;
 const MOST_AT_ONCE: usize = 64;
 
 fn function_of(
-    mode: Mode,
+    shared: &Shared<'_>,
     sources: &Sources,
     program: &mut Program<'_>,
     numbered: &mut Numbered,
     id: ItemId,
     generic_args: Option<Vec<layout::Concrete>>,
 ) -> Made {
-    let own = sources.function_at(id);
-    let changed = own.and_then(|it| rewritten(it, mode.rewrites));
+    let own = shared.function_at(sources, id);
+    let changed = own.and_then(|it| rewritten(it, shared.mode.rewrites));
     let function = match &changed {
         Some(it) => Some(it),
         None => own,
@@ -103,7 +110,7 @@ fn function_of(
     };
     let is_stub = found.is_none();
     let mut code = or_stub(found);
-    if mode.has_canonical_nans {
+    if shared.mode.has_canonical_nans {
         code = with_canonical_nans(code);
     }
     let mut names = Vec::new();
@@ -155,7 +162,7 @@ fn batch_of(shared: &Shared<'_>, sources: &Sources, items: &ItemMap, table: &Tab
         let it = match table.thing(*number) {
             Some(Thing::Function(id, all)) => {
                 let all = handles.handles(table, &mut program.types, all);
-                function_of(shared.mode, sources, &mut program, &mut numbered, *id, all)
+                function_of(shared, sources, &mut program, &mut numbered, *id, all)
             }
             Some(Thing::Table(of)) => {
                 let found = match handles.handle(table, &mut program.types, *of) {
@@ -308,6 +315,9 @@ impl Things {
         }
         let (mut seen, mut found, mut items) = (Marks::new(), Vec::new(), None);
         while !wave.is_empty() {
+            if shared.source.stop.is_some_and(|it| it.load(Ordering::Relaxed)) {
+                return Err(Error::Stopped);
+            }
             wave.retain(|it| seen.mark(*it));
             self.make(shared, &mut items, &wave, pool);
             let mut next = Vec::new();

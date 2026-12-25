@@ -13,7 +13,7 @@ use crate::encoder::{Encoded, Module, Outside, Piece, encoded_library};
 use crate::helpers::helpers;
 use crate::mini::frames::{round_up, spare_depth};
 use crate::program::{Error, Layout, data_bytes, datum_of, laid, pieces_of, set_place};
-use crate::survey::{Contents, Made, Things};
+use crate::survey::{Contents, Made, Shared, Things};
 use crate::syntax::{
     BinaryOp, Code, Comparison, Conversion, FloatTy, Function, FunctionType, Instr, Segment, Sign, Ty, Value,
     ValueTy, WORD, Width, plain,
@@ -22,6 +22,7 @@ use crate::table::Thing;
 use crate::{Mode, Rewrites};
 use base::ItemId;
 use mir::{Format, Generics, IntTy, PackedFunction, Term, Ty as MirTy};
+use pool::Pool;
 use std::collections::{HashMap, HashSet};
 
 /// The module and the name of the import: `(address: i32, bytes: i32)`, of a text in UTF-8.
@@ -778,10 +779,16 @@ pub struct Finished {
 }
 
 /// This puts `layout.callees` in another order.
-pub fn module_of(things: &Things, library: &Library<'_>, layout: &mut Layout) -> Result<Finished, Error> {
+pub fn module_of(
+    shared: &Shared<'_>,
+    things: &Things,
+    library: &Library<'_>,
+    layout: &mut Layout,
+    pool: &Pool,
+) -> Result<Finished, Error> {
     let mut signatures = Vec::new();
     for it in library.exports {
-        signatures.push(signature_of(it.function, things.sources.function_at(it.function))?);
+        signatures.push(signature_of(it.function, shared.function_at(&things.sources, it.function))?);
     }
     let firsts: Vec<u32> = layout.callees.iter().copied().take(library.exports.len()).collect();
     let pointed = order_callees(things, layout);
@@ -885,7 +892,7 @@ pub fn module_of(things: &Things, library: &Library<'_>, layout: &mut Layout) ->
     };
     let frame = if library.frame > 0 { Some(room.frame) } else { None };
     Ok(Finished {
-        bytes: encoded_library(&module, &Outside { import: IMPORT, exports, frame }),
+        bytes: encoded_library(&module, &Outside { import: IMPORT, exports, frame }, pool),
         first_own,
         about: About { exports: listed, frame: (room.frame, library.frame), pages },
     })

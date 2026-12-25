@@ -43,6 +43,7 @@ struct Slot {
     id: ItemId,
     facts: Facts<u32>,
     place: Option<Place>,
+    version: u64,
     /// In the units of the last build.
     earlier: Option<Place>,
 }
@@ -50,6 +51,8 @@ struct Slot {
 #[derive(Drop)]
 pub struct Kept {
     crates: Vec<Arc<Unit>>,
+    /// Goes on when all the rest starts over.
+    version: u64,
     slots: Vec<Slot>,
     numbers: HashMap<ItemId, u32>,
     /// For each crate, its functions and its declarations, in order.
@@ -70,7 +73,15 @@ pub struct Kept {
 pub struct Items<'a> {
     pub functions: Vec<(ItemId, &'a PackedFunction)>,
     pub declarations: Vec<(ItemId, &'a PackedDeclaration)>,
+    /// For each of them, a number that no other MIR with its id has had in this process.
+    pub function_versions: Vec<u64>,
+    pub declaration_versions: Vec<u64>,
 }
+
+/// The versions of items that replace others are these and how many parameters or bytes they have.
+const EMPTY: u64 = 1 << 63;
+
+const HIDDEN: u64 = 1 << 62;
 
 fn facts_of_function(function: &PackedFunction) -> Facts<ItemId> {
     let (mut names, mut keys, mut pointers) = (Vec::new(), Vec::new(), Vec::new());
@@ -142,6 +153,7 @@ impl Kept {
     pub fn new() -> Self {
         Kept {
             crates: Vec::new(),
+            version: 0,
             slots: Vec::new(),
             numbers: HashMap::new(),
             order: Vec::new(),
@@ -157,37 +169,53 @@ impl Kept {
     /// this can't do. `units` then gives the answer, or the error.
     pub fn take(&mut self, crates: &[Arc<Unit>], main: ItemId, limits: CompilationConfig, pool: &Pool) -> bool {
         if self.crates.len() != crates.len() {
-            *self = Kept::new();
+            self.forget();
         }
         if self.renew(crates, pool) && self.prune(main, limits) {
             return true;
         }
-        *self = Kept::new();
+        self.forget();
         false
+    }
+
+    fn forget(&mut self) {
+        let version = self.version;
+        *self = Kept::new();
+        self.version = version;
     }
 
     /// The pruned program, once `take` has succeeded.
     pub fn items(&self) -> Items<'_> {
-        let mut found = Items { functions: Vec::new(), declarations: Vec::new() };
+        let mut found = Items {
+            functions: Vec::new(),
+            declarations: Vec::new(),
+            function_versions: Vec::new(),
+            declaration_versions: Vec::new(),
+        };
         for (number, is_empty) in &self.functions {
             let Some(slot) = self.slots.get(*number as usize) else { continue };
-            let own = match &slot.facts {
-                Facts::Function { parameter_count, .. } if *is_empty => self.empty.get(parameter_count),
-                _ => slot.place.and_then(|it| function_at(&self.crates, it)),
+            let (own, version) = match &slot.facts {
+                Facts::Function { parameter_count, .. } if *is_empty => {
+                    (self.empty.get(parameter_count), EMPTY.saturating_add(*parameter_count as u64))
+                }
+                _ => (slot.place.and_then(|it| function_at(&self.crates, it)), slot.version),
             };
             if let Some(own) = own {
                 found.functions.push((slot.id, own));
+                found.function_versions.push(version);
             }
         }
         for (number, is_hidden) in &self.declarations {
             let Some(slot) = self.slots.get(*number as usize) else { continue };
-            let own = if *is_hidden {
-                self.hidden.get(number).map(|it| &it.1)
+            let (own, version) = if *is_hidden {
+                let empty = self.hidden.get(number);
+                (empty.map(|it| &it.1), HIDDEN.saturating_add(empty.map_or(0, |it| it.0)))
             } else {
-                slot.place.and_then(|it| declaration_at(&self.crates, it))
+                (slot.place.and_then(|it| declaration_at(&self.crates, it)), slot.version)
             };
             if let Some(own) = own {
                 found.declarations.push((slot.id, own));
+                found.declaration_versions.push(version);
             }
         }
         found
@@ -213,7 +241,7 @@ impl Kept {
             return *number;
         }
         let number = self.slots.len() as u32;
-        self.slots.push(Slot { id, facts: Facts::Missing, place: None, earlier: None });
+        self.slots.push(Slot { id, facts: Facts::Missing, place: None, version: 0, earlier: None });
         self.numbers.insert(id, number);
         number
     }
@@ -319,8 +347,9 @@ impl Kept {
             for ((number, _), facts) in news.iter().zip(found) {
                 let facts = self.numbered(facts);
                 is_fine &= !matches!(&facts, Facts::Missing | Facts::Static { is_odd: true, .. });
+                self.version = self.version.saturating_add(1);
                 if let Some(slot) = self.slots.get_mut(*number as usize) {
-                    slot.facts = facts;
+                    (slot.facts, slot.version) = (facts, self.version);
                 }
             }
         }
