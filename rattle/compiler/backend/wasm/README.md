@@ -139,7 +139,6 @@ program is most likely to meet. That order is a judgement, not a count.
 | What | For example | Where |
 |---|---|---|
 | Printing through `dyn Display` or `dyn Error` | `Box<dyn Error>` anywhere, even if only `{:?}` prints it. `dyn Debug` works | AnTT |
-| Rounding a float with ties away from zero | `round`. `round_ties_even`, `floor`, `ceil` and `trunc` work | AnTT |
 | Threads | `thread::spawn`. `backend/` compiles it, and the start fails as the program runs | Ours |
 | 128-bit integers to floats | `n as f64` for `u128` and `i128`. Floats to 128 bits work | AnTT |
 | Vectors of floats | `f32x4` sums, `sqrt`, `reduce_sum`. Conversion from integers works | AnTT |

@@ -104,7 +104,7 @@ fi
 cat > app.rt << 'END'
 #[unconfined]
 fn main() {
-    println!("{}", std::hint::black_box(2.5f64).round());
+    println!("{}", std::hint::black_box(3u128) as f64);
 }
 END
 refuses "can't compile yet" --unproved
