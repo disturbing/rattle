@@ -58,10 +58,11 @@ check_machine() {
   esac
 }
 
-# Prints what this processor lacks of the features that the usual x86-64 build uses. Linux calls LZCNT abm.
+# Prints what this processor lacks of the features that the usual x86-64 build uses. It leaves LZCNT to the compiler,
+# which checks them all as it starts: under Rosetta, Linux doesn't list it (as abm), though it works.
 missing_features() {
   flags=" $(sed -n 's/^flags[[:space:]]*://p' /proc/cpuinfo | sed -n 1p) "
-  for flag in avx2 bmi1 bmi2 fma abm popcnt sse4_2; do
+  for flag in avx2 bmi1 bmi2 fma popcnt sse4_2; do
     case $flags in
       *" $flag "*) ;;
       *) printf ' %s' "$flag" ;;
