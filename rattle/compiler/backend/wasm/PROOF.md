@@ -97,8 +97,9 @@ Each contract has premises, and whoever calls it owes them:
   **`program.rt` (step 8) has to prove it for every piece**, and the theorem about `compile` has to use it.
 - **The constants of an `i32` are below 2^32** (`Fits`). `selecting.rt` and `words.rt` (step 6) owe that.
 - **Sizes.** A function's code before its holes are filled has less than 2^32 bytes (`PlacesFit`), and it names fewer
-  than 2^32 types (`TypesFit`). The module has fewer than 2^32 types, and a filled function less than 2^64 bytes. All
-  follow from the module being below 2^31 bytes, which `module_of` asks. `PlacesFit` is there only because a hole's
+  than 2^32 types (`TypesFit`). The module has fewer than 2^32 types, and a filled function less than 2^64 bytes.
+  `module_of` doesn't give these: it bounds the data and the places by 2^31, and not the size of the code. So `codegen`
+  has to test them, or show them from the size of what it wrote. `PlacesFit` is there only because a hole's
   place is a `u32`. With a `usize` there, it goes, and so does the premise of `hole`.
 - **Sums that stop.** `names_in` adds a place to the image's start, and to the first own function's number, and stops
   at 2^64 - 1, as the code does. AnTT's encoder adds natural numbers. Step 8 has to show that no sum reaches that.
