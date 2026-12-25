@@ -4,7 +4,8 @@
 //! Assigns each bundle a register or a spill slot. Those that cost most to spill for their length
 //! go first, and each cluster takes its turn among them for a register over its own length.
 
-ghost { from Rattle.register_alloc.specs.Ranges use AssignedOk, EndsIn, Ranged, Same, WalkOk };
+ghost { from Rattle.register_alloc.specs.Ranges use AssignedOk, EndsIn, Ranged, Same, WalkOk, ordered };
+ghost { from std.Bool use false };
 ghost {
   from Rattle.register_alloc.specs.TheConstants use
     order-POINTS as POINTS, vregs-MAX_VREGS as MAX_VREGS
@@ -110,7 +111,10 @@ impl Queue {
                     }
                 }
             }
-            if first_waiters == 128 && self.pack_rare_aperture(points, vs, used, ends) {
+            if turns == 1
+                && first_waiters == 128
+                && self.pack_rare_aperture(points, vs, used, ends)
+            {
                 return;
             }
         }
@@ -124,6 +128,7 @@ impl Queue {
             Ranged vs.new × Same vs.old vs.new
             × (ends.new.gprs ≤ ends.old.gprs + self.now.len)
             × (ends.new.xmms ≤ ends.old.xmms + self.now.len)
+            × (result ≡ false → (vs.new ≡ vs.old) × (ends.new ≡ ends.old))
         }
     {
         let capacity = self.len;
@@ -196,7 +201,7 @@ impl Queue {
         let mut furthest_start = [0u32; 2];
         let mut earliest_end = [u32::MAX; 2];
         let mut sole_waits = exceptions == 1;
-        let mut sole_open = None;
+        let mut sole_open: Option<usize> = None;
         let mut maybe = 0;
         for k in 0..capacity {
             let b = self.queued(k);
@@ -229,11 +234,14 @@ impl Queue {
             };
             let mut slot = widths[file];
             if good {
-                for &tag in &uncertain[..maybe] {
+                for &tag in uncertain.iter().take(maybe) {
                     if tag >> 32 != file as u64 {
                         continue;
                     }
                     let i = (tag % ROWS) as usize;
+                    if i >= widths[file] {
+                        continue;
+                    }
                     let head = owners[owner_index(capacity, file, i)];
                     if head & HAS_GOOD == 0 && !self.conflicts(vs, b, links, head, shape, &walls) {
                         slot = i;
@@ -246,7 +254,7 @@ impl Queue {
                     && matches!(shape, ApertureConflict::Outside { .. });
                 if exact_sole {
                     if let Some(saved) = sole_open {
-                        slot = saved;
+                        slot = saved.min(slot);
                     }
                 }
                 let forced_new = if let ApertureConflict::Outside { wall } = shape {
@@ -274,15 +282,16 @@ impl Queue {
                         }
                     }
                 }
-                singles[file] += 1;
+                singles[file] = singles[file].saturating_add(1);
                 furthest_start[file] = furthest_start[file].max(start);
                 earliest_end[file] = earliest_end[file].min(end);
             }
             let place = owner_index(capacity, file, slot);
             let previous = if slot == widths[file] {
                 widths[file] += 1;
-                if !good {
-                    uncertain[maybe] = ((file as u64) << 32) | slot as u64;
+                // There is a row for each exception, so this always finds one.
+                if !good && let Some(row) = uncertain.get_mut(maybe) {
+                    *row = ((file as u64) << 32) | slot as u64;
                     maybe += 1;
                 }
                 0
@@ -745,7 +754,9 @@ fn span_exterior(vs: &VRegs, b: VReg, cut: u32) -> Option<SpanExterior>
 
 const RARE_TAIL_POINTS: usize = 65;
 
-fn raise_tail_floor(heap: &mut [u64; RARE_TAIL_POINTS], count: &mut usize, cap: usize, key: u64) {
+fn raise_tail_floor(heap: &mut [u64; RARE_TAIL_POINTS], count: &mut usize, cap: usize, key: u64)
+    ensures { count.old ≤ cap → count.new ≤ cap }
+{
     if cap == 0 || cap > heap.len() || *count > cap {
         return;
     }
@@ -770,7 +781,9 @@ fn raise_tail_floor(heap: &mut [u64; RARE_TAIL_POINTS], count: &mut usize, cap: 
     heap[at] = key;
 }
 
-fn first_not_before(keys: &[u64], key: u64) -> usize {
+fn first_not_before(keys: &[u64], key: u64) -> usize
+    ensures { result ≤ length keys.now }
+{
     let mut low = 0usize;
     let mut high = keys.len();
     while low < high {
@@ -802,13 +815,13 @@ fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
         if start & 1 == 0 || end & 1 != 0 || ((end >> 33) & 1) as usize != file || a >= b {
             return None;
         }
-        size[file] += 1;
+        size[file] = size[file].saturating_add(1);
         raise_tail_floor(&mut heaps[file], &mut kept[file], cap, a as u64);
         raise_tail_floor(&mut early_ends[file], &mut ends_kept[file], cap, u64::MAX - b as u64);
     }
     for file in 0..2usize {
         let stop = if ends_kept[file] < cap { u64::MAX } else { u64::MAX - early_ends[file][0] };
-        let values = &mut heaps[file][..kept[file]];
+        let values = &mut heaps[file][..kept[file].min(RARE_TAIL_POINTS)];
         sort::sort(values);
         let mut n = 0usize;
         for i in 0..values.len() {
@@ -832,17 +845,17 @@ fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
         let start = events[2 * i];
         let end = events[2 * i + 1];
         let file = ((start >> 33) & 1) as usize;
-        let n = kept[file];
+        let n = kept[file].min(RARE_TAIL_POINTS);
         let keys = &heaps[file][..n];
         let from = (start >> 1) % ROWS;
         let to = (end >> 1) % ROWS;
         if n > 0 && from <= keys[0] && keys[n - 1] < to {
-            common[file] += 1;
+            common[file] = common[file].wrapping_add(1);
         } else {
             let a = first_not_before(keys, from);
             let b = first_not_before(keys, to);
-            diff[file][a] += 1;
-            diff[file][b] -= 1;
+            diff[file][a] = diff[file][a].wrapping_add(1);
+            diff[file][b] = diff[file][b].wrapping_sub(1);
         }
     }
     let mut answer = [None; 2];
@@ -850,14 +863,14 @@ fn rare_tail_points(events: &[u64], limit: usize) -> Option<[Option<u32>; 2]> {
     for file in 0..2usize {
         let mut live = common[file];
         let mut best = 0i64;
-        for at in 0..kept[file] {
-            live += diff[file][at];
+        for at in 0..kept[file].min(RARE_TAIL_POINTS) {
+            live = live.wrapping_add(diff[file][at]);
             if live > best {
                 best = live;
-                answer[file] = Some(heaps[file][at] as u32);
+                answer[file] = Some((heaps[file][at] % ROWS) as u32);
             }
         }
-        misses += size[file].saturating_sub(best as usize);
+        misses = misses.saturating_add(size[file].saturating_sub(best.unsigned_abs() as usize));
     }
     if misses <= limit { Some(answer) } else { None }
 }
@@ -893,7 +906,7 @@ enum OrderedRange {
 /// Certify the nonempty range sequence on the very same original walk.
 fn next_ordered(vs: &VRegs, walk: &mut Walk, last: &mut u32) -> OrderedRange
     requires { Ranged vs.now × WalkOk vs.now walk.old }
-    ensures { WalkOk vs.now walk.new }
+    ensures { WalkOk vs.now walk.new × (walk.new.left + ordered result ≤ walk.old.left) }
 {
     while let Some(span) = vs.next(walk) {
         if span.start >= span.end {
