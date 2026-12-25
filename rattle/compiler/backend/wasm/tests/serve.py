@@ -359,26 +359,28 @@ for options, level in ([], "dev"), (["-O3"], "o3"):
     check(f"the place in a single build's report, {level}", done.returncode != 0 and report["error_count"] == 1
           and report["diagnostics"][0]["kind"] == "build" and place.get("file") == "game/lib.rt"
           and PRINTING.encode()[place["start_byte"]:place["end_byte"]].startswith(b"println!"), report)
+# A module has no threads, so this stays refused when the compiler learns more operations.
 write("l", {"game/ship.rt": """#![dialect(Rust)]
-pub struct Ship { pub x: f64 }
+use std::thread::Builder; pub struct Ship { pub x: f64 }
 impl Ship {
     pub fn place(&self) -> f64 {
         let near = |by: f64| {
-            (self.x + by)
-                .round()
+            Builder::new()
+                .spawn(move || by)
+                .is_ok()
         };
-        near(0.5)
+        if near(self.x) { 1.0 } else { 0.0 }
     }
 }
 pub trait Shown { fn show(&self) -> u64; }
-impl Shown for Ship { fn show(&self) -> u64 { self.x.round() as u64 } }
+impl Shown for Ship { fn show(&self) -> u64 { Builder::new().spawn(|| 1u8).is_ok() as u64 } }
 """, "game/lib.rt": LIBRARY.replace("static mut_free", "mod ship;\nuse ship::Shown;\nstatic mut_free").replace(
     "frame.len() as u64", "let s = ship::Ship { x: 1.5 };\n    let b: &dyn Shown = &s;\n    frame.len() as u64 + s.place() as u64 + b.show()")})
 for level in ("dev", "o3"):
     answer = service.build("l", **{**library, "level": level})
     places = {(it.get("file"), it.get("line"), it.get("column")) for it in answer.get("errors", [])}
-    check(f"the places of what can't be compiled, {level}", answer["result"] == "failed" and ("game/ship.rt", 7, 18) in places
-          and ("game/ship.rt", 13, 54) in places, answer)
+    check(f"the places of threads, {level}", answer["result"] == "failed" and ("game/ship.rt", 7, 18) in places
+          and ("game/ship.rt", 14, 62) in places, answer)
 write("l", {"constants/lib.rt": CONSTANTS, "game/lib.rt": LIBRARY.replace("frame.len() as u64", 'println!("x"); frame.len() as u64')})
 answer = service.build("b")
 check("a program after it", answer["result"] == "ok" and "exports" not in answer and read(out) == fresh("b"), answer)
