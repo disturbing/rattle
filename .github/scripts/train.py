@@ -17,8 +17,9 @@ A group that passes makes the next one bigger, and one that doesn't halves it. T
 its job `next`, so this needs no store. If the last full run of main has a new failure, only pull requests with the label
 `fixes-main` ride.
 
-A pull request needs no label to ride. A person's OK is needed only if its title has a verdict that asks for one, or if it
-touches the trusted base (both in AI_REVIEWER_RULES.md). The label `reviewed` is that OK, and holds until the next push.
+A pull request needs no label to ride. A person's OK is needed only if its title has a verdict that asks for one, if it
+touches the trusted base (both in AI_REVIEWER_RULES.md), or if a commit of it acknowledges what the contract guard found:
+whoever writes a change can write that line too. The label `reviewed` is that OK, and holds until the next push.
 Who had to leave rides again after a push.
 
 Pull requests that change CI itself don't ride. They would be tested by the rules that they change, and GitHub doesn't
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 REVIEWED, FIXES = "reviewed", "fixes-main"
@@ -81,10 +83,12 @@ def trusted_base(text):
     return re.compile("|".join("".join(parts.get(it) or re.escape(it) for it in re.split(r"(\*\*/|\*\*|\*)", glob)) for glob in globs))
 
 
-def asks_for_a_person(title, files, trusted):
+def asks_for_a_person(title, files, trusted, acknowledges=False):
     """Why a person has to say OK first, or None."""
     if "NEEDS_TRUSTED_BASE_REVIEW" in title:
         return "its title asks for a review of the trusted base"
+    if acknowledges:
+        return "it acknowledges a changed contract itself"
     touched = next((it for it in files if trusted.fullmatch(it)), None)
     return f"it touches the trusted base ({touched})" if touched else None
 
@@ -97,6 +101,8 @@ def why_not(pull, repository, trusted):
         return "it isn't for main"
     if pull["from"] != repository:
         return "it comes from a fork. A maintainer can push it to a branch of this repository"
+    if pull["is_cut"]:
+        return "GitHub doesn't list all of its files or commits, so a person has to merge it"
     ci = [it for it in pull["files"] if it.startswith(".github/") and it != LIST]
     if ci:
         return f"it changes CI ({ci[0]}), so a person has to merge it"
@@ -104,7 +110,7 @@ def why_not(pull, repository, trusted):
         return f"its check `ci` is {pull['check'] or 'missing'} at {pull['head'][:9]}"
     if "REJECT_" in pull["title"]:
         return "its title has a verdict against it"
-    asks = asks_for_a_person(pull["title"], pull["files"], trusted)
+    asks = asks_for_a_person(pull["title"], pull["files"], trusted, pull["acknowledges"])
     if asks and REVIEWED not in pull["labels"]:
         return f"{asks}. A person has to put the label `{REVIEWED}` on it"
     if asks and not pull["reviewed"]:
@@ -126,7 +132,7 @@ def board(pulls, repository, window, main_is_good, trusted):
         if reason:
             waiting.append({"number": pull["number"], "why": reason})
         else:
-            asks = asks_for_a_person(pull["title"], pull["files"], trusted) is not None
+            asks = asks_for_a_person(pull["title"], pull["files"], trusted, pull["acknowledges"]) is not None
             riders.append({it: pull[it] for it in ("number", "title", "head")} | {"asks": asks})
     return riders, waiting
 
@@ -369,17 +375,28 @@ def ready(repository, run=gh):
         head = pull["head"]["sha"]
         checks = lines(f"repos/{repository}/commits/{head}/check-runs?check_name=ci&filter=all&per_page=100", "--jq",
                        ".check_runs[] | select(.app.slug == \"github-actions\") | {at: .started_at, is: (.conclusion // .status)}", run=run)
-        labeled = lines(f"repos/{repository}/issues/{number}/events?per_page=100", "--jq",
-                        f".[] | select(.event == \"labeled\" and .label.name == \"{REVIEWED}\") | .created_at | @json", run=run)
-        # GitHub's own times. A commit's date is whatever its author says.
-        pushed = min((it["at"] for it in checks if it["at"]), default="")
+        events = lines(f"repos/{repository}/issues/{number}/events?per_page=100", "--jq",
+                       ".[] | {event, at: .created_at, label: .label.name}", run=run)
+        labeled = [it["at"] for it in events if it["event"] == "labeled" and it["label"] == REVIEWED]
+        # GitHub's own times. A commit's date is whatever its author says. ci.yml starts within seconds of a push. Only
+        # its runs for this branch count, since another branch may have had the commit before. And a branch may go back
+        # to a commit that it had before.
+        started = lines(f"repos/{repository}/actions/workflows/ci.yml/runs?event=pull_request&branch={quote(pull['head']['ref'], safe='')}"
+                        f"&head_sha={head}&per_page=100", "--jq", ".workflow_runs[] | .created_at | @json", run=run)
+        forced = [it["at"] for it in events if it["event"] == "head_ref_force_pushed"]
+        pushed = max([min(started), *forced]) if started else ""
+        files = lines(f"repos/{repository}/pulls/{number}/files?per_page=100", "--jq", ".[] | [.filename, .previous_filename]", run=run)
+        commits = lines(f"repos/{repository}/pulls/{number}/commits?per_page=100", "--jq", ".[] | .commit.message | @json", run=run)
         told = lines(f"repos/{repository}/issues/{number}/comments?per_page=100", "--jq",
                      ".[] | select(.user.login == \"github-actions[bot]\") | .body | @json", run=run)
         yield {
             "reviewed": bool(pushed) and max(labeled, default="") > pushed, "has_left": any(mark(head) in it for it in told),
             "number": number, "title": pull["title"], "head": head, "draft": pull["draft"], "base": pull["base"]["ref"],
             "from": (pull["head"]["repo"] or {}).get("full_name"), "labels": [it["name"] for it in pull["labels"]],
-            "files": lines(f"repos/{repository}/pulls/{number}/files?per_page=100", "--jq", ".[] | .filename, (.previous_filename // empty) | @json", run=run),
+            "files": [it for both in files for it in both if it],
+            "acknowledges": any("Contract-Change:" in it for it in commits),
+            # It lists 3,000 files and 250 commits at most.
+            "is_cut": len(files) != pull["changed_files"] or len(commits) != pull["commits"],
             "check": max(checks, key=lambda it: it["at"] or "")["is"] if checks else "",
         }
 
@@ -403,8 +420,25 @@ def is_main_good(repository, run=gh):
 
 
 def land(repository, plan, result, run_address, run=gh, root=None):
-    """Merges one after the other. Each time, main has to be where the last one left it."""
-    done, trusted = [], trusted_base(RULES.read_text(encoding="utf-8"))
+    """Merges what passed, starts the full run of it, and tells who had to leave."""
+    done = []
+    try:
+        merge(repository, plan, result, done, run, root)
+    finally:
+        # A push with the workflow's own token starts nothing, so this has to, also if only some of them landed.
+        if done:
+            run("--method", "POST", f"repos/{repository}/actions/workflows/full.yml/dispatches", body={"ref": "main"})
+    riding = {it["number"]: it for it in plan["riders"]}
+    for left in result["left"]:
+        if left["number"] in riding:
+            text = "\n\n".join(letter(left, riding[left["number"]]["head"], plan["main"], run_address))
+            run("--method", "POST", f"repos/{repository}/issues/{left['number']}/comments", body={"body": text})
+    return done
+
+
+def merge(repository, plan, result, done, run, root):
+    """Merges one after the other, into `done`. Each time, main has to be where the last one left it."""
+    trusted = trusted_base(RULES.read_text(encoding="utf-8"))
     if result["landing"]:
         by_number = {it["number"]: it for it in plan["riders"]}
         # The result comes from a machine that ran their code, so only the numbers and the hash are taken from it.
@@ -430,13 +464,7 @@ def land(repository, plan, result, run_address, run=gh, root=None):
             done.append(rider["number"])
         landed = json.loads(run(f"repos/{repository}/git/commits/{at}"))["tree"]["sha"]
         if landed != tree:
-            raise Stop(f"main has the tree {landed[:9]} now, and {tree[:9]} passed. Start full.yml by hand")
-    riding = {it["number"]: it for it in plan["riders"]}
-    for left in result["left"]:
-        if left["number"] in riding:
-            text = "\n\n".join(letter(left, riding[left["number"]]["head"], plan["main"], run_address))
-            run("--method", "POST", f"repos/{repository}/issues/{left['number']}/comments", body={"body": text})
-    return done
+            raise Stop(f"main has the tree {landed[:9]} now, and {tree[:9]} passed. The full run shows whether it is good")
 
 
 # ---- The commands

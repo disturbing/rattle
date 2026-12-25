@@ -709,7 +709,8 @@ class Riding(unittest.TestCase):
 
     def pull(self, number, **other):
         return {"number": number, "title": "", "head": "c0ffee", "draft": False, "base": "main", "from": "o/r", "labels": [],
-                "files": ["rattle/a.rt"], "check": "success", "reviewed": False, "has_left": False} | other
+                "files": ["rattle/a.rt"], "check": "success", "reviewed": False, "has_left": False, "acknowledges": False,
+                "is_cut": False} | other
 
     TRUSTED = train.trusted_base("### Trusted base → `X`\n\n```\nrattle/logic/**\nlib/**/specs/**\none.sh\n```\n")
 
@@ -736,36 +737,56 @@ class Riding(unittest.TestCase):
         asks, touches, ok = {"title": "NEEDS_TRUSTED_BASE_REVIEW: t"}, {"files": ["a", "one.sh"]}, {"labels": [train.REVIEWED], "reviewed": True}
         for pull, reason in [({}, None), (asks, "its title asks"), (touches, "it touches the trusted base"), (asks | ok, None), (touches | ok, None),
                              (touches | ok | {"reviewed": False}, "pushed to after"), (touches | {"reviewed": True}, "has to put the label"),
-                             (ok | {"title": "REJECT_POLICY: t"}, "against it"), ({"has_left": True}, "after a push")]:
+                             (ok | {"title": "REJECT_POLICY: t"}, "against it"), ({"has_left": True}, "after a push"),
+                             ({"acknowledges": True}, "acknowledges a changed contract"), ({"acknowledges": True} | ok, None),
+                             ({"is_cut": True} | ok, "doesn't list all")]:
             found = train.why_not(self.pull(1, **pull), "o/r", self.TRUSTED)
             self.assertIn(reason, found) if reason else self.assertIsNone(found)
-        riders, _ = train.board([self.pull(1), self.pull(2, **touches, **ok)], "o/r", 3, True, self.TRUSTED)
-        self.assertEqual([it["asks"] for it in riders], [False, True])
+        riders, _ = train.board([self.pull(1), self.pull(2, **touches, **ok), self.pull(3, acknowledges=True, **ok)], "o/r", 3, True, self.TRUSTED)
+        self.assertEqual([it["asks"] for it in riders], [False, True, True])
+
+    def ready(self, events=(), told="other", messages=("a", "b"), files=(("a", None), ("b", "c")), started=("t1", "t3"), **pull):
+        """What `ready` makes of GitHub's answers for one pull request."""
+        answers = {
+            "/check-runs": [{"at": "2", "is": "failure"}, {"at": "1", "is": "success"}],
+            "/events": [{"event": event, "at": at, "label": label} for event, at, label in events],
+            "/comments": ["\n\n".join(train.letter({"after": [], "failures": {}}, told, "main", "run"))],
+            "/files": files, "/commits?": messages, "/pulls?": [7], "/ci.yml/runs": started,
+        }
+        one = {"head": {"sha": "h", "ref": "a/b", "repo": None}, "title": "t", "draft": False, "base": {"ref": "main"}, "labels": [],
+               "changed_files": 2, "commits": 2} | pull
+        self.asked = []
+
+        def gh(*words):
+            address = words[1] if words[0] == "--paginate" else words[0]
+            self.asked.append(address)
+            return next(("\n".join(json.dumps(it) for it in listed) for part, listed in answers.items() if part in address), json.dumps(one))
+
+        return next(iter(train.ready("o/r", gh)))
 
     def test_what_ci_said_last_counts(self):
-        def gh(*words):
-            if "check-runs" in words[1]:
-                return "\n".join(json.dumps(it) for it in [{"at": "2", "is": "failure"}, {"at": "1", "is": "success"}])
-            if "/events" in words[1]:
-                return "\n".join(json.dumps(it) for it in labeled)
-            if "/comments" in words[1]:
-                return json.dumps("\n\n".join(train.letter({"after": [], "failures": {}}, told, "main", "run")))
-            if "/files" in words[1]:
-                return '"a"\n"b"'
-            if "/pulls?" in words[1]:
-                return "7"
-            return json.dumps({"head": {"sha": "h", "repo": None}, "title": "t", "draft": False, "base": {"ref": "main"}, "labels": []})
+        found = self.ready()
+        self.assertEqual((found["check"], found["files"], found["from"]), ("failure", ["a", "b", "c"], None))
+        self.assertEqual((found["reviewed"], found["has_left"], found["acknowledges"], found["is_cut"]), (False, False, False, False))
+        self.assertTrue(self.ready(told="h")["has_left"])
 
-        def ready():
-            return list(train.ready("o/r", lambda *words: gh(*(words if words[0] == "--paginate" else ("", *words)))))
+    def test_a_review_holds_until_the_next_push(self):
+        ok, forced = ("labeled", "t2", train.REVIEWED), ("head_ref_force_pushed", "t3", None)
+        # The first run began with the push. A second one doesn't undo a review.
+        self.assertTrue(self.ready([ok])["reviewed"])
+        self.assertTrue(any("branch=a%2Fb&head_sha=h&" in it for it in self.asked), "only runs of this branch")
+        self.assertFalse(self.ready([("labeled", "t0", train.REVIEWED)])["reviewed"])
+        self.assertFalse(self.ready([("labeled", "t2", "other")])["reviewed"])
+        self.assertFalse(self.ready([ok], started=[])["reviewed"], "nobody knows when it was pushed")
+        self.assertFalse(self.ready([ok, forced])["reviewed"], "back to a commit from before the review")
+        self.assertTrue(self.ready([ok, forced, ("labeled", "t4", train.REVIEWED)])["reviewed"])
 
-        labeled, told = [], "other"
-        found = ready()
-        self.assertEqual((found[0]["reviewed"], found[0]["has_left"]), (False, False))
-        # A second run of the check doesn't undo a review, and a push does.
-        for labeled, told, both in [(["1.5"], "h", (True, True)), (["0.5"], "h", (False, True))]:
-            self.assertEqual((ready()[0]["reviewed"], ready()[0]["has_left"]), both)
-        self.assertEqual((found[0]["check"], found[0]["files"], found[0]["from"]), ("failure", ["a", "b"], None))
+    def test_who_acknowledges_a_contract_needs_a_person(self):
+        self.assertTrue(self.ready(messages=["a", "b\n\nContract-Change: 0123456789abcdef because"])["acknowledges"])
+
+    def test_a_list_that_is_cut_is_noticed(self):
+        self.assertTrue(self.ready(changed_files=3)["is_cut"])
+        self.assertTrue(self.ready(commits=251)["is_cut"])
 
 
 class Landing(Tree):
@@ -808,6 +829,9 @@ class Landing(Tree):
         plan = {"main": self.main, "riders": self.riders}
         return train.land("o/r", plan, {"landing": riders, "left": list(left), "tree": tree}, "https://run", self.gh, self.root)
 
+    def full_runs(self):
+        return [body for words, body in self.calls if words[-1].endswith("/full.yml/dispatches")]
+
     def merges(self):
         return [body["commit_title"] for words, body in self.calls if words[-1].endswith("/merge")]
 
@@ -820,6 +844,7 @@ class Landing(Tree):
         left = {"number": 3, "failures": {"//t:t (test)": ["bad @someone"]}, "after": [1, 2]}
         self.assertEqual(self.land([1, 2], [left]), [1, 2])
         self.assertEqual(self.merges(), ["t1 (#1)", "t2 (#2)"])
+        self.assertEqual(self.full_runs(), [{"ref": "main"}])
         text = next(body["body"] for words, body in self.calls if words[-1].endswith("/issues/3/comments"))
         self.assertIn("together with #1, #2", text)
         self.assertIn("```\nbad @someone\n```", text)
@@ -842,7 +867,13 @@ class Landing(Tree):
         self.riders[1] |= {"since": {}, "asks": True}
         with self.assertRaisesRegex(train.Stop, "#2 changed"):
             self.land([2])
-        self.assertEqual(self.merges(), [])
+        self.assertEqual((self.merges(), self.full_runs()), ([], []))
+        self.riders[1]["now"] = "pushed since"
+        with self.assertRaisesRegex(train.Stop, r"#2 changed.*Landed before that: \[1\]"):
+            self.land([1, 2])
+        self.assertEqual((self.merges(), self.full_runs()), (["t1 (#1)"], [{"ref": "main"}]), "what did land is tested")
+        del self.riders[1]["now"]
+        self.at = self.main
         self.riders[1]["labels"] = [{"name": train.REVIEWED}]
         self.assertEqual(self.land([2]), [2])
 

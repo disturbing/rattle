@@ -131,7 +131,7 @@ def train(name, workflow):
         if "secrets." in json.dumps(job) or environment(job) is not None:
             yield f"job {job_id} must not take a secret"
         granted = writes(job.get("permissions"))
-        if granted and (job_id != "land" or not granted.items() <= {"contents": "write", "pull-requests": "write"}.items()):
+        if granted and (job_id != "land" or not granted.items() <= {"contents": "write", "pull-requests": "write", "actions": "write"}.items()):
             yield f"job {job_id} must not have a right to write"
         if granted and (LANDS not in str(job.get("if")) or job.get("runs-on") != "ubuntu-latest"):
             yield f"job {job_id} must need {LANDS}, and run on ubuntu-latest"
