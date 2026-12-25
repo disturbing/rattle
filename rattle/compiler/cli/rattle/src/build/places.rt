@@ -1,0 +1,67 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where in the sources a module of WebAssembly gets what it can't have: the call in the program's own code that leads
+//! there. The MIR has no places, so the function is checked again, which only a build that fails pays for.
+
+use super::crates::Crate;
+use super::kept::Kept;
+use super::round::{self, Bases};
+use super::wasm::Unmade;
+use super::Failure;
+use cli::arguments::Arguments;
+use cli::render;
+use driver::Scratches;
+use pool::Pool;
+
+/// The errors, each at its place if one of these crates has it. They have to be checked.
+#[never_panics]
+pub fn failure_in(crates: &[Option<Kept>], unmade: &Unmade) -> Failure {
+    if unmade.ways.is_empty() {
+        return Failure::from(unmade.text.clone());
+    }
+    let (mut diagnostics, mut entries) = (Vec::new(), Vec::new());
+    for way in unmade.ways.iter().take(limits::MAX_PRINTED_ERRORS) {
+        let mut is_found = false;
+        // A closure is no item, but the function around it is.
+        for (index, caller) in way.functions.iter().enumerate().take(way.own.saturating_add(1)).rev() {
+            let callees = way.functions.get(index.saturating_add(1)..).unwrap_or(&[]);
+            for kept in crates.iter().flatten() {
+                if let Some((session, found)) = kept.error_at_call(*caller, callees, &way.text)
+                    && let Some(first) = found.first()
+                {
+                    diagnostics.push(render::json_diagnostic(session, first, "build"));
+                    entries.push(render::json_placed(session, first, "build"));
+                    is_found = true;
+                    break;
+                }
+            }
+            if is_found {
+                break;
+            }
+        }
+        if !is_found {
+            diagnostics.push(render::json_build_diagnostic(&way.text));
+            entries.push(render::json_entry("build", &way.text, None));
+        }
+    }
+    Failure::of_module(unmade.text.clone(), &diagnostics, entries, unmade.ways.len())
+}
+
+/// The same for a build that has kept nothing: it checks the crates once more.
+#[never_panics]
+#[unconfined]
+pub fn failure_afresh(arguments: &Arguments<'_>, listed: &[Crate<'_>], unmade: Unmade, pool: &Pool) -> Failure {
+    if unmade.ways.is_empty() {
+        return Failure::from(unmade.text);
+    }
+    let (scratches, mut crates, mut bases) = (Scratches::new(), Vec::new(), Bases::new());
+    for it in listed {
+        crates.push(Some(Kept::new(it, arguments, scratches.share())));
+    }
+    // They had no errors a moment ago. If they have some now, there are no places.
+    match round::run_arm64(listed, &mut crates, &mut bases, None, pool) {
+        Ok(_) => failure_in(&crates, &unmade),
+        Err(_) => Failure::from(unmade.text),
+    }
+}

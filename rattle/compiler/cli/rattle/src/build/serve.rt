@@ -14,7 +14,7 @@ use super::incremental::module_afresh;
 use super::kept::Kept;
 use super::place::Place;
 use super::round::{self, Bases, STOPPED};
-use super::{Failure, wasm};
+use super::{Failure, places, wasm};
 use crate::kept_library;
 use arm64_macos::sha256::sha256;
 use cli::arguments::{Arguments, Target};
@@ -569,8 +569,17 @@ impl Session {
             foreign.extend(names.iter().cloned());
         }
         let module = match self.code.module(&arguments, &units, &foreign, Some(stop), pool) {
-            Some(outcome) => outcome?,
-            None => module_afresh(&arguments, &units, &foreign, pool)?,
+            Some(outcome) => outcome,
+            None => module_afresh(&arguments, &units, &foreign, pool),
+        };
+        let module = match module {
+            Ok(module) => module,
+            Err(unmade) if unmade.text.as_str() == STOPPED => return Err(Stop::Cancelled),
+            Err(unmade) => {
+                let failure = places::failure_in(&self.crates, &unmade);
+                let (entries, count) = failure.entries();
+                return Err(Stop::Failed(entries.to_vec(), count));
+            }
         };
         round::go_on(Some(stop))?;
         let compiled = milliseconds();

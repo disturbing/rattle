@@ -3,6 +3,7 @@
 
 //! Builds an executable from all its crates' MIR, as a verdict does, but with no proofs.
 
+use super::wasm::Unmade;
 use crate::{config, proved};
 use backend::Program;
 use cli::arguments::{Arguments, Target};
@@ -20,7 +21,7 @@ pub fn write_executable(
     arguments: &Arguments<'_>,
     bodies: &[Bodies],
     pool: &Pool,
-) -> Result<(), String> {
+) -> Result<(), Unmade> {
     let (mut crates, mut foreign) = (Vec::new(), Vec::new());
     for it in bodies {
         crates.push(unit_of(it)?);
@@ -46,7 +47,7 @@ pub fn write_executable(
         if let Some(path) = arguments.about_output {
             disk::write(path, made.told().as_bytes())?;
         }
-        return disk::write(arguments.output, &made.module);
+        return Ok(disk::write(arguments.output, &made.module)?);
     }
     let arm64_os = match arguments.target {
         Target::Arm64Macos => Some(arm64_macos::Arm64Os::Macos),
@@ -55,22 +56,22 @@ pub fn write_executable(
     };
     if let Some(os) = arm64_os {
         let image = proved::arm64_image(os, arguments, program, arguments.image, pool)?;
-        return disk::write_executable_bytes(arguments.output, &image);
+        return Ok(disk::write_executable_bytes(arguments.output, &image)?);
     }
 
     let message = match proved::build(arguments, program, config::of(arguments), pool) {
-        Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
+        Ok(built) => return Ok(disk::write_executable(arguments.output, &built.bytes)?),
         Err(message) => message,
     };
 
     // The link knows such a function only by its id.
     if let Some(name) = Bodies::undefined(bodies, main) {
-        return Err(format!("error: {}", messages::undefined(name.as_str())));
+        return Err(Unmade::from(format!("error: {}", messages::undefined(name.as_str()))));
     }
     if foreign.is_empty() {
-        return Err(message);
+        return Err(Unmade::from(message));
     }
-    Err(format!("{message}\n{FOR_FOREIGN_CODE}"))
+    Err(Unmade::from(format!("{message}\n{FOR_FOREIGN_CODE}")))
 }
 
 #[never_panics]

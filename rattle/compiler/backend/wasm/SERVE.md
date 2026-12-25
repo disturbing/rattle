@@ -92,8 +92,10 @@ written beside the output and then renamed, so a reader sees the old module or t
   can differ.
 - `code` is one of `syntax`, `resolve`, `type`, `trait`, `borrow`, `elaboration`, `lowering`, `compile`, `load`, `build`,
   `internal`. There are no finer codes in the compiler today.
-- A `load` error, for a file that can't be read or that leads out of the folder, has `file` but no line. A `build` error
-  has `"file":null`.
+- A `load` error, for a file that can't be read or that leads out of the folder, has `file` but no line.
+- A `build` error is about something that the module can't have, such as a system call in a library module. It is at the
+  call in the request's own crates that leads there, or at the function, if no call in it names the next one, as through a
+  trait. Other `build` errors have `"file":null`.
 - `macros`: where the macro calls are that led to the place, each with the same fields.
 - After a failed build the last good module stays at `output`. (`--incremental` removes it.)
 - The compiler has no warnings today, so `warnings` is always empty.

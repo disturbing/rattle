@@ -4,13 +4,13 @@
 //! One item at a time, for proofs. Call these after [`Session::check`] has found no errors.
 
 use crate::batch::{Batch, Member};
-use crate::error::Failure;
+use crate::error::{Diagnostic, Error, Failure};
 use crate::evaluate::Loaded;
 use crate::outputs::{Errors, errors_of};
 use crate::scope::Scope;
 use crate::scope::reals::with_made_items;
 use crate::{Session, macros, passes};
-use base::ItemId;
+use base::{ItemId, Span};
 use codegen::Unit;
 use elaborate::Elaborated;
 use mir::PackedDeclaration;
@@ -111,6 +111,55 @@ impl Session {
                 origins,
             }),
         )))
+    }
+
+    /// An error with this text where a function calls the first of these that it does, or at the function if it calls none
+    /// by itself. It is empty for a function that the crate doesn't have as an item.
+    pub fn error_at_call(&self, caller: ItemId, callees: &[ItemId], text: &str) -> Vec<Diagnostic> {
+        let Some((_, found)) = self.member(caller) else {
+            return Vec::new();
+        };
+        let member = Member::new(caller, found.source, found.written.clone());
+        let at_item = Failure::at_item(caller, Error::Types(String::from(text)));
+        let failure = match self.call_in(&member, callees) {
+            Ok(Some(span)) => {
+                let error = Failure::new(caller, span, Error::Types(String::from(text)));
+                error.counted_from(member.span.start())
+            }
+            Ok(None) => at_item,
+            Err(_unexpanded) => {
+                let mut scratch = syntax::Scratch::new();
+                match macros::expand_body(&self.passes.scope, &member, &mut scratch, &mut None) {
+                    Ok((expanded, origins)) => match self.call_in(&expanded, callees) {
+                        Ok(Some(span)) => {
+                            let error = Failure::new(caller, span, Error::Types(String::from(text)));
+                            macros::found_in(
+                                error.counted_from(expanded.span.start()),
+                                macros::ExpandedBody::new(&expanded, origins),
+                            )
+                        }
+                        _ => at_item,
+                    },
+                    Err(_) => at_item,
+                }
+            }
+        };
+        errors_of(self, failure)
+    }
+
+    /// Checks the body again, and finds the call in its tree. It fails if the body has a macro to expand.
+    fn call_in(&self, member: &Member, callees: &[ItemId]) -> Result<Option<Span>, Failure> {
+        let mut scratch = self.passes.scratches.take();
+        let bodies = passes::lowered_bodies(&self.passes.scope, &mut scratch, member);
+        let found = match &bodies {
+            Ok(Some(_)) => passes::locations::call_of(member, scratch.typeck.tree(), callees),
+            _ => None,
+        };
+        self.passes.scratches.give_back(scratch);
+        match bodies {
+            Err(failure) if failure.is_unexpanded() => Err(failure),
+            _ => Ok(found),
+        }
     }
 
     /// Each constant that has no static, so that every use runs its body. It comes with the static that

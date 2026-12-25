@@ -25,20 +25,30 @@ pub fn json_errors(session: &Session, errors: &[Diagnostic]) -> String {
         if index != 0 {
             report.push(',');
         }
-        report.push_str("{\"severity\":\"error\",\"kind\":");
-        json_string(&mut report, error_kind(found.error()));
-        report.push_str(",\"message\":");
-        json_string(&mut report, &messages::error_about(found.error(), found.name()));
-        report.push_str(",\"location\":");
-        json_location(&mut report, session, found.module(), found.span());
-        report.push_str(",\"macro_expansion\":[");
-        for (index, &(module, span)) in found.in_macros().iter().enumerate() {
-            if index != 0 {
-                report.push(',');
-            }
-            json_location(&mut report, session, module, span);
+        report.push_str(&json_diagnostic(session, found, error_kind(found.error())));
+    }
+    report.push_str("]}");
+    report
+}
+
+/// The report of an error that isn't the front end's, at the places that it has. Each is as `json_diagnostic` gives it.
+pub fn json_report(diagnostics: &[String], count: usize) -> String {
+    format!("{{\"version\":1,\"error_count\":{count},\"diagnostics\":[{}]}}", diagnostics.join(","))
+}
+
+pub fn json_diagnostic(session: &Session, found: &Diagnostic, kind: &str) -> String {
+    let mut report = String::from("{\"severity\":\"error\",\"kind\":");
+    json_string(&mut report, kind);
+    report.push_str(",\"message\":");
+    json_string(&mut report, &messages::error_about(found.error(), found.name()));
+    report.push_str(",\"location\":");
+    json_location(&mut report, session, found.module(), found.span());
+    report.push_str(",\"macro_expansion\":[");
+    for (index, &(module, span)) in found.in_macros().iter().enumerate() {
+        if index != 0 {
+            report.push(',');
         }
-        report.push_str("]}");
+        json_location(&mut report, session, module, span);
     }
     report.push_str("]}");
     report
@@ -49,22 +59,27 @@ pub fn json_errors(session: &Session, errors: &[Diagnostic]) -> String {
 pub fn json_entries(session: &Session, errors: &[Diagnostic]) -> Vec<String> {
     let mut entries = Vec::new();
     for found in errors.iter().take(limits::MAX_PRINTED_ERRORS) {
-        let mut entry = String::from("{\"code\":");
-        json_string(&mut entry, error_kind(found.error()));
-        entry.push_str(",\"text\":");
-        json_string(&mut entry, &messages::error_about(found.error(), found.name()));
-        entry.push(',');
-        json_place(&mut entry, session, found.module(), found.span());
-        entry.push_str(",\"macros\":[");
-        for (index, &(module, span)) in found.in_macros().iter().enumerate() {
-            entry.push_str(if index == 0 { "{" } else { ",{" });
-            json_place(&mut entry, session, module, span);
-            entry.push('}');
-        }
-        entry.push_str("]}");
-        entries.push(entry);
+        entries.push(json_placed(session, found, error_kind(found.error())));
     }
     entries
+}
+
+/// One such object, with this for its `code`.
+pub fn json_placed(session: &Session, found: &Diagnostic, code: &str) -> String {
+    let mut entry = String::from("{\"code\":");
+    json_string(&mut entry, code);
+    entry.push_str(",\"text\":");
+    json_string(&mut entry, &messages::error_about(found.error(), found.name()));
+    entry.push(',');
+    json_place(&mut entry, session, found.module(), found.span());
+    entry.push_str(",\"macros\":[");
+    for (index, &(module, span)) in found.in_macros().iter().enumerate() {
+        entry.push_str(if index == 0 { "{" } else { ",{" });
+        json_place(&mut entry, session, module, span);
+        entry.push('}');
+    }
+    entry.push_str("]}");
+    entry
 }
 
 /// Of an error that is at no line of a source.
@@ -110,11 +125,14 @@ fn line_and_column(source: &[u8], at: usize) -> (usize, usize) {
 }
 
 pub fn json_build_error(text: &str) -> String {
-    let mut report = String::from(
-        "{\"version\":1,\"error_count\":1,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"build\",\"message\":",
-    );
+    json_report(&[json_build_diagnostic(text)], 1)
+}
+
+/// One at no place.
+pub fn json_build_diagnostic(text: &str) -> String {
+    let mut report = String::from("{\"severity\":\"error\",\"kind\":\"build\",\"message\":");
     json_string(&mut report, text);
-    report.push_str(",\"location\":null,\"macro_expansion\":[]}]}");
+    report.push_str(",\"location\":null,\"macro_expansion\":[]}");
     report
 }
 

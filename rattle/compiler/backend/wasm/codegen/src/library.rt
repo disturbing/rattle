@@ -656,11 +656,11 @@ pub struct Step {
     pub next: Vec<usize>,
 }
 
-fn reason_of(made: &Made) -> Option<String> {
+fn reason_of(made: &Made, is_program: bool) -> Option<String> {
     let Contents::Function { is_stub, starts_thread, builds_tables, system_calls, .. } = &made.contents else {
         return None;
     };
-    let others: Vec<&str> = system_calls.iter().map(|it| it.as_str()).filter(|it| *it != REPORT).collect();
+    let others: Vec<&str> = system_calls.iter().map(|it| it.as_str()).filter(|it| !is_program && *it != REPORT).collect();
     if *is_stub || *builds_tables {
         Some(String::from("`--target wasm32` can't compile it yet"))
     } else if *starts_thread {
@@ -674,7 +674,9 @@ fn reason_of(made: &Made) -> Option<String> {
 
 /// All that lies between the first of these, which are the exports, and what the module can't have. It is empty if there
 /// is no such thing.
-pub fn refused(things: &Things, callees: &[u32], exports: usize) -> Vec<Step> {
+///
+/// A program may make system calls, so there `is_program`.
+pub fn refused(things: &Things, callees: &[u32], exports: usize, is_program: bool) -> Vec<Step> {
     let firsts: Vec<u32> = callees.iter().copied().take(exports).collect();
     let reached = things.reached_from(&firsts);
     let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -684,7 +686,7 @@ pub fn refused(things: &Things, callees: &[u32], exports: usize) -> Vec<Step> {
         for name in &made.names {
             callers.entry(*name).or_insert(Vec::new()).push(*it);
         }
-        if reason_of(made).is_some() {
+        if reason_of(made, is_program).is_some() {
             waiting.push(*it);
         }
     }
@@ -718,7 +720,7 @@ pub fn refused(things: &Things, callees: &[u32], exports: usize) -> Vec<Step> {
         };
         let (mut reason, mut next) = (None, Vec::new());
         if let Some(made) = things.made(*it) {
-            reason = reason_of(made);
+            reason = reason_of(made, is_program);
             for name in &made.names {
                 if let (true, Some(place)) = (leads.contains(name), places.get(name)) {
                     next.push(*place);

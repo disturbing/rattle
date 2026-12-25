@@ -304,6 +304,23 @@ fn blamed(scope: &Scope, member: &Member, tree: &Tree, kind: ExprKind, span: Spa
     }
 }
 
+/// The first call of the first of these functions that the body calls: from the method's name, if it is written so.
+pub fn call_of(member: &Member, tree: &Tree, callees: &[ItemId]) -> Option<Span> {
+    for wanted in callees {
+        for node in tree.nodes() {
+            if let ExprKind::Call(Callee::Item(id, _) | Callee::Dyn(id, _), arguments) = node.0
+                && id == *wanted
+            {
+                let end = node.2.start().saturating_add(node.2.len());
+                let text = member.file().source().as_str().get(..end as usize)?;
+                let start = method_after(text, tree.first_span(arguments)).unwrap_or(node.2.start());
+                return Some(Span::new(start, end.saturating_sub(start)));
+            }
+        }
+    }
+    None
+}
+
 fn may_fail(op: BinaryOp) -> bool {
     use BinaryOp::{Add, Div, Mul, Rem, Shl, Shr, Sub};
 

@@ -23,6 +23,28 @@ use wasm32::{
 /// How many functions a message names.
 const MOST_NAMED: usize = 10;
 
+/// Why there is no module.
+#[derive(Drop)]
+pub struct Unmade {
+    pub text: String,
+    /// For something that the module can't have: what leads there.
+    pub ways: Vec<wasm_library::Way>,
+}
+
+impl From<String> for Unmade {
+    #[never_panics]
+    fn from(text: String) -> Self {
+        Unmade { text, ways: Vec::new() }
+    }
+}
+
+impl From<Unmade> for String {
+    #[never_panics]
+    fn from(it: Unmade) -> Self {
+        it.text
+    }
+}
+
 /// A module, and what a host has to know of it if it is a library.
 #[derive(Drop)]
 pub struct Made {
@@ -129,12 +151,12 @@ fn named(names: Names<'_>, ids: &[ItemId]) -> String {
 
 #[never_panics]
 #[unconfined]
-pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Made, String> {
+pub fn module(arguments: &Arguments<'_>, program: Program<'_>, pool: &Pool) -> Result<Made, Unmade> {
     let outcome = module_from(arguments, program, is_o3(arguments), pool);
     // The optimizer has put some functions into others, so the way to a refused call is clearer without it.
     if is_o3(arguments)
-        && let Err(text) = &outcome
-        && text.starts_with(wasm_library::REFUSED)
+        && let Err(unmade) = &outcome
+        && unmade.text.starts_with(wasm_library::REFUSED)
         && let Err(clearer) = module_from(arguments, program, false, pool)
     {
         return Err(clearer);
@@ -149,7 +171,7 @@ fn module_from(
     program: Program<'_>,
     is_optimized: bool,
     pool: &Pool,
-) -> Result<Made, String> {
+) -> Result<Made, Unmade> {
     let units = worded(arguments, wasm32_input::units(program, is_optimized, pool))?;
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     for unit in &units {
@@ -210,7 +232,7 @@ impl State {
         foreign: &[Name],
         stop: Option<&AtomicBool>,
         pool: &Pool,
-    ) -> Option<Result<Made, String>> {
+    ) -> Option<Result<Made, Unmade>> {
         if is_o3(arguments) {
             return None;
         }
@@ -219,7 +241,7 @@ impl State {
         if arguments.is_wasm_library {
             exports = match wasm_library::exports_in_units(arguments, crates.iter().map(|it| &**it)) {
                 Ok(found) => found,
-                Err(text) => return Some(Err(text)),
+                Err(text) => return Some(Err(Unmade::from(text))),
             };
             all.push(self.first_unit(arguments, &exports));
         }
@@ -278,7 +300,7 @@ fn finished(
     texts: Names<'_>,
     kept: &mut wasm32::Kept,
     pool: &Pool,
-) -> Result<Made, String> {
+) -> Result<Made, Unmade> {
     let rewrites = if is_o3(arguments) { Rewrites::SinkingAndChecks } else { Rewrites::None };
     let mut listed = Vec::new();
     for it in exports {
@@ -300,35 +322,40 @@ fn finished(
         Ok(built) => built,
         Err(Error::Main) => {
             let main = format!("{}::main", arguments.crate_name);
-            return Err(format!("error: {}", messages::no_main(&main)));
+            return Err(Unmade::from(format!("error: {}", messages::no_main(&main))));
         }
-        Err(Error::Stopped) => return Err(String::from(STOPPED)),
+        Err(Error::Stopped) => return Err(Unmade::from(String::from(STOPPED))),
         Err(Error::Export(id, text)) => {
             let symbol = exports.iter().find(|it| it.function == id).map_or("", |it| it.symbol.as_str());
-            return Err(format!("error: no host can call `{symbol}` in a module of WebAssembly: it {text}"));
+            return Err(Unmade::from(format!("error: no host can call `{symbol}` in a module of WebAssembly: it {text}")));
         }
-        Err(error) => return Err(format!("error: no module of WebAssembly: {}", error.text())),
+        Err(error) => return Err(Unmade::from(format!("error: no module of WebAssembly: {}", error.text()))),
     };
+    let mut ways = Vec::new();
     if !built.refused.is_empty() {
         let mut ids = Vec::new();
         for it in &built.refused {
             ids.extend(it.function);
         }
-        if let Some(text) = wasm_library::refusal(arguments, &built.refused, exports.len(), &texts.all_of(&ids)) {
-            return Err(text);
-        }
+        let firsts = if arguments.is_wasm_library { exports.len() } else { 1 };
+        ways = wasm_library::ways(arguments, &built.refused, firsts, &texts.all_of(&ids));
+    }
+    if arguments.is_wasm_library
+        && let Some(text) = wasm_library::refusal(&ways)
+    {
+        return Err(Unmade { text, ways });
     }
     if !built.reachable_stubs.is_empty() {
         let names = named(texts, &built.reachable_stubs);
-        return Err(format!(
-            "error: the program reaches functions that `--target wasm32` can't compile yet:{names}"
-        ));
+        let text = format!("error: the program reaches functions that `--target wasm32` can't compile yet:{names}");
+        return Err(Unmade { text, ways });
     }
     if !built.starting_threads.is_empty() {
         let names = named(texts, &built.starting_threads);
-        return Err(format!(
+        let text = format!(
             "error: `--target wasm32` has no threads, and the program reaches code that starts one:{names}"
-        ));
+        );
+        return Err(Unmade { text, ways });
     }
     if built.other_stubs.len() > 0 {
         disk::note(&format!(
