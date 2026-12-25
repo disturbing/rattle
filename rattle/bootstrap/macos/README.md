@@ -188,7 +188,9 @@ rattle verdict --crate-name NAME --target arm64-macos --output NAME --checked-lo
 
 A program over `core` also needs `--interface $R/lib/arm64-macos/core.rti --contracts $R/proofs/core.contracts` for its theorem, and `$R/proofs/core.theorem` before its own for its verdict. As above, the verdict covers the MIR and not the ARM64 code.
 
-`lib/` has the compiled library for each of the targets x86_64-linux, arm64-macos and aarch64-linux. Name the target in `--target` and take the library from its folder.
+A program over `std` needs that for all seven crates, in the order `core os access global alloc heap std`.
+
+`lib/` has the compiled library for each of the targets x86_64-linux, arm64-macos, aarch64-linux and wasm32. Name the target in `--target` and take the library from its folder. With `--target wasm32 --wasm-library`, take it from `lib/wasm32-library`.
 
 To make a release, build the compiler as above and commit everything. Then:
 
@@ -197,13 +199,12 @@ P=rattle/bootstrap/release/package.py
 python3 $P notices build/notices
 python3 $P pack --system arm64-macos --compiler build/rattle --notices build/notices dist
 tar -xJf dist/rattle-*-arm64-macos.tar.xz -C build
-python3 rattle/bootstrap/macos/prove_library.py --interfaces build/rattle-*-arm64-macos/lib/arm64-macos build/library-proofs \
-  core os access global alloc heap  # not std: three of its functions have goals that AnTT doesn't prove
+python3 rattle/bootstrap/macos/prove_library.py --interfaces build/rattle-*-arm64-macos/lib/arm64-macos build/library-proofs
 python3 $P pack-proofs --system arm64-macos --proofs build/library-proofs --checked build/logic-cache/checked_linux_logic dist
 python3 $P finish dist
 ```
 
-`finish` writes `install.sh` and `SHA256SUMS` for all archives in the folder, so those of other systems go there first. `test_install.py` tests the installer without a release.
+`finish` writes `install.sh` and `SHA256SUMS` for all archives in the folder, so those of other systems go there first. For x86-64 Linux, start the workflow `release-linux` with the commit: it packs the compiler that passed every test there, makes the proofs and, if asked, the archive for processors without AVX2. `arm64-linux-release` does the same for ARM64 Linux. `test_install.py` tests the installer without a release, and `test_release.sh` a release on Linux.
 
 ## Architecture Highlights
 
