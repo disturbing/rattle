@@ -152,23 +152,24 @@ pub fn check_module_segment(segment: &str) -> Result<(), String> {
 
 /// [`check_module_name`]'s test of `seg`, one segment of `name`, which holds no dot. The error quotes `name`.
 fn check_segment(name: &str, seg: &str) -> Result<(), String> {
+    let shown = written_out(name);
     if seg.is_empty() {
-        return Err(format!("`{name}` has an empty segment"));
+        return Err(format!("`{shown}` has an empty segment"));
     }
     if seg == "deriving" {
         return Err(format!(
-            "`{name}`: `deriving` cannot be a module name segment: it is a reserved word"
+            "`{shown}`: `deriving` cannot be a module name segment: it is a reserved word"
         ));
     }
     if seg.contains(antt_text::atoms::HOLE) {
         return Err(format!(
-            "`{name}`: `◌` cannot stand in a module name (it marks an operator's argument place)"
+            "`{shown}`: `◌` cannot stand in a module name (it marks an operator's argument place)"
         ));
     }
     // (the loader takes the longest beginning of a `use` path that is a module, and would take `a.b.*` for this one)
     if seg == "*" {
         return Err(format!(
-            "`{name}`: `*` cannot be a module name segment (`from a.b use *` brings every name of the module `a.b`)"
+            "`{shown}`: `*` cannot be a module name segment (`from a.b use *` brings every name of the module `a.b`)"
         ));
     }
     // a segment is a run of the lexer's name characters, so that an `import` can write it, minus
@@ -179,7 +180,7 @@ fn check_segment(name: &str, seg: &str) -> Result<(), String> {
         .find(|&c| matches!(c, '/' | '\\' | ':') || !crate::token::is_name_char(c))
     {
         return Err(format!(
-            "`{name}` is not a module name: the character U+{:04X} cannot stand in a segment (a segment is written like any name, with no white space and none of `( ) {{ }} ; , @ \" « »`, and may not contain `/`, `\\` or `:`): modules are named by dotted path below the library's `src/`, `Data.Vec` for `src/Data/Vec.antt`",
+            "`{shown}` is not a module name: the character U+{:04X} cannot stand in a segment (a segment is written like any name, with no white space and none of `( ) {{ }} ; , @ \" « »`, and may not contain `/`, `\\` or `:`): modules are named by dotted path below the library's `src/`, `Data.Vec` for `src/Data/Vec.antt`",
             c as u32
         ));
     }
@@ -187,7 +188,7 @@ fn check_segment(name: &str, seg: &str) -> Result<(), String> {
     if (seg == "_" || seg.starts_with('?'))
         && let Err(why) = crate::names::Name::atom(seg)
     {
-        return Err(format!("`{name}` is not a module name: {why}"));
+        return Err(format!("`{shown}` is not a module name: {why}"));
     }
     Ok(())
 }
@@ -238,6 +239,38 @@ pub(crate) type Look<'a> = dyn FnMut(&Path) -> Option<std::fs::FileType> + 'a;
 /// What stands at `p`; a link there is not followed.
 pub(crate) fn what_is_at(p: &Path) -> Option<std::fs::FileType> {
     p.symlink_metadata().ok().map(|it| it.file_type())
+}
+
+/// The text of a module's file at `path`, as a check reads it. A module's file may be a symbolic link to a regular file anywhere
+/// (`docs/packaging.md`), and an error in a text quotes the text. So a file reached through a link whose text does not read as AnTT
+/// is refused here, in words that hold none of it: else a link to a secret (a key, a token) would have its first word printed in the
+/// error, and in `antt report`'s `"begins"` (issue #1517). A link to AnTT text, as the libraries' links into `third_party` are, is read as before.
+pub fn module_text(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    let through_a_link = what_is_at(path).is_some_and(|it| it.is_symlink());
+    match !through_a_link || reads_as_antt(&text) {
+        true => Ok(text),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "it is a symbolic link to a file whose text does not parse as AnTT; nothing of that text is quoted, since a link may lead anywhere",
+        )),
+    }
+}
+
+/// Whether `text` lexes, lays out and parses, read on a thread of its own so that deep nesting is refused, not overflowed. A text
+/// that uses the syntax of a plug-in, which is not at hand here, counts as AnTT: its header says so, and its own check reads it
+/// with the plug-ins. A thread that cannot be started reads nothing as AnTT.
+fn reads_as_antt(text: &str) -> bool {
+    let text = text.to_string();
+    antt_terms::try_with_large_stack(move |stack| match crate::parse_file(&text, stack) {
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.message.matter(),
+            Some(crate::matter::Matter::Parse(finding))
+                if matches!(**finding, crate::matter::parse::Finding::NoPlugInForAnImportedSyntax { .. })
+        ),
+    })
+    .unwrap_or(false)
 }
 
 /// What a check goes by at a path: what stands there, of a folder only whether it is a link; and whether a link leads to a file.
@@ -662,8 +695,10 @@ impl Project {
                 _ => return None,
             };
             Some(format!(
-                "library `{name}` cannot be mounted at `{}` for library `{}`: {why}",
-                it.at, by.name
+                "library `{}` cannot be mounted at `{}` for library `{}`: {why}",
+                written_out(name),
+                written_out(&it.at),
+                written_out(&by.name),
             ))
         })
     }
@@ -1364,6 +1399,31 @@ mod tests {
             assert_eq!(plain.modules_of(paths), wanted, "{roots:?}");
             assert_eq!(Indexed::new(plain).modules_of(paths), wanted, "{roots:?}");
         }
+    }
+
+    /// [`module_text`] reads a file and a link to AnTT text as they are, and refuses a link to text that is not AnTT in words that
+    /// hold none of that text (issue #1517: a link to a secret had its first word quoted in the parse error).
+    #[test]
+    fn a_link_to_text_that_is_not_antt_is_refused_without_quoting_it() {
+        let dir = std::env::temp_dir().join(format!("antt-project-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (secret, good) = (
+            "ghp_EXAMPLEtoken0123456789\n",
+            "id : (A : Type 0) → A → A\nid A x = x\n",
+        );
+        std::fs::write(dir.join("secret"), secret).unwrap();
+        std::fs::write(dir.join("Good.antt"), good).unwrap();
+        std::fs::write(dir.join("Plain.antt"), secret).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("Token.antt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("Good.antt"), dir.join("Linked.antt")).unwrap();
+        // (a file that is no link is read as it is, whatever it holds: its own check says what is wrong, and it is the author's)
+        assert_eq!(module_text(&dir.join("Plain.antt")).unwrap(), secret);
+        assert_eq!(module_text(&dir.join("Linked.antt")).unwrap(), good);
+        let refused = module_text(&dir.join("Token.antt")).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!refused.to_string().contains("ghp_"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// [`Project::modules_of`] says of each path what [`Project::module_of`] says of it by itself: in two libraries, in a
