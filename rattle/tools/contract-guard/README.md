@@ -46,8 +46,8 @@ Contract-Change: 0123456789abcdef the old bound let the index overflow
 ```
 
 `git commit --allow-empty` can add it alone. The sixteen digits are of the exact list of changes, so the
-line stops counting when anything in that list changes, and it survives a rebase. A line that the base
-branch already has doesn't count.
+line stops counting when anything in that list changes, and it survives a rebase. A line that the
+base branch already has doesn't count. Each version of Python gives the same digits.
 
 ## The commit hook
 
