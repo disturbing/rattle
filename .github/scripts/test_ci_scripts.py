@@ -714,6 +714,24 @@ class Riding(unittest.TestCase):
         self.assertEqual(train.window_of(["next: up to 99"]), train.MOST)
         self.assertEqual(train.window_of([]), train.FIRST)
 
+    def test_a_run_that_just_ended_can_be_read(self):
+        """GitHub doesn't find `runs/ID/jobs` for some minutes after a run ended, but finds those of its attempt."""
+        jobs = {}
+
+        def run(*words, body=None):
+            address = next(it for it in words if it.startswith("repos/"))
+            if "/workflows/" in address:
+                return "[7, 2]\n[6, 1]\n"
+            if "/attempts/" not in address:
+                raise train.Stop("Not Found (HTTP 404)")
+            return jobs[address.removeprefix("repos/o/r/actions/runs/")]
+
+        jobs |= {"7/attempts/2/jobs": "", "6/attempts/1/jobs": '"board"\n"next: up to 6"\n'}
+        self.assertEqual(train.last_window("o/r", run), 6)
+        for newest, older, good in [("", '"failure"\n', False), ('"success"\n', '"failure"\n', True), ('"skipped"\n', "", True)]:
+            jobs |= {"7/attempts/2/jobs": newest, "6/attempts/1/jobs": older}
+            self.assertEqual(train.is_main_good("o/r", run), good)
+
     def pull(self, number, **other):
         return {"number": number, "title": "", "head": "c0ffee", "draft": False, "base": "main", "from": "o/r", "labels": [],
                 "files": ["rattle/a.rt"], "check": "success", "reviewed": False, "has_left": False, "acknowledges": False,

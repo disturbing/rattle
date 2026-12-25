@@ -420,19 +420,26 @@ def ready(repository, run=gh):
         }
 
 
-def last_window(repository, run=gh):
-    runs = lines(f"repos/{repository}/actions/workflows/train.yml/runs?branch=main&status=completed&per_page=10", "--jq", ".workflow_runs[].id", run=run)
+def ended(repository, workflow, most, run=gh):
+    """The last runs of a workflow on main that ended, the newest first, each as the address of its jobs.
+
+    It names the attempt. GitHub lists a run as completed at once, but for some minutes `runs/ID/jobs` isn't found.
+    """
+    listed = lines(f"repos/{repository}/actions/workflows/{workflow}/runs?branch=main&status=completed&per_page={most}", "--jq",
+                   ".workflow_runs[] | [.id, .run_attempt]", run=run)
     # `--paginate` may give more pages than the first.
-    names = (name for it in runs[:10] for name in lines(f"repos/{repository}/actions/runs/{it}/jobs", "--jq", ".jobs[] | .name | @json", run=run))
+    return [f"repos/{repository}/actions/runs/{it}/attempts/{attempt}/jobs" for it, attempt in listed[:most]]
+
+
+def last_window(repository, run=gh):
+    names = (name for jobs in ended(repository, "train.yml", 10, run) for name in lines(jobs, "--jq", ".jobs[] | .name | @json", run=run))
     return window_of(names)
 
 
 def is_main_good(repository, run=gh):
     """Whether the last full run that got to its tests was good. With none yet, there is no news of a failure."""
-    listed = run(f"repos/{repository}/actions/workflows/full.yml/runs?branch=main&status=completed&per_page=20", "--jq", ".workflow_runs[].id")
-    for it in listed.split():
-        ends = lines(f"repos/{repository}/actions/runs/{it}/jobs", "--jq",
-                     ".jobs[] | select(.name == \"full-good\") | .conclusion | @json", run=run)
+    for jobs in ended(repository, "full.yml", 20, run):
+        ends = lines(jobs, "--jq", ".jobs[] | select(.name == \"full-good\") | .conclusion | @json", run=run)
         if ends and ends[0] in ("success", "failure"):
             return ends[0] == "success"
     return True
