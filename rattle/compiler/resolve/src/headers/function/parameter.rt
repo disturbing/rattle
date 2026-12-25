@@ -22,13 +22,14 @@ use types::location::{location_type, takes_location};
 use types::proved::Inference;
 use types::{Access, Head, Item, ItemKind, Items, LangItem, Lifetime, Receiver, Ty};
 
-/// `#[track_caller]` does nothing where something else fixes the signature. The library marks both a
-/// trait's method and each of its impls.
+/// `#[track_caller]` does nothing where something else fixes the signature, and neither does `--callers`, which is the
+/// same for each function of a crate. The library marks both a trait's method and each of its impls.
 fn is_tracked(definitions: &Definitions, entry: &Declared<'_>, written: Function<'_>) -> bool
     requires { IfSome entry.now.home.owner (HasItem definitions.now.items) }
 {
     let (item, all) = (entry.item, entry.item.attributes());
-    attributes::find(all, "track_caller").is_some()
+    (attributes::find(all, "track_caller").is_some()
+        || definitions.settings_of(entry.home.module).passes_callers)
         && !(item.is_async() || item.is_unsafe() || item.is_asm())
         && !(entry.foreign.is_some() || written.abi().is_some())
         && !(is_main(definitions, entry) || attributes::find(all, "test").is_some())

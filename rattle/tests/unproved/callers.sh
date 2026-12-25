@@ -1,0 +1,145 @@
+#!/bin/bash
+# Copyright 2026 d-rattle contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Checks `--callers`: a panic in a crate of Rattle's own dialect says first which line of the program called into it, and
+# then, for an operator, where that is. It does so through functions that the crate calls itself, and at each level. The
+# option changes nothing for a crate in the Rust dialect. It runs the programs, so it needs a sandbox.
+set -euo pipefail
+
+rattle=$(realpath "$RATTLE")
+library=$(realpath "$(dirname "$0")/../../library")
+mkdir -p "$1"
+cd "$1"
+export RATTLE_CACHE=$PWD/kept
+
+names=core,os,access,heap,global,alloc,std
+listed=()
+below=
+for name in core os access heap global alloc std; do
+    listed+=("$name=$library/$name/src/lib.rt$below")
+    below+=",$name"
+done
+
+mkdir -p rules
+cat > rules/lib.rt << 'END'
+pub fn sum(a: u32, b: u32) -> u32 {
+    a + b // sum
+}
+
+pub fn at(all: &[u64], index: usize) -> u64 {
+    all[index]
+}
+
+pub fn first(it: Option<u64>) -> u64 {
+    it.unwrap()
+}
+
+pub fn deep(a: u32) -> u32 {
+    helper(a, 1)
+}
+
+fn helper(a: u32, b: u32) -> u32 {
+    a + b // helper
+}
+
+#[derive(Drop)]
+pub struct Counter(pub u32);
+
+impl Counter {
+    pub fn next(&self) -> u32 {
+        self.0 + 1 // next
+    }
+}
+
+pub trait Grow {
+    fn grow(&self) -> u32;
+}
+
+impl Grow for Counter {
+    fn grow(&self) -> u32 {
+        self.0 + 2 // grow
+    }
+}
+
+pub fn low(a: u32) -> u8 {
+    a as u8
+}
+
+pub fn twice<T: Copy>(it: T, f: fn(T, T) -> u32) -> u32 {
+    f(it, it)
+}
+END
+cat > app.rt << 'END'
+#![dialect(Rust)]
+use rules::{Counter, Grow};
+use std::hint::black_box;
+
+fn main() {
+    let which: u32 = std::env::args().nth(1).unwrap().parse().unwrap();
+    let (large, all) = (black_box(u32::MAX), [1u64, 2, 3]);
+    let shown = match which {
+        0 => rules::sum(large, 1) as u64,        // 0 sum
+        1 => rules::at(&all, black_box(3)),      // 1
+        2 => rules::first(black_box(None)),      // 2
+        3 => rules::deep(large) as u64,          // 3 helper
+        4 => Counter(large).next() as u64,       // 4 next
+        5 => rules::low(large) as u64,           // 5
+        6 => Counter(large).grow() as u64,       // Not this line, but the method's own.
+        7 => rules::twice(large, rules::sum) as u64,
+        8 => own(large) as u64,
+        _ => rules::sum(1, 2) as u64 + rules::at(&all, 2) + rules::deep(1) as u64 + rules::twice(1u32, rules::sum) as u64,
+    };
+    println!("{shown}");
+}
+
+fn own(a: u32) -> u32 {
+    a + 1 // own
+}
+END
+
+# line FILE MARK: the number of the line that ends so.
+line() {
+    grep -n "// $2\$" "$1" | cut -d: -f1
+}
+
+# says PROGRAM CASE TEXT...: it panics, and says these in this order, where its first line begins with the first.
+says() {
+    if "./$1" "$2" > /dev/null 2> said; then echo "$1 goes on after $2"; exit 1; fi
+    local at=0 found
+    for part in "${@:3}"; do
+        found=$(grep -nF -- "$part" said | head -1 | cut -d: -f1)
+        [[ -n $found && $found -gt $at ]] || { echo "$1, for $2, should say then: $part"; cat said; exit 1; }
+        at=$found
+    done
+}
+
+# build OUTPUT OPTION...
+build() {
+    "$rattle" build --unproved --library-crates $names --crate-name app --output "$@" "${listed[@]}" \
+        "rules=rules/lib.rt$below" "app=app.rt$below,rules" 2> errors || { cat errors; exit 1; }
+}
+
+for level in "" --baseline -O3; do
+    build "named$level" --checks all --callers rules $level
+    [[ $("./named$level" 99) == 10 ]] || { echo "named$level has another answer where nothing is wrong"; exit 1; }
+    for case in "0 sum" "3 helper" "4 next"; do
+        says "named$level" "${case% *}" "panicked at app.rt:$(line app.rt "$case"):" overflow \
+            "at rules/lib.rt:$(line rules/lib.rt "${case#* }"):"
+    done
+    says "named$level" 1 "panicked at app.rt:$(line app.rt 1):" "index out of bounds"
+    says "named$level" 2 "panicked at app.rt:$(line app.rt 2):" unwrap
+    says "named$level" 5 "panicked at app.rt:$(line app.rt 5):" "doesn't fit"
+    says "named$level" 6 "panicked at rules/lib.rt:$(line rules/lib.rt grow):" overflow
+    says "named$level" 7 "panicked at " overflow
+    says "named$level" 8 "panicked at app.rt:$(line app.rt own):" overflow
+done
+build all --checks all --callers all
+cmp named all
+
+build without
+build other --callers app
+cmp without other
+
+if "$rattle" theorem --callers app --crate-name app --output x app.rt 2> errors; then echo "a proof takes --callers"; exit 1; fi
+grep -q "takes no \`--callers\`" errors || { cat errors; exit 1; }

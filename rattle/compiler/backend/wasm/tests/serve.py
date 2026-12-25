@@ -161,6 +161,13 @@ answer = service.build("checks", checks=["nobody"])
 check("checks for no crate of the build", answer["result"] == "failed" and "nobody" in answer["errors"][0]["text"], answer)
 answer = service.build("checks", checks="all")
 check("checks that are no list", answer["result"] == "refused", answer)
+for given, options in [(["constants"], ["--callers", "constants"]), (["all"], ["--callers", "all"]), ([], [])]:
+    answer = service.build("checks", checks=["all"], callers=given)
+    modules["for " + " ".join(given)] = read(out)
+    check(f"callers {given}", answer["result"] == "ok" and read(out) == fresh("checks", "--checks", "all", *options), answer)
+check("the callers are there", modules["for all"] == modules["for constants"] != modules["for "] == modules["all"])
+answer = service.build("checks", callers=["nobody"])
+check("callers for no crate of the build", answer["result"] == "failed" and "nobody" in answer["errors"][0]["text"], answer)
 service.build("c")
 
 # ---- Errors
