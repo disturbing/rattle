@@ -23,11 +23,14 @@ function Fail([string]$what) { $script:failed++; "FAILED: $what" }
 # Runs a program with nothing on its standard input, in the folder of the test, and keeps its output's bytes.
 function Run([string]$program, [string[]]$words, [string]$at = $work) {
     $quoted = foreach ($word in $words) { if ($word -match '\s') { '"' + $word + '"' } else { $word } }
-    $options = @{ FilePath = $program; WorkingDirectory = $at; NoNewWindow = $true; Wait = $true; PassThru = $true
+    $options = @{ FilePath = $program; WorkingDirectory = $at; NoNewWindow = $true; PassThru = $true
         RedirectStandardInput = "$work\empty"; RedirectStandardOutput = "$work\stdout"; RedirectStandardError = "$work\stderr" }
     if ($quoted) { $options.ArgumentList = $quoted }
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    # Not with -Wait, which looks only once a second whether the program has ended. Reading Handle keeps the exit status.
     $process = Start-Process @options
+    $null = $process.Handle
+    $process.WaitForExit()
     @{ Code = $process.ExitCode; Time = $watch.ElapsedMilliseconds; Said = [IO.File]::ReadAllText("$work\stderr") }
 }
 function Same([string]$one, [string]$other) { (Get-FileHash $one).Hash -eq (Get-FileHash $other).Hash }
