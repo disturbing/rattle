@@ -37,7 +37,7 @@ for crate in core os,core access,core,os global,core alloc,core,global heap,core
   sources+=("${crate%%,*}=library/${crate%%,*}/src/lib.rt$(echo "$crate," | sed 's/^[a-z]*//; s/,$//')")
 done
 
-# A module holds the paths of the sources, for its messages. So they are relative, and the same on Windows.
+# A module has the paths of its sources, for its messages. These are relative, and the same on Windows.
 cp -r "$out/programs" "$work/programs"
 cd "$work"
 ln -s "$folder/lib" lib

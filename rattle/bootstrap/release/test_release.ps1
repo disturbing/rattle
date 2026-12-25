@@ -117,16 +117,14 @@ foreach ($crate in 'core', 'os,core', 'access,core,os', 'global,core', 'alloc,co
     $name = $crate.Split(',')[0]
     $sources += "$name=library/$name/src/lib.rt" + $crate.Substring($name.Length)
 }
-# The paths are in the module, and Linux had these too. So the test's folder has a link to the installed library.
+# A module has the paths of its sources, for its messages, and Linux had these too. So there is a link to the library.
 cmd /c mklink /J "$work\library" "$folder\library" | Out-Null
 foreach ($time in 'first', 'second') { Test-Module 'hello.sources.wasm' 'hello' $sources }
 $kept = @(Get-ChildItem "$env:LOCALAPPDATA\rattle" -Recurse -Filter sums -ErrorAction SilentlyContinue)
 if ($kept.Count -eq 1) { Pass "the library's units are kept in $($kept[0].DirectoryName)" } else { Fail "$($kept.Count) kept entries of the library in LOCALAPPDATA" }
-# As someone writes paths on Windows. Another path is another module, so this one is only run.
+# As someone writes paths on Windows. A program has no absolute path in it, so these are the same bytes too.
 $whole = $sources -replace '=library/(\w+)/src/lib.rt', "=$folder\library\`$1\src\lib.rt"
-$built = Run $rattle (@('build', '--unproved', '--target', 'wasm32', '--crate-name', 'hello', '--output', "$work\whole.wasm") + $whole + "hello=$programs\hello.rt,core,std")
-$ran = if ($built.Code -eq 0) { Run $Node @("$folder\wasm\run.mjs", "$work\whole.wasm") } else { $built }
-if ($ran.Code -eq 0 -and (Same "$work\stdout" "$programs\hello.stdout")) { Pass 'whole paths with \' } else { Fail "whole paths with \: $($ran.Said)" }
+Test-Module 'hello.sources.wasm' 'hello' $whole $work "$programs\hello.rt"
 
 # ---- What it refuses
 
