@@ -9,7 +9,8 @@
 //! what only changes the sign (`neg`, `abs`, `copysign`) keep the bits that they get.
 
 use crate::syntax::{
-    Code, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function, Instr, Value, ValueTy,
+    Code, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp, Function, FunctionType, Instr, Value,
+    ValueTy,
 };
 
 /// The local that holds a result while it is tested, for each type.
@@ -48,22 +49,70 @@ fn canonical(ty: FloatTy) -> Instr {
     }))
 }
 
+/// A code that is being changed. What is left of it has its first instruction last.
+#[partial]
+#[derive(Drop)]
+struct Level {
+    left: Code,
+    found: Code,
+}
+
+/// What the code in it, once it is changed, becomes a part of.
+#[partial]
+#[derive(Drop)]
+enum Within {
+    Block(FunctionType),
+    Loop(FunctionType),
+    /// With the other arm as it was.
+    OnTrue(FunctionType, Code),
+    /// With the other arm as it is now.
+    OnFalse(FunctionType, Code),
+}
+
+fn level_of(mut code: Code) -> Level {
+    code.reverse();
+    Level { found: Vec::with_capacity(code.len()), left: code }
+}
+
+/// Blocks can be deep in each other, so those around the present one are in a list.
 #[partial]
 fn changed(code: Code, saved: Saved, used: &mut (bool, bool)) -> Code {
-    let mut found = Vec::with_capacity(code.len());
-    let mut rest = code.into_iter().peekable();
-    while let Some(it) = rest.next() {
-        let own = makes(&it);
-        found.push(match it {
-            Instr::Block(ty, body) => Instr::Block(ty, changed(body, saved, used)),
-            Instr::Loop(ty, body) => Instr::Loop(ty, changed(body, saved, used)),
-            Instr::If(ty, on_true, on_false) => {
-                Instr::If(ty, changed(on_true, saved, used), changed(on_false, saved, used))
+    let mut around: Vec<(Level, Within)> = Vec::new();
+    let mut level = level_of(code);
+    loop {
+        let Some(it) = level.left.pop() else {
+            let Level { left: _, found } = level;
+            let Some((above, within)) = around.pop() else { return found };
+            level = above;
+            match within {
+                Within::Block(ty) => level.found.push(Instr::Block(ty, found)),
+                Within::Loop(ty) => level.found.push(Instr::Loop(ty, found)),
+                Within::OnTrue(ty, on_false) => {
+                    around.push((level, Within::OnFalse(ty, found)));
+                    level = level_of(on_false);
+                }
+                Within::OnFalse(ty, on_true) => level.found.push(Instr::If(ty, on_true, found)),
             }
-            other => other,
-        });
+            continue;
+        };
+        let own = makes(&it);
+        match it {
+            Instr::Block(ty, body) => {
+                around.push((level, Within::Block(ty)));
+                level = level_of(body);
+            }
+            Instr::Loop(ty, body) => {
+                around.push((level, Within::Loop(ty)));
+                level = level_of(body);
+            }
+            Instr::If(ty, on_true, on_false) => {
+                around.push((level, Within::OnTrue(ty, on_false)));
+                level = level_of(on_true);
+            }
+            other => level.found.push(other),
+        }
         let Some(ty) = own else { continue };
-        if takes_any(rest.peek()) {
+        if takes_any(level.left.last()) {
             continue;
         }
         let local = match ty {
@@ -77,14 +126,13 @@ fn changed(code: Code, saved: Saved, used: &mut (bool, bool)) -> Code {
             }
         };
         // The result if it equals itself.
-        found.push(Instr::LocalTee(local));
-        found.push(canonical(ty));
-        found.push(Instr::LocalGet(local));
-        found.push(Instr::LocalGet(local));
-        found.push(Instr::FloatCompare(ty, FloatComparison::Equal));
-        found.push(Instr::Select);
+        level.found.push(Instr::LocalTee(local));
+        level.found.push(canonical(ty));
+        level.found.push(Instr::LocalGet(local));
+        level.found.push(Instr::LocalGet(local));
+        level.found.push(Instr::FloatCompare(ty, FloatComparison::Equal));
+        level.found.push(Instr::Select);
     }
-    found
 }
 
 pub fn with_canonical_nans(function: Function) -> Function {
