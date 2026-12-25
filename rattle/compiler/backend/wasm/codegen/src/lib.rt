@@ -79,7 +79,7 @@ pub struct Compiled {
     pub numbers: Vec<(u64, ItemId)>,
     /// For a library module.
     pub about: Option<About>,
-    /// What a library module reaches and can't have, with all that leads there. The exports come first.
+    /// What the module reaches and can't have, with all that leads there. The exports come first, or `main`.
     pub refused: Vec<Step>,
 }
 
@@ -272,7 +272,7 @@ fn laid_out(
         let firsts = library.functions();
         let mut layout = things.survey(&shared, &firsts, &[], pool)?;
         let callees = layout.callees.iter().copied().take(firsts.len()).collect();
-        let refused = library::refused(things, &layout.callees, firsts.len());
+        let refused = library::refused(things, &layout.callees, firsts.len(), false);
         let made = library::module_of(&shared, things, library, &mut layout, pool)?;
         let mut compiled = answer(things, &layout, callees, made.first_own, made.bytes)?;
         compiled.about = Some(made.about);
@@ -282,7 +282,10 @@ fn laid_out(
     let layout = things.survey(&shared, &[source.main], &listed, pool)?;
     let module = program::module_of(&shared, things, source.main, &layout, pool)?;
     let firsts = layout.callees.iter().copied().take(1).collect();
-    let compiled = answer(things, &layout, firsts, bodies::FIRST_OWN, module)?;
+    let mut compiled = answer(things, &layout, firsts, bodies::FIRST_OWN, module)?;
+    if !compiled.reachable_stubs.is_empty() || !compiled.starting_threads.is_empty() {
+        compiled.refused = library::refused(things, &layout.callees, 1, true);
+    }
     Ok((layout, compiled))
 }
 

@@ -291,11 +291,22 @@ fn explained(reason: &str) -> &'static str {
     ""
 }
 
+/// The calls that lead to something that a module can't have.
+#[derive(Clone, Drop)]
+pub struct Way {
+    /// Why it can't, with the functions' names.
+    pub text: String,
+    /// From an export, or `main`, to it. The functions of tables are left out.
+    pub functions: Vec<ItemId>,
+    /// Which of them is the last outside the library. It calls the next, if there is one, itself or through a table.
+    pub own: usize,
+}
+
 /// Names each function outside the library that uses something that the module can't have, itself or through nothing but
-/// the library, with the calls from an export to it. Two things that it uses for the same reason count as one, and so do two
-/// reasons not to have one thing. `None` if there is nothing.
+/// the library, with the calls from an export or `main` to it. Two things that it uses for the same reason count as one, and so do two
+/// reasons not to have one thing.
 #[never_panics]
-pub fn refusal(arguments: &Arguments<'_>, steps: &[Step], exports: usize, texts: &HashMap<ItemId, &str>) -> Option<String> {
+pub fn ways(arguments: &Arguments<'_>, steps: &[Step], exports: usize, texts: &HashMap<ItemId, &str>) -> Vec<Way> {
     let (mut names, mut is_library) = (Vec::new(), Vec::new());
     for it in steps {
         let name = it.function.and_then(|id| texts.get(&id).copied()).unwrap_or("?");
@@ -305,7 +316,7 @@ pub fn refusal(arguments: &Arguments<'_>, steps: &[Step], exports: usize, texts:
     }
     let search = Ways { steps, names, is_library };
     let firsts: Vec<usize> = (0..exports.min(steps.len())).collect();
-    let (mut text, mut count) = (String::new(), 0usize);
+    let mut all = Vec::new();
     for step in 0..steps.len() {
         if search.is_library(step) || search.is_table(step) {
             continue;
@@ -324,26 +335,41 @@ pub fn refusal(arguments: &Arguments<'_>, steps: &[Step], exports: usize, texts:
             reasons.push(reason);
             let first = after.iter().copied().find(|it| *it != step && !search.is_table(*it)).unwrap_or(step);
             used.push(first);
-            count = count.saturating_add(1);
-            if count > MOST_PLACES {
-                continue;
-            }
             let mut way = before.clone();
             way.extend(after.iter().copied().skip(1));
             let (own, more) = (search.name(step), explained(reason));
-            if first == step {
-                text.push_str(&format!("\n  `{own}`: {reason}{more}"));
+            let what = if first == step {
+                format!("`{own}`: {reason}{more}")
             } else {
-                text.push_str(&format!("\n  `{own}` uses `{}`: {reason}{more}", search.name(first)));
+                format!("`{own}` uses `{}`: {reason}{more}", search.name(first))
+            };
+            let (mut functions, mut last_own) = (Vec::new(), 0usize);
+            for it in &way {
+                if *it == step {
+                    last_own = functions.len();
+                }
+                functions.extend(steps.get(*it).and_then(|it| it.function));
             }
-            text.push_str(&format!("\n    by {}", search.shown(&way)));
+            let text = format!("{what}\n    by {}", search.shown(&way));
+            all.push(Way { text, functions, own: last_own });
         }
     }
-    if count == 0 {
+    all
+}
+
+/// The error about what a library module can't have. `None` if there is nothing.
+#[never_panics]
+pub fn refusal(ways: &[Way]) -> Option<String> {
+    if ways.is_empty() {
         return None;
     }
-    if count > MOST_PLACES {
-        text.push_str(&format!("\n  and {} more", count.saturating_sub(MOST_PLACES)));
+    let mut text = String::new();
+    for it in ways.iter().take(MOST_PLACES) {
+        text.push_str("\n  ");
+        text.push_str(&it.text);
+    }
+    if ways.len() > MOST_PLACES {
+        text.push_str(&format!("\n  and {} more", ways.len().saturating_sub(MOST_PLACES)));
     }
     Some(format!("{REFUSED}, but it can't ask its host for anything else:{text}"))
 }
