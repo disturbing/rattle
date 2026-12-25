@@ -274,7 +274,7 @@ def check_library(compiler, lib, system):
             crates = [f"{name}={folder / name}.rti" for name in CRATES]
             levels = ((), ("-O3",)) if target.startswith("wasm32") else ((), ("-O3",), ("--baseline",), ("-O3", "--whole-program"))
             if system == "x86_64-linux-baseline" and target == "x86_64-linux":
-                levels = ((),)  # It has no -O3 for the processors that it is for.
+                levels = ((), ("--baseline",))  # It has no -O3 for the processors that it is for.
             source = Path("tests/programs/hello/src/main.rt")
             if target == "wasm32-library":
                 source = Path(temp, "module.rt")

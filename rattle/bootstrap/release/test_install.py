@@ -17,7 +17,7 @@ import package
 
 VERSION = "012345678"
 SUPPORTED = {"arm64-macos": ("Darwin", "arm64"), "x86_64-linux": ("Linux", "x86_64")}
-FEATURES = ["avx2", "bmi1", "bmi2", "fma", "abm", "popcnt", "sse4_2"]
+FEATURES = ["avx2", "bmi1", "bmi2", "fma", "popcnt", "sse4_2"]
 UNSUPPORTED = {
     "x86_64-macos": ("Darwin", "x86_64"),
     "arm64-linux": ("Linux", "aarch64"),

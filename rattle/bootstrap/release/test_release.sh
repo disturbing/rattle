@@ -43,7 +43,6 @@ build() {
 cp "$rattle/tests/programs/hello/src/main.rt" hello.rt
 cat > sums.rs << 'END'
 //! Prints what depends on casts, floats, a map and the heap.
-#![dialect(Rust)]
 use std::collections::HashMap;
 
 fn main() {
