@@ -13,6 +13,6 @@ The compiler has to be [built from source](rattle/README.md#building-from-source
 
 ## How changes land
 
-- `main` takes a pull request only after its check `ci` has passed. That check is light, and takes about 10 minutes.
+- `main` takes a pull request only after its check `ci` has passed. That check is light, and takes about 10 minutes, or about an hour if the change touches `antt/`.
 - [`full.yml`](.github/workflows/full.yml) then runs every test and proof on `main`, which takes about 3 hours after a change of the compiler. **Don't cancel its runs, even to make room for a newer commit.** Two runs never test at once, and of those that wait, only the newest stays. While each merge cancels the last run, `main` never gets a result, and nothing says which change broke it.
 - If a full run fails, fix that first. The next one needs the fix too.

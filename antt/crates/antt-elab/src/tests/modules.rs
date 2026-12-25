@@ -24804,22 +24804,16 @@ fn inside_blocks(
     checked.expect("a thread").join().expect("no panic")
 }
 
-/// The most blocks, of 2 to `most`, at which `admitted` holds; it must fail at `most`.
-fn most_blocks_followed(most: usize, admitted: impl Fn(usize) -> bool) -> usize {
-    let (mut followed, mut refused) = (2, most);
-    assert!(
-        !admitted(refused),
-        "{most} blocks in one another should be refused"
-    );
-    while refused - followed > 1 {
-        let n = (followed + refused) / 2;
-        *(if admitted(n) {
-            &mut followed
-        } else {
-            &mut refused
-        }) = n;
+/// The most, of 2 to `most`, at which `admitted` holds; it must hold at 2 and fail at `most`.
+fn most_admitted(most: usize, admitted: impl Fn(usize) -> bool) -> usize {
+    let (mut held, mut refused) = (2, most);
+    assert!(admitted(held), "2 should be admitted");
+    assert!(!admitted(refused), "{most} should be refused");
+    while refused - held > 1 {
+        let n = (held + refused) / 2;
+        *(if admitted(n) { &mut held } else { &mut refused }) = n;
     }
-    followed
+    held
 }
 
 /// A declaration that the session has kept to admit later is admitted where the next `open` line
@@ -24835,13 +24829,17 @@ fn a_declaration_keyed_inside_many_blocks_does_not_overflow_the_stack() {
         let f = format!("{}zero{}", "suc (".repeat(deep), ")".repeat(deep));
         inside_blocks(STACK, blocks, &format!("abbrev f : N\nf = {f}\n\n"), &t)
     };
-    let followed = most_blocks_followed(1 << 17, |n| run(n, 2).1);
-    assert!(run(2, 8_000).1, "near the top there is stack enough for f");
+    // Both limits are found here, since the sizes of frames differ by system and change with the code. `f` takes half of the
+    // stack, and no place looked at below has more than a few megabytes of it left.
+    let followed = most_admitted(1 << 17, |blocks| run(blocks, 2).1);
+    let deep = most_admitted(1 << 20, |deep| run(2, deep).1) / 2;
+    assert!(run(2, deep).1, "near the top there is stack enough for f");
     for back in [0, 8, 64, 512] {
-        let (origin, admitted, _) = run(followed - back, 8_000);
+        assert!(back < followed / 4, "{followed} blocks: {back} is far up");
+        let (origin, admitted, _) = run(followed - back, deep);
         assert!(
             !admitted,
-            "f should find too little stack inside the blocks"
+            "f, {deep} deep, should find too little stack {back} blocks above the last of {followed}"
         );
         assert!(!origin.contains("bug in antt"), "{origin:.300}");
     }
