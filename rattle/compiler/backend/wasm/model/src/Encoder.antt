@@ -297,7 +297,7 @@ distinct before (type ∷ rest) =
     cond (is_among before type) (distinct before rest) (type ∷ distinct (type ∷ before) rest)
 
 -- The number of each function's type.
-indices : (index : FunctionType → ℕ) → List Function → Bytes
+unfoldable pub indices : (index : FunctionType → ℕ) → List Function → Bytes
 indices _ [] = []
 indices index (f ∷ rest) = number (index f.type) ++ indices index rest
 
@@ -422,58 +422,58 @@ numbered_type types type listed = named (one_listed [] types type listed)
         (found, ap (λ n. get_elem? (distinct [] types) n) at_is ∙ has, same)
 
 -- A number's decimal digits. Twenty are enough for any index.
-decimal : (fuel n : ℕ) → Bytes
+unfoldable pub decimal : (fuel n : ℕ) → Bytes
 decimal zero _ = []
 decimal (suc fuel) n = cond (ltb n 10) [ 48 + n ] (decimal fuel (n / 10) ++ [ 48 + n % 10 ])
 
-digits : ℕ → Bytes
+unfoldable pub digits : ℕ → Bytes
 digits n = decimal 20 n
 
-export_named : (letter index kind : ℕ) → Bytes
+unfoldable pub export_named : (letter index kind : ℕ) → Bytes
 export_named letter index kind =
     let name = letter ∷ digits index in vector (length name) name ++ kind ∷ number index
 
-exports : {A : Type 0} → (letter kind start : ℕ) → List A → Bytes
+unfoldable pub exports : {A : Type 0} → (letter kind start : ℕ) → List A → Bytes
 exports _ _ _ [] = []
 exports letter kind start (_ ∷ rest) =
     export_named letter start kind ++ exports letter kind (suc start) rest
 
-global_entries : List Value → Bytes
+unfoldable pub global_entries : List Value → Bytes
 global_entries [] = []
 global_entries (v ∷ rest) = ty_code (ty_of v) ∷ 0x01 ∷ constant v ++ 0x0b ∷ global_entries rest
 
-import_entries : (index : FunctionType → ℕ) → (start : ℕ) → List FunctionType → Bytes
+unfoldable pub import_entries : (index : FunctionType → ℕ) → (start : ℕ) → List FunctionType → Bytes
 import_entries _ _ [] = []
 import_entries index start (type ∷ rest) =
     let name = digits start in
     0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ vector (length name) name ++ 0x00 ∷ number (index type)
     ++ import_entries index (suc start) rest
 
-data_entries : List Segment → Bytes
+unfoldable pub data_entries : List Segment → Bytes
 data_entries [] = []
 data_entries (it ∷ rest) =
     0x00 ∷ constant (i32_of it.start) ++ 0x0b ∷ vector (length it.contents) it.contents
     ++ data_entries rest
 
-exports_own : (first start : ℕ) → List Function → Bytes
+unfoldable pub exports_own : (first start : ℕ) → List Function → Bytes
 exports_own _ _ [] = []
 exports_own first start (_ ∷ rest) =
     let name = 102 ∷ digits start in
     vector (length name) name ++ 0x00 ∷ number (first + start) ++ exports_own first (suc start) rest
 
 -- Each filled entry of the table is a segment of its own.
-elements : (start : ℕ) → List (Option ℕ) → List Bytes
+unfoldable pub elements : (start : ℕ) → List (Option ℕ) → List Bytes
 elements _ [] = []
 elements start (none ∷ rest) = elements (suc start) rest
 elements start (some x ∷ rest) =
     (0x00 ∷ constant (i32_of start) ++ 0x0b ∷ 0x01 ∷ number x) ∷ elements (suc start) rest
 
-joined : List Bytes → Bytes
+unfoldable pub joined : List Bytes → Bytes
 joined [] = []
 joined (first ∷ rest) = first ++ joined rest
 
 -- `imports_memory` takes the memory from the host as `host` `m`, with the same limits, in place of its own.
-pub encoded_as : (imports_memory : Bool) → Module → Bytes
+unfoldable pub encoded_as : (imports_memory : Bool) → Module → Bytes
 encoded_as imports_memory m =
     let count = length m.functions in
     let first = length m.imports in
