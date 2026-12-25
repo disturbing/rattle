@@ -1832,7 +1832,7 @@ fn scalar_float_format(types: &Types<'_>, c: Concrete) -> Option<bool> {
 /// Detect an AAPCS64 Homogeneous Floating-Point Aggregate (1..=4 fields all of `f32` or all of `f64`,
 /// packed without non-float fields or padding). Assumes `types.layout(root)` has already succeeded.
 #[partial]
-fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<(bool, usize)> {
+fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<(bool, u32)> {
     if total_size == 0 || total_size > 32 {
         return None;
     }
@@ -1842,7 +1842,7 @@ fn detect_hfa(types: &mut Types<'_>, root: Concrete, total_size: u64) -> Option<
     let mut stack: Vec<(u64, Concrete)> = Vec::new();
     stack.push((0, root));
     let mut is_double_opt: Option<bool> = None;
-    let mut count: usize = 0;
+    let mut count: u32 = 0;
 
     while let Some((off, ty)) = stack.pop() {
         let sz = match types.layout(ty) {
@@ -2049,7 +2049,7 @@ pub(crate) struct CallPlan {
     pub(crate) ret_is_bool: bool,
     pub(crate) ret_is_short_signed: bool,
     pub(crate) ret_float: Option<bool>,
-    pub(crate) ret_hfa: Option<(bool, usize)>,
+    pub(crate) ret_hfa: Option<(bool, u32)>,
     pub(crate) ret_indirect_x8: bool,
 }
 
@@ -2183,8 +2183,8 @@ pub(crate) fn plan_call(
         } else if let Some((is_double, count)) = detect_hfa(types, concrete, sz) {
             let elem_sz: u64 = if is_double { 8 } else { 4 };
             let elem_w = if is_double { Width::B64 } else { Width::B32 };
-            if nsrn.wrapping_add(count as u32) <= 8 {
-                let mut k: usize = 0;
+            if nsrn.wrapping_add(count) <= 8 {
+                let mut k: u32 = 0;
                 while k < count {
                     let src = if param_is_word {
                         if k == 0 {
@@ -2203,13 +2203,13 @@ pub(crate) fn plan_call(
                         }
                     };
                     actions.push(CArgAction::FpReg {
-                        dst_v: nsrn.wrapping_add(k as u32),
+                        dst_v: nsrn.wrapping_add(k),
                         is_double,
                         src,
                     });
                     k = k.wrapping_add(1);
                 }
-                nsrn = nsrn.wrapping_add(count as u32);
+                nsrn = nsrn.wrapping_add(count);
             } else {
                 nsrn = 8;
                 let align = if is_linux { elem_sz.max(8) } else { elem_sz };
@@ -2497,9 +2497,9 @@ pub fn emit_foreign_adapter(
                 }
             } else {
                 b.load_at(Width::B64, X9, FP, -8);
-                let mut k: usize = 0;
+                let mut k: u32 = 0;
                 while k < count {
-                    b.emit(fmov_to_gpr(is_double, X10, k as u32));
+                    b.emit(fmov_to_gpr(is_double, X10, k));
                     b.store_at(elem_w, X10, X9, (k as u64).cast_signed().wrapping_mul(elem_sz.cast_signed()));
                     k = k.wrapping_add(1);
                 }
