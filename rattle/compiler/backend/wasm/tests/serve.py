@@ -328,6 +328,12 @@ library = {"kind": "library", "module": {"frame": 4096}, "output": f"{folder}/li
 write("l", {"constants/lib.rt": CONSTANTS, "game/lib.rt": LIBRARY})
 answer = service.build("l", **library)
 check("a library module", answer["result"] == "ok" and read(f"{folder}/library.wasm") == library_of("l"), answer)
+# The first line names the fields that a request may have: this one has each of them, and no other.
+full = {**library, "after": True, "checks": [], "callers": []}
+fields = service.hello.get("fields", [])
+check("the fields of the first line", sorted(fields) == sorted(service.request("l", **full)), service.hello)
+answer = service.build("l", **full)
+check("a request with each of them", answer["result"] == "ok" and answer["unchanged"], answer)
 check("its exports", answer.get("exports") == [
     {"name": "half", "parameters": [{"type": "f32"}], "result": "f32"},
     {"name": "step", "parameters": [{"slice": {"element_bytes": 8, "mutable": True}}, {"type": "i64"}], "result": "i64"}], answer)
