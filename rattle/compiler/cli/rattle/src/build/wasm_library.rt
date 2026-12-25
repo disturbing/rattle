@@ -199,12 +199,15 @@ struct Ways<'s> {
 impl<'s> Ways<'s> {
     /// The steps from `from` to the nearest that `is_wanted`, through those that `may_pass`. Both ends are among them.
     #[never_panics]
-    fn way(
+    fn way<P: Fn(usize) -> bool, W: Fn(usize) -> bool>(
         &self,
         from: &[usize],
-        may_pass: &impl Fn(usize) -> bool,
-        is_wanted: &impl Fn(usize) -> bool,
-    ) -> Option<Vec<usize>> {
+        may_pass: &P,
+        is_wanted: &W,
+    ) -> Option<Vec<usize>>
+        requires may_pass { (step : _) → P-Fn.pre may_pass.now step }
+        requires is_wanted { (step : _) → W-Fn.pre is_wanted.now step }
+    {
         let (mut before, mut waiting) = (HashMap::new(), VecDeque::new());
         for it in from {
             if before.insert(*it, *it).is_none() {
