@@ -10,6 +10,7 @@ use super::Failure;
 use super::jobs::{self, Below, Compiled, Exchange, Finish, Finished, Input, Opened, Parsed};
 use cli::arguments::Level;
 use cli::disk;
+use cli::header::Kind;
 use driver::{Loaded, Scratches};
 use limits::{
     CompilationConfig, EffortConfig, MIN_SHARED_ITEMS, SOURCE_BYTES_OF_A_BRIEF_BUILD,
@@ -26,6 +27,8 @@ pub const STEPS_PER_CRATE: usize = 5;
 #[derive(Drop)]
 pub struct Schedule<'a> {
     limits: CompilationConfig,
+    /// Of the files with all of a built crate's bodies.
+    kind: Kind,
     effort: EffortConfig,
     scratches: Scratches,
     level: Level,
@@ -106,10 +109,11 @@ pub enum Done<'a> {
 impl<'a> Schedule<'a> {
     #[never_panics]
     pub fn new(
-        limits: CompilationConfig, effort: EffortConfig, level: Level, json_diagnostics: bool,
+        limits: CompilationConfig, kind: Kind, effort: EffortConfig, level: Level, json_diagnostics: bool,
     ) -> Self {
         Schedule {
             limits,
+            kind,
             effort,
             scratches: Scratches::new(),
             level,
@@ -281,7 +285,7 @@ impl<'a> Schedule<'a> {
                 }
                 self.publish(listed.name, interfaces.clone());
                 self.start_bases();
-                let input = Input::Built(listed.position, stem, self.limits, interfaces);
+                let input = Input::Built(listed.position, stem, self.limits, self.kind, interfaces);
                 self.add_finish(input, usize::MAX, listed.position);
             }
         }

@@ -7,7 +7,7 @@
 use crate::proved::worded;
 use crate::{config, notes};
 use base::ItemId;
-use cli::arguments::{Arguments, Level};
+use cli::arguments::{Arguments, Level, Target};
 use cli::exports::{self, Export};
 use cli::header::Kind;
 use cli::steps::{add_own_versions, check_layouts, check_versions, open_for_linking, write_interfaces};
@@ -63,9 +63,11 @@ pub fn bodies_beside(
         write_export(path, &versions, exported, arguments.limits)?;
     }
 
-    // The process is about to exit, so freeing these would only waste time.
-    let outcome = exports::write(arguments.output, versions, arguments.limits, parts);
-    std::mem::forget((session, bodies));
+    // As a step, the process is about to exit, so freeing these would only waste time. `kept_library` goes on.
+    let outcome = exports::write(arguments.output, kind_of(arguments), versions, arguments.limits, parts);
+    if beside.is_none() {
+        std::mem::forget((session, bodies));
+    }
     outcome
 }
 
@@ -75,7 +77,7 @@ pub fn export(arguments: &Arguments<'_>) -> Result<(), String> {
     let [path] = arguments.inputs.as_slice() else {
         return Err(String::from("error: expected one file of bodies"));
     };
-    let (versions, own) = read_own(path, arguments.limits)?;
+    let (versions, own) = read_own(path, kind_of(arguments), arguments.limits)?;
     let parts = mir_library::to_parts(&own.export(Visible::Generic), true);
     write_export(arguments.output, &versions, parts, arguments.limits)
 }
@@ -89,7 +91,7 @@ fn write_export(
     limits: CompilationConfig,
 ) -> Result<(), String> {
     let versions = versions.of_encoded(EXPORTED, &parts.0);
-    exports::write(path, versions, limits, parts)
+    exports::write(path, Kind::Bodies, versions, limits, parts)
 }
 
 #[never_panics]
@@ -103,7 +105,7 @@ pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
             "error: `object` takes what `bodies` writes, or with `--baseline` a crate's source",
         ));
     }
-    let (mut versions, own) = read_own(first, arguments.limits)?;
+    let (mut versions, own) = read_own(first, kind_of(arguments), arguments.limits)?;
 
     let crates = if arguments.is_whole_program {
         // The object has every crate, so it depends on no other.
@@ -247,7 +249,7 @@ fn as_one(
 ) -> Result<Bodies, String> {
     let (mut all, mut crates) = (vec![versions], vec![own]);
     'paths: for path in others {
-        let (versions, bodies) = read_own(path, arguments.limits)?;
+        let (versions, bodies) = read_own(path, kind_of(arguments), arguments.limits)?;
         all.push(versions);
         crates.push(bodies);
     }
@@ -281,13 +283,24 @@ pub fn read_all(paths: &[&str], limits: CompilationConfig) -> Result<Vec<Bodies>
 #[unconfined]
 pub(crate) fn read_own(
     path: &str,
+    kind: Kind,
     limits: CompilationConfig,
 ) -> Result<(Versions, Bodies), String> {
-    let (versions, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+    let (versions, bodies) = disk::read_with_limits::<Bodies>(path, kind, limits)?;
     if !is_whole(&bodies) {
         return Err(format!("error: {path} lacks some of its crate's bodies"));
     }
     Ok((versions, bodies))
+}
+
+/// The kind of a file with all of a crate's bodies.
+#[never_panics]
+pub(crate) fn kind_of(arguments: &Arguments<'_>) -> Kind {
+    match arguments.target {
+        Target::Wasm32 if arguments.is_wasm_library => Kind::Wasm32LibraryBodies,
+        Target::Wasm32 => Kind::Wasm32Bodies,
+        _ => Kind::Bodies,
+    }
 }
 
 #[never_panics]

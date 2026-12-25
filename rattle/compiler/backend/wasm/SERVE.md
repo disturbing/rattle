@@ -127,6 +127,10 @@ request cancels it and doesn't wait for it.
 - **Only `sources`, for a request's crates.** A root, a `mod`, a `#[path]` or an `include_str!` that leaves the folder is
   refused with an error that names the file: by `..`, by an absolute path, or by a link that leads out. The code may come from
   others. The library and the crates from the start may be anywhere, since the command line names them.
+- **The library can be files that are made already:** `core=DIR/core.rti` and so on in place of the sources, each with its
+  `.rtc` and `.rtb` beside it. Then nothing is compiled into the cache. They have to be from the same compiler, and made by
+  `rattle bodies --target wasm32` for `"kind":"program"`, with `--wasm-library` too for `"kind":"library"`. A build refuses
+  those of the other kind, so such a process builds one kind.
 - **Two processes may share one cache folder,** also at the same time. An entry is written aside and then renamed, and is
   checked before it is used. When the folder is over its limit (5 GB unless `--cache-limit` says otherwise, in bytes), the
   entries that were used longest ago go first, but none that was used in the last day.

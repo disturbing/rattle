@@ -9,6 +9,7 @@ use super::sources::{Finding, Seen, Sources};
 use super::specialized::{Export, Specialized};
 use super::Failure;
 use super::whole;
+use crate::bodies::{kind_of, read_own};
 use crate::config;
 use backend::Generator;
 use base::{ItemId, Name};
@@ -125,6 +126,7 @@ impl Kept {
             Some(stem) => Origin::Built(BuiltFiles {
                 stem: String::from(stem),
                 limits,
+                kind: kind_of(arguments),
                 stamps: Vec::new(),
                 is_unread: true,
                 is_arm64,
@@ -379,7 +381,7 @@ impl Kept {
             }
             Origin::Built(files) => {
                 let (mut versions, bodies) =
-                    crate::bodies::read_own(&format!("{}.rtb", files.stem), files.limits)?;
+                    read_own(&format!("{}.rtb", files.stem), files.kind, files.limits)?;
                 if let Some(interfaces) = &self.interfaces {
                     interfaces.add_to(&mut versions);
                 }
@@ -418,6 +420,8 @@ struct BuiltFiles {
     stem: String,
     /// The limits that they have to have been built with.
     limits: CompilationConfig,
+    /// Of the file with all its bodies.
+    kind: Kind,
     stamps: Vec<Option<Seen>>,
     /// Whether they have changed since a build last got as far as this crate.
     is_unread: bool,

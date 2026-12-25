@@ -15,6 +15,10 @@ pub enum Kind {
     Mir,
     /// A crate's bodies, or those that it exports.
     Bodies,
+    /// The same for a WebAssembly program with `main`, and for a module whose host calls its exports. The library has other
+    /// sources for each (`Arguments::twin`), so a build refuses those of the other.
+    Wasm32Bodies,
+    Wasm32LibraryBodies,
     Object,
     /// Contracts, a theorem, or a file beside them.
     Proof,
@@ -27,8 +31,27 @@ impl Kind {
             Kind::CodegenInterface => "codegen-interface",
             Kind::Mir => "mir",
             Kind::Bodies => "bodies",
+            Kind::Wasm32Bodies => "wasm32 bodies",
+            Kind::Wasm32LibraryBodies => "wasm32-library bodies",
             Kind::Object => "object",
             Kind::Proof => "proof",
+        }
+    }
+
+    /// Such a file ends with the length of its directory.
+    pub fn is_of_bodies(self) -> bool {
+        self.purpose().is_some()
+    }
+
+    /// What a crate's bodies are compiled for, if this is a kind of them.
+    fn purpose(self) -> Option<&'static str> {
+        match self {
+            Kind::Bodies => Some("a target other than wasm32"),
+            Kind::Wasm32Bodies => Some("a WebAssembly program with `main` (`--target wasm32`)"),
+            Kind::Wasm32LibraryBodies => Some(
+                "a WebAssembly module whose host calls its exports (`--target wasm32 --wasm-library`)",
+            ),
+            _ => None,
         }
     }
 }
@@ -59,7 +82,7 @@ pub fn check<'a>(path: &str, file: &'a [u8], kind: Kind) -> Result<(Versions, &'
         ));
     }
     if header.kind != kind.name().as_bytes() {
-        return Err(wrong_kind(path, header.kind, kind));
+        return Err(wrong_purpose(path, header.kind, kind).unwrap_or_else(|| wrong_kind(path, header.kind, kind)));
     }
 
     split_versions(rest).ok_or_else(|| damaged(path))
@@ -68,6 +91,20 @@ pub fn check<'a>(path: &str, file: &'a [u8], kind: Kind) -> Result<(Versions, &'
 fn split_versions(bytes: &[u8]) -> Option<(Versions, &[u8])> {
     let (encoded, rest) = file_header::split_versions(bytes)?;
     Some((Versions::from_bytes(encoded)?, rest))
+}
+
+/// For bodies that were compiled for something else.
+fn wrong_purpose(path: &str, found: &[u8], expected: Kind) -> Option<String> {
+    let needed = expected.purpose()?;
+    for other in [Kind::Bodies, Kind::Wasm32Bodies, Kind::Wasm32LibraryBodies] {
+        if other.name().as_bytes() == found {
+            let made = other.purpose()?;
+            return Some(format!(
+                "error: {path} was compiled for {made}, but this step needs a file for {needed}"
+            ));
+        }
+    }
+    None
 }
 
 fn wrong_kind(path: &str, found: &[u8], expected: Kind) -> String {
