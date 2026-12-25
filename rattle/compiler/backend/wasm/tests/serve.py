@@ -147,6 +147,22 @@ answer = service.build("c")
 check("a new module", answer["result"] == "ok" and read(out) == fresh("c"), answer)
 print("times of an edit:", answer.get("milliseconds"), flush=True)
 
+# ---- Checks for a crate in Rattle's own dialect, which another list turns on and off in the same session
+write("checks", {"constants/lib.rt": "pub const SPEED: u64 = 7;\npub fn at(all: &[u64], index: usize) -> u64 { all[index] }\n",
+                 "game/main.rt": MAIN.replace("v[(constants::SPEED % 3) as usize]", "constants::at(&v, 2)"),
+                 "game/ship.rt": SHIP})
+modules = {}
+for given, options in [([], []), (["constants"], ["--checks", "constants"]), (["all"], ["--checks", "all"]), ([], [])]:
+    answer = service.build("checks", checks=given)
+    modules[" ".join(given)] = read(out)
+    check(f"checks {given}", answer["result"] == "ok" and read(out) == fresh("checks", *options), answer)
+check("the checks are there", modules["all"] == modules["constants"] != modules[""])
+answer = service.build("checks", checks=["nobody"])
+check("checks for no crate of the build", answer["result"] == "failed" and "nobody" in answer["errors"][0]["text"], answer)
+answer = service.build("checks", checks="all")
+check("checks that are no list", answer["result"] == "refused", answer)
+service.build("c")
+
 # ---- Errors
 last = read(out)
 write("d", {**GAME, "game/main.rt": MAIN.replace("[1u64, 2, 3]", "[1u64, true, 3]"),
