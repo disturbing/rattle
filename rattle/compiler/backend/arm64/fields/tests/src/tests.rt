@@ -1,0 +1,32 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use fields::{HEADER, IMPORT_NAME, WORD, fit};
+
+/// Nobody builds a file of 4 GiB in a test, so these are only its numbers.
+#[test]
+fn the_largest_number_fits_and_the_next_is_refused()
+    panics_only_if { ⊤ }
+{
+    let limits: &[u32] = &[WORD, IMPORT_NAME, HEADER];
+    for &most in limits {
+        assert_eq!(fit(0, most, "it"), Ok(0));
+        assert_eq!(fit(most as u64, most, "it"), Ok(most));
+        assert!(fit((most as u64).wrapping_add(1), most, "it").is_err());
+        // Its low 32 bits would fit.
+        assert!(fit(1 << 32, most, "it").is_err());
+        assert!(fit(u64::MAX, most, "it").is_err());
+    }
+}
+
+#[test]
+fn the_error_says_what_is_too_large()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(
+        fit(4_294_967_296, WORD, "the start of the signature"),
+        Err(String::from(
+            "arm64: the program is too large for its file format: the start of the signature would be 4294967296, and the most is 4294967295",
+        )),
+    );
+}
