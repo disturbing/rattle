@@ -195,20 +195,24 @@ def check_c_pointers(compiler, folder, args):
     dylib = build_c_half(folder)
     binary = folder / 'c_pointers'
 
-    def build(name, uses_c):
+    def build(name, image):
         return sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
-                       *(['--image', dylib] if uses_c else []),
+                       *(['--image', image] if image else []),
                        '--crate-name', 'app', '--output', binary, *library_crates(),
                        f'app={C_POINTERS}/src/{name}.rt,core,os,std'], cwd=folder, capture_output=True, timeout=180)
 
     for name, (uses_c, _, _) in C_POINTER_PROGRAMS.items():
-        built = build(name, uses_c)
+        built = build(name, dylib if uses_c else None)
         if built.returncode != 0:
             raise SystemExit(f'c_pointers {name} {args}: {built.stderr.decode()}')
         run_c_pointer_program(name, args, binary)
-    refused = build('win64', False)
+    refused = build('win64', None)
     if refused.returncode == 0 or b"which ARM64 doesn't have" not in refused.stderr:
         raise SystemExit(f'c_pointers win64 {args}: {refused.returncode}, {refused.stderr!r}')
+    # The path is in the header, which has one page. A longer one was written over what comes after it.
+    refused = build('main', '/' * 20000)
+    if refused.returncode == 0 or b'too large for its file format' not in refused.stderr or binary.exists():
+        raise SystemExit(f'c_pointers with a long --image {args}: {refused.returncode}, {refused.stderr!r}')
     print(f'c_pointers {args[0]} OK', flush=True)
 
 
