@@ -13,6 +13,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -244,25 +245,29 @@ class Affected(Tree):
         self.assertEqual(affected.packages(["rattle/compiler/BUILD.bazel"], self.root / "rattle"), ["compiler"])
 
     def test_what_reaches_the_wasm_project(self):
-        self.write({"rattle/bootstrap/mounts/sources": "link folder compiler/link\nlink types src/section.rt Site\n"})
-        for path, wanted in [("rattle/compiler/backend/wasm/tools/a.sh", True), ("rattle/compiler/a/specs/A.antt", True),
-                             ("rattle/compiler/link/src/section.rt", True), ("antt/lib/std/Bool.antt", True), ("antt/Cargo.lock", True),
-                             ("rattle/compiler/link/src/other.rt", False), ("rattle/docs/a.md", False), ("antt/docs/a.md", False)]:
-            self.assertEqual(affected.reaches_wasm([path], self.root / "rattle"), wanted, path)
+        for path, wanted in [("rattle/compiler/backend/wasm/tools/a.sh", True), ("rattle/compiler/backend/wasm/backend/src/A.antt", True),
+                             ("rattle/bootstrap/mounts/sources", True), ("rattle/compiler/backend/wasm/codegen/src/lib.rt", False),
+                             ("rattle/compiler/a/specs/A.antt", False), ("antt/lib/std/Bool.antt", False), ("rattle/docs/a.md", False)]:
+            self.assertEqual(affected.reaches_wasm([path]), wanted, path)
 
-    def test_what_checks_proofs_picks_every_proof(self):
-        for path, wanted in [("antt/crates/antt-tactics/src/grind.rs", True), ("antt/lib/std/Bool.antt", True), ("rattle/logic/sep/src/A.antt", True),
-                             ("antt/crates/antt/tests/grind.rs", False), ("antt/crates/antt-cli/src/lib.rs", False),
-                             ("antt/tools/a.py", False), ("antt/crates/antt/README.md", False), ("rattle/compiler/a/src/lib.rt", False)]:
-            self.assertEqual(affected.is_proving([path]), wanted, path)
-        self.assertEqual(affected.query([], True), affected.query([]) + " union (tests(//compiler:proved) except set("
-                         "//compiler/cli/bootstrap:bootstrap_verdict_test //compiler/cli/rattle:rattle_verdict_test))")
+    def test_the_published_compiler_proves_only_what_changed(self):
+        self.assertIsNone(affected.queries([])[0])
+        self.assertIsNone(affected.queries(["tests/files"])[0])
+        published, own = affected.queries(["compiler/a", "library/std", "tests/files"])
+        self.assertIn("union tests(//compiler:proved)) intersect (//compiler/a:* union //library/std:*))", published)
+        for near in ["rdeps(//compiler/..., //compiler/a:*, 2)", "rdeps(//library/..., //library/std:*, 2)"]:
+            self.assertIn(near, published)
+        self.assertEqual(published.count("except kind('_(theorem|verdict)_test rule'"), 2)
+        self.assertNotIn("tests/files", published)
+        self.assertIn("(//tests/files:*)", own)
+        self.assertNotIn("compiler/a", own)
+        self.assertTrue(own.startswith(affected.queries([])[1]), "the suite runs for each change")
 
-    def test_the_query_has_the_suite_and_what_names_a_changed_crate(self):
-        self.assertNotIn("rdeps", affected.query([]))
-        self.assertNotIn("rdeps", affected.query(["tests/files"]))
-        self.assertIn("rdeps(//compiler/..., //compiler/a:*, 2)", affected.query(["compiler/a", "tests/files"]))
-        self.assertIn("rdeps(//library/..., //library/std:*, 2)", affected.query(["library/std"]))
+    def test_it_writes_both_queries(self):
+        words = [sys.executable, "-I", str(HERE / "affected.py"), str(self.root / "published"), str(self.root / "own"), "HEAD", "HEAD"]
+        subprocess.run(words, check=True, capture_output=True)
+        self.assertEqual((self.root / "published").read_text(), "set()\n")
+        self.assertEqual((self.root / "own").read_text(), affected.queries([])[1] + "\n")
 
 
 class Store(http.server.BaseHTTPRequestHandler):
@@ -887,7 +892,7 @@ class Trial(Tree):
             ".gitignore": "rattle/build\n",
             "source": "old",
             ".github/scripts/toolchain.py": "print(open('source').read())",
-            ".github/scripts/affected.py": "import sys; print('the query')",
+            ".github/scripts/affected.py": "import sys; [open(it, 'w').write('the query') for it in sys.argv[1:3]]",
             ".github/scripts/build-from-published.sh": script + "[ \"$(cat source)\" != bad ]; echo built >> built; cp source rattle/build/rattle\n",
             ".github/scripts/list-tests.sh": script + "grep -q 'the query' \"$1\"; echo //picked:test\n",
             ".github/scripts/run-bazel.sh": script + "echo \"$(cat rattle/build/rattle): $*\" >> rattle/build/ran\n"
@@ -917,15 +922,18 @@ class Trial(Tree):
         machine = train.Machine(main, Path(outside.name), deadline=1e9, clock=lambda: 0)
         found = {"//a:a (RattleTheorem)": {"x"}}
         self.assertEqual(machine(riders[:1], None), found)
-        self.assertEqual(machine(riders[:2], None), found)
-        self.assertEqual(machine(riders[:2], sorted(found)), found)
+        both = found | {"//a:a (RattleTheorem) with its own compiler": {"x"}}
+        self.assertEqual(machine(riders[:2], None), both)
+        self.assertEqual(machine(riders[:2], sorted(both)), both)
         self.assertEqual(machine(riders[2:], None), {"the compiler (build)": {"it can't be built"}})
         self.assertEqual(machine([], ["the compiler (build)"]), {})
         lines = ran.read_text().splitlines()
         self.assertRegex(lines[0], "^published: --all .* //\\.\\.\\. //compiler:proved //compiler:verdicts$")
-        self.assertRegex(lines[1], "^new: Trial 2 .*--target_pattern_file=")
-        self.assertRegex(lines[2], "^new: Trial 3 .*checked=off //a:a_test$")
-        self.assertEqual(len(lines), 3)
+        self.assertRegex(lines[1], "^published: Trial 2, published compiler .*--target_pattern_file=")
+        self.assertRegex(lines[2], "^new: Trial 2, own compiler .*--target_pattern_file=")
+        self.assertRegex(lines[3], "^published: Trial 3, .*checked=off //a:a_test$")
+        self.assertRegex(lines[4], "^new: Trial 3, .*checked=off //a:a_test$")
+        self.assertEqual(len(lines), 5)
         self.assertEqual((self.root / "built").read_text(), "built\n", "one build for one compiler")
         with self.assertRaisesRegex(train.Stop, "time"):
             train.Machine(main, Path(outside.name), deadline=60, clock=lambda: 0)(riders[:1], None)
