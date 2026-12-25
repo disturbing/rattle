@@ -10,6 +10,7 @@ use crate::bodies::read_own;
 use base::ItemId;
 use cli::arguments::Level;
 use cli::exports::Export;
+use cli::header::Kind;
 use cli::{messages, render, stored};
 use driver::{Diagnostic, LoadError, Loaded, Scratches, Session};
 use engine::Mode;
@@ -270,9 +271,9 @@ pub struct Finish<'a> {
 #[derive(Drop)]
 pub enum Input<'a> {
     Source(Parsed<'a>),
-    /// Its position, its files' path, the limits that they have to record, and its interfaces if
+    /// Its position, its files' path, the limits and the kind of bodies that they have to record, and its interfaces if
     /// any crate wants them.
-    Built(usize, &'a str, CompilationConfig, Option<Interfaces>),
+    Built(usize, &'a str, CompilationConfig, Kind, Option<Interfaces>),
 }
 
 /// A crate's position, and what came of it.
@@ -296,8 +297,8 @@ impl Finish<'_> {
         let Finish { input, level, json_diagnostics } = self;
         let mut parsed = match input {
             Input::Source(parsed) => parsed,
-            Input::Built(position, stem, limits, wanted) => {
-                return (position, read(stem, limits, &wanted, level, pool).map_err(Failure::from));
+            Input::Built(position, stem, limits, kind, wanted) => {
+                return (position, read(stem, limits, kind, &wanted, level, pool).map_err(Failure::from));
             }
         };
 
@@ -317,11 +318,12 @@ impl Finish<'_> {
 fn read(
     stem: &str,
     limits: CompilationConfig,
+    kind: Kind,
     wanted: &Option<Interfaces>,
     level: Level,
     pool: &Pool,
 ) -> Result<Compiled, String> {
-    let mut compiled = read_code(stem, limits, level, pool)?;
+    let mut compiled = read_code(stem, limits, kind, level, pool)?;
     if let Some(interfaces) = wanted
         && let Compiled::Built(versions, ..) | Compiled::BuiltBodies(versions, _) = &mut compiled
     {
@@ -335,6 +337,7 @@ fn read(
 fn read_code(
     stem: &str,
     limits: CompilationConfig,
+    kind: Kind,
     level: Level,
     pool: &Pool,
 ) -> Result<Compiled, String> {
@@ -350,7 +353,7 @@ fn read_code(
             Ok(Compiled::Built(versions, object, Some(export)))
         }
         Level::O3 => {
-            let (versions, bodies) = read_own(&format!("{stem}.rtb"), limits)?;
+            let (versions, bodies) = read_own(&format!("{stem}.rtb"), kind, limits)?;
             Ok(Compiled::BuiltBodies(versions, bodies))
         }
     }

@@ -425,5 +425,58 @@ check("two processes, one cache folder", all(it["result"] == "ok" for it in resu
 entries = os.listdir(f"{folder}/shared")
 check("one entry in it", len(entries) == 1, entries)
 
+# ---- The library as files that are made already, for a program and for a library module
+USING = LIBRARY.replace("frame.len() as u64", "let all: Vec<u64> = (0..control).collect(); frame.len() as u64 + all.iter().sum::<u64>()")
+write("made", {**GAME, "constants/lib.rt": CONSTANTS, "game/lib.rt": USING})
+quiet = {"constants/lib.rt": CONSTANTS, "game/lib.rt": LIBRARY, "game/main.rt": "#![dialect(Rust)]\nfn main() {}\n"}
+write("quiet", quiet)
+kinds = {"program": {}, "library": library}
+from_sources, made_files, given = {}, {}, list(listed)
+for kind, options in kinds.items():
+    service = Service(cache=f"made_{kind}")
+    for sources in ("made", "quiet"):
+        answer = service.build(sources, **options)
+        from_sources[kind, sources] = answer["result"] == "ok" and read(answer["output"])
+    service.end()
+    [entry] = os.listdir(f"{folder}/made_{kind}")
+    made_files[kind] = f"{folder}/made_{kind}/{entry}"
+
+
+def take(files):
+    """Gives these as the library, in place of its sources. `files` has each crate's folder."""
+    listed[:] = [",".join([f"{name}={files[name]}/{name}.rti", *names[:index]]) for index, name in enumerate(names)]
+
+
+for made in kinds:
+    take({name: made_files[made] for name in names})
+    for kind, options in kinds.items():
+        service = Service(cache="unused")
+        for sources in ("made", "quiet"):
+            for level in ("dev", "o3"):
+                answer = service.build(sources, **{**options, "level": level})
+                what = f"the library's files for a {made} in a {kind}, {sources}, {level}"
+                if made != kind:
+                    text = answer["errors"][0]["text"] if answer["result"] == "failed" else ""
+                    check(what, "was compiled for a WebAssembly" in text and "but this step needs a file for" in text, answer)
+                elif level == "dev":
+                    check(what, answer["result"] == "ok" and read(answer["output"]) == from_sources[kind, sources], answer)
+                else:
+                    check(what, answer["result"] == "ok", answer)
+        service.end()
+check("nothing is compiled into the cache", not os.path.exists(f"{folder}/unused") or not os.listdir(f"{folder}/unused"))
+# The files of one crate are of the other kind, all of them or only the interfaces.
+mixed = f"{folder}/mixed"
+os.makedirs(mixed, exist_ok=True)
+for what, endings in (("files", ("rti", "rtc", "rtb")), ("interfaces", ("rti", "rtc"))):
+    for ending in ("rti", "rtc", "rtb"):
+        shutil.copy(f"{made_files['program' if ending in endings else 'library']}/heap.{ending}", f"{mixed}/heap.{ending}")
+    take({name: mixed if name == "heap" else made_files["library"] for name in names})
+    service = Service(cache="unused")
+    answer = service.build("quiet", **library)
+    check(f"one crate's {what} are of the other kind", answer["result"] == "failed", answer)
+    print("   ", answer.get("errors"), flush=True)
+    service.end()
+listed[:] = given
+
 print(f"{checks} checks, {wrong} wrong")
 sys.exit(1 if wrong else 0)
