@@ -19,6 +19,7 @@
 //!
 //! A program that gives C no pointer has none of this.
 
+use ::fields::{WORD, fit};
 use crate::arm64::*;
 use crate::buf::*;
 use crate::darwin::{DylibImport, IMP_MMAP, IMP_MUNMAP};
@@ -47,27 +48,27 @@ impl ThreadSlots {
         imports: &mut Vec<DylibImport>,
         linux_imports: &mut Vec<String>,
         slots: &mut HashMap<String, u32>,
-    ) -> ThreadSlots {
-        let mut add = |name: &str| -> u32 {
+    ) -> Result<ThreadSlots, String> {
+        let mut add = |name: &str| -> Result<u32, String> {
             if !is_linux {
-                let slot = imports.len() as u32;
+                let slot = fit(imports.len() as u64, WORD, "the number of imports")?;
                 imports.push(DylibImport { symbol: format!("_{name}"), ordinal: 1 });
-                return slot;
+                return Ok(slot);
             }
             let symbol = String::from(name);
             if let Some(&slot) = slots.get(&symbol) {
-                return slot;
+                return Ok(slot);
             }
-            let slot = linux_imports.len() as u32;
+            let slot = fit(linux_imports.len() as u64, WORD, "the number of imports")?;
             linux_imports.push(symbol.clone());
             slots.insert(symbol, slot);
-            slot
+            Ok(slot)
         };
-        ThreadSlots {
-            create: add("pthread_key_create"),
-            get: add("pthread_getspecific"),
-            set: add("pthread_setspecific"),
-        }
+        Ok(ThreadSlots {
+            create: add("pthread_key_create")?,
+            get: add("pthread_getspecific")?,
+            set: add("pthread_setspecific")?,
+        })
     }
 }
 

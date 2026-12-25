@@ -55,6 +55,7 @@ impl Arm64Os {
     }
 }
 
+use ::fields::{WORD, fit};
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::c_entry::ThreadSlots;
@@ -246,7 +247,7 @@ pub(crate) fn slot_of_import(
         if let Some(&slot) = foreign_got_by_sym.get(&linux_sym) {
             slot
         } else {
-            let slot = linux_imports.len() as u32;
+            let slot = fit(linux_imports.len() as u64, WORD, "the number of imports")?;
             linux_imports.push(linux_sym.clone());
             foreign_got_by_sym.insert(linux_sym, slot);
             slot
@@ -270,7 +271,7 @@ pub(crate) fn slot_of_import(
             } else {
                 1
             };
-            let slot = imports.len() as u32;
+            let slot = fit(imports.len() as u64, WORD, "the number of imports")?;
             imports.push(DylibImport {
                 symbol: darwin_sym.clone(),
                 ordinal,
@@ -917,7 +918,7 @@ fn emit_image(
                         &mut imports,
                         &mut linux_imports,
                         &mut foreign_got_by_sym,
-                    ));
+                    )?);
                     interner.enqueue(rt_key(RT_C_ENTER));
                     interner.enqueue(rt_key(RT_C_LEAVE));
                     interner.enqueue(rt_key(RT_C_KEY));
@@ -1047,7 +1048,7 @@ fn emit_image(
                 &linux_imports,
                 active_linux_lib,
                 dynamic_linker,
-            );
+            )?;
             linux_dyn_plan = Some(plan);
             l
         } else {
@@ -1256,6 +1257,6 @@ fn emit_image(
         &data_bytes,
         &imports,
         active_dylib,
-    );
+    )?;
     Ok(Some(image))
 }

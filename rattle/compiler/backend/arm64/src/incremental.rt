@@ -14,6 +14,7 @@
 //! or removal of a `Type`/`Impl` declaration triggers a full clean invalidation, so that layouts
 //! are a fresh build's. The program behaves like a fresh build's, but its bytes can differ.
 
+use ::fields::{WORD, fit};
 use crate::arm64::{b_rel, bl_rel, movk, movz};
 use crate::buf::*;
 use crate::c_entry::{self, ThreadSlots};
@@ -73,14 +74,14 @@ impl CanonTypes {
         self.nodes.len()
     }
 
-    fn intern(&mut self, node: CanonNode) -> u32 {
+    fn intern(&mut self, node: CanonNode) -> Result<u32, String> {
         if let Some(&id) = self.map.get(&node) {
-            return id;
+            return Ok(id);
         }
-        let id = self.nodes.len() as u32;
+        let id = fit(self.nodes.len() as u64, WORD, "the number of types")?;
         self.nodes.push(node.clone());
         self.map.insert(node, id);
-        id
+        Ok(id)
     }
 
     /// Types nest deep, so this and `emit_term` keep their own stacks. A type's parts are numbered before it.
@@ -90,7 +91,7 @@ impl CanonTypes {
         types: &Types<'_>,
         c: Concrete,
         memo: &mut HashMap<Concrete, u32>,
-    ) -> u32 {
+    ) -> Result<u32, String> {
         let mut waiting = Vec::new();
         waiting.push(c);
         let mut last = 0;
@@ -128,10 +129,10 @@ impl CanonTypes {
                 View::Instance(item_id) => CanonNode::Instance(item_id, ids),
                 View::Witness(item_id) => CanonNode::Witness(item_id, ids),
             };
-            let id = self.intern(node);
+            let id = self.intern(node)?;
             memo.insert(top, id);
         }
-        last
+        Ok(last)
     }
 
     #[partial]
@@ -265,15 +266,15 @@ impl CanonCallees {
         self.items.len()
     }
 
-    fn intern(&mut self, id: ItemId, args: Vec<u32>) -> u32 {
+    fn intern(&mut self, id: ItemId, args: Vec<u32>) -> Result<u32, String> {
         let key = CanonCalleeKey { id, args };
         if let Some(&ccid) = self.map.get(&key) {
-            return ccid;
+            return Ok(ccid);
         }
-        let ccid = self.items.len() as u32;
+        let ccid = fit(self.items.len() as u64, WORD, "the number of functions")?;
         self.items.push(key.clone());
         self.map.insert(key, ccid);
-        ccid
+        Ok(ccid)
     }
 }
 
@@ -296,15 +297,15 @@ impl CanonSyscalls {
         self.names.len()
     }
 
-    fn intern(&mut self, name: &str) -> u32 {
+    fn intern(&mut self, name: &str) -> Result<u32, String> {
         let s = String::from(name);
         if let Some(&sid) = self.map.get(&s) {
-            return sid;
+            return Ok(sid);
         }
-        let sid = self.names.len() as u32;
+        let sid = fit(self.names.len() as u64, WORD, "the number of system calls")?;
         self.names.push(s.clone());
         self.map.insert(s, sid);
-        sid
+        Ok(sid)
     }
 }
 
@@ -636,7 +637,7 @@ fn ensure_opt_slot<T: Drop>(v: &mut Vec<Option<T>>, idx: usize) {
 /// Convert a hand-written runtime `CodeBuf` (which references only `KIND_RUNTIME`, `KIND_C_CODE` and
 /// optionally one function -> `main_ccid`) into a `CachedCode`.
 #[partial]
-fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
+fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> Result<CachedCode, String> {
     let bytes = words_to_le_bytes(&buf.words);
     let mut fixups = Vec::with_capacity(buf.fixups.len());
     let mut i: usize = 0;
@@ -650,41 +651,41 @@ fn encode_runtime_buf(buf: &CodeBuf, main_ccid: u32) -> CachedCode {
                 CanonTarget::Runtime(fix.target.id)
             };
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: fit((fix.word_idx as u64).wrapping_mul(4), WORD, "a place in a function's code")?,
                 target,
                 kind: fix.kind,
             });
         }
         i = i.wrapping_add(1);
     }
-    CachedCode {
+    Ok(CachedCode {
         bytes,
         fixups,
         extra_deps: Vec::new(),
-    }
+    })
 }
 
 /// Convert a syscall or foreign adapter `CodeBuf` (which references only `KIND_RUNTIME`).
 #[partial]
-fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
+fn encode_plain_stub(buf: &CodeBuf) -> Result<CachedCode, String> {
     let bytes = words_to_le_bytes(&buf.words);
     let mut fixups = Vec::with_capacity(buf.fixups.len());
     let mut i: usize = 0;
     while i < buf.fixups.len() {
         if let Some(fix) = buf.fixups.get(i).copied() {
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: fit((fix.word_idx as u64).wrapping_mul(4), WORD, "a place in a function's code")?,
                 target: CanonTarget::Runtime(fix.target.id),
                 kind: fix.kind,
             });
         }
         i = i.wrapping_add(1);
     }
-    CachedCode {
+    Ok(CachedCode {
         bytes,
         fixups,
         extra_deps: Vec::new(),
-    }
+    })
 }
 
 #[partial]
@@ -703,9 +704,9 @@ fn translate_item_key(
         };
         let mut cargs = Vec::with_capacity(callee.args.len());
         for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
+            cargs.push(canon_types.from_concrete(types, a, c2canon)?);
         }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let ccid = canon_callees.intern(callee.id, cargs)?;
         Ok(CanonTarget::Function(ccid))
     } else if key.kind == KIND_DESCRIPTOR {
         let Some(callee) = tmp.callees.get(key.id as usize) else {
@@ -713,15 +714,15 @@ fn translate_item_key(
         };
         let mut cargs = Vec::with_capacity(callee.args.len());
         for &a in &callee.args {
-            cargs.push(canon_types.from_concrete(types, a, c2canon));
+            cargs.push(canon_types.from_concrete(types, a, c2canon)?);
         }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let ccid = canon_callees.intern(callee.id, cargs)?;
         Ok(CanonTarget::Descriptor(ccid))
     } else if key.kind == KIND_TABLE {
         let Some(&concrete) = tmp.tables.get(key.id as usize) else {
             return Err(String::from("arm64: internal missing table in tmp interner"));
         };
-        let ctid = canon_types.from_concrete(types, concrete, c2canon);
+        let ctid = canon_types.from_concrete(types, concrete, c2canon)?;
         Ok(CanonTarget::Table(ctid))
     } else if key.kind == KIND_STATIC {
         Ok(CanonTarget::Static(key.id))
@@ -733,7 +734,7 @@ fn translate_item_key(
         let Some(name) = tmp.syscalls.get(key.id as usize) else {
             return Err(String::from("arm64: internal missing syscall in tmp interner"));
         };
-        let csid = canon_syscalls.intern(name.as_str());
+        let csid = canon_syscalls.intern(name.as_str())?;
         Ok(CanonTarget::Syscall(csid))
     } else if key.kind == KIND_FOREIGN_ADAPTER {
         let Some(&adapter_id) = tmp.foreign_adapters.get(key.id as usize) else {
@@ -774,7 +775,7 @@ fn translate_code_buf(
             )?;
             seen_targets.insert(target);
             fixups.push(CanonFixup {
-                byte_off: (fix.word_idx as u32).wrapping_mul(4),
+                byte_off: fit((fix.word_idx as u64).wrapping_mul(4), WORD, "a place in a function's code")?,
                 target,
                 kind: fix.kind,
             });
@@ -1373,7 +1374,7 @@ impl Arm64Incremental {
         }
 
         // 2. Seed BFS worklist (`main` first, then runtime stubs — mirrors `emit_program`)
-        let main_ccid = self.canon_callees.intern(main_id, Vec::new());
+        let main_ccid = self.canon_callees.intern(main_id, Vec::new())?;
         let mut work = Worklist::new(
             self.canon_callees.len().max(64),
             self.canon_types.len().max(64),
@@ -1764,15 +1765,15 @@ impl Arm64Incremental {
                             runtime::emit_start(dummy_main_key, None)
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
+                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_PANIC {
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&runtime::emit_panic()));
+                        ephemeral_code.push(encode_plain_stub(&runtime::emit_panic())?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_OVERFLOW {
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&runtime::emit_overflow()));
+                        ephemeral_code.push(encode_plain_stub(&runtime::emit_overflow())?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_MAP_PAGES {
                         let buf = if is_linux {
@@ -1781,7 +1782,7 @@ impl Arm64Incremental {
                             runtime::emit_map_pages()
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_UNMAP_PAGES {
                         let buf = if is_linux {
@@ -1790,7 +1791,7 @@ impl Arm64Incremental {
                             runtime::emit_unmap_pages()
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_REMAP_PAGES {
                         let buf = if is_linux {
@@ -1799,7 +1800,7 @@ impl Arm64Incremental {
                             runtime::emit_remap_pages()
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_WAIT {
                         let buf = if is_linux {
@@ -1808,7 +1809,7 @@ impl Arm64Incremental {
                             runtime::emit_wait()
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_WAKE {
                         let buf = if is_linux {
@@ -1817,7 +1818,7 @@ impl Arm64Incremental {
                             runtime::emit_wake()
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_SPAWN {
                         spawn_idx = Some(code_items.len());
@@ -1827,7 +1828,7 @@ impl Arm64Incremental {
                             runtime::emit_spawn(None)
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_plain_stub(&buf));
+                        ephemeral_code.push(encode_plain_stub(&buf)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     } else if rt_id == RT_SETTINGS {
                         bss_items.push((target, 4208, 16));
@@ -1846,7 +1847,7 @@ impl Arm64Incremental {
                             c_entry::emit_thread_end(slots, self.crossings.drop_locals(), is_linux)
                         };
                         let eidx = ephemeral_code.len();
-                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
+                        ephemeral_code.push(encode_runtime_buf(&buf, main_ccid)?);
                         code_items.push((target, CodeSource::Ephemeral(eidx)));
                     }
                 }
@@ -1862,7 +1863,7 @@ impl Arm64Incremental {
                             runtime::emit_syscall(name.as_str())
                         };
                         if let Some(slot) = self.syscall_cache.get_mut(csid as usize) {
-                            *slot = Some(encode_plain_stub(&buf));
+                            *slot = Some(encode_plain_stub(&buf)?);
                         }
                     }
                     code_items.push((target, CodeSource::CachedSyscall(csid)));
@@ -1889,7 +1890,7 @@ impl Arm64Incremental {
                     if !self.adapter_cache.contains_key(&cache_key) {
                         let buf =
                             runtime::emit_foreign_adapter(crossing, &mut types, got_slot, is_linux)?;
-                        self.adapter_cache.insert(cache_key, encode_plain_stub(&buf));
+                        self.adapter_cache.insert(cache_key, encode_plain_stub(&buf)?);
                     }
                     code_items.push((target, CodeSource::CachedAdapter(adapter_bits, got_slot)));
                 }
@@ -1909,7 +1910,7 @@ impl Arm64Incremental {
                             &mut foreign_got_by_sym,
                             &mut uses_foreign_dylib,
                         )?;
-                        encode_runtime_buf(&c_entry::emit_import_code(own, slot), main_ccid)
+                        encode_runtime_buf(&c_entry::emit_import_code(own, slot), main_ccid)?
                     } else {
                         if thread_slots.is_none() {
                             thread_slots = Some(ThreadSlots::add(
@@ -1917,7 +1918,7 @@ impl Arm64Incremental {
                                 &mut imports,
                                 &mut linux_imports,
                                 &mut foreign_got_by_sym,
-                            ));
+                            )?);
                             work.enqueue(CanonTarget::Runtime(RT_C_ENTER));
                             work.enqueue(CanonTarget::Runtime(RT_C_LEAVE));
                             work.enqueue(CanonTarget::Runtime(RT_C_KEY));
@@ -1927,12 +1928,12 @@ impl Arm64Incremental {
                             }
                         }
                         let ccid =
-                            self.canon_callees.intern(ItemId::from_bits(function_bits), Vec::new());
+                            self.canon_callees.intern(ItemId::from_bits(function_bits), Vec::new())?;
                         work.enqueue(CanonTarget::Function(ccid));
                         let buf = c_entry::emit_entry_code(
                             own, crossing, &mut types, dummy_main_key, is_linux,
                         )?;
-                        encode_runtime_buf(&buf, ccid)
+                        encode_runtime_buf(&buf, ccid)?
                     };
                     let eidx = ephemeral_code.len();
                     ephemeral_code.push(code);
@@ -1951,7 +1952,7 @@ impl Arm64Incremental {
                     runtime::emit_start(dummy_main_key, thread_slots)
                 };
                 slot.1 = CodeSource::Ephemeral(ephemeral_code.len());
-                ephemeral_code.push(encode_runtime_buf(&buf, main_ccid));
+                ephemeral_code.push(encode_runtime_buf(&buf, main_ccid)?);
             }
             if let Some(slot) = spawn_idx.and_then(|at| code_items.get_mut(at)) {
                 let buf = if is_linux {
@@ -1960,7 +1961,7 @@ impl Arm64Incremental {
                     runtime::emit_spawn(thread_slots)
                 };
                 slot.1 = CodeSource::Ephemeral(ephemeral_code.len());
-                ephemeral_code.push(encode_plain_stub(&buf));
+                ephemeral_code.push(encode_plain_stub(&buf)?);
             }
         }
 
@@ -2099,7 +2100,7 @@ impl Arm64Incremental {
                     &linux_imports,
                     active_linux_lib,
                     dynamic_linker,
-                );
+                )?;
                 linux_dyn_plan = Some(plan);
                 l
             } else {
@@ -2373,7 +2374,7 @@ impl Arm64Incremental {
             &data_bytes,
             &imports,
             active_dylib,
-        );
+        )?;
         Ok(Some(image))
     }
 }
