@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""affected.py BASE [HEAD]: prints a Bazel query for the tests that a changed compiler has to pass in a pull request.
+"""affected.py PUBLISHED OWN BASE [HEAD]: writes two Bazel queries, for the tests of a pull request that changes the compiler.
 affected.py --wasm BASE [HEAD]: prints whether the change reaches the wasm32 backend's own AnTT project (wasm-check.sh).
 
 Every action has the compiler as an input, so when that changes, Bazel's cache has no result for any test or proof.
-All of them take hours. This picks:
+All of them take hours. So the light check of a pull request, and of the train, has two parts:
 
-- SMOKE, a fixed suite,
-- the tests and the compiler's proofs in each Bazel package that the change touches,
-- for a package of the compiler or the library, those of the crates that name it, since they rely on its contracts, and
-- all of the compiler's proofs, if the change is in what checks proofs. A tactic that proves less breaks any crate.
+- PUBLISHED runs with the compiler that main published last, so what hasn't changed comes from the cache. It has the
+  tests and the proofs of each package of the compiler and the library that the change touches, and the tests, without
+  proofs, of the crates that name one.
+- OWN runs with the compiler that the change makes. It has SMOKE, a small fixed suite, and the tests in each other
+  package that the change touches.
 
-full.yml runs the others on main, within the hour. When the compiler is the published one, ci.yml doesn't use this:
+full.yml runs all the others on main, within the hour. When the compiler is the published one, ci.yml doesn't use this:
 it asks for every test and proof, and Bazel runs those whose inputs changed.
 """
 
@@ -20,22 +21,15 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# What it accepts and proves, what it has to reject, and the code that it makes, at every level.
+# The first three run the whole compiler on small programs, so Bazel knows of no crate that they test: what it has to
+# reject, and the code that it makes. The last is a proof. A program that has one would bring in all of std's too.
 SMOKE = [
-    "//library/core/...",
-    "//tests/errors/...",
-    "//tests/first_programs/...",
-    "//tests/language/...",
-    "//tests/programs/cat/...",
-    "//tests/programs/hello/...",
-    "//tests/runner/...",
-    # These run the whole compiler on small programs, so Bazel knows of no crate that they test.
     "//compiler/backend/tests/...",
+    "//tests/errors/...",
     "//tests/unproved/...",
+    "//library/core:core_test",
 ]
-# What checks each crate's proofs. The other crates of AnTT are its command line and its language server.
-PROVING = ["antt/crates", "antt/kernels", "antt/lib", "rattle/logic"]
-NOT_PROVING = ["antt/crates/antt-cli", "antt/crates/antt-lsp"]
+SOURCES = ["compiler", "library"]
 # Each needs the theorem of every crate below it, so it proves the whole compiler. That is for full.yml: the crates
 # themselves have a test each.
 WHOLE = ["//compiler/cli/bootstrap:bootstrap_verdict_test", "//compiler/cli/rattle:rattle_verdict_test"]
@@ -70,63 +64,49 @@ def packages(files, rattle):
     return sorted({it for it in (package(path, rattle) for path in inside) if it})
 
 
-def is_proving(files):
-    """Whether one of them may change what counts as a proof, or what a tactic finds."""
-    def under(path, folders):
-        return any(PurePosixPath(path).is_relative_to(it) for it in folders)
-
-    return any(under(it, PROVING) and not under(it, NOT_PROVING) and "tests" not in PurePosixPath(it).parts
-               and not it.endswith(".md") for it in files)
+def reaches_wasm(files):
+    """Whether it changes the project itself. It mounts libraries from all over the tree too: full.yml checks it with those."""
+    roots = ("rattle/compiler/backend/wasm/", "rattle/bootstrap/mounts/", ".github/scripts/wasm-check.sh")
+    return any(it.startswith(roots) and (it.endswith((".antt", ".sh", "antt-project.json")) or "/mounts/" in it) for it in files)
 
 
-def reaches_wasm(files, rattle):
-    """It mounts libraries from all over the tree, so any AnTT file of rattle/ counts, and what its mounts are made from."""
-    made_from, folder = set(), {}
-    for line in (rattle / "bootstrap/mounts/sources").read_text(encoding="utf-8").splitlines():
-        crate, kind, path, *_ = line.split()
-        if kind == "folder":
-            folder[crate] = path
-        else:
-            made_from.add(f"rattle/{folder[crate]}/{path}")
-    roots = ("rattle/compiler/backend/wasm/", "rattle/bootstrap/mounts/", "rattle/bootstrap/macos/generate_mounts.py",
-             "antt/Cargo", "antt/rust-toolchain.toml", ".github/scripts/wasm-check.sh")
-    return is_proving(files) or any(
-        it.startswith(roots) or it in made_from or it.endswith("/antt-project.json")
-        or (it.startswith("rattle/") and it.endswith(".antt")) for it in files)
+def without_manual(targets):
+    # A query lists these, though `bazel test //...` skips them. Some need gigabytes, or a processor that the
+    # machine may lack. The compiler's proofs have the tag too, and //compiler:proved lists those.
+    return f"(tests({targets}) except attr(tags, '\\bmanual\\b', tests({targets})))"
 
 
-def query(names, proving=False):
-    def without_manual(targets):
-        # A query lists these, though `bazel test //...` skips them. Some need gigabytes, or a processor that the
-        # machine may lack. The compiler's proofs have the tag too, and //compiler:proved lists those.
-        return f"(tests({targets}) except attr(tags, '\\bmanual\\b', tests({targets})))"
-
+def inside(names):
     runs = f"({without_manual('//...')} union tests(//compiler:proved))"
-    parts = [without_manual(it) for it in SMOKE]
-    if names:
-        parts.append(f"(({runs} intersect ({' union '.join(f'//{it}:*' for it in names)})) except set({' '.join(WHOLE)}))")
-    for top in ["compiler", "library"]:
-        touched = [it for it in names if it.split("/")[0] == top]
+    return f"(({runs} intersect ({' union '.join(f'//{it}:*' for it in names)})) except set({' '.join(WHOLE)}))"
+
+
+def queries(names):
+    """For the published compiler, and for the change's own. The first is None if there is nothing to ask for."""
+    sources = [it for it in names if it.split("/")[0] in SOURCES]
+    others = [it for it in names if it not in sources]
+    published = [inside(sources)] if sources else []
+    for top in SOURCES:
+        touched = " union ".join(f"//{it}:*" for it in sources if it.split("/")[0] == top)
         if touched:
             # Two steps: the crate that names this one, and that crate's test.
-            targets = " union ".join(f"//{it}:*" for it in touched)
-            parts.append(f"(({runs} intersect rdeps(//{top}/..., {targets}, 2)) except set({' '.join(WHOLE)}))")
-    if proving:
-        parts.append(f"(tests(//compiler:proved) except set({' '.join(WHOLE)}))")
-    return " union ".join(parts)
+            near = f"({without_manual('//...')} intersect rdeps(//{top}/..., {touched}, 2))"
+            published.append(f"({near} except kind('_(theorem|verdict)_test rule', {near}))")
+    own = [without_manual(it) for it in SMOKE] + ([inside(others)] if others else [])
+    return " union ".join(published) or None, " union ".join(own)
 
 
 if __name__ == "__main__":
     only_wasm = sys.argv[1:2] == ["--wasm"]
-    commits = sys.argv[2:] if only_wasm else sys.argv[1:]
+    outputs, commits = ([], sys.argv[2:]) if only_wasm else (sys.argv[1:3], sys.argv[3:])
     if len(commits) not in (1, 2):
         sys.exit(__doc__)
     files = changed(*(commits if len(commits) == 2 else [*commits, "HEAD"]))
     if only_wasm:
-        print("true" if reaches_wasm(files, ROOT / "rattle") else "false")
+        print("true" if reaches_wasm(files) else "false")
         sys.exit()
-    found, proving = packages(files, ROOT / "rattle"), is_proving(files)
+    found = packages(files, ROOT / "rattle")
     print(f"Changed packages: {' '.join('//' + it for it in found) or 'none'}", file=sys.stderr)
-    if proving:
-        print("It changes what checks proofs, so all of the compiler's proofs run.", file=sys.stderr)
-    print(query(found, proving))
+    for path, text in zip(outputs, queries(found), strict=True):
+        # `set()` is the query for nothing.
+        Path(path).write_text((text or "set()") + "\n", encoding="utf-8")

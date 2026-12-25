@@ -18,10 +18,11 @@
 #   compiler that full.yml published for these sources, and asks Bazel for every test and
 #   proof. Bazel names each by a hash of all its inputs, and takes from the shared cache
 #   what main has run already. So only the tests and proofs that the change reaches run.
-# - If the compiler changes, the published one builds it once (build-from-published.sh),
-#   and no test or proof has a result yet. It runs a fixed suite and the tests and proofs of
-#   the changed packages and of what names them (affected.py). The rest waits for full.yml.
-#   So a pull request like this can pass here and still fail on main.
+# - If the compiler changes, the check is light (affected.py). The published compiler runs
+#   the tests and proofs of the changed crates, and the tests of the crates that name them.
+#   Then it builds the changed compiler once (build-from-published.sh), which runs a small
+#   suite. The rest waits for full.yml. So a pull request like this can pass here and still
+#   fail on main.
 #
 # The check to require before merging is `ci`. It fails unless every other job passed, or
 # was rightly skipped: a skipped check would read as passed.
@@ -535,13 +536,14 @@ jobs:
           else
             base=$(git merge-base origin/main HEAD)
           fi
-          python3 -I .github/scripts/affected.py "$base" > "$RUNNER_TEMP/affected.query"
+          mkdir "$RUNNER_TEMP/affected"
+          python3 -I .github/scripts/affected.py "$RUNNER_TEMP/affected/published.query" "$RUNNER_TEMP/affected/own.query" "$base"
 
-      - name: Hand the query to bazel-test
+      - name: Hand the queries to bazel-test
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: affected
-          path: ${{ runner.temp }}/affected.query
+          path: ${{ runner.temp }}/affected
           if-no-files-found: error
           retention-days: 5
           overwrite: true
@@ -643,10 +645,11 @@ jobs:
           echo "The compiler is unchanged." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build this tree's compiler with it
+        id: own
         if: needs.published-compiler.outputs.same != 'true'
         run: |
           .github/scripts/build-from-published.sh
-          echo "The compiler changes, so this ran a part of the tests and proofs. full.yml runs the rest on main." >> "$GITHUB_STEP_SUMMARY"
+          echo "The compiler changes, so this ran the light check. full.yml runs every test and proof on main." >> "$GITHUB_STEP_SUMMARY"
 
       # A compiler that was itself miscompiled wrote such code, while x86-64 programs were right. This runs none of it.
       # The condition is there until the script is.
@@ -660,28 +663,36 @@ jobs:
           .github/scripts/run-bazel.sh --all "Tests and proofs" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
             --define checked=off //... //compiler:proved //compiler:verdicts
 
-      - name: Fetch the query for a changed compiler
+      - name: Fetch the queries for a changed compiler
         if: needs.published-compiler.outputs.same != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: affected
           path: ${{ runner.temp }}/affected
 
-      - name: The suite for a changed compiler, and what the change touches
+      # With the published compiler, so that the cache has what hasn't changed.
+      - name: The tests and proofs of the changed crates
         if: needs.published-compiler.outputs.same != 'true'
         run: |
-          set -euo pipefail
-          .github/scripts/list-tests.sh "${RUNNER_TEMP}/affected/affected.query" > "${RUNNER_TEMP}/targets"
-          echo "$(wc -l < "${RUNNER_TEMP}/targets") tests"
-          .github/scripts/run-bazel.sh "Suite for a changed compiler" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/events.json" \
-            --define checked=off --target_pattern_file="${RUNNER_TEMP}/targets"
+          install -D rattle/build/rattle "${RUNNER_TEMP}/own-rattle"
+          install rattle/build/seed/rattle rattle/build/rattle
+          .github/scripts/run-light.sh "Changed crates" "${RUNNER_TEMP}/affected/published.query" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/published"
+
+      - name: A small suite with the changed compiler
+        if: ${{ !cancelled() && steps.own.outcome == 'success' }}
+        run: |
+          install "${RUNNER_TEMP}/own-rattle" rattle/build/rattle
+          .github/scripts/run-light.sh "Changed compiler" "${RUNNER_TEMP}/affected/own.query" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/own"
 
       - name: Collect what failed tests and actions printed
         if: ${{ !cancelled() }}
         run: |
           job="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
-          python3 -I .github/scripts/keep-failures.py "${job}/events.json" "${job}/failures"
-          cp "${job}/report.json" "${job}/profile.gz" "${job}/failures" || true
+          for part in . published own; do
+            [ -f "${job}/${part}/events.json" ] || continue
+            python3 -I .github/scripts/keep-failures.py "${job}/${part}/events.json" "${job}/failures/${part}"
+            cp "${job}/${part}/report.json" "${job}/${part}/profile.gz" "${job}/failures/${part}" || true
+          done
 
       - name: Keep it for a week
         if: ${{ !cancelled() }}

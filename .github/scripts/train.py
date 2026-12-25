@@ -239,23 +239,20 @@ class Machine:
         return subprocess.run([str(it) for it in words], stdout=stdout, check=False).returncode
 
     def compiler(self):
-        """Puts this tree's compiler in place, and says whether it is the published one."""
+        """Makes this tree's compiler, and gives its path. None if it can't be built."""
         rattle, seed = Path("rattle/build/rattle"), Path("rattle/build/seed")
         key = subprocess.run([sys.executable, "-I", ".github/scripts/toolchain.py", "key"], capture_output=True, text=True, check=False)
         if key.returncode:
             raise Stop(f"this group's compiler has no name: {key.stderr.strip()[:300]}")
         name = key.stdout.strip()
         if name == json.loads((seed / "manifest.json").read_text(encoding="utf-8"))["compiler_key"]:
-            shutil.copy(seed / "rattle", rattle)
-            return True
+            return seed / "rattle"
         kept = self.work / f"compiler-{name}"
         if not kept.exists():
             if self.run(".github/scripts/build-from-published.sh"):
                 return None
             shutil.copy(rattle, kept)
-        rattle.unlink(missing_ok=True)
-        shutil.copy(kept, rattle)
-        return False
+        return kept
 
     def __call__(self, riders, names):
         if self.clock() + (TRIAL_SECONDS if names is None else SHORT_SECONDS) > self.deadline:
@@ -273,38 +270,60 @@ class Machine:
             print("::endgroup::", flush=True)
 
     def trial(self, commit, names):
-        broken = "the compiler (build)"
-        is_published = self.compiler()
-        if is_published is None:
+        broken, published = "the compiler (build)", Path("rattle/build/seed/rattle")
+        own = self.compiler()
+        if own is None:
             return {broken: {"it can't be built"}}
         if names == [broken]:
             return {}
-        words, everything = ["--define", "checked=off"], []
-        if names is not None:
-            words += sorted({self.tests[it] for it in names if it in self.tests})
-        elif is_published:
-            everything, words = ["--all"], [*words, "//...", "//compiler:proved", "//compiler:verdicts"]
-        else:
-            targets = self.work / "targets"
-            with (self.work / "query").open("w") as file:
-                if self.run(sys.executable, "-I", ".github/scripts/affected.py", self.main, commit, stdout=file):
-                    raise Stop("affected.py failed")
-            with targets.open("w") as file:
-                if self.run(".github/scripts/list-tests.sh", self.work / "query", stdout=file):
-                    raise Stop("Bazel could not list the tests")
-            words.append(f"--target_pattern_file={targets}")
         folder = self.work / f"trial-{self.runs}"
         folder.mkdir()
-        self.run(".github/scripts/run-bazel.sh", *everything, f"Trial {self.runs}", folder / "events.json", *words)
+        failures = {}
+        if names is not None:
+            # Each with the kind of compiler that it failed with.
+            for is_own, compiler in [(False, published), (True, own)]:
+                again = sorted({self.tests[it][1] for it in names if it in self.tests and self.tests[it][0] == is_own})
+                if again:
+                    failures |= self.part(folder, compiler, is_own, again)
+        elif own == published:
+            failures = self.part(folder, own, False, ["//...", "//compiler:proved", "//compiler:verdicts"], "--all")
+        else:
+            queries = [folder / "published.query", folder / "own.query"]
+            if self.run(sys.executable, "-I", ".github/scripts/affected.py", *queries, self.main, commit):
+                raise Stop("affected.py failed")
+            for is_own, compiler, query in [(False, published, queries[0]), (True, own, queries[1])]:
+                self.place(compiler)
+                targets = query.with_suffix(".targets")
+                with targets.open("w") as file:
+                    if self.run(".github/scripts/list-tests.sh", query, stdout=file):
+                        raise Stop("Bazel could not list the tests")
+                if targets.read_text(encoding="utf-8").strip():
+                    failures |= self.part(folder, compiler, is_own, [f"--target_pattern_file={targets}"])
+        return failures
+
+    def place(self, compiler):
+        rattle = Path("rattle/build/rattle")
+        rattle.unlink(missing_ok=True)
+        shutil.copy(compiler, rattle)
+
+    def part(self, folder, compiler, is_own, words, *everything):
+        """Runs these with one compiler, and gives what failed."""
+        self.place(compiler)
+        kind = "own" if is_own else "published"
+        folder = folder / kind
+        folder.mkdir()
+        self.run(".github/scripts/run-bazel.sh", *everything, f"Trial {self.runs}, {kind} compiler", folder / "events.json",
+                 "--define", "checked=off", *words)
         report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
         if not report["complete"]:
             raise Stop("Bazel did not get to its end")
         failures = {}
         for it in report["failures"]:
             if it["new"]:
-                name = f"{it['target']} ({it['step']})"
+                # One that fails with both is two failures, since each can have its own cause.
+                name = f"{it['target']} ({it['step']})" + (" with its own compiler" if is_own else "")
                 failures[name] = set(it["new_errors"] or it["errors"])
-                self.tests.setdefault(name, it["seen_by"] or it["target"])
+                self.tests.setdefault(name, (is_own, it["seen_by"] or it["target"]))
         return failures
 
 
