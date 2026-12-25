@@ -37,8 +37,12 @@ impl Drop for Scratch {
 
 /// The exit status, and what was printed: standard output, then standard error.
 pub fn core(args: &[&str]) -> (i32, String) {
-    let run = std::process::Command::new("timeout")
-        .args(["300", env!("CARGO_BIN_EXE_antt-core")])
+    let program = env!("CARGO_BIN_EXE_antt-core");
+    // (the `timeout` of Windows is another program)
+    let line = ["timeout", "300", program];
+    let line = &line[if cfg!(windows) { 2 } else { 0 }..];
+    let run = std::process::Command::new(line[0])
+        .args(&line[1..])
         .args(args)
         .output()
         .expect("it runs");

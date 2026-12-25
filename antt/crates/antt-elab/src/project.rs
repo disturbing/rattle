@@ -1415,14 +1415,17 @@ mod tests {
         std::fs::write(dir.join("secret"), secret).unwrap();
         std::fs::write(dir.join("Good.antt"), good).unwrap();
         std::fs::write(dir.join("Plain.antt"), secret).unwrap();
-        std::os::unix::fs::symlink(dir.join("secret"), dir.join("Token.antt")).unwrap();
-        std::os::unix::fs::symlink(dir.join("Good.antt"), dir.join("Linked.antt")).unwrap();
         // (a file that is no link is read as it is, whatever it holds: its own check says what is wrong, and it is the author's)
         assert_eq!(module_text(&dir.join("Plain.antt")).unwrap(), secret);
-        assert_eq!(module_text(&dir.join("Linked.antt")).unwrap(), good);
-        let refused = module_text(&dir.join("Token.antt")).unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
-        assert!(!refused.to_string().contains("ghp_"), "{refused}");
+        let link = |to: &str, at: &str| crate::tests::try_link(dir.join(to), dir.join(at));
+        if link("secret", "Token.antt") && link("Good.antt", "Linked.antt") {
+            assert_eq!(module_text(&dir.join("Linked.antt")).unwrap(), good);
+            let refused = module_text(&dir.join("Token.antt")).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!refused.to_string().contains("ghp_"), "{refused}");
+        } else {
+            eprintln!("no right to make links here: what a link leads to is not checked");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
