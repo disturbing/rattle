@@ -269,7 +269,7 @@ fn is_framed(address: &Word) -> bool {
 
 /// Whether a word reads only homes.
 #[partial]
-fn framed(word: &Word) -> bool {
+pub fn framed(word: &Word) -> bool {
     match word {
         Word::Load(_, a) => is_framed(a),
         Word::Unary(_, a) => framed(a),
@@ -684,34 +684,20 @@ fn fits_side(side: &Word, count: u64) -> bool {
     }
 }
 
-/// Each byte from the `size`th on is the one `size` before it.
+/// With the address in the local `t`, the first `size` bytes are repeated: each copy doubles the part that has the
+/// pattern, and the last ends it. The sizes are known here, so the code has no loop.
+#[partial]
 fn spread_code(out: &mut Code, t: u64, size: u64, total: u64) {
-    number_code(out, size);
-    out.push(Instr::LocalSet(t.saturating_add(1)));
-    number_code(out, total);
-    out.push(Instr::LocalSet(t.saturating_add(2)));
-    let round = vec![
-        Instr::LocalGet(t.saturating_add(1)),
-        Instr::LocalGet(t.saturating_add(2)),
-        Instr::Compare(Ty::I64, Comparison::Ge(Sign::Unsigned)),
-        Instr::BrIf(1),
-        Instr::LocalGet(t),
-        Instr::LocalGet(t.saturating_add(1)),
-        ADD,
-        AS_ADDRESS,
-        Instr::LocalGet(t),
-        Instr::LocalGet(t.saturating_add(1)),
-        ADD,
-        Instr::Const(Value::I64Of(size)),
-        SUB,
-        AS_ADDRESS,
-        Instr::Load(Ty::I32, Width::Bits8, Sign::Unsigned, 0),
-        Instr::Store(Ty::I32, Width::Bits8, 0),
-        Instr::LocalGet(t.saturating_add(1)),
-        Instr::Const(Value::I64Of(1)),
-        ADD,
-        Instr::LocalSet(t.saturating_add(1)),
-        Instr::Br(0),
-    ];
-    out.push(Instr::Block(plain(), vec![Instr::Loop(plain(), round)]));
+    let mut have = size;
+    // Without a pattern, it would never end.
+    while have < total && have != 0 {
+        // Never more than there are, so the two parts don't overlap.
+        let part = have.min(total.saturating_sub(have));
+        out.push(Instr::LocalGet(t));
+        number_code(out, have);
+        out.extend_from_slice(&[ADD, AS_ADDRESS, Instr::LocalGet(t), AS_ADDRESS]);
+        out.push(Instr::Const(Value::I32Of(part % (1 << 32))));
+        out.push(Instr::MemoryCopy);
+        have = have.saturating_add(part);
+    }
 }

@@ -1,3 +1,5 @@
+-- Modified by d-rattle: a comparison and its test (`pair_case`).
+
 -- The compiler's statements and bodies follow MIR's, given the statements that are proved apart.
 --
 -- `run_statement`, `run_body` and `run_arms` in `Bodies` give each statement its code; here, by
@@ -32,7 +34,7 @@ from WasmBackend.Words use word_code
 use RattleDenotation.Denotation as Den
 from RattleDenotation.Expressions use Locals
 from RattleDenotation.Tables use late_method
-from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use
     AbortKind, Arms, Body, FunctionRef, Rvalue, assign, call, return, arm, otherwise, switch, Operand, Statement, Ty, abort, table_overflow, block, exit, label, local_types, loop, seq, skip,
     unreachable, with_storage, with_witness, stack_overflow
@@ -61,7 +63,9 @@ from Wasm.Step use Stack, State
 use Wasm.Syntax as W
 from Wasm.Syntax use Code, Module, done, ◌then◌, ◌⨾◌
 use WasmBackend.Bodies as B
-from WasmBackend.Bodies use overflows, run_arms, run_body, run_statement, trap_host
+from WasmBackend.Bodies use overflows, run_arms, run_body, run_pair, run_statement, trap_host
+from WasmBackend.Proof.Tested use pair_ok, shape_of
+from WasmBackend.Selecting use local_type, select_code
 from WasmBackend.Bodies use stops as stopping_code
 from WasmBackend.Proof.Host use Declined
 from WasmBackend.Proof.HostHistory use Heard
@@ -90,7 +94,7 @@ from WasmCompiler.Compile use under
 from WasmCompiler.Correct use then-then
 from native.Bool use eqb, ltb
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, not
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
@@ -799,22 +803,80 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
 
   -- ---- Bodies
 
-  seq_case : (first : Statement) (others : Body) → P first → PB others → PB (seq first others)
+  abbrev pair_code : Statement → Body → (top depth : ℕ) → List ℕ → Option Code
+  pair_code first others top depth exits =
+      run_pair (cframe h wasm platform answers this touched t Gives limit stack_limit result) stack_limit this.context
+        this.plan t result first others top depth exits
+
+  -- What `run_pair` gives follows both statements, and the rest.
+  abbrev pub PP : Statement → Body → Type 0
+  PP first others =
+      (scope : Scope this) (top depth : ℕ) (exits : List ℕ) (labels : ℕ → ℕ) (code : Code)
+      → Matches labels depth exits
+      → scope.top ≤ top
+      → late_method first ≡ none
+      → pair_code first others top depth exits ≡ some code
+      → F scope labels (λ locals. Den.run_body this.context (local_types this.f) (seq first others) locals) code
+
+  pair_case : (first : Statement) (condition : Operand) (on_true on_false others : Body) → PB on_true → PB on_false
+      → PB others → PP first (seq (Statement.cond condition on_true on_false) others)
   unfolding run_body
-  seq_case first others first_ok others_ok scope top depth exits labels code matches at_top found =
+  pair_case first condition on_true on_false others yes_ok no_ok others_ok scope top depth exits labels code matches at_top
+        not_late found =
+      let c = cframe h wasm platform answers this touched t Gives limit stack_limit result in
+      let (command, is_simple, r1) = bind_found (simple this.context this.plan c.places first) _ found in
+      let (it, is_compared, r2) = bind_found (B.compared_in command) _ r1 in
+      let (test, is_test, r3) = bind_found (Operands.read this.context this.plan c.places condition) _ r2 in
+      let (_, is_read, r4) = bind_found (only_if (B.reads_home it.depth test.low) tt) _ r3 in
+      let (compare, compares, r5) = bind_found (B.comparison it.op) _ r4 in
+      let (left, is_left, r6) = bind_found (word_code c it.left) _ r5 in
+      let (right, is_right, r7) = bind_found (word_code c it.right) _ r6 in
+      let (set_true, is_true, r8) = bind_found (command_code c t (B.store_flag it.depth 1)) _ r7 in
+      let (set_false, is_false, r9) = bind_found (command_code c t (B.store_flag it.depth 0)) _ r8 in
+      let (test', _, r10) = bind_found (word_code c test.low) _ r9 in
+      let (when_yes, is_yes, r11) = bind_found (body_code on_true top (suc depth) exits) _ r10 in
+      let (when_no, is_no, r12) = bind_found (body_code on_false top (suc depth) exits) _ r11 in
+      let (_, _, r13) =
+        bind_found (only_if (not (is_some (select_code (local_type this.promoted) test' when_yes when_no))) tt) _ r12 in
+      let (later, is_later, is_all) = bind_found (body_code others top depth exits) _ r13 in
+      let inside = matches_inside matches in
+      let shape = shape_of command it is_compared in
+      let only_homes : framed_command command ≡ true = ap framed_command shape.is_store ∙ shape.word_framed in
+      rw not_late (subst (F scope labels _) (some-injective _ _ is_all)
+        (pair_ok h wasm platform answers this scope touched t helps (Gives scope) limit this.promoted this.promoted_valid
+          {labels = labels} condition on_true on_false is_test
+          (yes_ok scope top (suc depth) exits _ when_yes inside at_top is_yes)
+          (no_ok scope top (suc depth) exits _ when_no inside at_top is_no)
+          (done_when_placed
+            (λ bytes. framed_command_placed this.promoted (the_frame this) bytes command only_homes)
+            (leaves.simple_done scope first command is_simple))
+          is_compared (only_if_found _ _ is_read).0 compares is_left is_right is_true is_false
+          (others_ok scope top depth exits labels later matches at_top is_later)))
+
+  abbrev is_test : Body → Bool
+  is_test (seq (Statement.cond _ _ _) _) = true
+  is_test _ = false
+
+  no_pair : (first : Statement) (others : Body) → is_test others ≡ false → PP first others
+  unfolding run_body
+  no_pair _ (seq (Statement.cond _ _ _) _) never = absurd (cc only never)
+  no_pair _ _ _ = λ _ _ _ _ _ _ _ _ _ never. absurd (cc only never)
+
+  seq_case : (first : Statement) (others : Body) → P first → PB others → PP first others → PB (seq first others)
+  unfolding run_body
+  seq_case first others first_ok others_ok pair_ok scope top depth exits labels code matches at_top found =
       by_late (late_method first) refl found
     where
-      by_late : (o : Option FunctionRef) → late_method first ≡ o
-          → elim o [
-              | some _ ↦ some (stopping_code overflows)
-              | none ↦ bind (run_statement (cframe h wasm platform answers this touched t Gives limit stack_limit result)
-                    stack_limit this.context this.plan t result first top depth exits) λ a.
-                  bind (body_code others top depth exits) λ b. some (a then b)
-            ] ≡ some code
+      by_pair : late_method first ≡ none → (o : Option Code) → pair_code first others top depth exits ≡ o
+          → B.either (cframe h wasm platform answers this touched t Gives limit stack_limit result) stack_limit
+              this.context this.plan t o
+              (λ _. bind (run_statement (cframe h wasm platform answers this touched t Gives limit stack_limit result)
+                stack_limit this.context this.plan t result first top depth exits) λ a.
+                bind (body_code others top depth exits) λ b. some (a then b))
+            ≡ some code
           → F scope labels (λ locals. Den.run_body this.context (local_types this.f) (seq first others) locals) code
-      by_late (some _) is is_code = rw is (subst (F scope labels _) (some-injective _ _ is_code)
-          (reserve_ok h wasm platform answers _ (Gives scope) limit {labels = labels} {code = stopping_code overflows} {room = for_tables} refl (leaves.ends stack_overflow)))
-      by_late none is is_code =
+      by_pair is (some _) paired is_code = pair_ok scope top depth exits labels code matches at_top is (paired ∙ is_code)
+      by_pair is none _ is_code =
           let (a, is_a, r) =
             bind_found (run_statement (cframe h wasm platform answers this touched t Gives limit stack_limit result)
               stack_limit this.context this.plan t result first top depth exits) _ is_code in
@@ -823,6 +885,20 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
             (sequence h wasm platform answers _ (Gives scope) limit {labels = labels}
               (first_ok scope top depth exits labels a matches at_top is_a)
               (others_ok scope top depth exits labels b matches at_top is_b)))
+
+      by_late : (o : Option FunctionRef) → late_method first ≡ o
+          → elim o [
+              | some _ ↦ some (stopping_code overflows)
+              | none ↦ B.either (cframe h wasm platform answers this touched t Gives limit stack_limit result) stack_limit
+                  this.context this.plan t (pair_code first others top depth exits)
+                  λ _. bind (run_statement (cframe h wasm platform answers this touched t Gives limit stack_limit result)
+                    stack_limit this.context this.plan t result first top depth exits) λ a.
+                  bind (body_code others top depth exits) λ b. some (a then b)
+            ] ≡ some code
+          → F scope labels (λ locals. Den.run_body this.context (local_types this.f) (seq first others) locals) code
+      by_late (some _) is is_code = rw is (subst (F scope labels _) (some-injective _ _ is_code)
+          (reserve_ok h wasm platform answers _ (Gives scope) limit {labels = labels} {code = stopping_code overflows} {room = for_tables} refl (leaves.ends stack_overflow)))
+      by_late none is is_code = by_pair is (pair_code first others top depth exits) refl is_code
 
   skip_case : PB skip
   unfolding run_body
@@ -850,7 +926,13 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
 
     pub body_ok : (body : Body) → PB body
     body_ok skip = skip_case
-    body_ok (seq first others) = seq_case first others (statement_ok first) (body_ok others)
+    body_ok (seq first others) =
+        seq_case first others (statement_ok first) (body_ok others) (pairs_ok first others)
+
+    pub pairs_ok : (first : Statement) (others : Body) → PP first others
+    pairs_ok first (seq (Statement.cond condition on_true on_false) others) =
+        pair_case first condition on_true on_false others (body_ok on_true) (body_ok on_false) (body_ok others)
+    pairs_ok first others = no_pair first others refl
 
     pub arms_ok : (arms : Arms) → PA arms
     arms_ok (arm keys body others) = arm_case keys body others (body_ok body) (arms_ok others)

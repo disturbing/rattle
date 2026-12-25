@@ -1,0 +1,95 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bits of the elementary functions on many inputs. `native.sh` compares a native program's output with a module's.
+#![dialect(Rust)]
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    /// One in four has any bits. The others are of a usual size.
+    fn double(&mut self) -> f64 {
+        let (bits, way) = (self.next(), self.next() % 4);
+        match way {
+            0 => f64::from_bits(bits),
+            1 => (bits as i64 as f64) * 1.0842021724855044e-19 * 6.5,
+            2 => (bits as i64 as f64) * 1.0842021724855044e-19 * 700.0,
+            _ => f64::from_bits((bits & 0x800fffffffffffff) | (1003 + (bits >> 52) % 40) << 52),
+        }
+    }
+
+    fn single(&mut self) -> f32 {
+        let (bits, way) = (self.next() as u32, self.next() % 4);
+        match way {
+            0 => f32::from_bits(bits),
+            1 => (bits as i32 as f32) * 4.656613e-10 * 6.5,
+            2 => (bits as i32 as f32) * 4.656613e-10 * 90.0,
+            _ => f32::from_bits((bits & 0x807fffff) | (112 + (bits >> 23) % 30) << 23),
+        }
+    }
+}
+
+const COUNT: usize = 300000;
+
+/// The hash after each quarter, so that a difference shows roughly where it is. A NaN's bits can differ.
+fn doubles(name: &str, f: impl Fn(f64, f64) -> f64) {
+    let (mut random, mut all) = (Random(0x9e3779b97f4a7c15), 0u64);
+    print!("f64 {name}:");
+    for i in 0..COUNT {
+        let it = f(random.double(), random.double());
+        all = (all ^ if it.is_nan() { 1 } else { it.to_bits() }).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+        if (i + 1) % (COUNT / 4) == 0 {
+            print!(" {all:016x}");
+        }
+    }
+    println!("");
+}
+
+fn singles(name: &str, f: impl Fn(f32, f32) -> f32) {
+    let (mut random, mut all) = (Random(0x9e3779b97f4a7c15), 0u64);
+    print!("f32 {name}:");
+    for i in 0..COUNT {
+        let it = f(random.single(), random.single());
+        all = (all ^ if it.is_nan() { 1 } else { it.to_bits() as u64 }).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+        if (i + 1) % (COUNT / 4) == 0 {
+            print!(" {all:016x}");
+        }
+    }
+    println!("");
+}
+
+macro_rules! each {
+    ($($name:ident)*) => {
+        $(
+            doubles(stringify!($name), |x, _| x.$name());
+            singles(stringify!($name), |x, _| x.$name());
+        )*
+    };
+}
+
+fn main() {
+    each!(sin cos tan exp exp2 exp_m1 ln ln_1p log2 log10 sinh cosh tanh cbrt asin acos atan asinh acosh atanh);
+    doubles("powf", |x, y| x.powf(y));
+    doubles("powf of a positive", |x, y| x.abs().powf(y * 0.01));
+    singles("powf", |x, y| x.powf(y));
+    singles("powf of a positive", |x, y| x.abs().powf(y * 0.1));
+    doubles("atan2", |x, y| x.atan2(y));
+    singles("atan2", |x, y| x.atan2(y));
+    doubles("hypot", |x, y| x.hypot(y));
+    singles("hypot", |x, y| x.hypot(y));
+    doubles("%", |x, y| x % y);
+    singles("%", |x, y| x % y);
+    doubles("rem_euclid", |x, y| x.rem_euclid(y));
+    singles("rem_euclid", |x, y| x.rem_euclid(y));
+    doubles("div_euclid", |x, y| x.div_euclid(y));
+    singles("div_euclid", |x, y| x.div_euclid(y));
+    doubles("mul_add", |x, y| x.mul_add(y, x));
+    singles("mul_add", |x, y| x.mul_add(y, x));
+}

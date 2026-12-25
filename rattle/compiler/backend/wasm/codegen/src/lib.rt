@@ -18,6 +18,7 @@ mod leb;
 mod listing;
 mod loading;
 mod mini;
+mod names;
 mod program;
 mod resume;
 mod selecting;
@@ -26,6 +27,7 @@ mod survey;
 mod syntax;
 mod words;
 
+pub use names::name_section;
 pub use program::Error;
 
 use base::ItemId;
@@ -55,6 +57,8 @@ pub struct Compiled {
     /// The functions that `main` can reach and that may start a thread. There are none here, so starting one fails.
     pub starting_threads: Vec<ItemId>,
     pub functions: usize,
+    /// Each function that isn't the backend's own, with its number in the module, in the order of the numbers.
+    pub numbers: Vec<(u64, ItemId)>,
 }
 
 /// Which of the backend's own rewrites run before it. The AnTT backend has a theorem for the first and the last.
@@ -170,7 +174,13 @@ fn with_layout(source: &Source<'_>, rewrites: Rewrites, is_wanted: bool) -> Resu
         other_stubs: Vec::new(),
         starting_threads: Vec::new(),
         functions: layout.callees.len(),
+        numbers: Vec::new(),
     };
+    let mut number = bodies::FIRST_OWN;
+    for callee in &layout.callees {
+        compiled.numbers.push((number, callee.id));
+        number = number.saturating_add(1);
+    }
     let Some(first) = layout.callees.first() else {
         return Err(Error::Main);
     };

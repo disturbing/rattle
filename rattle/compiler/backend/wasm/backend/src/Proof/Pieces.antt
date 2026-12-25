@@ -1,0 +1,355 @@
+-- Added by d-rattle.
+--
+-- The data's pieces (`Program.pieces_of`) give a new memory the data's bytes.
+--
+-- The module leaves long runs of zeros out of its data, so there the memory has what it has when it is
+-- made. The model makes it all zeros (`Wasm.Observed.initial`), as WebAssembly's memories are. The host
+-- makes ours, so it must give a new one, or one that it has set back to zeros.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Wasm.Observed use initial, initial_with, with_first, with_none, with_segments
+from Wasm.Syntax use Module, Segment
+from WasmBackend.Program use before, pieces_of, shortest_gap
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-replicate, length, length-append,
+    length-replicate, replicate
+from native.Nat use le_refl
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A memory's bytes with a piece written over them.
+abbrev over : (bytes : ℕ → ℕ) → Segment → ℕ → ℕ
+over bytes it at =
+    cond (leb it.start at && ltb at (it.start + length it.contents))
+      (get_or it.contents (at - it.start) 0) (bytes at)
+
+-- What the pieces leave at an address depends only on what was there.
+same_there : (f g : ℕ → ℕ) (pieces : List Segment) (a : ℕ)
+    → f a ≡ g a
+    → with_segments f pieces a ≡ with_segments g pieces a
+same_there f g [] a same =
+    ap (λ (bytes : ℕ → ℕ). bytes a) (with_none f)
+    ∙ same
+    ∙ sym (ap (λ (bytes : ℕ → ℕ). bytes a) (with_none g))
+same_there f g (it ∷ rest) a same =
+    ap (λ (bytes : ℕ → ℕ). bytes a) (with_first f it rest)
+    ∙ same_there (over f it) (over g it) rest a (
+        ap
+          (cond (leb it.start a && ltb a (it.start + length it.contents))
+            (get_or it.contents (a - it.start) 0))
+          same)
+    ∙ sym (ap (λ (bytes : ℕ → ℕ). bytes a) (with_first g it rest))
+
+-- Every piece starts at or after `low`.
+abbrev AllFrom : (low : ℕ) → List Segment → Type 0
+AllFrom low = elim [ [] ↦ Unit {0} | it ∷ (_ → others) ↦ (low ≤ it.start) × others ]
+
+from_lower :
+    (low high : ℕ) (pieces : List Segment) → low ≤ high → AllFrom high pieces → AllFrom low pieces
+from_lower _ _ [] _ _ = tt
+from_lower low high (it ∷ rest) under (first, others) =
+    (omega only (under, first), from_lower low high rest under others)
+
+-- Below every piece, memory stays as it was.
+below_all : (f : ℕ → ℕ) (pieces : List Segment) (a : ℕ)
+    → AllFrom (suc a) pieces
+    → with_segments f pieces a ≡ f a
+below_all f [] a _ = ap (λ (bytes : ℕ → ℕ). bytes a) (with_none f)
+below_all f (it ∷ rest) a (first, others) =
+    let outside : (leb it.start a && ltb a (it.start + length it.contents)) ≡ false =
+      grind_qf only first in
+    ap (λ (bytes : ℕ → ℕ). bytes a) (with_first f it rest)
+    ∙ below_all (over f it) rest a others
+    ∙ ap (λ c. cond c (get_or it.contents (a - it.start) 0) (f a)) outside
+
+before_from : (start byte : ℕ) (pieces : List Segment)
+    → AllFrom (suc start) pieces
+    → AllFrom start (before start byte pieces)
+unfolding before
+before_from start _ [] _ = (le_refl start, tt)
+before_from start byte (next ∷ later) (first, others) =
+    elim (ltb (next.start - suc start) shortest_gap)
+      as (λ near. AllFrom start (
+        cond near
+          (record {
+            start = start;
+            contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+          }
+            ∷ later)
+          (record { start = start; contents = [ byte ] } ∷ next ∷ later))) [
+            | true ↦ (le_refl start, from_lower start (suc start) later omega others)
+            | false ↦
+                (le_refl start, (omega only first, from_lower start (suc start) later omega others))
+          ]
+
+pieces_from : (start : ℕ) (bytes : List ℕ) → AllFrom start (pieces_of start bytes)
+unfolding pieces_of
+pieces_from _ [] = tt
+pieces_from start (byte ∷ rest) =
+    let more = pieces_from (suc start) rest in
+    elim (eqb byte 0)
+      as (λ none.
+        AllFrom start (
+          cond none (pieces_of (suc start) rest)
+            (before start byte (pieces_of (suc start) rest)))) [
+              | true ↦ from_lower start (suc start) (pieces_of (suc start) rest) omega more
+              | false ↦ before_from start byte (pieces_of (suc start) rest) more
+            ]
+
+-- ---- What a new memory has
+
+abbrev new : ℕ → ℕ
+new _ = 0
+
+-- What is past some zeros.
+past_zeros : (gap : ℕ) (contents : List ℕ) (n : ℕ)
+    → get_or (replicate gap 0 ++ contents) n 0 ≡ cond (ltb n gap) 0 (get_or contents (n - gap) 0)
+past_zeros gap contents n = by_side (dec_lt n gap)
+  where
+    by_side :
+        Dec (n < gap)
+        → get_or (replicate gap 0 ++ contents) n 0
+          ≡ cond (ltb n gap) 0 (get_or contents (n - gap) 0)
+    by_side (yes inside) =
+        let under : n < length (replicate gap 0) =
+          omega only (inside, length-replicate {A = ℕ} gap 0) in
+        let test : ltb n gap ≡ true = grind_qf only inside in
+        get_or-append (replicate gap 0) contents 0 n under
+        ∙ get_or-replicate 0 0 gap inside
+        ∙ sym (ap (λ c. cond c 0 (get_or contents (n - gap) 0)) test)
+    by_side (no past) =
+        let above : length (replicate gap 0) ≤ n =
+          omega only (past, length-replicate {A = ℕ} gap 0) in
+        let test : ltb n gap ≡ false = grind_qf only past in
+        get_or-append_right (replicate gap 0) contents 0 n above
+        ∙ ap (λ k. get_or contents (n - k) 0) (length-replicate {A = ℕ} gap 0)
+        ∙ sym (ap (λ c. cond c 0 (get_or contents (n - gap) 0)) test)
+
+-- A byte, zeros and a piece, joined, are the byte and the piece in a new memory.
+joined : (start byte : ℕ) (next : Segment) (a : ℕ)
+    → suc start ≤ next.start
+    → over new
+        (record {
+          start = start;
+          contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+        })
+        a
+      ≡ cond (eqb a start) byte (over new next a)
+joined start byte next a after = by_side (dec_lt a start) (ℕ_discrete a start)
+  where
+    size :
+        length (replicate (next.start - suc start) 0 ++ next.contents)
+        ≡ next.start - suc start + length next.contents
+    size =
+        length-append (replicate (next.start - suc start) 0) next.contents
+        ∙ ap (λ n. n + length next.contents) (length-replicate {A = ℕ} (next.start - suc start) 0)
+
+    by_side :
+        Dec (a < start)
+        → Dec (a ≡ start)
+        → over new
+            (record {
+              start = start;
+              contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+            })
+            a
+          ≡ cond (eqb a start) byte (over new next a)
+    by_side (yes under) _ = grind_qf only (under, after)
+    by_side (no _) (yes here) =
+        let first : a - start ≡ 0 = omega only here in
+        let inside : (leb start a
+              && ltb a
+                  (start + length (byte ∷ replicate (next.start - suc start) 0 ++ next.contents)))
+            ≡ true =
+          grind_qf only here in
+        let same : eqb a start ≡ true = grind_qf only here in
+        ap
+          (λ c.
+            cond c
+              (get_or (byte ∷ replicate (next.start - suc start) 0 ++ next.contents) (a - start) 0)
+              0)
+          inside
+        ∙ ap (λ n. get_or (byte ∷ replicate (next.start - suc start) 0 ++ next.contents) n 0) first
+        ∙ sym (ap (λ c. cond c byte (over new next a)) same)
+    by_side (no low) (no other) =
+        let n : a - start ≡ suc (a - suc start) = omega only (low, other) in
+        let deeper : a - suc start - (next.start - suc start) ≡ a - next.start = omega only after in
+        let past =
+          ap (λ k. get_or (byte ∷ replicate (next.start - suc start) 0 ++ next.contents) k 0) n
+          ∙ past_zeros (next.start - suc start) next.contents (a - suc start)
+          ∙ ap
+              (λ k.
+                cond (ltb (a - suc start) (next.start - suc start)) 0 (get_or next.contents k 0))
+              deeper in
+        grind_qf only (past, size, low, other, after)
+
+alone : (start byte a : ℕ)
+    → over new (record { start = start; contents = [ byte ] }) a ≡ cond (eqb a start) byte 0
+alone start byte a = by_side (ℕ_discrete a start)
+  where
+    by_side :
+        Dec (a ≡ start)
+        → over new (record { start = start; contents = [ byte ] }) a ≡ cond (eqb a start) byte 0
+    by_side (yes here) =
+        let first : a - start ≡ 0 = omega only here in
+        grind_qf only (here, ap (λ n. get_or [ byte ] n 0) first)
+    by_side (no other) = grind_qf only other
+
+-- A piece that has a byte at `start`, and past it what `base` has, before pieces that start later.
+first_byte : (start byte : ℕ) (it : Segment) (base : ℕ → ℕ) (rest : List Segment) (a : ℕ)
+    → over new it a ≡ cond (eqb a start) byte (base a)
+    → AllFrom (suc start) rest
+    → with_segments new (it ∷ rest) a ≡ cond (eqb a start) byte (with_segments base rest a)
+first_byte start byte it base rest a holds above =
+    ap (λ (bytes : ℕ → ℕ). bytes a) (with_first new it rest) ∙ by_side (ℕ_discrete a start)
+  where
+    by_side :
+        Dec (a ≡ start)
+        → with_segments (over new it) rest a ≡ cond (eqb a start) byte (with_segments base rest a)
+    by_side (yes here) =
+        let same : eqb a start ≡ true = grind_qf only here in
+        below_all (over new it) rest a (from_lower (suc a) (suc start) rest (omega only here) above)
+        ∙ holds
+        ∙ ap (λ c. cond c byte (base a)) same
+        ∙ sym (ap (λ c. cond c byte (with_segments base rest a)) same)
+    by_side (no other) =
+        let differs : eqb a start ≡ false = grind_qf only other in
+        same_there (over new it) base rest a (holds ∙ ap (λ c. cond c byte (base a)) differs)
+        ∙ sym (ap (λ c. cond c byte (with_segments base rest a)) differs)
+
+before_bytes : (start byte : ℕ) (pieces : List Segment) (a : ℕ)
+    → AllFrom (suc start) pieces
+    → with_segments new (before start byte pieces) a
+      ≡ cond (eqb a start) byte (with_segments new pieces a)
+unfolding before
+before_bytes start byte [] a above =
+    first_byte start byte (record { start = start; contents = [ byte ] }) new [] a
+      (alone start byte a) above
+before_bytes start byte (next ∷ later) a (first, others) =
+    elim (ltb (next.start - suc start) shortest_gap)
+      as (λ near.
+        with_segments new
+          (cond near
+            (record {
+              start = start;
+              contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+            }
+              ∷ later)
+            (record { start = start; contents = [ byte ] } ∷ next ∷ later))
+          a
+        ≡ cond (eqb a start) byte (with_segments new (next ∷ later) a)) [
+          | true ↦
+              first_byte start byte
+                (record {
+                  start = start;
+                  contents = byte ∷ replicate (next.start - suc start) 0 ++ next.contents;
+                })
+                (over new next) later a (joined start byte next a first) others
+              ∙ sym (
+                  ap (λ (bytes : ℕ → ℕ). cond (eqb a start) byte (bytes a))
+                    (with_first new next later))
+          | false ↦
+              first_byte start byte (record { start = start; contents = [ byte ] }) new
+                (next ∷ later) a (alone start byte a) (first, others)
+        ]
+
+-- The bytes from `start` are the first there, and the rest after it.
+next_byte : (start byte : ℕ) (rest : List ℕ) (a : ℕ)
+    → cond (eqb a start) byte (
+        cond
+          (leb (suc start) a && ltb a (suc start + length rest))
+          (get_or rest (a - suc start) 0)
+          0)
+      ≡ cond
+          (leb start a && ltb a (start + length (byte ∷ rest)))
+          (get_or (byte ∷ rest) (a - start) 0)
+          0
+next_byte start byte rest a = by_side (dec_lt a start) (ℕ_discrete a start)
+  where
+    by_side :
+        Dec (a < start)
+        → Dec (a ≡ start)
+        → cond (eqb a start) byte (
+            cond
+              (leb (suc start) a && ltb a (suc start + length rest))
+              (get_or rest (a - suc start) 0)
+              0)
+          ≡ cond
+              (leb start a && ltb a (start + length (byte ∷ rest)))
+              (get_or (byte ∷ rest) (a - start) 0)
+              0
+    by_side (yes under) _ = grind_qf only under
+    by_side (no _) (yes here) =
+        let first : a - start ≡ 0 = omega only here in
+        grind_qf only (here, ap (λ n. get_or (byte ∷ rest) n 0) first)
+    by_side (no low) (no other) =
+        let n : a - start ≡ suc (a - suc start) = omega only (low, other) in
+        grind_qf only (low, other, ap (λ k. get_or (byte ∷ rest) k 0) n)
+
+with_byte : (start byte : ℕ) (rest : List ℕ) (a : ℕ)
+    → with_segments new (pieces_of (suc start) rest) a
+      ≡ cond
+          (leb (suc start) a && ltb a (suc start + length rest))
+          (get_or rest (a - suc start) 0)
+          0
+    → (none : Bool) → eqb byte 0 ≡ none
+    → with_segments new
+        (cond none (pieces_of (suc start) rest) (before start byte (pieces_of (suc start) rest)))
+        a
+      ≡ cond
+          (leb start a && ltb a (start + length (byte ∷ rest)))
+          (get_or (byte ∷ rest) (a - start) 0)
+          0
+with_byte start byte rest a later true is_zero =
+    let zero_there : (a ≡ start)
+        → cond (leb (suc start) a && ltb a (suc start + length rest))
+            (get_or rest (a - suc start) 0) 0
+          ≡ 0 =
+      λ here. grind_qf only here in
+    later ∙ left_out (ℕ_discrete a start) zero_there ∙ next_byte start byte rest a
+  where
+    left_out :
+        Dec (a ≡ start)
+        → ((a ≡ start)
+            → cond
+                (leb (suc start) a && ltb a (suc start + length rest))
+                (get_or rest (a - suc start) 0)
+                0
+              ≡ 0)
+        → cond
+            (leb (suc start) a && ltb a (suc start + length rest))
+            (get_or rest (a - suc start) 0)
+            0
+          ≡ cond (eqb a start) byte (
+              cond
+                (leb (suc start) a && ltb a (suc start + length rest))
+                (get_or rest (a - suc start) 0)
+                0)
+    left_out (yes here) nothing = nothing here ∙ grind_qf only (here, is_zero)
+    left_out (no other) _ = grind_qf only other
+with_byte start byte rest a later false _ =
+    before_bytes start byte (pieces_of (suc start) rest) a (pieces_from (suc start) rest)
+    ∙ ap (cond (eqb a start) byte) later
+    ∙ next_byte start byte rest a
+
+-- A new memory with the pieces of some bytes has those bytes at `start`, and zeros elsewhere.
+pieces_memory : (start : ℕ) (bytes : List ℕ) (a : ℕ)
+    → with_segments new (pieces_of start bytes) a
+      ≡ cond (leb start a && ltb a (start + length bytes)) (get_or bytes (a - start) 0) 0
+unfolding pieces_of
+pieces_memory start [] a = ap (λ (bytes : ℕ → ℕ). bytes a) (with_none new) ∙ grind_qf
+pieces_memory start (byte ∷ rest) a =
+    with_byte start byte rest a (pieces_memory (suc start) rest a) (eqb byte 0) refl
+
+pub pieces_bytes : (m : Module) (start : ℕ) (contents : List ℕ)
+    → m.data_segments ≡ pieces_of start contents
+    → (a : ℕ)
+    → (initial m).memory.bytes a
+      ≡ cond (leb start a && ltb a (start + length contents)) (get_or contents (a - start) 0) 0
+pieces_bytes m start contents same a =
+    initial_with m a
+    ∙ ap (λ pieces. with_segments new pieces a) same
+    ∙ pieces_memory start contents a

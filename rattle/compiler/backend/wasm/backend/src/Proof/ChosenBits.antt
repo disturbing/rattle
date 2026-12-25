@@ -1,0 +1,191 @@
+-- Added by d-rattle.
+--
+-- `choose_bits` of a constant (`Bodies.choose_constant`): the constant's own bits, which are among those that MIR may
+-- choose. The statements follow `FloatUnary`. `Scalars.evaluates_choose_bits` has the locals.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Value.Words use Represents
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use finish_with, run_action
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use scalar_value, with_bits
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Processor use Setting
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, StaticId, Ty, any_nan, assign, local_types
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value as V
+use RattleMachine.History
+from RattleMemory.Memory use Memory
+from RattleMini.Item use Item, Places, static_item
+use RattleMiniProof.Host as MiniHost
+from RattleTrees.Tree use ◌>>=◌
+from Wasm.Floats use format
+from Wasm.Interpreter use Host, compute
+from Wasm.Step use Stack, State
+from Wasm.Syntax use Code, Module, i64_of
+use WasmBackend.Bodies as B
+from WasmBackend.Proof.Casts use cast_kept
+from WasmBackend.Proof.Control use Follows
+from WasmBackend.Proof.Entering use Stops
+from WasmBackend.Proof.FloatOps use Ends, EndsIn, pattern_lt, delivers, finish_at, finish_at_in
+from WasmBackend.Proof.Frame use Activation, Described, Scope, Stands, StandsP, the_frame
+use WasmBackend.Proof.Functions as F
+from WasmBackend.Proof.Image use HasTables
+from WasmBackend.Proof.Moves use At, arrives, if_found
+from WasmBackend.Proof.Reaches use Answers, Platform
+use WasmBackend.Proof.Returning as Returning
+from WasmBackend.Proof.Runs use Leads, leads_as, leads_straight, leads_then
+from WasmBackend.Proof.WordCode use Helps, code_frame, code_frame_in
+from WasmBackend.Words use Promoted, number_code, valid
+from native.Nat use mod-eq_of_lt
+from RattleLanguage.Floats use forget_nan, is_pattern
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Types use scalar
+from RattleIeee.Float use binary32, binary64
+from std.Bool use true
+from std.List use List, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+small_pattern : (format : Format) (bits : ℕ) → is_pattern format bits ≡ true → bits < 2 ^ 64
+small_pattern binary32 bits is = omega only (pattern_lt binary32 bits is)
+small_pattern binary64 bits is = omega only (pattern_lt binary64 bits is)
+
+number_leads : (h : Host) (wasm : Module) (s : State) (n : ℕ) → n < 2 ^ 64 → (vs : Stack)
+    → Leads h wasm s vs (number_code n) s (i64_of n ∷ vs)
+unfolding compute
+number_leads h wasm s n small vs =
+    leads_as h wasm refl (ap (λ k. i64_of k ∷ vs) (mod-eq_of_lt small)) (leads_straight h wasm _ refl)
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
+    (limit stack_limit : ℕ) where
+  constant_represents : {before : Memory} (own : Concrete) (bits : ℕ) → B.nan_constant (code_frame (the_frame this)) stack_limit
+        this.context this.plan t own bits ≡ some tt
+      → (v : V.Value) → {ty : Ty} → concrete this.context ty ≡ some own → scalar_value this.context ty bits ≡ some v
+      → Represents (IsPublic (Described this) before) bits v × (bits < 2 ^ 64)
+  constant_represents (scalar (Ty.maybe_nan format)) bits is v {ty} is_own is_value =
+      let (w, is_w, typed) = bind_found (bind (concrete this.context ty) _) _ is_value in
+      let given : constant_value (Ty.maybe_nan format) bits ≡ some w = rw is_own at is_w in
+      let (pattern, forgot) = only_if_found _ _ given in
+      let same : forget_nan format bits ≡ v = forgot ∙ (only_if_found _ _ typed).1 in
+      (subst (Represents (IsPublic (Described this) _) bits) same (pattern, refl), small_pattern format bits pattern)
+  constant_represents _ _ never _ _ _ = absurd (cc only never)
+
+  -- With no promoted homes: the operand's word, the instruction, and the result's word in its home.
+  constant_follows : (labels : ℕ → ℕ) (to : ℕ) (format : Format) (ty : Ty) (bits : ℕ) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.choose_bits format (Operand.constant ty bits)) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.choose_bits format (Operand.constant ty bits))) locals)
+          code
+  constant_follows labels to format ty bits code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
+      let (_, is_constant, found3) =
+        bind_found (B.nan_constant (code_frame (the_frame this)) stack_limit this.context this.plan t own bits) _ found2 in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let at : At platform.target
+            (Ends h wasm platform answers this scope touched t helps Gives limit stack_limit before locals s vs to home
+              code)
+            before (run_action (Mir.evaluate this.context locals (Syn.choose_bits format (Operand.constant ty bits))) >>= next) =
+        if_found platform.target next (Mir.read_as this.context locals (Ty.maybe_nan format) (Operand.constant ty bits)) with_bits
+          λ v found_v.
+            let (v0, is_v0, ok) = bind_found (scalar_value this.context ty bits) _ found_v in
+            let (rep, small) =
+              constant_represents own bits is_constant v {ty = ty} is_own (is_v0 ∙ ap some (only_if_found _ _ ok).1) in
+            delivers platform.target next any_nan v bits rep λ r rep_r.
+              arrives (refl, r, bits, rep_r, refl, λ s' keeps.
+                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found3)
+                  (leads_then h wasm (number_leads h wasm s bits small vs) keeps)) in
+      finish_at h wasm platform answers this scope touched t helps Gives limit stack_limit st heard rest fuel within to
+        home is_home code _ at
+
+  mod _ (promoted : List Promoted) (ok : valid promoted ≡ true) where
+    abbrev cfq : WasmBackend.Words.Frame
+    cfq = code_frame_in promoted (the_frame this)
+
+    constant_follows_in : (labels : ℕ → ℕ) (to : ℕ) (format : Format) (ty : Ty) (bits : ℕ) (code : Code)
+        → B.float_code cfq stack_limit this.context this.plan t to (Syn.choose_bits format (Operand.constant ty bits)) ≡ some code
+        → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+            (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.choose_bits format (Operand.constant ty bits))) locals)
+            code
+    constant_follows_in labels to format ty bits code found rest fuel here locals s vs st heard within =
+        let before = here.memory in
+        let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+        let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
+        let (_, is_constant, found3) = bind_found (B.nan_constant cfq stack_limit this.context this.plan t own bits) _ found2 in
+        let (kept, is_kept, found4) =
+          bind_found (B.cast_keep cfq stack_limit this.context this.plan t B.as_a_word home) _ found3 in
+        let (g, k0, is_k0, joins_k) = cast_kept h wasm platform answers this scope touched t helps Gives limit stack_limit
+          promoted ok B.as_a_word home kept is_kept in
+        let next = finish_with this.context (local_types this.f) locals to in
+        let at : At platform.target
+              (EndsIn h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok before locals
+                s vs to g k0 code)
+              before (run_action (Mir.evaluate this.context locals (Syn.choose_bits format (Operand.constant ty bits))) >>= next) =
+          if_found platform.target next (Mir.read_as this.context locals (Ty.maybe_nan format) (Operand.constant ty bits)) with_bits
+            λ v found_v.
+              let (v0, is_v0, ok_v) = bind_found (scalar_value this.context ty bits) _ found_v in
+              let (rep, small) =
+                constant_represents own bits is_constant v {ty = ty} is_own (is_v0 ∙ ap some (only_if_found _ _ ok_v).1) in
+              delivers platform.target next any_nan v bits rep λ r rep_r.
+                arrives (refl, r, bits, small, rep_r, refl, λ s' keeps.
+                  subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found4)
+                    (leads_then h wasm (number_leads h wasm s bits small vs) (joins_k s s' bits vs keeps))) in
+        finish_at_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st heard rest
+          fuel within to home is_home g k0 is_k0 code _ at
+
+-- ---- In `Functions.Rest.specials`' terms
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (target : Target)
+    (setting : Setting) (image : ℕ) (places : Places) (thread : ℕ)
+    (stack_limit : ℕ) (low_limit : setting.stack.start ≤ stack_limit) (small_limit : stack_limit < 2 ^ 32)
+    (small_thread : thread < 2 ^ 64) (no_thread : thread ≡ 0)
+    (stack_low : end_of setting.stack < 2 ^ 32)
+    (image_not_null : 0 < image)
+    (static_address : (id : StaticId) (address : ℕ) → MiniHost.IsAt image places (static_item id) address
+        → setting.image.static_address id ≡ address)
+    (has_tables : HasTables setting.program.declarations setting.image image places)
+    (places_fit : (item : Item) (offset : ℕ) → places item ≡ some offset
+        → offset < 2 ^ 31 × image + offset + 8 < 2 ^ 32)
+    (is_for_x86 : setting.program.declarations.target ≡ x86_64)
+    (target_is : target ≡ x86_64)
+    (touched : List History.Access) (this : Activation) (t depth : ℕ) (result : Concrete) where
+  abbrev platform : Platform
+  platform = F.platform_of target setting
+
+  abbrev answers : ℕ → Answers
+  answers =
+      F.answers h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+        small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is touched
+
+  pub follows_constant : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (format : Format) (ty : Ty) (bits : ℕ)
+      (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.choose_bits format (Operand.constant ty bits)) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (Stands this scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.choose_bits format (Operand.constant ty bits))) locals)
+          code
+  follows_constant scope =
+      constant_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
+        (suc depth) stack_limit
+
+  pub follows_constant_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
+      (labels : ℕ → ℕ) (to : ℕ) (format : Format) (ty : Ty) (bits : ℕ) (code : Code)
+      → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.choose_bits format (Operand.constant ty bits)) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.choose_bits format (Operand.constant ty bits))) locals)
+          code
+  follows_constant_in promoted ok scope =
+      constant_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
+        (Returning.Gives this result scope) (suc depth) stack_limit promoted ok

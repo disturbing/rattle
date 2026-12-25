@@ -1,0 +1,357 @@
+-- Added by d-rattle.
+--
+-- The operations on one float that `Bodies.float_one` compiles: the square root, and rounding to a whole
+-- number toward zero, down, up, or to the nearest with ties to even.
+--
+-- MIR and the WebAssembly model use the same functions of Rattle's IEEE 754 library, so what is left is the
+-- bits and the NaNs, as for `FloatOps`' arithmetic. The statements follow `Casts`.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Internal.Value.Words use Represents
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use finish_with, run_action
+use RattleDenotation.Denotation as Den
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals, gives_in
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Processor use Setting
+use RattleIeee.Arithmetic as A
+from RattleIeee.Bits use of_bits
+use RattleIeee.Float
+from RattleIeee.Float use Float, Format, canonical_nan, nan, with_sign
+from RattleLanguage.Bytes use end_of
+use RattleLanguage.Floats as LF
+from RattleLanguage.Operators use float_unary, unary_mode, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Mode, Operand, StaticId, Ty, UnaryOp, abs, assign, local_types, neg, sqrt, strict, to_whole
+use RattleLanguage.Syntax as Syn
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete, Declarations
+use RattleLanguage.Value as V
+from RattleLanguage.Value use Provenance
+use RattleMachine.History
+from RattleMemory.Memory use Memory
+from RattleMini.Item use Item, Places, static_item
+from RattleMini.Statements.Calls use as_word
+use RattleMiniProof.Host as MiniHost
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleSep.Proofs.Floats use bits_are_pattern, unary_on
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use sqrt-fits, to_whole-fits
+from RattleTrees.Tree use ◌>>=◌
+from RattleTriples.Tests use T
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Values use extend
+from Wasm.Floats use chosen, float_unary_of, format, is_minus, settled, signed_as
+from Wasm.Interpreter use Host, compute, perform
+from Wasm.Step use Stack, State
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, float_of, i64_of, ◌⨾◌
+use WasmBackend.Bodies as B
+from WasmBackend.Proof.Casts use cast_kept, left
+from WasmBackend.Proof.Control use Follows
+from WasmBackend.Proof.Entering use Stops
+from WasmBackend.Proof.FloatOps use
+    Agrees, Ends, EndsIn, Exact, Settles, agree1, agrees_in, delivers, finish_at, finish_at_in, from_float_leads,
+    leads_computed, low, neg_gives, operand_format, operand_of, pushes_float_in, result_represents, settled_settles,
+    sign_gives, signed_is_pattern, small_of_pattern,
+    to_float_leads, typed_format
+from WasmBackend.Proof.Frame use Activation, Described, Scope, Stands, StandsP, the_frame
+use WasmBackend.Proof.Functions as F
+from WasmBackend.Proof.Image use HasTables
+from WasmBackend.Proof.Moves use At, arrives, if_found
+from WasmBackend.Proof.Passing use context_is_for_x86, pushes_passed, word_for, word_found
+from WasmBackend.Proof.Reaches use Answers, Platform
+from WasmBackend.Proof.Returning use passed_is_small
+use WasmBackend.Proof.Returning as Returning
+from WasmBackend.Proof.Runs use Leads, leads_as, leads_then
+from WasmBackend.Proof.WordCode use Helps, code_frame, code_frame_in
+from WasmBackend.Words use Promoted, valid
+from std.Bool use Bool, false, not, true
+from std.List use List, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The instructions, and what MIR gives
+
+-- The library's function that an operation is, on both sides.
+record Same (op : UnaryOp) (wop : W.FloatUnaryOp) : Type 0 where
+  OP : Format → Float → Float
+  fitting : (g : Format) (x : Float) → T (fits g (OP g x))
+  -- It doesn't see a NaN's bits.
+  blind : (g : Format) (s q : Bool) (p : ℕ) → OP g (nan s q p) ≡ OP g canonical_nan
+  in_mir : (ty : LF.FloatTy) (x : Float) → float_unary op ty x ≡ LF.float_result (unary_mode op) ty (OP ty.format x)
+  in_wasm : (f : W.FloatTy) (a : ℕ) → chosen f (float_unary_of f wop a) ≡ settled f (OP (format f) (of_bits (format f) a))
+
+rounding_same : (mode : Mode) (way : A.Rounding) (wop : W.FloatUnaryOp) → B.float_whole way ≡ some wop
+    → Same (to_whole mode way) wop
+rounding_same mode A.toward_zero wop is = rw (← some-injective _ _ is) (record {
+  OP = A.to_whole A.toward_zero; fitting = to_whole-fits A.toward_zero; blind = λ _ _ _ _. refl;
+  in_mir = λ _ _. refl; in_wasm = λ _ _. refl;
+})
+rounding_same mode A.toward_negative wop is = rw (← some-injective _ _ is) (record {
+  OP = A.to_whole A.toward_negative; fitting = to_whole-fits A.toward_negative; blind = λ _ _ _ _. refl;
+  in_mir = λ _ _. refl; in_wasm = λ _ _. refl;
+})
+rounding_same mode A.toward_positive wop is = rw (← some-injective _ _ is) (record {
+  OP = A.to_whole A.toward_positive; fitting = to_whole-fits A.toward_positive; blind = λ _ _ _ _. refl;
+  in_mir = λ _ _. refl; in_wasm = λ _ _. refl;
+})
+rounding_same mode A.ties_even wop is = rw (← some-injective _ _ is) (record {
+  OP = A.to_whole A.ties_even; fitting = to_whole-fits A.ties_even; blind = λ _ _ _ _. refl;
+  in_mir = λ _ _. refl; in_wasm = λ _ _. refl;
+})
+rounding_same _ A.ties_away _ never = absurd (cc only never)
+
+-- The operations that only change the sign, and keep a NaN's other bits.
+abbrev is_sign : UnaryOp → Bool
+is_sign neg = true
+is_sign (abs _) = true
+is_sign _ = false
+
+same_of : (op : UnaryOp) (wop : W.FloatUnaryOp) → is_sign op ≡ false → B.float_unary_op op ≡ some wop → Same op wop
+same_of (sqrt mode) wop _ is = rw (← some-injective _ _ is) (record {
+  OP = A.sqrt; fitting = sqrt-fits; blind = λ _ _ _ _. refl; in_mir = λ _ _. refl; in_wasm = λ _ _. refl;
+})
+same_of (to_whole mode way) wop _ is = rounding_same mode way wop is
+same_of neg _ never _ = absurd (cc only never)
+same_of (abs _) _ never _ = absurd (cc only never)
+same_of _ _ _ never = absurd (cc only never)
+
+unary_leads : (h : Host) (wasm : Module) (s : State) (f : W.FloatTy) (op : W.FloatUnaryOp) (a : ℕ) (vs : Stack)
+    → Leads h wasm s (float_of f a ∷ vs) (W.float_unary f op ⨾ done) s
+        (float_of f (chosen f (float_unary_of f op a)) ∷ vs)
+unfolding perform compute
+unary_leads h wasm s W.f32 op a vs = leads_computed h wasm (W.float_unary W.f32 op) (λ _. refl) refl
+unary_leads h wasm s W.f64 op a vs = leads_computed h wasm (W.float_unary W.f64 op) (λ _. refl) refl
+
+-- What the instruction leaves for an operand's word, and that MIR's result is held by it.
+record Does (h : Host) (wasm : Module) (P : Provenance → Type 0) (f : W.FloatTy) (wop : W.FloatUnaryOp) (w : ℕ)
+    (r : V.Value) : Type 0 where
+  word : ℕ
+  small : word < 2 ^ 64
+  leads : (s : State) (vs : Stack)
+      → Leads h wasm s (float_of f (low f w) ∷ vs) (W.float_unary f wop ⨾ done) s (float_of f word ∷ vs)
+  rep : Represents P word r
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) (h : Host) (wasm : Module) where
+  arithmetic_does : (op : UnaryOp) (wop : W.FloatUnaryOp) → is_sign op ≡ false → B.float_unary_op op ≡ some wop
+      → (own : Concrete) (f : W.FloatTy) → B.float_type own ≡ some f
+      → (w : ℕ) → w < 2 ^ 64 → (v : V.Value) → IsOf declarations v own
+      → Holds declarations (Encodes Describes memory) v (word_bytes w)
+      → (r : V.Value) → unary_value op v ≡ some r
+      → Does h wasm (IsPublic Describes memory) f wop w r
+  arithmetic_does op wop no_sign is_op own f is_f w small v typed holds r gives =
+      let same = same_of op wop no_sign is_op in
+      let (pa, as_a, fmt_a) = typed_format declarations is_for_x86 Describes memory own f v is_f typed in
+      let oa = operand_of declarations is_for_x86 Describes memory w v small holds as_a in
+      let oa_f : oa.ty.format ≡ format f = operand_format oa as_a fmt_a in
+      let z = same.OP (format f) oa.x in
+      let settles : Settles (format f) z (settled f z) = settled_settles f z (bits_are_pattern (format f) z (same.fitting (format f) oa.x))
+        (of_bits-to_bits (format f) z (same.fitting (format f) oa.x)) in
+      let is_z : chosen f (float_unary_of f wop (low f w)) ≡ settled f z =
+        same.in_wasm f (low f w)
+        ∙ ap (settled f) (agree1 (same.OP (format f)) (same.blind (format f)) (agrees_in f w oa_f oa.agrees)) in
+      record {
+        word = settled f z;
+        small = small_of_pattern f (settled f z) settles.0;
+        leads = λ s vs. leads_as h wasm refl (ap (λ n. float_of f n ∷ vs) is_z) (unary_leads h wasm s f wop (low f w) vs);
+        rep = result_represents (unary_mode op) oa.ty (same.OP oa.ty.format oa.x) (settled f z) r
+          (subst (λ g. Settles g (same.OP g oa.x) (settled f z)) (sym oa_f) settles)
+          (sym (same.in_mir oa.ty oa.x) ∙ sym (unary_on op oa.denotes) ∙ gives);
+      }
+
+  -- An operation that gives the operand's word the sign `s`.
+  sign_does : (op : UnaryOp) (wop : W.FloatUnaryOp) (own : Concrete) (f : W.FloatTy) → B.float_type own ≡ some f
+      → (w : ℕ) → w < 2 ^ 64 → (v : V.Value) → IsOf declarations v own
+      → Holds declarations (Encodes Describes memory) v (word_bytes w)
+      → (r : V.Value) → unary_value op v ≡ some r
+      → (s : ℕ → Bool) (OP : Float → Float)
+      → ((ty : LF.FloatTy) (x : Float) → float_unary op ty x ≡ some (LF.float_value ty (OP x)))
+      → ((a : ℕ) → chosen f (float_unary_of f wop a) ≡ signed_as f (s a) a)
+      → ((ty : LF.FloatTy) (x : Float) → ty.format ≡ format f
+          → Agrees (of_bits ty.format (extend (a_float ty.format) w)) x → Exact ty w x
+          → Represents (IsPublic Describes memory) (signed_as f (s (low f w)) (low f w)) (LF.float_value ty (OP x)))
+      → Does h wasm (IsPublic Describes memory) f wop w r
+  sign_does op wop own f is_f w small v typed holds r gives s OP in_mir in_wasm represents =
+      let (pa, as_a, fmt_a) = typed_format declarations is_for_x86 Describes memory own f v is_f typed in
+      let oa = operand_of declarations is_for_x86 Describes memory w v small holds as_a in
+      record {
+        word = signed_as f (s (low f w)) (low f w);
+        small = small_of_pattern f (signed_as f (s (low f w)) (low f w)) (signed_is_pattern f (s (low f w)) (low f w));
+        leads = λ st vs. leads_as h wasm refl (ap (λ n. float_of f n ∷ vs) (in_wasm (low f w)))
+          (unary_leads h wasm st f wop (low f w) vs);
+        rep = subst (Represents (IsPublic Describes memory) (signed_as f (s (low f w)) (low f w)))
+          (some-injective _ _ (sym (in_mir oa.ty oa.x) ∙ sym (unary_on op oa.denotes) ∙ gives))
+          (represents oa.ty oa.x (operand_format oa as_a fmt_a) oa.agrees oa.exact);
+      }
+
+  unary_does : (op : UnaryOp) (wop : W.FloatUnaryOp) → B.float_unary_op op ≡ some wop
+      → (own : Concrete) (f : W.FloatTy) → B.float_type own ≡ some f
+      → (w : ℕ) → w < 2 ^ 64 → (v : V.Value) → IsOf declarations v own
+      → Holds declarations (Encodes Describes memory) v (word_bytes w)
+      → (r : V.Value) → unary_value op v ≡ some r
+      → Does h wasm (IsPublic Describes memory) f wop w r
+  unary_does neg wop is_op own f is_f w small v typed holds r gives =
+      subst (λ o. Does h wasm (IsPublic Describes memory) f o w r) (some-injective _ _ is_op)
+        (sign_does neg W.neg own f is_f w small v typed holds r gives (λ a. not (is_minus f a)) RattleIeee.Float.neg
+          (λ _ _. refl) (λ _. refl) λ ty x same agrees exact. neg_gives f ty x w same agrees exact)
+  unary_does (abs strict) wop is_op own f is_f w small v typed holds r gives =
+      subst (λ o. Does h wasm (IsPublic Describes memory) f o w r) (some-injective _ _ is_op)
+        (sign_does (abs strict) W.abs own f is_f w small v typed holds r gives (λ _. false) (with_sign false)
+          (λ _ _. refl) (λ _. refl) λ ty x same agrees exact. sign_gives f ty x w same agrees exact false)
+  unary_does (abs _) _ never _ _ _ _ _ _ _ _ _ _ = absurd (cc only never)
+  unary_does op wop is_op own f is_f w small v typed holds r gives =
+      arithmetic_does op wop refl is_op own f is_f w small v typed holds r gives
+
+-- ---- The statements
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List History.Access) (t : ℕ) (helps : Helps h wasm) (Gives : Memory → V.Value → State → Stack → Type 0)
+    (limit stack_limit : ℕ) where
+  -- What the statement's operand and result are, once MIR finds them.
+  does_here : {before : Memory} {locals : Locals} {s : State} (word : ℕ) → word < 2 ^ 64 → {op : UnaryOp} {wop : W.FloatUnaryOp}
+      → B.float_unary_op op ≡ some wop → {own : Concrete} {ty : Ty} → concrete this.context ty ≡ some own
+      → {f : W.FloatTy} → B.float_type own ≡ some f → {va : V.Value} → has_type this.context va ty ≡ true
+      → Holds this.context.declarations (Encodes (Described this) before) va (word_bytes word)
+      → {r : V.Value} → unary_value op va ≡ some r
+      → Does h wasm (IsPublic (Described this) before) f wop word r
+  does_here {before} word small {op} {wop} is_op {own} {ty} is_own {f} is_f {va} typed holds {r} gives =
+      unary_does this.context.declarations (context_is_for_x86 this) (Described this) before h wasm op wop is_op own f
+        is_f word small va (is_of_type this.context va ty own is_own typed) holds r gives
+
+  -- With no promoted homes: the operand's word, the instruction, and the result's word in its home.
+  unary_follows : (labels : ℕ → ℕ) (to : ℕ) (op : UnaryOp) (ty : Ty) (a : Operand) (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.unary op ty a) ≡ some code
+      → Follows h wasm platform answers (Stands this scope touched t) Gives limit labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.unary op ty a)) locals)
+          code
+  unary_follows labels to op ty a code found rest fuel here locals s vs st heard within =
+      let before = here.memory in
+      let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+      let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
+      let (f, is_f, found3) = bind_found (B.float_type own) _ found2 in
+      let (wop, is_op, found4) = bind_found (B.float_unary_op op) _ found3 in
+      let (it, is_it, found5) = bind_found (as_word this.context this.plan a) _ found4 in
+      let next = finish_with this.context (local_types this.f) locals to in
+      let wa = word_for this st.bytes it in
+      let at : At platform.target
+            (Ends h wasm platform answers this scope touched t helps Gives limit stack_limit before locals s vs to home
+              code)
+            before (run_action (Mir.evaluate this.context locals (Syn.unary op ty a)) >>= next) =
+        if_found platform.target next (bind (Mir.read_as this.context locals ty a) (unary_value op))
+          (gives_in (unary_mode op)) λ r found_r.
+          let (va, found_a, is_r) = bind_found (Mir.read_as this.context locals ty a) _ found_r in
+          let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+          let (typed_a, same_a) = only_if_found _ _ ok_a in
+            let (inside_a, holds_a, _) =
+              word_found this a it va is_it (read_a ∙ ap some same_a) st.frame st.well_formed.has_bytes in
+            let does = does_here {locals = locals} {s = s} wa (passed_is_small this st.bytes it) is_op {ty = ty} is_own is_f
+              (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) holds_a is_r in
+            delivers platform.target next (unary_mode op) r does.word does.rep λ v rep_v.
+              arrives (refl, v, does.word, rep_v, refl, λ s' keeps.
+                subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found5)
+                  (leads_then h wasm (pushes_passed h wasm this helps st stack_limit it inside_a vs)
+                    (leads_then h wasm (to_float_leads h wasm s f wa vs)
+                      (leads_then h wasm {a = W.float_unary f wop ⨾ done} (does.leads s vs)
+                        (leads_then h wasm (from_float_leads h wasm s f does.word vs) keeps))))) in
+      finish_at h wasm platform answers this scope touched t helps Gives limit stack_limit st heard rest fuel within to
+        home is_home code _ at
+
+  mod _ (promoted : List Promoted) (ok : valid promoted ≡ true) where
+    abbrev cfq : WasmBackend.Words.Frame
+    cfq = code_frame_in promoted (the_frame this)
+
+    unary_follows_in : (labels : ℕ → ℕ) (to : ℕ) (op : UnaryOp) (ty : Ty) (a : Operand) (code : Code)
+        → B.float_code cfq stack_limit this.context this.plan t to (Syn.unary op ty a) ≡ some code
+        → Follows h wasm platform answers (StandsP this promoted scope touched t) Gives limit labels
+            (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.unary op ty a)) locals)
+            code
+    unary_follows_in labels to op ty a code found rest fuel here locals s vs st heard within =
+        let before = here.memory in
+        let (home, is_home, found1) = bind_found (this.plan.home to) _ found in
+        let (own, is_own, found2) = bind_found (concrete this.context ty) _ found1 in
+        let (f, is_f, found3) = bind_found (B.float_type own) _ found2 in
+        let (wop, is_op, found4) = bind_found (B.float_unary_op op) _ found3 in
+        let (it, is_it, found5) = bind_found (as_word this.context this.plan a) _ found4 in
+        let (it', is_it', found6) = bind_found (B.float_pushed cfq stack_limit this.context this.plan t f a it) _ found5 in
+        let (kept, is_kept, found7) =
+          bind_found (B.cast_keep cfq stack_limit this.context this.plan t (B.as_a_float f) home) _ found6 in
+        let (g, k0, is_k0, joins_k) = cast_kept h wasm platform answers this scope touched t helps Gives limit stack_limit
+          promoted ok (B.as_a_float f) home kept is_kept in
+        let next = finish_with this.context (local_types this.f) locals to in
+        let at : At platform.target
+              (EndsIn h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok before locals
+                s vs to g k0 code)
+              before (run_action (Mir.evaluate this.context locals (Syn.unary op ty a)) >>= next) =
+          if_found platform.target next (bind (Mir.read_as this.context locals ty a) (unary_value op))
+            (gives_in (unary_mode op)) λ r found_r.
+            let (va, found_a, is_r) = bind_found (Mir.read_as this.context locals ty a) _ found_r in
+            let (va0, read_a, ok_a) = bind_found (Mir.read this.context locals a) _ found_a in
+            let (typed_a, same_a) = only_if_found _ _ ok_a in
+              let pushed_a =
+                pushes_float_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st f a va
+                  (read_a ∙ ap some same_a) it is_it it' is_it' in
+              let does = does_here {locals = locals} {s = s} pushed_a.word pushed_a.small is_op {ty = ty} is_own is_f
+                (subst (λ u. has_type this.context u ty ≡ true) same_a typed_a) pushed_a.holds is_r in
+              delivers platform.target next (unary_mode op) r does.word does.rep λ v rep_v.
+                arrives (refl, v, does.word, does.small, rep_v, refl, λ s' keeps.
+                  subst (λ c. Leads h wasm s vs c s' vs) (some-injective _ _ found7)
+                    (leads_then h wasm (pushed_a.leads vs)
+                      (leads_then h wasm {a = W.float_unary f wop ⨾ done} (does.leads s vs)
+                        (joins_k s s' does.word vs keeps)))) in
+        finish_at_in h wasm platform answers this scope touched t helps Gives limit stack_limit promoted ok st heard rest
+          fuel within to home is_home g k0 is_k0 code _ at
+
+-- ---- In `Functions.Rest.specials`' terms
+
+mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (target : Target)
+    (setting : Setting) (image : ℕ) (places : Places) (thread : ℕ)
+    (stack_limit : ℕ) (low_limit : setting.stack.start ≤ stack_limit) (small_limit : stack_limit < 2 ^ 32)
+    (small_thread : thread < 2 ^ 64) (no_thread : thread ≡ 0)
+    (stack_low : end_of setting.stack < 2 ^ 32)
+    (image_not_null : 0 < image)
+    (static_address : (id : StaticId) (address : ℕ) → MiniHost.IsAt image places (static_item id) address
+        → setting.image.static_address id ≡ address)
+    (has_tables : HasTables setting.program.declarations setting.image image places)
+    (places_fit : (item : Item) (offset : ℕ) → places item ≡ some offset
+        → offset < 2 ^ 31 × image + offset + 8 < 2 ^ 32)
+    (is_for_x86 : setting.program.declarations.target ≡ x86_64)
+    (target_is : target ≡ x86_64)
+    (touched : List History.Access) (this : Activation) (t depth : ℕ) (result : Concrete) where
+  abbrev platform : Platform
+  platform = F.platform_of target setting
+
+  abbrev answers : ℕ → Answers
+  answers =
+      F.answers h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+        small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is touched
+
+  pub follows_unary : (scope : Scope this) (labels : ℕ → ℕ) (to : ℕ) (op : UnaryOp) (ty : Ty) (a : Operand)
+      (code : Code)
+      → B.special (code_frame (the_frame this)) stack_limit this.context this.plan t to (Syn.unary op ty a) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (Stands this scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.unary op ty a)) locals)
+          code
+  follows_unary scope =
+      unary_follows h wasm platform (answers (suc depth)) this scope touched t helps (Returning.Gives this result scope)
+        (suc depth) stack_limit
+
+  pub follows_unary_in : (promoted : List Promoted) (ok : valid promoted ≡ true) (scope : Scope this)
+      (labels : ℕ → ℕ) (to : ℕ) (op : UnaryOp) (ty : Ty) (a : Operand) (code : Code)
+      → B.float_code (code_frame_in promoted (the_frame this)) stack_limit this.context this.plan t to
+          (Syn.unary op ty a) ≡ some code
+      → Follows h wasm platform (answers (suc depth)) (StandsP this promoted scope touched t)
+          (Returning.Gives this result scope) (suc depth) labels
+          (λ locals. Den.run_statement this.context (local_types this.f) (assign to (Syn.unary op ty a)) locals)
+          code
+  follows_unary_in promoted ok scope =
+      unary_follows_in h wasm platform (answers (suc depth)) this scope touched t helps
+        (Returning.Gives this result scope) (suc depth) stack_limit promoted ok

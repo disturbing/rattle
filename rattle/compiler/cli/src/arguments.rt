@@ -92,10 +92,12 @@ options:
   --threads COUNT           how many threads to use (default: 1, or for build, up to one per processor)
   --seed NUMBER             what decides the interpret step's choices, such as its schedule (default: 0)
   --target TARGET           executable target: x86_64-linux (default), arm64-macos, aarch64-linux (or arm64-linux),
-                            x86_64-windows, or wasm32, which only `build --unproved` takes. No machine-code theorem
+                            x86_64-windows, or wasm32, for `build --unproved`. No machine-code theorem
                             covers ARM64 yet: a verdict for these targets is about MIR only. For Windows,
-                            NAME.windows.rt takes the place of NAME.rt; a step that makes or checks a proof
-                            refuses `--target x86_64-windows`
+                            NAME.windows.rt takes the place of NAME.rt, and for wasm32 NAME.wasm32.rt; a step
+                            that makes or checks a proof refuses both
+  --wasm-names              keep the functions' names in the module, for a profiler or a stack trace; only for
+                            `--target wasm32`
   --cpu CPU                 ARM64 atomic ISA profile: armv8.0-a (LL/SC; default on aarch64-linux)
                             or armv8.1-lse (LSE atomics; default on arm64-macos)
   --dynamic-linker PATH     ELF PT_INTERP path on aarch64-linux (default: /lib/ld-linux-aarch64.so.1; supports musl & Android Bionic)
@@ -244,6 +246,7 @@ pub struct Arguments<'a> {
     pub logic_hashes: Option<&'a str>,
     pub is_incremental: bool,
     pub json_diagnostics: bool,
+    pub keeps_wasm_names: bool,
     pub watches: bool,
     pub is_untracked: bool,
     pub is_sliced: bool,
@@ -308,6 +311,7 @@ impl<'a> Arguments<'a> {
             logic: Vec::new(),
             logic_hashes: None,
             is_incremental: false,
+            keeps_wasm_names: false,
             json_diagnostics: false,
             watches: false,
             is_untracked: false,
@@ -362,6 +366,8 @@ impl<'a> Arguments<'a> {
             } else if word.as_str() == "--watch" {
                 arguments.is_incremental = true;
                 arguments.watches = true;
+            } else if word.as_str() == "--wasm-names" {
+                arguments.keeps_wasm_names = true;
             } else if word.as_str() == "--untracked" {
                 arguments.is_untracked = true;
             } else if word.as_str() == "--tests" {
@@ -516,6 +522,15 @@ impl<'a> Arguments<'a> {
         Ok(())
     }
 
+    /// Which files stand in for others: `NAME.windows.rt` for `NAME.rt`, or `NAME.wasm32.rt`.
+    pub fn twin(&self) -> Option<&'static str> {
+        match self.target {
+            Target::X86_64Windows => Some("windows"),
+            Target::Wasm32 => Some("wasm32"),
+            Target::X86_64Linux | Target::Arm64Macos | Target::Arm64Linux => None,
+        }
+    }
+
     /// A step that makes or checks a proof refuses Windows, so that no Windows source stands behind a verdict. A
     /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
     /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), and not with an
@@ -572,11 +587,18 @@ impl<'a> Arguments<'a> {
     /// gives it its memory. No theorem covers its code yet, so no step that makes or checks a proof writes one.
     fn check_wasm32(&self) -> Result<(), String> {
         if !matches!(self.target, Target::Wasm32) {
+            if self.keeps_wasm_names {
+                return Err(String::from("error: only `--target wasm32` takes `--wasm-names`"));
+            }
+            return Ok(());
+        }
+        // These read source, whose files the target changes, and write no code.
+        if matches!(self.step, Step::Interface | Step::CodegenInterface | Step::Bodies | Step::Mir) {
             return Ok(());
         }
         if !matches!(self.step, Step::Build) {
             return Err(String::from(
-                "error: only `build --unproved` takes `--target wasm32`: no theorem covers its code yet",
+                "error: this step refuses `--target wasm32`: only `build --unproved` writes code for it, and no theorem covers that yet",
             ));
         }
         let unused = [

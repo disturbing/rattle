@@ -1,4 +1,4 @@
--- Modified by d-rattle: the casts of `Casts`.
+-- Modified by d-rattle: the casts of `Casts` and the float operations of `FloatUnary`.
 
 -- What a function's frame still assumes, and the rest of `Functions.Rest` from the proved pieces.
 --
@@ -117,11 +117,14 @@ from WasmBackend.Proof.AtomicOps use atomic_done
 from WasmBackend.Proof.Statements use done_by, done_unplaced, done_when_placed
 from WasmBackend.Proof.FloatOps use follows_binary, follows_binary_in
 from WasmBackend.Proof.Casts use exactly, follows_cast, follows_cast_in, rounding, saturates, truncating
+from WasmBackend.Proof.FloatUnary use follows_unary, follows_unary_in
 from RattleLanguage.Operators use cast_value, rounded_value, saturated_value, truncated_value
 from WasmBackend.Proof.Vectors use simple_vector
 use WasmBackend.Proof.Functions as F
 from WasmBackend.Words use command_code
 from RattleMini.Words use Command
+from RattleLanguage.Syntax use choose_bits, unary
+from WasmBackend.Proof.ChosenBits use follows_constant, follows_constant_in
 from RattleLanguage.Syntax use Intrinsic, Operand, binary, cast, intrinsic, map_pages, remap_pages, rounding_cast, saturating_cast, strict, system_call, thread_local_pointer, truncating_cast, unmap_pages
 
 -- An `elim` over an option that is `some`.
@@ -231,6 +234,14 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
         follows_binary h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
           touched this t depth result scope labels to bop ty a b code found
+    specials scope labels to (unary uop ty a) code found =
+        follows_unary h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result scope labels to uop ty a code found
+    specials scope labels to (choose_bits format (Operand.constant ty bits)) code found =
+        follows_constant h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result scope labels to format ty bits code found
     specials scope labels to (cast old new a) code found =
         follows_cast h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
@@ -261,6 +272,14 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
         follows_binary_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
           touched this t depth result promoted ok scope labels to bop ty a b code found
+    floats promoted ok scope labels to (unary uop ty a) code found =
+        follows_unary_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result promoted ok scope labels to uop ty a code found
+    floats promoted ok scope labels to (choose_bits format (Operand.constant ty bits)) code found =
+        follows_constant_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
+          small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is
+          touched this t depth result promoted ok scope labels to format ty bits code found
     floats promoted ok scope labels to (cast old new a) code found =
         follows_cast_in h wasm helps stops target setting image places thread stack_limit low_limit small_limit
           small_thread no_thread stack_low image_not_null static_address has_tables places_fit is_for_x86 target_is

@@ -8,8 +8,8 @@
 # - `rattle build --unproved --target wasm32` and DUMP (tests/dump) have to write the same module, except for
 #   `plain_casts`: its exact casts are those of a proof, which `rattle build --unproved` makes none of;
 # - the AnTT backend has to compute the same bytes and find the same layout (compare.py --survey);
-#   The survey asks the bootstrap's x86 backend what a function names. That one refuses the casts of each program named `*casts`,
-#   so only their bytes are compared, with our layout: the theorem holds for each.
+#   The survey asks the bootstrap's x86 backend what a function names. That one refuses the operations of each program
+#   named `*casts` or `*float_ops`, so only their bytes are compared, with our layout: the theorem holds for each.
 # - in Node, the module has to print what the interpreter prints for the same MIR, and end the same way.
 #   `clocks` and `channel` are left out of that: the interpreter has no such calls. workerd.mjs runs `channel`.
 #
@@ -23,7 +23,9 @@ cd "$4"
 shift 4
 export RATTLE_CACHE=$PWD/kept
 export ANTT_CACHE_DIR=${ANTT_CACHE_DIR:-$PWD/cache}
-library=$here/../../../../library
+# Relative roots, as `build` writes no absolute one into a program, and the steps that DUMP's input comes from do.
+relative() { python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1])))' "$1"; }
+library=$(relative "$here/../../../../library")
 crates=(core os access heap global alloc std)
 names=$(IFS=,; echo "${crates[*]}")
 if [[ $# == 0 ]]; then
@@ -33,23 +35,34 @@ fi
 python3 "$here/proof_list.py"
 bash "$here/calls.sh"
 
-used=() bodies=() mir=() listed=()
+# The interpreter runs the library as other targets have it, so `mul_add` there is not `fused.wasm32.rt`'s.
+mkdir host
+used=() host_used=() bodies=() mir=() listed=()
 below=
 # step STEP CRATE ENDING ROOT: with the casts of `rattle build`, but in `plain_casts` with those that a proof is about.
 step() {
     local casts=(--lossy-casts "$2")
     [[ $2 != plain_casts ]] || casts=()
-    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "$2.$3" ${casts[@]+"${casts[@]}"} \
-        ${used[@]+"${used[@]}"} "$4"
+    "$rattle" "$1" --target wasm32 --library-crates "$names" --crate-name "$2" --output "$2.$3" \
+        ${casts[@]+"${casts[@]}"} ${used[@]+"${used[@]}"} "$4"
+}
+host_step() {
+    local casts=(--lossy-casts "$2")
+    [[ $2 != plain_casts ]] || casts=()
+    "$rattle" "$1" --library-crates "$names" --crate-name "$2" --output "host/$2.$3" \
+        ${casts[@]+"${casts[@]}"} ${host_used[@]+"${host_used[@]}"} "$4"
 }
 for crate in "${crates[@]}"; do
     root=$library/$crate/src/lib.rt
     step interface "$crate" interface "$root"
     step codegen-interface "$crate" rtc "$root"
     step bodies "$crate" bodies "$root"
-    step mir "$crate" mir "$root"
+    host_step interface "$crate" interface "$root"
+    host_step codegen-interface "$crate" rtc "$root"
+    host_step mir "$crate" mir "$root"
     used+=(--interface "$crate.interface" --codegen-interface "$crate.rtc")
-    bodies+=("$crate.bodies") mir+=("$crate.mir") listed+=("$crate=$root$below")
+    host_used+=(--interface "host/$crate.interface" --codegen-interface "host/$crate.rtc")
+    bodies+=("$crate.bodies") mir+=("host/$crate.mir") listed+=("$crate=$root$below")
     below+=",$crate"
 done
 
@@ -57,9 +70,9 @@ failed=0
 fail() { echo "FAILED: $*"; failed=1; }
 
 for program; do
-    root=$here/wasm/$program/main.rt
+    root=$(relative "$here/wasm/$program/main.rt")
     step bodies "$program" bodies "$root"
-    step mir "$program" mir "$root"
+    host_step mir "$program" mir "$root"
     for path in plain checked; do
         level=()
         [[ $path == plain ]] || level=(-O3)
@@ -70,13 +83,13 @@ for program; do
             { cat "$at.notes"; fail "$at: build"; continue; }
         [[ $program == plain_casts ]] || cmp "$at.built" "$at.wasm" || fail "$at: the build's module isn't the dump's"
         survey=(--survey)
-        [[ $program != *casts ]] || survey=()
+        [[ $program != *casts && $program != *float_ops ]] || survey=()
         python3 "$here/compare.py" ${survey[@]+"${survey[@]}"} --path "$path" --main "$main" --depth "$depth" \
             "$antt" "$at.terms" "$at.layout" "$at.wasm" "$at.work" > "$at.compared" 2>&1 || fail "$at: compare.py"
         echo "$at: $(paste -sd' ' "$at.compared")"
         [[ $program != clocks && $program != channel ]] || continue
 
-        "$rattle" interpret --crate-name "$program" --output "$at.end" "${mir[@]}" "$program.mir" \
+        "$rattle" interpret --crate-name "$program" --output "$at.end" "${mir[@]}" "host/$program.mir" \
             > "$at.expected" 2> /dev/null < /dev/null || :
         node "$here/../portable/run.mjs" "$at.wasm" > "$at.out" 2> "$at.err" < /dev/null || :
         cmp "$at.out" "$at.expected" || fail "$at: other output than the interpreter's"

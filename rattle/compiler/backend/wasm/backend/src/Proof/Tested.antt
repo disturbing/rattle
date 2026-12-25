@@ -1,0 +1,425 @@
+-- Added by d-rattle.
+--
+-- A comparison whose result the next statement tests (`Bodies.run_pair`). The code compares once: the `if` takes
+-- the comparison's own answer, and each arm begins by setting the result to the number that it then has.
+--
+-- MIR moves as the two statements say (`IsDonePlaced` for the first, which speaks of its command and not of any
+-- code). An arm's store of that number leaves the bytes that the first statement's command would, so the
+-- arm starts in a state that fits MIR's after both.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit, flip_sign, stored
+from Rattle.assembler.specs.Instructions use Bits8
+from RattleDenotation.Context use as_bool
+from RattleDenotation.Denotation use Flow, and_then, normally, or_fault, run_body, run_statement
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Platform use Event, calls_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Body, Operand, Statement, local_types
+from RattleLanguage.Value use Value, bool
+from RattleMachine.History use Access
+from RattleMemory.Memory use Memory
+from RattleMini.Numbers use Number
+from RattleMini.Operands use read, read_word
+from RattleMini.Words use Binary, Command, Word, below, binary, is_below, is_equal, is_less, load, number, store, xor
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, Frame, Rights, after, apply, value
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, ◌>>=◌
+from Wasm.Interpreter use Host, Outcome, compute, run
+from Wasm.Step use Stack, State
+use Wasm.Syntax as W
+from Wasm.Syntax use Code, Module, done, i32_of, i64_of, ◌then◌, ◌⨾◌
+from WasmBackend.Bodies use Compared, compared_in, compared_word, comparison, opposite_of, reads_home, store_flag
+from WasmBackend.Proof.Assigning use IsOwed, Poised, SameRights, view_of
+from WasmBackend.Proof.Control use
+    After, Follows, Here, choose_here, follow_on, may_fault, prefixed, ran_out_seen, returns, spent
+from RattleFunction.Agreement use IsWellFormed
+from WasmBackend.Proof.Frame use Activation, IsFrame, Scope, StandsP, rights_in, the_frame
+from WasmBackend.Proof.HostHistory use Heard, heard_after
+from WasmBackend.Proof.Moves use At, Computation, arrives, reached
+from WasmBackend.Proof.Promoting use Placed, PushesIn, framed_command_placed, held_kept_in, read_stored, words_run_in
+from WasmBackend.Proof.Reaches use Answers, Now, Platform, faults, faults-bind, now_of, pauses
+from WasmBackend.Proof.Reading use read_word_is
+from WasmBackend.Proof.Runs use Leads, leads_straight, leads_then
+from WasmBackend.Proof.Statements use IsDonePlaced, from_some, is_bool, owed_leaves, shows_later
+from WasmBackend.Proof.WordCode use Helps, code_frame_in, held_in, small_in, view_in
+from WasmBackend.Words use Promoted, command_code, framed, valid, word_code
+from WasmCompiler.Correct use then-then
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Comparisons
+
+abbrev pub holds : Binary → ℕ → ℕ → Bool
+holds is_equal a b = eqb a b
+holds is_below a b = ltb a b
+holds is_less a b = ltb (flip_sign a) (flip_sign b)
+holds _ _ _ = false
+
+holds_apply : (op : Binary) {c : W.Comparison} → comparison op ≡ some c → (a b : ℕ) → apply op a b ≡ bit (holds op a b)
+holds_apply is_equal _ _ _ = refl
+holds_apply is_below _ _ _ = refl
+holds_apply is_less _ _ _ = refl
+holds_apply _ never _ _ = absurd (cc only never)
+
+compare_runs : (h : Host) (m : Module) (s : State) (op : Binary) {c : W.Comparison} → comparison op ≡ some c → (a b : ℕ)
+    (vs : Stack)
+    → Leads h m s (i64_of b ∷ i64_of a ∷ vs) (W.compare W.i64 c ⨾ done) s (i32_of (bit (holds op a b)) ∷ vs)
+unfolding compute
+compare_runs h m s is_equal is a b vs =
+    subst (λ c. Leads h m s (i64_of b ∷ i64_of a ∷ vs) (W.compare W.i64 c ⨾ done) s (i32_of (bit (eqb a b)) ∷ vs))
+      (some-injective _ _ is) (leads_straight h m _ refl)
+compare_runs h m s is_below is a b vs =
+    subst (λ c. Leads h m s (i64_of b ∷ i64_of a ∷ vs) (W.compare W.i64 c ⨾ done) s (i32_of (bit (ltb a b)) ∷ vs))
+      (some-injective _ _ is) (leads_straight h m _ refl)
+compare_runs h m s is_less is a b vs =
+    subst (λ c. Leads h m s (i64_of b ∷ i64_of a ∷ vs) (W.compare W.i64 c ⨾ done) s
+        (i32_of (bit (ltb (flip_sign a) (flip_sign b))) ∷ vs))
+      (some-injective _ _ is) (leads_straight h m _ refl)
+compare_runs h m s _ never a b vs = absurd (cc only never)
+
+-- The result that the first statement stores, when the comparison answers `x`.
+abbrev pub outcome : (opposite x : Bool) → Bool
+outcome true x = not x
+outcome false x = x
+
+-- What `compared_in` finds in a command.
+pub record Shape (command : Command) (it : Compared) : Type 0 where
+  pub word : Word
+  pub is_store : command ≡ store Bits8 (below it.depth) word
+  pub word_framed : framed word ≡ true
+  left_framed : framed it.left ≡ true
+  right_framed : framed it.right ≡ true
+  says : (frame : Frame) (bytes : ℕ → ℕ) {c : W.Comparison} → comparison it.op ≡ some c
+      → value frame bytes word ≡ bit (outcome it.opposite (holds it.op (value frame bytes it.left) (value frame bytes it.right)))
+  computes : (frame : Frame) (rights : Rights) (bytes : ℕ → ℕ) → CanCompute frame rights bytes word
+      → CanCompute frame rights bytes it.left × CanCompute frame rights bytes it.right
+
+is_opposite : (w inner : Word) → opposite_of w ≡ some inner → w ≡ binary xor inner (number 1)
+is_opposite (binary xor w (number (suc zero))) inner found = ap (λ u. binary xor u (number 1)) (some-injective _ _ found)
+is_opposite _ _ never = absurd (cc only never)
+
+turned : (x : Bool) → apply xor (bit x) (1 % 2 ^ 64) ≡ bit (not x)
+turned true = refl
+turned false = refl
+
+-- `word` is the comparison `w`, or its opposite.
+shape_word : (depth : ℕ) (opposite : Bool) (w : Word) (it : Compared) → compared_word depth opposite w ≡ some it
+    → (word : Word)
+    → ((frame : Frame) (bytes : ℕ → ℕ) (x : Bool) → value frame bytes w ≡ bit x
+        → value frame bytes word ≡ bit (outcome opposite x))
+    → ((frame : Frame) (rights : Rights) (bytes : ℕ → ℕ) → CanCompute frame rights bytes word → CanCompute frame rights bytes w)
+    → (framed w ≡ true → framed word ≡ true)
+    → Shape (store Bits8 (below depth) word) it
+unfolding value CanCompute
+shape_word depth opposite (binary op a b) it found word says computes is_framed =
+    let (both, is) = only_if_found _ _ found in
+    subst (Shape (store Bits8 (below depth) word)) is (record {
+      word = word;
+      is_store = refl;
+      word_framed = is_framed both;
+      left_framed = grind_qf only both;
+      right_framed = grind_qf only both;
+      says = λ frame bytes compares. says frame bytes _ (holds_apply op compares _ _);
+      computes = λ frame rights bytes can.
+        let (first, second, _) = computes frame rights bytes can in (first, second);
+    })
+shape_word _ _ _ _ never _ _ _ _ = absurd (cc only never)
+
+pub shape_of : (command : Command) (it : Compared) → compared_in command ≡ some it → Shape command it
+unfolding value CanCompute
+shape_of (store Bits8 (below depth) w) it found = by_opposite (opposite_of w) refl found
+  where
+    by_opposite : (o : Option Word) → opposite_of w ≡ o
+        → elim o [ | some inner ↦ compared_word depth true inner | none ↦ compared_word depth false w ] ≡ some it
+        → Shape (store Bits8 (below depth) w) it
+    by_opposite none _ is = shape_word depth false w it is w (λ _ _ _ same. same) (λ _ _ _ can. can) (λ same. same)
+    by_opposite (some inner) turns is =
+        shape_word depth true inner it is w
+          (λ frame bytes x same.
+            ap (value frame bytes) (is_opposite w inner turns) ∙ ap (λ n. apply xor n (1 % 2 ^ 64)) same ∙ turned x)
+          (λ frame rights bytes can. (subst (CanCompute frame rights bytes) (is_opposite w inner turns) can).0)
+          (λ same. ap framed (is_opposite w inner turns) ∙ rw same refl)
+shape_of _ _ never = absurd (cc only never)
+
+-- The number that a home holds after a flag's store.
+flag_read : (frame : Frame) (bytes : ℕ → ℕ) (depth : ℕ) (b : Bool) (test : Word) → reads_home depth test ≡ true
+    → value frame (after frame (store_flag depth (bit b)) bytes) test ≡ bit b
+unfolding value after
+flag_read frame bytes depth b (load Bits8 (below other)) same =
+    let here : depth ≡ other = (eqb-eq-true_iff depth other).0 same in
+    subst (λ d. value frame (after frame (store_flag depth (bit b)) bytes) (load Bits8 (below d)) ≡ bit b) here
+      (read_stored 1 (frame.pointer - depth) (bit b % 2 ^ 64) bytes ∙ small b)
+  where
+    small : (b : Bool) → bit b % 2 ^ 64 % 256 ^ 1 ≡ bit b
+    small true = refl
+    small false = refl
+flag_read _ _ _ _ _ never = absurd (cc only never)
+
+-- ---- The pair
+
+mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this : Activation) (scope : Scope this)
+    (touched : List Access) (t : ℕ) (helps : Helps h wasm)
+    (Gives : Memory → Value → State → Stack → Type 0) (limit : ℕ)
+    (promoted : List Promoted) (promoted_valid : valid promoted ≡ true) where
+  abbrev pub Fits : Memory → Locals → State → Type 0
+  Fits = StandsP this promoted scope touched t
+
+  abbrev Then : (labels : ℕ → ℕ) → Now → Computation → Stack → Code → Outcome → Type 0
+  Then = After h wasm platform answers Fits Gives limit
+
+  abbrev pub F : (ℕ → ℕ) → (Locals → Computation) → Code → Type 0
+  F = Follows h wasm platform answers Fits Gives limit
+
+  abbrev pub cf : WasmBackend.Words.Frame
+  cf = code_frame_in promoted (the_frame this)
+
+  -- MIR owes the comparison's store. So it might as well owe the flag's: it leaves the same bytes.
+  owed_flag : {command : Command} {it : Compared} (shape : Shape command it) {changed : Locals} {later : Heap}
+      {bytes : ℕ → ℕ} (b : Bool)
+      → value (the_frame this) bytes shape.word ≡ bit b
+      → IsOwed this scope command changed later bytes
+      → IsOwed this scope (store_flag it.depth (bit b)) changed later bytes
+  unfolding after CanRun CanCompute value
+  owed_flag {command} {it} shape {changed} {later} {bytes} b is owed =
+      let mine = subst (λ c. IsOwed this scope c changed later bytes) shape.is_store owed in
+      let same : after (the_frame this) (store Bits8 (below it.depth) shape.word) bytes
+          ≡ after (the_frame this) (store_flag it.depth (bit b)) bytes =
+        ap (λ n. stored 1 ((the_frame this).pointer - it.depth) n bytes) (is ∙ sym (small b)) in
+      record {
+        can_run = (mine.can_run.0, tt, mine.can_run.2);
+        gives = subst (IsFrame this scope changed later.memory) same mine.gives;
+        well_formed = subst (IsWellFormed this.setting later.memory) same mine.well_formed;
+      }
+    where
+      small : (b : Bool) → bit b % 2 ^ 64 ≡ bit b
+      small true = refl
+      small false = refl
+
+  -- What MIR reads as the condition, where a state fits.
+  test_value : (condition : Operand) {test : Number}
+      → read this.context this.plan this.places condition ≡ some test
+      → {before : Memory} {locals : Locals} {s : State} (st : Fits before locals s) {b : Bool}
+      → bind (Mir.read this.context locals condition) as_bool ≡ some b
+      → value (the_frame this) st.bytes test.low ≡ bit b
+  unfolding read_word
+  test_value condition {test} is_test {before} {locals} st {b} found =
+      let (it, is_read, as_b) = bind_found (Mir.read this.context locals condition) as_bool found in
+      let now : Poised this scope locals (record { memory = before; touched = touched }) st.bytes =
+        record { frame = st.frame; well_formed = st.well_formed } in
+      let word_found : read_word this.context this.plan this.places condition ≡ some test.low = rw is_test refl in
+      let (is_word, _) =
+        read_word_is (view_of now) condition test.low (bool b) _ word_found (is_read ∙ ap some (is_bool h wasm platform answers this scope touched t helps Gives limit promoted promoted_valid it b as_b)) refl in
+      grind_qf only is_word.has_value
+
+  mod _ {labels : ℕ → ℕ} (condition : Operand) (on_true on_false : Body) {test : Number} {when_true when_false : Code}
+      (is_test : read this.context this.plan this.places condition ≡ some test)
+      (yes_ok : F (λ depth. suc (labels depth)) (run_body this.context (local_types this.f) on_true) when_true)
+      (no_ok : F (λ depth. suc (labels depth)) (run_body this.context (local_types this.f) on_false) when_false) where
+    abbrev pub tests : Locals → Computation
+    tests locals = run_statement this.context (local_types this.f) (Statement.cond condition on_true on_false) locals
+
+    -- An arm, from where the comparison left the state: it sets the flag, and does what MIR does next.
+    arm_here : {command : Command} {it : Compared} (shape : Shape command it) → reads_home it.depth test.low ≡ true
+        → {set_flag : Code} (b : Bool)
+        → command_code cf t (store_flag it.depth (bit b)) ≡ some set_flag
+        → {before : Memory} {locals : Locals} {s : State} (st : Fits before locals s)
+        → value (the_frame this) st.bytes shape.word ≡ bit b
+        → {changed : Locals} {later : Heap} (trace : List Event)
+        → SameRights this (record { memory = before; touched = st.seen }) later
+        → IsOwed this scope command changed later st.bytes
+        → Heard platform (now_of later.memory trace) s
+        → Here h wasm platform answers Fits Gives limit labels (now_of later.memory trace) (tests changed) s
+            (set_flag then cond b when_true when_false)
+    arm_here {command} {it} shape reads {set_flag} b is_set {before} {locals} {s} st is_flag {changed} {later} trace same owed
+          heard fuel within =
+        let did = owed_leaves h wasm platform answers this scope touched t helps Gives limit promoted promoted_valid is_set []
+          st same (owed_flag shape b is_flag owed)
+          (framed_command_placed promoted (the_frame this) st.bytes (store_flag it.depth (bit b)) refl) in
+        subst (λ c. After h wasm platform answers Fits Gives limit (λ depth. suc (labels depth)) (now_of later.memory trace)
+            (tests changed) [] done (run h wasm fuel s [] c))
+          (sym (then-then set_flag (cond b when_true when_false) done))
+          (elim (did.leads.goes (cond b when_true when_false then done) fuel) [
+            | inl ran_out ↦
+                spent pauses (ran_out_seen (now_of later.memory trace) s ran_out.0 (ran_out.2 ∙ did.leads.keeps) heard) ran_out.1
+            | inr (more, more_le, is) ↦
+                subst (After h wasm platform answers Fits Gives limit (λ depth. suc (labels depth)) (now_of later.memory trace)
+                    (tests changed) [] done)
+                  (sym is)
+                  (by_read did.fits did.same_bytes
+                    (heard_after {trace = trace} {trace' = trace} {s = s} {s' = did.state} did.leads.keeps refl heard)
+                    more (omega only (more_le, within)) (bind (Mir.read this.context changed condition) as_bool) refl)
+          ])
+      where
+        next : Bool → Computation
+        next holds =
+            cond holds (run_body this.context (local_types this.f) on_true changed)
+              (run_body this.context (local_types this.f) on_false changed)
+
+        picked : (b : Bool) {s' : State} → Fits later.memory changed s' → Heard platform (now_of later.memory trace) s'
+            → (more : ℕ) → more ≤ limit
+            → Then (λ depth. suc (labels depth)) (now_of later.memory trace) (next b) [] done
+                (run h wasm more s' [] (cond b when_true when_false then done))
+        picked true fits heard' more small = yes_ok done more (now_of later.memory trace) changed _ [] fits heard' small
+        picked false fits heard' more small = no_ok done more (now_of later.memory trace) changed _ [] fits heard' small
+
+        bit_is : (a b : Bool) → bit a ≡ bit b → a ≡ b
+        bit_is true true _ = refl
+        bit_is false false _ = refl
+        bit_is true false never = absurd (omega only never)
+        bit_is false true never = absurd (omega only never)
+
+        by_read : {s' : State} (fits : Fits later.memory changed s')
+            → fits.bytes ≡ after (the_frame this) (store_flag it.depth (bit b)) st.bytes
+            → Heard platform (now_of later.memory trace) s' → (more : ℕ) → more ≤ limit
+            → (o : Option Bool) → bind (Mir.read this.context changed condition) as_bool ≡ o
+            → Then (λ depth. suc (labels depth)) (now_of later.memory trace) (or_fault o >>= next) [] done
+                (run h wasm more s' [] (cond b when_true when_false then done))
+        by_read _ _ _ _ _ none _ = may_fault {after = now_of later.memory trace} (faults-bind next (faults (root-node _)))
+        by_read {s'} fits same_bytes heard' more small (some b') found =
+            let is_b : b' ≡ b = bit_is b' b
+              (sym (test_value condition is_test fits found)
+                ∙ ap (λ bytes. value (the_frame this) bytes test.low) same_bytes
+                ∙ flag_read (the_frame this) st.bytes it.depth b test.low reads) in
+            prefixed h wasm platform answers Fits Gives limit (returns h wasm platform answers Fits Gives limit b')
+              (subst (λ x. Then (λ depth. suc (labels depth)) (now_of later.memory trace) (next x) [] done
+                  (run h wasm more s' [] (cond b when_true when_false then done))) (sym is_b)
+                (picked b fits heard' more small))
+
+    -- The code of the pair, but for what follows it.
+    abbrev pub pair_code : (opposite : Bool) (left right : Code) → W.Comparison → (set_true set_false : Code) → Code
+    pair_code opposite left right compare set_true set_false =
+        left then right then W.compare W.i64 compare
+        ⨾ W.if W.plain (cond opposite (set_false then when_false) (set_true then when_true))
+            (cond opposite (set_true then when_true) (set_false then when_false))
+        ⨾ done
+
+    -- The arm that the engine takes is that of the result.
+    arm_taken : (opposite x : Bool) (yes no : Code)
+        → cond (eqb (bit x) 0) (cond opposite yes no) (cond opposite no yes) ≡ cond (outcome opposite x) yes no
+    arm_taken true true _ _ = refl
+    arm_taken true false _ _ = refl
+    arm_taken false true _ _ = refl
+    arm_taken false false _ _ = refl
+
+    pub pair_ok : {tree : Locals → Computation} {command : Command} {it : Compared} {compare : W.Comparison}
+        {left right set_true set_false others : Code} {later_tree : Locals → Computation}
+        → IsDonePlaced promoted platform.target this scope tree command
+        → compared_in command ≡ some it
+        → reads_home it.depth test.low ≡ true
+        → comparison it.op ≡ some compare
+        → word_code cf it.left ≡ some left
+        → word_code cf it.right ≡ some right
+        → command_code cf t (store_flag it.depth 1) ≡ some set_true
+        → command_code cf t (store_flag it.depth 0) ≡ some set_false
+        → F labels later_tree others
+        → F labels (λ locals. tree locals >>= and_then (λ locals. tests locals >>= and_then later_tree))
+            (pair_code it.opposite left right compare set_true set_false then others)
+    unfolding CanRun
+    pair_ok {tree} {command} {it} {compare} {left} {right} {set_true} {set_false} {others} {later_tree} is_done is_compared
+          reads compares is_left is_right is_true is_false others_ok rest fuel before locals s vs st heard within =
+        let shape = shape_of command it is_compared in
+        let head = pair_code it.opposite left right compare set_true set_false in
+        let hp : Heap = record { memory = before.memory; touched = st.seen } in
+        let now : Poised this scope locals hp st.bytes = record { frame = st.frame; well_formed = st.well_formed } in
+        let second : Flow → Computation = and_then (λ locals. tests locals >>= and_then later_tree) in
+        let Goal : Memory → Computation → Type 0 = λ m' t'.
+          (later : Heap) × (m' ≡ later.memory) × SameRights this hp later
+          × (changed : Locals) × (t' ≡ second (normally changed))
+          × IsOwed this scope command changed later st.bytes × Placed promoted (the_frame this) st.bytes command in
+        let at : At platform.target Goal before.memory (tree locals >>= second) =
+          is_done Goal locals hp st.bytes second now
+            λ changed later same owed placed. arrives (later, refl, same, changed, refl, owed, placed) in
+        reached h wasm platform answers Fits Gives limit at λ m' t' goal trace' same_calls.
+          let (later, is_m, same, changed, is_tree, owed, placed) = goal in
+          subst (λ m. Then labels (now_of m trace') t' vs rest (run h wasm fuel s vs ((head then others) then rest))) (sym is_m)
+            (subst (λ tr. Then labels (now_of later.memory trace') tr vs rest
+                (run h wasm fuel s vs ((head then others) then rest))) (sym is_tree)
+              (subst (λ c. Then labels (now_of later.memory trace') (tests changed >>= and_then later_tree) vs rest
+                  (run h wasm fuel s vs c)) (sym (then-then head others rest))
+                (follow_on h wasm platform answers Fits Gives limit {labels = labels} others_ok
+                  (goes shape changed later trace' same owed
+                    (heard_after {trace = before.trace} {trace' = trace'} {s = s} {s' = s} refl same_calls heard)))))
+      where
+        va : ℕ
+        va = value (the_frame this) st.bytes it.left
+
+        vb : ℕ
+        vb = value (the_frame this) st.bytes it.right
+
+        x : Bool
+        x = holds it.op va vb
+
+        arms : Code → Code → Code
+        arms on off = W.if W.plain (cond it.opposite off on) (cond it.opposite on off) ⨾ done
+
+        pushes : (later : Heap) → SameRights this (record { memory = before.memory; touched = st.seen }) later
+            → {w : Word} {code : Code} → framed w ≡ true → word_code cf w ≡ some code
+            → CanCompute (the_frame this) (rights_in this later) st.bytes w → (vs : Stack)
+            → Leads h wasm s vs code s (i64_of (value (the_frame this) st.bytes w) ∷ vs)
+        pushes later same {w} is_framed is_code can vs =
+            from_some {P = PushesIn h wasm (the_frame this) this.fits (rights_in this later) helps promoted w}
+              (word_code cf w) is_code
+              (words_run_in h wasm (the_frame this) this.fits (rights_in this later) helps promoted w is_framed)
+              st.bytes st.well_formed.has_bytes s
+              (shows_later h wasm platform answers this scope touched t helps Gives limit promoted promoted_valid
+                {hp = record { memory = before.memory; touched = st.seen }} {later = later} same (view_in promoted st.shows))
+              (held_kept_in promoted refl refl (held_in promoted st.shows)) (small_in promoted st.shows) can vs
+
+        arm : (shape : Shape command it) (changed : Locals) (later : Heap) (trace : List Event)
+            → SameRights this (record { memory = before.memory; touched = st.seen }) later
+            → IsOwed this scope command changed later st.bytes
+            → Heard platform (now_of later.memory trace) s
+            → (b : Bool) → value (the_frame this) st.bytes shape.word ≡ bit b
+            → Here h wasm platform answers Fits Gives limit labels (now_of later.memory trace) (tests changed) s
+                (cond b (set_true then when_true) (set_false then when_false))
+        arm shape changed later trace same owed heard' true is = arm_here shape reads true is_true st is trace same owed heard'
+        arm shape changed later trace same owed heard' false is =
+            arm_here shape reads false is_false st is trace same owed heard'
+
+        goes : (shape : Shape command it) (changed : Locals) (later : Heap) (trace : List Event)
+            → SameRights this (record { memory = before.memory; touched = st.seen }) later
+            → IsOwed this scope command changed later st.bytes
+            → Heard platform (now_of later.memory trace) s
+            → Then labels (now_of later.memory trace) (tests changed) vs (others then rest)
+                (run h wasm fuel s vs (pair_code it.opposite left right compare set_true set_false then (others then rest)))
+        goes shape changed later trace same owed heard' =
+            let mine = subst (λ c. IsOwed this scope c changed later st.bytes) shape.is_store owed in
+            let (can_left, can_right) = shape.computes (the_frame this) (rights_in this later) st.bytes mine.can_run.1 in
+            let compared : Leads h wasm s vs (left then right then W.compare W.i64 compare ⨾ done) s (i32_of (bit x) ∷ vs) =
+              leads_then h wasm (pushes later same shape.left_framed is_left can_left vs)
+                (leads_then h wasm (pushes later same shape.right_framed is_right can_right (i64_of va ∷ vs))
+                  (compare_runs h wasm s it.op compares va vb vs)) in
+            let is_flag : value (the_frame this) st.bytes shape.word ≡ bit (outcome it.opposite x) =
+              shape.says (the_frame this) st.bytes compares in
+            subst (λ c. Then labels (now_of later.memory trace) (tests changed) vs (others then rest) (run h wasm fuel s vs c))
+              (joined left right)
+              (elim (compared.goes (arms (set_true then when_true) (set_false then when_false) then (others then rest)) fuel) [
+                | inl ran_out ↦
+                    spent pauses (ran_out_seen (now_of later.memory trace) s ran_out.0 ran_out.2 heard') ran_out.1
+                | inr (more, more_le, is) ↦
+                    subst (Then labels (now_of later.memory trace) (tests changed) vs (others then rest)) (sym is)
+                      (choose_here h wasm platform answers Fits Gives limit {labels = labels} (bit x)
+                        (cond it.opposite (set_false then when_false) (set_true then when_true))
+                        (cond it.opposite (set_true then when_true) (set_false then when_false))
+                        (subst (Here h wasm platform answers Fits Gives limit labels (now_of later.memory trace) (tests changed) s)
+                          (sym (arm_taken it.opposite x (set_true then when_true) (set_false then when_false)))
+                          (arm shape changed later trace same owed heard' (outcome it.opposite x) is_flag))
+                        heard' (others then rest) more vs (omega only (more_le, within)))
+              ])
+          where
+            joined : (a b : Code)
+                → (a then b then W.compare W.i64 compare ⨾ done)
+                    then (arms (set_true then when_true) (set_false then when_false) then (others then rest))
+                  ≡ pair_code it.opposite a b compare set_true set_false then (others then rest)
+            joined done done = refl
+            joined done (i ⨾ b) = ap (λ c. i ⨾ c) (joined done b)
+            joined (i ⨾ a) b = ap (λ c. i ⨾ c) (joined a b)

@@ -1,3 +1,5 @@
+-- Modified by d-rattle: `spread` copies whole parts, doubling.
+
 -- WebAssembly for the bootstrap backend's language of words (`RattleMini.Words`), whose meaning is
 -- `RattleMiniProof.Machine.Meaning`.
 --
@@ -170,6 +172,23 @@ unless_none t bulk =
         (W.local_get t ⨾ as_address then W.local_get (t + 1) ⨾ as_address
           then W.local_get (t + 2) ⨾ as_address then one bulk)
     ⨾ done
+
+-- Of `total` bytes, the first `have` hold a pattern: how many to copy next, onto those that follow. Never more
+-- than there are, so the two parts don't overlap.
+abbrev pub next_part : (total have : ℕ) → ℕ
+next_part total have = cond (leb have (total - have)) have (total - have)
+
+-- With an address in the local `t`: its first `count` bytes are copied to `have` bytes further on.
+abbrev pub copy_on : (t have count : ℕ) → Code
+copy_on t have count =
+    W.local_get t ⨾ number_code have then W.binary W.i64 W.add ⨾ as_address then W.local_get t ⨾ as_address
+    then W.const (i32_of (count % 2 ^ 32)) ⨾ W.memory_copy ⨾ done
+
+-- Copies until all `total` bytes hold the pattern. The sizes are known here, so the code has no loop.
+unfoldable pub doubled : (fuel t total have : ℕ) → Code
+doubled zero _ _ _ = done
+doubled (suc fuel) t total have = cond (leb total have) done
+    (copy_on t have (next_part total have) then doubled fuel t total (have + next_part total have))
 
 -- ---- Homes in locals
 
@@ -494,18 +513,6 @@ mod _ (frame : Frame) where
   command_code t (fill_bytes to byte count) = with_temporaries t (
       word_code to >> some (one (W.local_set t)) >> word_code byte >> some (one (W.local_set (t + 1)))
       >> word_code count >> some (unless_none t W.memory_fill))
-  -- Each byte from the `size`th on is the one `size` before it: the first `size` bytes, repeated.
+  -- The first `size` bytes, repeated: each copy doubles the part that has the pattern, and the last ends it.
   command_code t (spread to size count) = with_temporaries t (cond (whole_side to (size * count))
-      (word_code to >> some (
-        W.local_set t ⨾ number_code size then W.local_set (t + 1) ⨾ number_code (size * count)
-        then W.local_set (t + 2) ⨾ W.block W.plain (
-          W.loop W.plain (
-            W.local_get (t + 1) ⨾ W.local_get (t + 2) ⨾ W.compare W.i64 (W.ge W.unsigned)
-            ⨾ W.br_if 1 ⨾ W.local_get t ⨾ W.local_get (t + 1) ⨾ W.binary W.i64 W.add
-            ⨾ as_address then W.local_get t ⨾ W.local_get (t + 1) ⨾ W.binary W.i64 W.add
-            ⨾ number_code size then W.binary W.i64 W.sub ⨾ as_address
-            then W.load W.i32 W.bits8 W.unsigned 0 ⨾ W.store W.i32 W.bits8 0
-            ⨾ W.local_get (t + 1) ⨾ number_code 1 then W.binary W.i64 W.add
-            ⨾ W.local_set (t + 1) ⨾ W.br 0 ⨾ done)
-          ⨾ done)
-        ⨾ done)) none)
+      (word_code to >> some (W.local_set t ⨾ doubled (size * count) t (size * count) size)) none)

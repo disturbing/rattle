@@ -26,6 +26,9 @@ const FIRST_FRAME: u64 = IMAGE - 16;
 
 const PAGE: u64 = 65536;
 
+/// A new memory is all zeros, so a run of this many or more is left out of the module.
+const SHORTEST_GAP: usize = 16;
+
 /// The functions, `main` first, and the data, in the order to lay them out.
 #[derive(Drop)]
 pub struct Layout {
@@ -194,10 +197,39 @@ impl<'a> Program<'a> {
             table,
             pages: (IMAGE + bytes.len() as u64) / PAGE + 2,
             max_pages: PAGE,
-            data_segments: vec![Segment { start: IMAGE, contents: bytes }],
+            data_segments: pieces_of(IMAGE, &bytes),
         };
         Ok((module, stubs))
     }
+}
+
+/// The data in pieces between long runs of zeros. A piece starts and ends with a byte that isn't 0. The AnTT function
+/// goes from the last byte to the first, and gives the same pieces.
+fn pieces_of(start: u64, bytes: &[u8]) -> Vec<Segment> {
+    let mut found = Vec::new();
+    let (mut from, mut contents) = (start, Vec::new());
+    let (mut at, mut zeros) = (start, 0usize);
+    for byte in bytes {
+        if *byte == 0 {
+            zeros = zeros.saturating_add(1);
+        } else {
+            if contents.is_empty() {
+                from = at;
+            } else if zeros >= SHORTEST_GAP {
+                found.push(Segment { start: from, contents });
+                (from, contents) = (at, Vec::new());
+            } else {
+                contents.resize(contents.len().saturating_add(zeros), 0);
+            }
+            contents.push(*byte);
+            zeros = 0;
+        }
+        at = at.saturating_add(1);
+    }
+    if !contents.is_empty() {
+        found.push(Segment { start: from, contents });
+    }
+    found
 }
 
 /// Calls `main`, and exits with what it returns.

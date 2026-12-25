@@ -45,7 +45,7 @@ depth=$(od -An -tu4 -N4 --endian=little whole.mir | tr -d ' ')
 if [ "${PRUNE:-0}" = 1 ]; then python3 "$here/tools/prune.py" "$main" listing cut; else cp listing cut; fi
 
 step "modules"
-rm -rf src cache Survey* Step* _* items stubs seen new calls errors again Bytes Bytes.log Laid callees callees_all datums own_stubs
+rm -rf src cache Survey* Step* _* items stubs seen new calls errors again Bytes Bytes.log Laid callees callees_all datums own_stubs names
 mkdir src
 cp "$R/bootstrap/recheck/Terms.antt" src/
 printf 'pub mod Terms\npub mod Whole\n' > src/Lib.antt
@@ -155,9 +155,13 @@ term | define Laid Layout
 # In pieces, which print without nesting too deep.
 echo 'bytes_in_pieces Whole Laid' | evaluate Bytes 'List (List ℕ)' Whole Laid
 python3 "$here/tools/bytes.py" Bytes "$name.wasm"
-# A function that this backend can't compile only overflows: its body calls the host's first function.
-# Function 9 is the first own one, after the host's six and the three helpers, the first line of callees_all.
-"$here/ext/wabt/wabt-1.0.42/bin/wasm2wat" "$name.wasm" |
-  awk '/^  \(func \(;/ { f = $2; next } /^  \(/ { f = ""; next } f != "" { gsub(/ /, ""); body[f] = body[f] $0 } END { for (f in body) if (body[f] == "call0unreachable)") print f }' |
-  tr -d '(;)' | sort -n | while read -r f; do sed -n "$((f - 8))p" callees_all; done > own_stubs
-step "$(wc -c < "$name.wasm") bytes in $out/$name.wasm; $(wc -l < own_stubs) functions are stubs, listed in $out/own_stubs"
+# A function without code only overflows: its body calls the host's first function. A program that reaches one
+# would end as if its stack were full, so this is an error, with the names. A function is reached if `main` or a
+# static names it, through others or not. (Modified by d-rattle: it was only a list.)
+"$here/ext/tools/listing" names < whole.mir > names
+if ! python3 "$here/tools/stubs.py" "$name.wasm" callees_all names stubs > own_stubs; then
+  rm -f "$name.wasm"
+  sed 's/^/error: /' own_stubs >&2
+  exit 1
+fi
+step "$(wc -c < "$name.wasm") bytes in $out/$name.wasm"

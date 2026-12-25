@@ -1,4 +1,5 @@
--- Modified by d-rattle: casts between integers and floats.
+-- Modified by d-rattle: casts between integers and floats; square roots, whole numbers and `copy_sign`; tests that
+-- take a comparison (`run_pair`).
 
 -- WebAssembly for a function's body, with its generic arguments known.
 --
@@ -28,8 +29,11 @@ from RattleLanguage.Syntax use
     remap_pages, wrapping, return, size_from, skip, switch, system_call, table_pointer, unmap_pages, unreachable,
     user_abort, variant_at, with_storage, with_witness, ◌⨾◌ as then_body
 from RattleLanguage.Syntax use
-    BinaryOp, binary, cast, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, saturating_cast, truncating_cast
+    BinaryOp, UnaryOp, binary, cast, choose_bits, copy_sign, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, saturating_cast,
+    abs, neg, sqrt, strict, to_whole, truncating_cast, unary
+from RattleIeee.Arithmetic use Rounding, ties_away, ties_even, toward_negative, toward_positive, toward_zero
 from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Floats use is_pattern
 from RattleLanguage.Types use scalar
 from RattleLanguage.Syntax use Local, local_types
 from RattleLanguage.Syntax use add as Rvalue_add
@@ -46,7 +50,7 @@ from RattleMini.Numbers use Number
 from RattleMini.Objects use alignment, object, size
 use RattleMini.Operands
 from Wasm.Memory use size_of
-from WasmBackend.Words use pieces
+from WasmBackend.Words use framed, pieces
 use RattleMini.Words as Mini
 use RattleMini.Simple
 from RattleMini.Statements.Calls use
@@ -71,7 +75,7 @@ from WasmBackend.Words use
     indexed_below, inside_homes, load_code, number_code, one, temporaries, valid, width_for, word_code,
     misses, misses_all, framed_command
 from WasmBackend.Words use of_word as home_of_word, to_word, in_low, low_store
-from WasmBackend.Selecting use branch_code
+from WasmBackend.Selecting use branch_code, local_type, select_code
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, replicate, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -287,15 +291,34 @@ float_operation lt f = some (float_test f W.less)
 float_operation gt f = some (float_test f W.greater)
 float_operation le f = some (float_test f W.at_most)
 float_operation ge f = some (float_test f W.at_least)
+float_operation copy_sign f = some (W.float_binary f W.copysign ⨾ from_float f)
 float_operation _ _ = none
 
--- The four operations on `f64`s, whose result may stay a float.
+-- The operations on `f64`s whose result may stay a float.
 abbrev pub float_arith : BinaryOp → FloatTy → Option W.FloatBinaryOp
 float_arith (Rvalue_add _) W.f64 = some W.plus
 float_arith (Rvalue_sub _) W.f64 = some W.minus
 float_arith (mul _) W.f64 = some W.times
 float_arith (div _) W.f64 = some W.over
+float_arith copy_sign W.f64 = some W.copysign
 float_arith _ _ = none
+
+-- To a whole number, as a float. No instruction rounds ties away from zero.
+abbrev pub float_whole : Rounding → Option W.FloatUnaryOp
+float_whole toward_zero = some W.trunc
+float_whole toward_negative = some W.floor
+float_whole toward_positive = some W.ceil
+float_whole ties_even = some W.nearest
+float_whole ties_away = none
+
+-- The operations on one float that have an instruction. `simple` compiles the last two for a `float`, so they
+-- come here for a `maybe_nan`.
+abbrev pub float_unary_op : UnaryOp → Option W.FloatUnaryOp
+float_unary_op (sqrt _) = some W.sqrt
+float_unary_op (to_whole _ way) = float_whole way
+float_unary_op neg = some W.neg
+float_unary_op (abs strict) = some W.abs
+float_unary_op _ = none
 
 abbrev pub float_change : (from to : FloatTy) → Code
 float_change W.f32 W.f64 = one (W.change W.promote)
@@ -447,6 +470,45 @@ is_access _ = false
 abbrev pub placed_code : Frame → (temporary : ℕ) → Statement → Command → Option Code
 placed_code frame temporary statement command =
     cond (is_access statement || framed_command command) (command_code frame temporary command) none
+
+-- ---- Comparisons that a test takes
+
+abbrev pub comparison : Binary → Option W.Comparison
+comparison is_equal = some W.eq
+comparison Mini.is_below = some (W.lt W.unsigned)
+comparison Mini.is_less = some (W.lt W.signed)
+comparison _ = none
+
+-- A comparison of two words whose result, or its opposite, goes to the byte `depth` below the frame pointer.
+pub record Compared : Type 0 where
+  pub depth : ℕ
+  pub op : Binary
+  pub left : Word
+  pub right : Word
+  pub opposite : Bool
+
+abbrev pub opposite_of : Word → Option Word
+opposite_of (binary Mini.xor w (Words_number (suc zero))) = some w
+opposite_of _ = none
+
+abbrev pub compared_word : (depth : ℕ) (opposite : Bool) → Word → Option Compared
+compared_word depth opposite (binary op a b) =
+    only_if (framed a && framed b) (record { depth = depth; op = op; left = a; right = b; opposite = opposite })
+compared_word _ _ _ = none
+
+abbrev pub compared_in : Command → Option Compared
+compared_in (store Bits8 (below depth) w) = elim (opposite_of w) [
+  | some inner ↦ compared_word depth true inner
+  | none ↦ compared_word depth false w
+]
+compared_in _ = none
+
+abbrev pub reads_home : ℕ → Word → Bool
+reads_home depth (load Bits8 (below other)) = eqb depth other
+reads_home _ _ = false
+
+abbrev pub store_flag : (depth flag : ℕ) → Command
+store_flag depth flag = store Bits8 (below depth) (Words_number flag)
 
 mod _ (frame : Frame) (stack_limit : ℕ) where
   -- ---- Words that a call passes
@@ -767,6 +829,29 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       it ← as_word context plan a
       some (passed_code it then to_form enter then code then from_form leave then keep temporary home)
 
+    -- Whether these are the bits of a `maybe_nan`'s constant.
+    abbrev pub nan_constant : Concrete → (bits : ℕ) → Option Unit
+    nan_constant (scalar (Ty.maybe_nan format)) bits = only_if (is_pattern format bits) tt
+    nan_constant _ _ = none
+
+    -- A constant that MIR gives its bits, though it could be a NaN. `simple` takes only locals here.
+    abbrev pub choose_constant : (to : ℕ) → Ty → (bits : ℕ) → Option Code
+    choose_constant to ty bits = do
+      home ← plan.home to
+      own ← concrete context ty
+      _ ← nan_constant own bits
+      some (number_code bits then keep temporary home)
+
+    -- An operation on one float, whose result is one of the same type.
+    abbrev pub float_one : (to : ℕ) → UnaryOp → Ty → Operand → Option Code
+    float_one to op ty a = do
+      home ← plan.home to
+      own ← concrete context ty
+      f ← float_type own
+      wop ← float_unary_op op
+      it ← as_word context plan a
+      some (passed_code it then to_float f then W.float_unary f wop ⨾ (from_float f then keep temporary home))
+
     abbrev pub special : (to : ℕ) → Rvalue → Option Code
     special to (intrinsic map_pages [ a ]) =
         bind (plan.home to) λ home. host_call maps [ a ] home
@@ -798,6 +883,8 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       second ← as_word context plan b
       some (passed_code first then to_float f then passed_code second then to_float f then code
           then keep temporary home)
+    special to (unary op ty a) = float_one to op ty a
+    special to (choose_bits _ (Operand.constant ty bits)) = choose_constant to ty bits
     special to (cast old new a) = number_cast to old new a
     special to (truncating_cast old new a) = number_cast to old new a
     special to (saturating_cast old new a) = number_cast to old new a
@@ -839,11 +926,22 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
     ]
     float_local _ _ = none
 
+    -- An operand's word with the bytes of its home and no others: zeros are above them.
+    abbrev pub own_word : Operand → Option Word
+    own_word (Operand.copy local) =
+        bind (plan.home local) λ home. bind (width_for home.size) λ w. some (load w (below home.depth))
+    own_word (Operand.constant _ _) = none
+
+    -- An operand's word, as it is passed; or else its own bytes. The first reads 8 bytes, which a home of fewer
+    -- in a local doesn't have.
+    abbrev pub operand_pushed : Operand → Passed → Option Code
+    operand_pushed a it = either (passed_word it) λ _. own_word a >>= word_code frame
+
     -- Code that pushes an operand as a float: from its `f64` local, or its word, reinterpreted.
-    abbrev pub float_pushed : FloatTy → Passed → Option Code
-    float_pushed f it = elim (float_local f it) [
+    abbrev pub float_pushed : FloatTy → Operand → Passed → Option Code
+    float_pushed f a it = elim (float_local f it) [
       | some index ↦ some (one (W.local_get index))
-      | none ↦ bind (passed_word it) λ code. some (code then to_float f)
+      | none ↦ bind (operand_pushed a it) λ code. some (code then to_float f)
     ]
 
     -- Where an `f64` on the stack goes, for `to`'s home: into the home's local if it is an `f64`
@@ -866,9 +964,9 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
     binary_keep none _ code home = bind (keep_in home) λ kept. some (code then kept)
 
     -- A cast's operand, in its form.
-    abbrev pub cast_pushed : Form → Passed → Option Code
-    cast_pushed as_a_word it = passed_word it
-    cast_pushed (as_a_float f) it = float_pushed f it
+    abbrev pub cast_pushed : Form → Operand → Passed → Option Code
+    cast_pushed as_a_word a it = operand_pushed a it
+    cast_pushed (as_a_float f) a it = float_pushed f a it
 
     -- After a cast: an `f64` keeps its float.
     abbrev pub cast_keep : Form → Home → Option Code
@@ -885,9 +983,28 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       leave ← number_form into
       code ← cast_code from into
       it ← as_word context plan a
-      it' ← cast_pushed enter it
+      it' ← cast_pushed enter a it
       kept ← cast_keep leave home
       some (it' then code then kept)
+
+    abbrev pub choose_constant_in : (to : ℕ) → Ty → (bits : ℕ) → Option Code
+    choose_constant_in to ty bits = do
+      home ← plan.home to
+      own ← concrete context ty
+      _ ← nan_constant own bits
+      kept ← cast_keep as_a_word home
+      some (number_code bits then kept)
+
+    abbrev pub float_one_in : (to : ℕ) → UnaryOp → Ty → Operand → Option Code
+    float_one_in to op ty a = do
+      home ← plan.home to
+      own ← concrete context ty
+      f ← float_type own
+      wop ← float_unary_op op
+      it ← as_word context plan a
+      it' ← float_pushed f a it
+      kept ← cast_keep (as_a_float f) home
+      some (it' then W.float_unary f wop ⨾ kept)
 
     -- A float operation or a cast with the promoted homes in their locals: as `special`
     -- does it, with each operand from its `f64` local or its word, and the result where
@@ -899,10 +1016,12 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       code ← float_operation op f
       first ← as_word context plan a
       second ← as_word context plan b
-      first' ← float_pushed f first
-      second' ← float_pushed f second
+      first' ← float_pushed f a first
+      second' ← float_pushed f b second
       kept ← binary_keep (float_arith op f) f code home
       some (first' then second' then kept)
+    float_code to (unary op ty a) = float_one_in to op ty a
+    float_code to (choose_bits _ (Operand.constant ty bits)) = choose_constant_in to ty bits
     float_code to (cast old new a) = number_cast_in to old new a
     float_code to (truncating_cast old new a) = number_cast_in to old new a
     float_code to (saturating_cast old new a) = number_cast_in to old new a
@@ -985,11 +1104,35 @@ mod _ (frame : Frame) (stack_limit : ℕ) where
       run_body _ skip _ _ _ = some done
       run_body result (then_body first rest) top depth exits = elim (late_method first) [
         | some _ ↦ some (stops overflows)
-        | none ↦ do
+        | none ↦ either (run_pair result first rest top depth exits) λ _. do
           code ← run_statement result first top depth exits
           later ← run_body result rest top depth exits
           some (code then later)
       ]
+
+      -- A comparison whose result the next statement tests: the `if` takes the comparison itself, and each arm
+      -- begins by setting the result, which it knows. A pair that `branch_code` gives selects is left to it.
+      pub run_pair : (result : Concrete) → Statement → Body → (top depth : ℕ) (exits : List ℕ) → Option Code
+      run_pair result first (then_body (Statement.cond condition on_true on_false) rest) top depth exits = do
+        command ← Simple.simple context plan frame.places first
+        it ← compared_in command
+        test ← Operands.read context plan frame.places condition
+        _ ← only_if (reads_home it.depth test.low) tt
+        compare ← comparison it.op
+        left ← word_code frame it.left
+        right ← word_code frame it.right
+        set_true ← command_code frame temporary (store_flag it.depth 1)
+        set_false ← command_code frame temporary (store_flag it.depth 0)
+        test' ← word_code frame test.low
+        when_true ← run_body result on_true top (suc depth) exits
+        when_false ← run_body result on_false top (suc depth) exits
+        _ ← only_if (not (is_some (select_code (local_type frame.promoted) test' when_true when_false))) tt
+        later ← run_body result rest top depth exits
+        some ((left then right then W.compare W.i64 compare
+          ⨾ W.if W.plain (cond it.opposite (set_false then when_false) (set_true then when_true))
+              (cond it.opposite (set_true then when_true) (set_false then when_false))
+          ⨾ done) then later)
+      run_pair _ _ _ _ _ _ = none
 
       pub run_arms : (result : Concrete) → Arms → (is_long : Bool) → Number
           → (top depth : ℕ) (exits : List ℕ) → Option Code
@@ -1580,6 +1723,7 @@ mod _ (frame : Frame) (stack_limit : ℕ) (context : Context) (plan : Plan) (byt
 
   unfoldable pub rvalue_uses : (to : ℕ) → Rvalue → List Use → List Use
   rvalue_uses to (binary _ _ a b) acc = operand_uses a (operand_uses b (local_uses to acc))
+  rvalue_uses to (unary _ _ a) acc = operand_uses a (local_uses to acc)
   rvalue_uses to (cast _ _ a) acc = operand_uses a (local_uses to acc)
   rvalue_uses to (truncating_cast _ _ a) acc = operand_uses a (local_uses to acc)
   rvalue_uses to (saturating_cast _ _ a) acc = operand_uses a (local_uses to acc)

@@ -1,3 +1,5 @@
+-- Modified by d-rattle: `owed_leaves` is a part of `owed_runs`.
+
 -- Statements, from MIR's tree to what the WebAssembly code does.
 --
 -- `Control` proves control flow over any frame invariant; here the invariant is `Frame.Stands`, and
@@ -120,6 +122,58 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
     has_bytes = λ a r. it.has_bytes a (rw (same.0 a) at r);
   }
 
+  -- What a command's code leaves, once MIR owes the command: a state that fits MIR's.
+  pub record Owed (code : Code) (memory : Memory) (changed : Locals) (bytes : ℕ → ℕ) (s : State) (vs : Stack) : Type 0
+      where
+    pub state : State
+    pub leads : Leads h wasm s vs code state vs
+    pub fits : Fits memory changed state
+    pub same_bytes : fits.bytes ≡ bytes
+
+  pub owed_leaves : {c : Command} {code : Code}
+      → command_code (code_frame_in promoted (the_frame this)) t c ≡ some code
+      → {before : Memory} {locals : Locals} {s : State} (vs : Stack)
+      → (st : StandsP this promoted scope touched t before locals s)
+      → {changed : Locals} {later : RattleMiniProof.Invariant.Heap}
+      → SameRights this (record { memory = before; touched = st.seen }) later
+      → IsOwed this scope c changed later st.bytes
+      → Placed promoted (the_frame this) st.bytes c
+      → Owed code later.memory changed (after (the_frame this) c st.bytes) s vs
+  owed_leaves {c} {code} found {before} {locals} {s} vs st {changed} {later} same owed placed =
+      let rights = rights_in this later in
+      let does =
+        from_some {P = DoesPlaced h wasm (the_frame this) this.fits rights helps promoted c t}
+          (command_code (code_frame_in promoted (the_frame this)) t c) found
+          (commands_run_placed h wasm (the_frame this) this.fits rights helps promoted promoted_valid t c) in
+      let did =
+        does st.bytes st.well_formed.has_bytes owed.can_run placed s
+          (shows_later {hp = record { memory = before; touched = st.seen }} {later = later} same
+            (view_in promoted st.shows))
+          (held_kept_in promoted refl refl (held_in promoted st.shows))
+          (small_in promoted st.shows) st.room vs in
+      record {
+        state = did.state;
+        leads = did.leads;
+        same_bytes = refl;
+        fits = record {
+          bytes = after (the_frame this) c st.bytes;
+          well_formed = owed.well_formed;
+          frame = owed.gives;
+          seen = later.touched;
+          shows = shows_in promoted {s = did.state}
+            (record {
+              pointer = did.view.pointer;
+              small = did.view.small;
+              readable = did.view.readable;
+              writable = did.view.writable;
+              has_bytes = did.view.has_bytes;
+            })
+            (held_kept_in promoted refl refl did.held)
+            did.small;
+          room = did.room;
+        };
+      }
+
   -- What the code does once MIR has run the statement and owes the command, at its later heap.
   owed_runs : {labels : ℕ → ℕ} {c : Command} {code : Code}
       → command_code (code_frame_in promoted (the_frame this)) t c ≡ some code
@@ -135,38 +189,11 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
       → Then labels (now_of later.memory trace) (pure (normally changed)) vs rest (run h wasm fuel s vs (code then rest))
   owed_runs {labels} {c} {code} found rest fuel before locals s vs st within changed later same owed placed trace
         heard =
-      let rights = rights_in this later in
-      let does =
-        from_some {P = DoesPlaced h wasm (the_frame this) this.fits rights helps promoted c t}
-          (command_code (code_frame_in promoted (the_frame this)) t c) found
-          (commands_run_placed h wasm (the_frame this) this.fits rights helps promoted promoted_valid t c) in
-      let did =
-        does st.bytes st.well_formed.has_bytes owed.can_run placed s
-          (shows_later {hp = record { memory = before; touched = st.seen }} {later = later} same
-            (view_in promoted st.shows))
-          (held_kept_in promoted refl refl (held_in promoted st.shows))
-          (small_in promoted st.shows) st.room vs in
+      let did = owed_leaves found vs st same owed placed in
       elim (did.leads.goes rest fuel) [
         | inl ran_out ↦ spent pauses (ran_out_seen (now_of later.memory trace) s ran_out.0 (ran_out.2 ∙ did.leads.keeps) heard) ran_out.1
         | inr (more, more_le, is) ↦
-            goes_on {fuel = more} (returns h wasm platform answers Fits Gives limit (normally changed))
-              (record {
-                bytes = after (the_frame this) c st.bytes;
-                well_formed = owed.well_formed;
-                frame = owed.gives;
-                seen = later.touched;
-                shows = shows_in promoted {s = did.state}
-                  (record {
-                    pointer = did.view.pointer;
-                    small = did.view.small;
-                    readable = did.view.readable;
-                    writable = did.view.writable;
-                    has_bytes = did.view.has_bytes;
-                  })
-                  (held_kept_in promoted refl refl did.held)
-                  did.small;
-                room = did.room;
-              })
+            goes_on {fuel = more} (returns h wasm platform answers Fits Gives limit (normally changed)) did.fits
               (heard_after {trace = trace} {trace' = trace} {s = s} {s' = did.state} did.leads.keeps refl heard)
               (omega only (more_le, within))
               is
@@ -251,7 +278,7 @@ mod _ (h : Host) (wasm : Module) (platform : Platform) (answers : Answers) (this
         (λ fuel' within'. yes_ok done fuel' before locals s [] fits heard within')
         (λ fuel' within'. no_ok done fuel' before locals s [] fits heard within')
 
-  is_bool : (it : Value) (b : Bool) → as_bool it ≡ some b → it ≡ bool b
+  pub is_bool : (it : Value) (b : Bool) → as_bool it ≡ some b → it ≡ bool b
   is_bool (bool own) b same = ap bool (some-injective own b same)
   is_bool _ _ never = absurd (cc only never)
 

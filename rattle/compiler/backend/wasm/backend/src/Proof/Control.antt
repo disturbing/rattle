@@ -1,3 +1,5 @@
+-- Modified by d-rattle: `follow_on` is `sequence`'s second half.
+
 -- The backend's control flow follows MIR's, whatever holds between a frame and MIR's locals.
 --
 -- After the first-stage compiler's `WasmCompiler.Correct` (this repository): what a statement's code
@@ -141,29 +143,34 @@ mod _ (h : Host) (m : Module) (platform : Platform) (answers : Answers) (Fits : 
       → Reaches platform answers memory (pure {E = Op ⊕ Call} a) memory (returned a)
   returns a = ends (root-node _)
 
+  -- A part has run up to `b`, which follows the rest of the tree.
+  pub follow_on : {labels : ℕ → ℕ} {before : Now} {vs : Stack} {first : Tree (Op ⊕ Call) Flow}
+      {second : Locals → Tree (Op ⊕ Call) Flow} {b rest : Code} {o : Outcome}
+      → Follows labels second b
+      → After labels before first vs (b then rest) o
+      → After labels before (first >>= and_then second) vs rest o
+  follow_on {second = second} second_ok (spent it heard is) = spent (pauses-bind (and_then second) it) heard is
+  follow_on {second = second} second_ok (may_fault it) = may_fault (faults-bind (and_then second) it)
+  follow_on {second = second} second_ok (stops it heard asked is) = stops (aborts-bind (and_then second) it) heard asked is
+  follow_on {second = second} second_ok (halts it heard is) = halts (stops-bind (and_then second) it) heard is
+  follow_on {labels} {before} {vs} {first} {second} {b} {rest} second_ok
+        (goes_on {after = after} {locals = locals'} {s = s'} {fuel = fuel'} it fits' heard' within' is) =
+      subst (After labels before (first >>= and_then second) vs rest) (sym is)
+        (prefixed it (second_ok rest fuel' after locals' s' vs fits' heard' within'))
+  follow_on {second = second} second_ok (leaves {depth = depth} it fits' heard' is) =
+      leaves {depth = depth} (reaches-bind (and_then second) it (returns _)) fits' heard' is
+  follow_on {second = second} second_ok (hands_back it gives heard' is) =
+      hands_back (reaches-bind (and_then second) it (returns _)) gives heard' is
+  follow_on {second = second} second_ok (strays it gives) = strays (reaches-bind (and_then second) it (returns _)) gives
+
   pub sequence : {labels : ℕ → ℕ} {first second : Locals → Tree (Op ⊕ Call) Flow} {a b : Code}
       → Follows labels first a
       → Follows labels second b
       → Follows labels (λ locals. first locals >>= and_then second) (a then b)
   sequence {labels} {first} {second} {a} {b} first_ok second_ok rest fuel before locals s vs fits heard within =
       subst (λ code. After labels before (first locals >>= and_then second) vs rest (run h m fuel s vs code))
-        (sym (then-then a b rest)) (continue (first_ok (b then rest) fuel before locals s vs fits heard within))
-    where
-      continue : {o : Outcome}
-          → After labels before (first locals) vs (b then rest) o
-          → After labels before (first locals >>= and_then second) vs rest o
-      continue (spent it heard is) = spent (pauses-bind (and_then second) it) heard is
-      continue (may_fault it) = may_fault (faults-bind (and_then second) it)
-      continue (stops it heard asked is) = stops (aborts-bind (and_then second) it) heard asked is
-      continue (halts it heard is) = halts (stops-bind (and_then second) it) heard is
-      continue (goes_on {after = after} {locals = locals'} {s = s'} {fuel = fuel'} it fits' heard' within' is) =
-          subst (After labels before (first locals >>= and_then second) vs rest) (sym is)
-            (prefixed it (second_ok rest fuel' after locals' s' vs fits' heard' within'))
-      continue (leaves {depth = depth} it fits' heard' is) =
-          leaves {depth = depth} (reaches-bind (and_then second) it (returns _)) fits' heard' is
-      continue (hands_back it gives heard' is) =
-          hands_back (reaches-bind (and_then second) it (returns _)) gives heard' is
-      continue (strays it gives) = strays (reaches-bind (and_then second) it (returns _)) gives
+        (sym (then-then a b rest))
+        (follow_on {labels = labels} second_ok (first_ok (b then rest) fuel before locals s vs fits heard within))
 
   -- Nothing to do.
   pub nothing_ok : {labels : ℕ → ℕ} → Follows labels (λ locals. pure (normally locals)) done

@@ -1,9 +1,11 @@
+-- Modified by d-rattle: section 1 has each type once.
+
 -- The binary format, after section 5. A module has one memory and one table, and exports every
 -- function of its own as `f0`, `f1` and so on, the memory as `m` and the globals as `g0`, `g1` and
 -- so on. It takes the host's functions `0`, `1` and so on from `host`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
-from Wasm.Step use same_type, ty_of
+from Wasm.Step use same_type, same_types, ty_of
 from Wasm.Syntax use
     BinaryOp, Code, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp,
     Function, FunctionType, Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width, abs, add, and,
@@ -18,10 +20,12 @@ from Wasm.Syntax use
     unreachable, unsigned, wrap_i64, xor, ◌⨾◌
 from Wasm.Leb use s32, s33, s64, u32
 from native.Bool use ltb
-from native.List use length
-from std.Bool use Bool, cond, false
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev Bytes : Type 0
 Bytes = List ℕ
@@ -267,9 +271,101 @@ type_index start [] _ = start
 type_index start (found ∷ rest) type =
     cond (same_type found type) start (type_index (suc start) rest type)
 
-indices : (start : ℕ) → List Function → Bytes
+is_among : List FunctionType → FunctionType → Bool
+is_among [] _ = false
+is_among (found ∷ rest) type = cond (same_type found type) true (is_among rest type)
+
+-- Each type once, in the order of their first uses. `before` has those that are listed already.
+distinct : (before : List FunctionType) → List FunctionType → List FunctionType
+distinct _ [] = []
+distinct before (type ∷ rest) =
+    cond (is_among before type) (distinct before rest) (type ∷ distinct (type ∷ before) rest)
+
+-- The number of each function's type.
+indices : (index : FunctionType → ℕ) → List Function → Bytes
 indices _ [] = []
-indices start (_ ∷ rest) = number start ++ indices (suc start) rest
+indices index (f ∷ rest) = number (index f.type) ++ indices index rest
+
+-- What the numbers say: the type that a listed one's number names has the same parameters and results. (This and
+-- the lemmas before it: added by d-rattle.)
+data Listed (type : FunctionType) : List FunctionType → Type 0 where
+  here : {rest : List FunctionType} → Listed type (type ∷ rest)
+  later : {other : FunctionType} {rest : List FunctionType} → Listed type rest → Listed type (other ∷ rest)
+
+same_itself : (types : List ValueTy) → same_types types types ≡ true
+same_itself [] = refl
+same_itself (int i32 ∷ rest) = same_itself rest
+same_itself (int i64 ∷ rest) = same_itself rest
+same_itself (float f32 ∷ rest) = same_itself rest
+same_itself (float f64 ∷ rest) = same_itself rest
+
+same_type_itself : (type : FunctionType) → same_type type type ≡ true
+same_type_itself type = rw (same_itself type.parameters, same_itself type.results) refl
+
+one_listed : (before types : List FunctionType) (type : FunctionType) → Listed type types
+    → (is_among (distinct before types) type ≡ true) ⊎ (is_among before type ≡ true)
+unfolding is_among distinct
+one_listed before [] type never = elim never [ ]
+one_listed before (type ∷ rest) _ here = by (is_among before type) refl
+  where
+    by : (b : Bool) → is_among before type ≡ b
+        → (is_among (cond (is_among before type) (distinct before rest) (type ∷ distinct (type ∷ before) rest)) type ≡ true)
+          ⊎ (is_among before type ≡ true)
+    by true is = inr is
+    by false is = inl (rw is (rw (same_type_itself type) refl))
+one_listed before (other ∷ rest) type (later listed) =
+    by (is_among before other) refl (one_listed before rest type listed) (one_listed (other ∷ before) rest type listed)
+  where
+    by : (b : Bool) → is_among before other ≡ b
+        → (is_among (distinct before rest) type ≡ true) ⊎ (is_among before type ≡ true)
+        → (is_among (distinct (other ∷ before) rest) type ≡ true) ⊎ (is_among (other ∷ before) type ≡ true)
+        → (is_among (cond (is_among before other) (distinct before rest) (other ∷ distinct (other ∷ before) rest)) type
+            ≡ true)
+          ⊎ (is_among before type ≡ true)
+    by true is known _ = subst (λ b. (is_among (cond b (distinct before rest) (other ∷ distinct (other ∷ before) rest)) type ≡ true)
+      ⊎ (is_among before type ≡ true)) (sym is) known
+    by false is _ known = subst (λ b. (is_among (cond b (distinct before rest) (other ∷ distinct (other ∷ before) rest)) type ≡ true)
+      ⊎ (is_among before type ≡ true)) (sym is) (with_first (same_type other type) refl known)
+      where
+        with_first : (b : Bool) → same_type other type ≡ b
+            → (is_among (distinct (other ∷ before) rest) type ≡ true) ⊎ (is_among (other ∷ before) type ≡ true)
+            → (is_among (other ∷ distinct (other ∷ before) rest) type ≡ true) ⊎ (is_among before type ≡ true)
+        with_first true same _ = inl (rw same refl)
+        with_first false same (inl it) = inl (rw same it)
+        with_first false same (inr it) = inr (subst (λ b. cond b true (is_among before type) ≡ true) same it)
+
+at_number : (start : ℕ) (types : List FunctionType) (type : FunctionType) → is_among types type ≡ true
+    → (at : ℕ) × (type_index start types type ≡ start + at)
+      × (found : FunctionType) × (get_elem? types at ≡ some found) × (same_type found type ≡ true)
+unfolding is_among type_index
+at_number _ [] _ never = absurd (cc only never)
+at_number start (first ∷ rest) type among =
+    by (same_type first type) refl λ other. at_number (suc start) rest type (subst (λ b. cond b true (is_among rest type) ≡ true) other among)
+  where
+    by : (b : Bool) → same_type first type ≡ b
+        → (same_type first type ≡ false → (at : ℕ) × (type_index (suc start) rest type ≡ suc start + at)
+          × (found : FunctionType) × (get_elem? rest at ≡ some found) × (same_type found type ≡ true))
+        → (at : ℕ) × (type_index start (first ∷ rest) type ≡ start + at)
+          × (found : FunctionType) × (get_elem? (first ∷ rest) at ≡ some found) × (same_type found type ≡ true)
+    by true same _ = (0, rw same (omega only), first, refl, same)
+    by false same after =
+        let (at, is, found, has, it) = after same in (suc at, rw same (omega only is), found, has, it)
+
+numbered_type : (types : List FunctionType) (type : FunctionType) → Listed type types
+    → (found : FunctionType)
+      × (get_elem? (distinct [] types) (type_index 0 (distinct [] types) type) ≡ some found) × (same_type found type ≡ true)
+unfolding is_among
+numbered_type types type listed = named (one_listed [] types type listed)
+  where
+    named : (is_among (distinct [] types) type ≡ true) ⊎ (is_among [] type ≡ true)
+        → (found : FunctionType)
+          × (get_elem? (distinct [] types) (type_index 0 (distinct [] types) type) ≡ some found)
+          × (same_type found type ≡ true)
+    named (inr never) = absurd (cc only never)
+    named (inl among) =
+        let (at, is, found, has, same) = at_number 0 (distinct [] types) type among in
+        let at_is : type_index 0 (distinct [] types) type ≡ at = omega only is in
+        (found, ap (λ n. get_elem? (distinct [] types) n) at_is ∙ has, same)
 
 -- A number's decimal digits. Twenty are enough for any index.
 decimal : (fuel n : ℕ) → Bytes
@@ -292,12 +388,12 @@ global_entries : List Value → Bytes
 global_entries [] = []
 global_entries (v ∷ rest) = ty_code (ty_of v) ∷ 0x01 ∷ constant v ++ 0x0b ∷ global_entries rest
 
-import_entries : (start : ℕ) → List FunctionType → Bytes
-import_entries _ [] = []
-import_entries start (_ ∷ rest) =
+import_entries : (index : FunctionType → ℕ) → (start : ℕ) → List FunctionType → Bytes
+import_entries _ _ [] = []
+import_entries index start (type ∷ rest) =
     let name = digits start in
-    0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ vector (length name) name ++ 0x00 ∷ number start
-    ++ import_entries (suc start) rest
+    0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ vector (length name) name ++ 0x00 ∷ number (index type)
+    ++ import_entries index (suc start) rest
 
 data_entries : List Segment → Bytes
 data_entries [] = []
@@ -327,17 +423,18 @@ pub encoded_as : (imports_memory : Bool) → Module → Bytes
 encoded_as imports_memory m =
     let count = length m.functions in
     let first = length m.imports in
-    let types = m.imports ++ own_types m.functions ++ body_names m.functions in
+    let types = distinct [] (m.imports ++ own_types m.functions ++ body_names m.functions) in
+    let index = type_index 0 types in
     let segments = elements 0 m.table in
     [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
     ++ section 1 (vector (length types) (function_types types))
     ++ section 2 (
       cond imports_memory
         (vector (first + 1) (
-          import_entries 0 m.imports
+          import_entries index 0 m.imports
           ++ 0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ 0x01 ∷ 109 ∷ 0x02 ∷ 0x01 ∷ number m.pages ++ number m.max_pages))
-        (vector first (import_entries 0 m.imports)))
-    ++ section 3 (vector count (indices first m.functions))
+        (vector first (import_entries index 0 m.imports)))
+    ++ section 3 (vector count (indices index m.functions))
     ++ section 4 (0x01 ∷ 0x70 ∷ 0x00 ∷ number (length m.table))
     ++ cond imports_memory [] (section 5 (0x01 ∷ 0x01 ∷ number m.pages ++ number m.max_pages))
     ++ section 6 (vector (length m.globals) (global_entries m.globals))
@@ -347,7 +444,7 @@ encoded_as imports_memory m =
         ++ exports 103 0x03 0 m.globals
         ++ [ 0x01, 109, 0x02, 0x00 ]))
     ++ section 9 (vector (length segments) (joined segments))
-    ++ section 10 (vector count (bodies (type_index 0 types) m.functions))
+    ++ section 10 (vector count (bodies index m.functions))
     ++ section 11 (vector (length m.data_segments) (data_entries m.data_segments))
 
 
