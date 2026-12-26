@@ -150,6 +150,26 @@ pub const fn failed_operator_at(reason: u8, file: &'static File, number: u64) ->
     abort_at(failure(reason), Location::At(file, number).text().as_bytes())
 }
 
+/// The same in a function that knows its caller: that comes first, and then the operator's own place.
+#[inline(never)]
+pub const fn failed_operator_for(caller: Location, reason: u8, file: &'static File, number: u64) -> !
+    ensures { ⊥ }
+    panics_only_if { ⊤ }
+{
+    let own = Location::At(file, number).text();
+    let from = caller.text();
+    if from.as_bytes().len() == 0 {
+        abort_at(failure(reason), own.as_bytes())
+    }
+    let mut text = [0; 384];
+    let mut end = append(&mut text, 0, failure(reason).as_bytes());
+    end = append(&mut text, end, "\nat ".as_bytes());
+    end = append(&mut text, end, own.as_bytes());
+    let whole: &[u8] = &text;
+    let shown = if end <= whole.len() { whole.split_at(end).0 } else { whole };
+    abort_bytes_at(shown, from.as_bytes())
+}
+
 const fn failure(reason: u8) -> &'static str {
     match reason {
         0 => "attempt to add with overflow",

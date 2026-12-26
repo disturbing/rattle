@@ -31,16 +31,18 @@ pub struct Locations {
     file: ItemId,
     /// Each operation's line and column, in the order of their spans.
     all: Vec<(Span, u64)>,
+    /// Whether an operator that fails says where the caller is too.
+    names_caller: bool,
 }
 
 impl Locations {
     pub fn none() -> Self {
-        Locations::new(ItemId::from_bits(0), Vec::new())
+        Locations::new(ItemId::from_bits(0), Vec::new(), false)
     }
 
-    pub fn new(file: ItemId, mut all: Vec<(Span, u64)>) -> Self {
+    pub fn new(file: ItemId, mut all: Vec<(Span, u64)>, names_caller: bool) -> Self {
         all.sort_unstable_by_key(|it| (it.0.start(), it.0.len()));
-        Locations { file, all }
+        Locations { file, all, names_caller }
     }
 
     fn at(&self, span: Span) -> Option<u64> {
@@ -203,6 +205,17 @@ impl Emitter {
         let word_ty = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U64)));
         let word = self.ty(cx, word_ty);
         Some((Operand::Copy(file), Operand::Constant(word, number)))
+    }
+
+    /// Its caller's, for an operator that fails.
+    pub(super) fn caller_to_name(&self, cx: &Context<'_>) -> Option<Place>
+        requires known { CanEmit self.now cx.now.types }
+        ensures { IfSome result (Has self.now.draft) }
+    {
+        if !cx.memory.locations.names_caller || cx.types.find(cx.memory.failure_for_caller).is_none() {
+            return None;
+        }
+        self.own_location(cx)
     }
 
     fn own_location(&self, cx: &Context<'_>) -> Option<Place>
