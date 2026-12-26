@@ -212,6 +212,19 @@ class Prover:
                     shutil.rmtree(at)
 
 
+def trial(prover):
+    """Proves a crate that is right and refuses one that isn't, or else ends: something here is broken."""
+    for at, right in ((49, "passed"), (50, "failed")):
+        spec, sources = small_job(at)
+        try:
+            prover.prove(spec, sources)
+            state, bad = "passed", ""
+        except Over as over:
+            state, bad = over.state, over.bad
+        if state != right or (right == "failed" and "goal" not in bad):
+            raise SystemExit(f"this worker's own trial ended with {state} and not {right}, so it doesn't start: {bad[:2000]}")
+
+
 class Worker:
     def __init__(self, it, name, folder):
         tools = Toolchain(Path(it["at"]) / it["toolchain_files"])
@@ -224,20 +237,8 @@ class Worker:
         sandbox.check(it["keys_file"], folder)
         self.prover = Prover(tools, self.toolchain, folder, it.get("threads", 2), sandbox, it.get("memory_mb"), it.get("contracts"), it.get("keep_gb", 20) * 10**9)
         if it.get("trial", True):
-            self.trial()
+            trial(self.prover)
         self.leaving = threading.Event()
-
-    def trial(self):
-        """Proves a crate that is right and refuses one that isn't, or else ends: something here is broken."""
-        for at, right in ((49, "passed"), (50, "failed")):
-            spec, sources = small_job(at)
-            try:
-                self.prover.prove(spec, sources)
-                state, bad = "passed", ""
-            except Over as over:
-                state, bad = over.state, over.bad
-            if state != right or (right == "failed" and "goal" not in bad):
-                raise SystemExit(f"this worker's own trial ended with {state} and not {right}, so it doesn't start: {bad[:2000]}")
 
     def leave(self, *_):
         self.leaving.set()

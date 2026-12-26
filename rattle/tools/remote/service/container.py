@@ -25,11 +25,13 @@ from urllib.parse import urlsplit
 
 from sandbox import AS_ROOT, CONFINE, LINUX, PYTHON, Sandbox, facts
 from toolchain import Toolchain
+from worker import Prover, trial
 
 HERE = Path(__file__).resolve().parent
 TOOLCHAIN = Path("/toolchain/toolchain.json")
 WORK = Path("/work")
 WORKERS = ["w0", "w1"]
+MEMORY = 5000  # MB for one job
 NOTE = "FOR DEVELOPMENT ONLY. One machine checked each proof, once. Don't put these results where a merge relies on them"
 
 
@@ -53,7 +55,10 @@ def find_sandbox(secret, store):
         folder = WORK / "trial"
         folder.mkdir(exist_ok=True)
         try:
-            Sandbox(kind, tools).check(secret, folder, urlsplit(store).netloc)
+            box = Sandbox(kind, tools)
+            box.check(secret, folder, urlsplit(store).netloc)
+            # The compiler has to work in it, too.
+            trial(Prover(tools, "trial", folder, 2, box, MEMORY))
         except (SystemExit, OSError, subprocess.SubprocessError) as error:
             reasons.append(f"{kind}: {error}")
             say(f"NO {kind}: {error}")
@@ -88,7 +93,7 @@ def settle():
     write(WORK / "settings.json", common)
     # 12 GB in all: two compilers with 5, and the rest for everything else. Of 20 GB of disk the image takes 1.3, and
     # the contracts that both workers share 10.
-    mine = {"sandbox": kind, "threads": 2, "memory_mb": 5000, "keep_gb": 10, "contracts": str(WORK / "contracts")}
+    mine = {"sandbox": kind, "threads": 2, "memory_mb": MEMORY, "keep_gb": 10, "trial": False, "contracts": str(WORK / "contracts")}
     for name in WORKERS:
         write(WORK / name / "keys.json", {"workers": {name: keys["workers"][name]}})
         write(WORK / name / "settings.json", {it: common[it] for it in ("toolchain", "toolchain_files", "keys", "front")} | mine)

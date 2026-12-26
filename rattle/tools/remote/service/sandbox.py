@@ -90,8 +90,12 @@ def tried():
     raise SystemExit("what is " + what)
 try:
     print("did" if tried() else "refused")
-except OSError:
+except OSError as error:
     print("refused")
+    if what == "work":
+        above = [folder[:at] or "/" for at in range(len(folder) + 1) if folder[at:at + 1] in ("/", "")]
+        modes = [f"{it} {os.stat(it).st_uid} {os.stat(it).st_mode:o}" for it in above if os.path.exists(it)]
+        print(f"{error}; user {os.getuid()}, group {os.getgid()}; {', '.join(modes)}", file=sys.stderr)
 """
 TRIES = {
     "read": "read the keys",
@@ -159,16 +163,19 @@ class Sandbox:
         wait = [*PYTHON, "-c", "import time; time.sleep(600)", mark]
         with socket.create_server(("127.0.0.1", 0)) as here, subprocess.Popen(wait, env={"SECRET": mark}) as other:
 
+            why = []
+
             def did(what):
                 command = [*PYTHON, "-c", PROBE, what, str(secret), str(folder), str(here.getsockname()[1]), str(other.pid), mark[::-1], store]
                 done = subprocess.run(self.words(command, [folder]), capture_output=True, text=True, timeout=120)
                 if done.stdout not in ("did\n", "refused\n"):
                     raise SystemExit(f"the sandbox {self.kind} doesn't work here: {(done.stderr or 'no word why')[-500:].strip()}")
+                why[:] = [done.stderr[-500:].strip()]
                 return done.stdout == "did\n"
 
             try:
                 if not did("work"):
-                    raise SystemExit(f"the sandbox {self.kind} doesn't work here: the compiler can't write in its folder")
+                    raise SystemExit(f"the sandbox {self.kind} doesn't work here: the compiler can't write in its folder: {why[0]}")
                 (folder / "tried").unlink()
                 for what, words in TRIES.items():
                     if (what != "store" or store) and did(what):

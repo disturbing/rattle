@@ -105,6 +105,7 @@ def namespaces(user, reads, writes, command):
         mount(f"/proc/self/fd/{at}", target, None, bind)
         mount(None, target, None, bind | again | no_setuid | (read_only | no_devices, no_devices, 0)[how])
         os.close(at)
+    os.mkdir(root + "/proc")
     os.umask(mask)
     mount(None, root, None, bind | again | read_only | no_setuid | no_devices)
     os.chdir(root)
@@ -124,6 +125,8 @@ def namespaces(user, reads, writes, command):
     if child:
         wait(child)
     try:
+        # The compiler finds out by this which build it is. It shows only what runs in here.
+        mount("proc", "/proc", "proc", read_only | no_setuid | no_devices | 8)
         drop(user)
         need(prctl(1, 9), "prctl")  # It ends with its parent.
         seccomp()
