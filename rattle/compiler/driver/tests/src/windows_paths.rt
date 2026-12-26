@@ -192,6 +192,39 @@ fn linux_is_not_a_host_that_spells() {
     assert_eq!(Arguments::for_this_host(words(&all)).expect("it parses"), words(&all));
 }
 
+#[test]
+fn an_output_that_windows_takes_for_an_input_is_refused_there() {
+    // Each step removes its old output first, so this would delete the input.
+    let link = |output: &str, more: &[&str]| {
+        let mut all = words(&["link", "--unproved", "--crate-name", "app", "--output", output]);
+        all.extend(words(more));
+        all
+    };
+    let interface = ["interface", "--crate-name", "app", "--interface", "X\\b.rti", "a.rt", "--output"];
+    let interface = |more: &[&str]| [words(&interface), words(more)].concat();
+    for all in [
+        link("x\\a.o", &["x/a.o"]),
+        link("x/a.o", &["y.o", "x\\a.o"]),
+        link("X/a.O", &["x/a.o"]),
+        link("c:\\x\\host.dll", &["--image", "C:/X/Host.DLL", "a.o"]),
+        link("MAIN.RT", &["a.o"]),
+        interface(&["x/B.rti"]),
+        interface(&["o", "--codegen-output", "x/B.rti.rtc", "--codegen-interface", "x\\b.rti.RTC"]),
+        interface(&["y/o.rtc", "--codegen-output", "Y\\o.rtc"]),
+    ] {
+        let message = Arguments::parse_on(&all, true).err().expect("it is refused");
+        assert!(message.contains("overwrite an input") || message.contains("both outputs"), "{message}");
+        // Elsewhere these are files of their own.
+        assert!(Arguments::parse_on(&all, false).is_ok(), "{all:?}");
+    }
+
+    for links_windows in [false, true] {
+        assert!(Arguments::parse_on(&link("a.o", &["a.o"]), links_windows).is_err());
+        let others = link("x\\a.exe", &["x/a.o", "a.exe.o", "--image", "x/a.dll"]);
+        assert!(Arguments::parse_on(&others, links_windows).is_ok());
+    }
+}
+
 const ROOT_FILES: [(&str, &str); 4] = [
     ("src/lib.rt", "mod a;"),
     ("src/a.rt", "mod b;"),
