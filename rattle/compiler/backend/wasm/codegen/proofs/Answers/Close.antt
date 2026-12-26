@@ -1,0 +1,167 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The holes get their numbers.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Close {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Closing use
+    all_good, all_inside-length, index_is_small, next_hole, one_more, own_number
+from Rattle.wasm32.crate.proofs.HoleLaws use reaches
+from Rattle.wasm32.specs.Closing use all_inside, ends_from
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Encoded use NamesType, bytes_in, index_at, index_in, names_in, with_length
+from Rattle.wasm32.specs.Holes use filled_from
+from Rattle.wasm32.types use encoder-Types as Types, syntax-FunctionType as FunctionType
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+use Wasm.Encoder as E
+from native.List use drop, drop-take, get_elem?, length, length-append, length-map, take
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+small_index : (types : Types) (at : ℕ) (own : List FunctionType)
+    → length types.found < 2 ^ 32
+    → elim (get_elem? own at) [ some ty ↦ index_in types (function_type_of ty) | none ↦ 0 ] < 2 ^ 33
+small_index types at own small = by (get_elem? own at)
+  where
+    by : (it : Option FunctionType)
+        → elim it [ some ty ↦ index_in types (function_type_of ty) | none ↦ 0 ] < 2 ^ 33
+    by (some ty) = omega (index_is_small 0 (map function_type_of types.found) (function_type_of ty),
+        length-map types.found function_type_of, small)
+    by none = omega
+
+pub encoder-place_of-returns : goal.encoder-place_of-returns-goal
+encoder-place_of-returns known = grind usual
+
+pub encoder-close-loop-ty-preserved : goal.encoder-close-loop-ty-preserved-goal
+encoder-close-loop-ty-preserved known = grind (usual, append_assoc, known.loop-ty.invariant)
+
+pub encoder-close-loop-hole-init : goal.encoder-close-loop-hole-init-goal
+encoder-close-loop-hole-init known holes _ =
+    let code = known.args.piece.code.now in
+    let inside =
+      bytes_in (names_in known.args.m.now known.args.piece) (index_in known.args.types.now)
+        code.types in
+    let good =
+      all_good inside {IsGood = NamesType (length code.types)} 0 (length code.bytes) code.holes
+        holes in
+    rw (known.clear.ensures.empties, known.clear-2.ensures.empties, known.into_iter-2.ensures.value)
+      (good, refl, refl)
+
+pub encoder-close-loop-hole-preserved : goal.encoder-close-loop-hole-preserved-goal
+unfolding E.number
+encoder-close-loop-hole-preserved known holes small =
+    let code = known.args.piece.code.now in
+    let index = index_in known.args.types.now in
+    let names = names_in known.args.m.now known.args.piece in
+    let inside = bytes_in names index code.types in
+    let (at, hole) = known.in-Some-next.field-0.now in
+    let rest = known.borrow-next-2.new in
+    let next : known.loop-hole.hole-iterator ≡ (at, hole) ∷ rest = grind usual in
+    let (good, so_far, ends) = rw next at (known.loop-hole.invariant holes small) in
+    let own_types : known.loop-ty.own_types ≡ map (λ ty. index (function_type_of ty)) code.types =
+      grind (usual, append-nil, known.loop-ty.invariant) in
+    let found : (at n : ℕ)
+        → n ≡ elim (get_elem? known.loop-ty.own_types at) [ some it ↦ it | none ↦ 0 ]
+        → n ≡ index_at names index code.types at =
+      own_number (λ ty. index (function_type_of ty)) code.types known.loop-ty.own_types own_types in
+    let small_number : (at n : ℕ) → n ≡ index_at names index code.types at → n < 2 ^ 33 =
+      λ at n is. rw is (small_index known.args.types.now at code.types small) in
+    let written : known.match-hole.numbers ≡ known.loop-hole.numbers ++ inside hole =
+      elim known.match-hole.branch [
+        | inl way ↦ rw way.in-Address.is (grind usual)
+        | inr (inl way) ↦ rw way.in-Callee.is (grind usual)
+        | inr (inr (inl way)) ↦ rw way.in-Own.is (grind usual)
+        | inr (inr (inr (inl way))) ↦
+            let number = found way.in-Type.field-0 way.unwrap_or-in-Type.result (grind usual) in
+            rw way.in-Type.is (grind (usual, number))
+        | inr (inr (inr (inr way))) ↦
+            let number =
+              found way.in-BlockType.field-0 way.unwrap_or-in-BlockType.result (grind usual) in
+            let fits : way.unwrap_or-in-BlockType.result < 2 ^ 33 =
+              small_number way.in-BlockType.field-0 _ number in
+            rw way.in-BlockType.is (way.numbers-is ∙ way.s33.ensures.value fits ∙ rw number refl)
+      ] in
+    let (more, more_ends) =
+      one_more inside known.loop-hole.numbers known.match-hole.numbers known.loop-hole.ends at hole
+        rest written so_far ends in
+    let pushed : known.borrow-push-2.new ≡ known.loop-hole.ends
+          ++ [ length known.match-hole.numbers ] =
+      grind usual in
+    (All-tail (λ it. NamesType (length code.types) it.1) (at, hole) rest good, more,
+      rw pushed more_ends)
+
+pub encoder-close-loop-at-init : goal.encoder-close-loop-at-init-goal
+unfolding E.number
+encoder-close-loop-at-init known holes small whole_fits =
+    let code = known.args.piece.code.now in
+    let inside =
+      bytes_in (names_in known.args.m.now known.args.piece) (index_in known.args.types.now)
+        code.types in
+    let whole = filled_from inside 0 code.bytes code.holes in
+    let (_, all, all_ends) = known.loop-hole.invariant holes small in
+    let none_left : known.loop-hole.hole-iterator ≡ [] = grind usual in
+    let numbers : known.loop-hole.numbers ≡ all_inside inside code.holes =
+      sym (append-nil _) ∙ rw none_left at all in
+    let ends : known.loop-hole.ends ≡ ends_from inside 0 code.holes =
+      sym (append-nil _) ∙ rw none_left at all_ends in
+    let left : known.zip.result.left ≡ code.holes = grind usual in
+    let right : known.zip.result.right ≡ known.loop-hole.ends = grind usual in
+    let sizes =
+      all_inside-length inside {IsGood = NamesType (length code.types)} 0 code.bytes code.holes
+        holes in
+    let size : known.saturating_add-2.result ≡ length whole =
+      grind (usual, sizes, ap length numbers) in
+    let begun : known.borrow-u32-2.new ≡ known.args.out.old ++ E.number (length whole) =
+      grind (usual, size) in
+    rw (left, right) (holes, ends, ap length numbers ∙ omega, numbers,
+        rw begun (append_assoc known.args.out.old (E.number (length whole)) whole))
+
+pub encoder-close-loop-at-preserved : goal.encoder-close-loop-at-preserved-goal
+encoder-close-loop-at-preserved known holes small whole_fits =
+    let code = known.args.piece.code.now in
+    let inside =
+      bytes_in (names_in known.args.m.now known.args.piece) (index_in known.args.types.now)
+        code.types in
+    let numbers = known.loop-hole.numbers in
+    let start = known.loop-at.start in
+    let from = known.loop-at.from in
+    let (at, hole) = known.in-Some-next-2.field-0.0.now in
+    let end = known.in-Some-next-2.field-0.1.now in
+    let rest = known.borrow-next-3.new.left in
+    let left : known.loop-at.at-iterator.left ≡ (at, hole) ∷ rest = grind usual in
+    let right : known.loop-at.at-iterator.right ≡ end ∷ known.borrow-next-3.new.right =
+      grind usual in
+    let (in_order, ends, size, numbers_left, so_far) =
+      rw left at (known.loop-at.invariant holes small whole_fits) in
+    let both : end ∷ known.borrow-next-3.new.right
+        ≡ (start + length (inside hole)) ∷ ends_from inside (start + length (inside hole)) rest =
+      sym right ∙ ends in
+    let end_is : end ≡ start + length (inside hole) = cc both in
+    let ends_left : known.borrow-next-3.new.right ≡ ends_from inside (start + length (inside hole))
+          rest =
+      cc both in
+    let (before, _, after) = in_order in
+    let bytes_reach =
+      reaches inside {IsGood = NamesType (length code.types)} at (length code.bytes) rest after in
+    let numbers_reach : start + length (inside hole) ≤ length numbers =
+      omega (size ∙ ap (λ it. start + it) (length-append (inside hole) (all_inside inside rest))) in
+    let first : known.unwrap_or-2.result.now ≡ take (at - from) (drop from code.bytes) =
+      grind (usual, before, bytes_reach, drop-take from at code.bytes) in
+    let one : end - start ≡ length (inside hole) = omega end_is in
+    let second_2 : known.unwrap_or-3.result.now ≡ take (end - start) (drop start numbers) =
+      grind (usual, end_is, numbers_reach, drop-take start end numbers) in
+    let second = rw one at second_2 in
+    let new : known.borrow-extend_from_slice-2.new ≡ (known.loop-at.out
+            ++ known.unwrap_or-2.result.now)
+          ++ known.unwrap_or-3.result.now =
+      grind usual in
+    let (after_2, size_2, numbers_2, whole) =
+      next_hole inside {IsGood = NamesType (length code.types)} code.bytes numbers known.loop-at.out
+        from start at hole rest in_order size numbers_left so_far first second new in
+    rw end_is (after_2, ends_left, size_2, numbers_2, whole)

@@ -1,0 +1,60 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code in the order of the binary format has the bytes that AnTT's encoder gives the nested code.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm32.specs.Emitted use Names, Token, ends, otherwise, token_of, tokens, tokens_in
+from Rattle.wasm32.specs.Encoded use bytes_of, bytes_of_token
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.types use syntax-Instr as Instr
+use Wasm.Encoder as E
+use Wasm.Syntax as W
+from Wasm.Syntax use done, ◌⨾◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (names : Names) (index : W.FunctionType → ℕ) where
+  abbrev all : List Token → Bytes
+  all [] = []
+  all (it ∷ rest) = bytes_of_token names index it ++ all rest
+
+  all-then : (a b : List Token) → all (a ++ b) ≡ all a ++ all b
+  all-then [] b = refl
+  all-then (it ∷ a) b = rw (all-then a b, append_assoc) refl
+
+  by_tokens : (code : List Instr) → bytes_of names index code ≡ all (map (token_of names) code)
+  by_tokens [] = refl
+  by_tokens (it ∷ rest) = rw (by_tokens rest) refl
+
+  mutual
+    unfolding E.code E.instr
+
+    of_code : (code : W.Code) → all (tokens code) ≡ E.code index code
+    of_code done = refl
+    of_code (it ⨾ rest) = rw (all-then (tokens_in it) (tokens rest), of_instr it, of_code rest) refl
+
+    of_instr : (it : W.Instr) → all (tokens_in it) ≡ E.instr index it
+    of_instr (W.block ty code) =
+        rw (all-then (tokens code) [ ends ], of_code code)
+          (ap (λ it. 0x02 ∷ it)
+            (sym (append_assoc (E.block_type index ty) (E.code index code) [ 0x0b ])))
+    of_instr (W.loop ty code) =
+        rw (all-then (tokens code) [ ends ], of_code code)
+          (ap (λ it. 0x03 ∷ it)
+            (sym (append_assoc (E.block_type index ty) (E.code index code) [ 0x0b ])))
+    of_instr (W.if ty a b) =
+        rw (all-then (tokens a) (otherwise ∷ (tokens b ++ [ ends ])), all-then (tokens b) [ ends ],
+            of_code a, of_code b)
+          (ap (λ it. 0x04 ∷ it)
+            (sym (
+              append_assoc (E.block_type index ty ++ E.code index a) (0x05 ∷ E.code index b)
+                [ 0x0b ]
+              ∙ append_assoc (E.block_type index ty) (E.code index a)
+                  (0x05 ∷ (E.code index b ++ [ 0x0b ])))))
+    of_instr it = append-nil (E.instr index it)
+
+  pub nested : (instrs : List Instr) (code : W.Code)
+      → map (token_of names) instrs ≡ tokens code
+      → bytes_of names index instrs ≡ E.code index code
+  nested instrs code same = by_tokens instrs ∙ ap all same ∙ of_code code
