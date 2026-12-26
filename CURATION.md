@@ -49,7 +49,7 @@ Open questions in the upstream README (effects systems, extra targets, package r
 
 Every Core candidate must still pass these. Failure is `REJECT_POLICY` (or `NEEDS_TRUSTED_BASE_REVIEW` for the first item).
 
-1. **Trusted base.** Any touch to AnTT kernels, proof logic, backend proofs, `x86-model`, `arm64-model`, or a new OS/kernel/ISA model (Windows, macOS, ARM64, wasm32, …) requires **explicit human soundness review** and a **written soundness justification** in the pull request. See [Trusted base paths](#trusted-base-paths). AI review may not approve these alone. `rattle/logic` TCB changes for a wasm32 or other target are in this bucket.
+1. **Trusted base.** Any touch to AnTT kernels, proof logic, backend proofs, `x86-model`, `arm64-model`, or a new OS/kernel/ISA model (Windows, macOS, ARM64, wasm32, …) requires an **explicit soundness review** and a **written soundness justification** in the pull request. See [Trusted base paths](#trusted-base-paths). **Who may review.** A named human, or an AI agent that a maintainer has allowed to, once it has read the whole change and `ci` is green. The agent adds the label `reviewed` after the last push, which lets the train land the change. Processor models (`x86-model`, `arm64-model`, or a new OS, kernel or ISA model) still need Coop's own review. `rattle/logic` TCB changes for a wasm32 or other target are in this bucket.
 2. **Apache-2.0 only.** Reject license changes, additional licenses on Core files, and Contributor License Agreements. Third-party code stays in existing `third_party/` trees with their notices. [`NOTICE`](NOTICE) and [`LICENSE`](LICENSE) remain the Anthropic Apache-2.0 grant plus listed third-party notices.
 3. **Provenance.** Cherry-picks from `anthropics/rattle` or `openrattleorg/rattle` (or any other tree) must record upstream URL, commit SHA, original author, and what was changed after the pick.
 4. **No unreviewed dependencies or build-time code execution.** New Cargo/Bazel dependencies, `build.rs` behavior, generative build steps, or downloaded toolchains need a human dependency review. AnTT already treat `[workspace.dependencies]` as an allowlist ([`antt/Cargo.toml`](antt/Cargo.toml)); do not bypass it.
@@ -98,7 +98,7 @@ Do not rewrite authorship off the tree. Apache-2.0 already grants use; we still 
 1. Author classifies the PR (Core vs Extension) in the template.
 2. AI reviewer applies [`.github/AI_REVIEWER_RULES.md`](.github/AI_REVIEWER_RULES.md) and posts one of `ACCEPT_CANDIDATE`, `NEEDS_TRUSTED_BASE_REVIEW`, `REJECT_EXTENSION`, `REJECT_POLICY`.
 3. Hygiene CI always runs on GitHub-hosted `ubuntu-latest` (docs/rules, workflow YAML, Windows-incompatible filenames). Bazel tests and compiler proofs run on `battleship-16core` when the PR is not docs/CI-only **and** the event is a push to `main`, `workflow_dispatch`, or a same-repository PR. Public fork PRs never run on Battleship. Full `rattle/bootstrap.sh` runs via `workflow_dispatch` on Battleship.
-4. A human maintainer merges Core candidates. Trusted-base PRs need a written soundness justification and a named human reviewer. For processor models, that is Coop.
+4. The train or a human maintainer merges Core candidates. Trusted-base PRs need a written soundness justification and a review, by a person or an allowed agent ([Hard gates](#hard-gates), item 1). For processor models, the reviewer is Coop.
 5. Extensions are closed with a pointer to this file. We do not keep a long backlog of out-of-scope work in this repository.
 
 ## CI commands

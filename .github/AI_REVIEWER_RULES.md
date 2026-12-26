@@ -1,6 +1,6 @@
 # d-rattle AI reviewer rubric
 
-Use this file to classify every pull request against d-rattle (`disturbing/rattle`). Do not merge on an AI verdict alone. Human maintainers still land Core Language work. Policy text: [`CURATION.md`](../CURATION.md).
+Use this file to classify every pull request against d-rattle (`disturbing/rattle`). A verdict alone merges nothing. The train or a human maintainer lands Core Language work. Policy text: [`CURATION.md`](../CURATION.md).
 
 Post **exactly one primary verdict** from the list below. If several apply, use **precedence** (highest wins). You may list secondary matches under the primary.
 
@@ -9,7 +9,7 @@ Post **exactly one primary verdict** from the list below. If several apply, use 
 | Verdict | Meaning | Maintainer action |
 |---|---|---|
 | `ACCEPT_CANDIDATE` | In-scope Core Language, hard gates appear met, trusted base not touched | Human review, then merge if CI is green |
-| `NEEDS_TRUSTED_BASE_REVIEW` | Touches the trusted base, or soundness is at stake | Block merge until a named human writes/accepts a soundness justification |
+| `NEEDS_TRUSTED_BASE_REVIEW` | Touches the trusted base, or soundness is at stake | Block merge until a named human, or an agent that a maintainer has allowed to, accepts a written soundness justification and adds the label `reviewed` ([who may](../CURATION.md#hard-gates)) |
 | `REJECT_EXTENSION` | Out-of-scope product, port, framework, or sugar | Close or ask to split; do not merge |
 | `REJECT_POLICY` | License/CLA, missing provenance, unreviewed deps, build-time execution, or missing required benchmarks | Close until the gate is fixed; do not merge |
 

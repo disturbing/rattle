@@ -17,9 +17,10 @@ A group that passes makes the next one bigger, and one that doesn't halves it. T
 its job `next`, so this needs no store. If the last full run of main has a new failure, only pull requests with the label
 `fixes-main` ride.
 
-A pull request needs no label to ride. A person's OK is needed only if its title has a verdict that asks for one, if it
+A pull request needs no label to ride. A reviewer's OK is needed only if its title has a verdict that asks for one, if it
 touches the trusted base (both in AI_REVIEWER_RULES.md), or if a commit of it acknowledges what the contract guard found:
 whoever writes a change can write that line too. The label `reviewed` is that OK, and holds until the next push.
+CURATION.md says who may put it on: a person, or for most changes an agent that has read the whole change.
 Who had to leave rides again after a push.
 
 Pull requests that change CI itself don't ride. They would be tested by the rules that they change, and GitHub doesn't
@@ -86,7 +87,7 @@ def trusted_base(text):
 
 
 def asks_for_a_person(title, files, trusted, acknowledges=False):
-    """Why a person has to say OK first, or None."""
+    """Why a reviewer has to say OK first, or None."""
     if "NEEDS_TRUSTED_BASE_REVIEW" in title:
         return "its title asks for a review of the trusted base"
     if acknowledges:
@@ -114,9 +115,9 @@ def why_not(pull, repository, trusted):
         return "its title has a verdict against it"
     asks = asks_for_a_person(pull["title"], pull["files"], trusted, pull["acknowledges"])
     if asks and REVIEWED not in pull["labels"]:
-        return f"{asks}. A person has to put the label `{REVIEWED}` on it"
+        return f"{asks}. A reviewer has to put the label `{REVIEWED}` on it"
     if asks and not pull["reviewed"]:
-        return f"{asks}, and was pushed to after it got the label `{REVIEWED}`. A person has to take it off and put it on again"
+        return f"{asks}, and was pushed to after it got the label `{REVIEWED}`. A reviewer has to take it off and put it on again"
     if pull["has_left"]:
         return "an earlier train took it out. It rides again after a push"
     return None
