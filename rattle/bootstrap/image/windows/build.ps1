@@ -54,7 +54,7 @@ foreach ($folder in "$Antt\crates", "$Antt\kernels", "$Antt\tools\agda2antt", "$
     }
 }
 
-# Lay the folder out the way ../main.rs's workspace is (lay_out_image in ../../steps.sh).
+# Lay the folder out the way ../main.rs's workspace is (lay_out_image in ../../cargo.sh).
 $host_ = Join-Path $Work 'host'
 if (Test-Path -LiteralPath $host_) { Remove-Item -LiteralPath $host_ -Recurse -Force }
 New-Item -ItemType Directory -Force "$host_\facade-crate", "$host_\.cargo", "$host_\antt\tools" | Out-Null

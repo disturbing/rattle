@@ -12,7 +12,7 @@
 #   What this tree's generator makes is tested only by the programs that the tests build.
 # So the result is never published or cached.
 
-# shellcheck disable=SC2154  # steps.sh sets musl and image.
+# shellcheck disable=SC2154  # cargo.sh, which steps.sh sources, sets musl, image and fast_antt.
 
 set -euo pipefail
 cd "$(dirname "$0")/../../rattle"
@@ -48,7 +48,7 @@ else
   echo "AnTT: it has changed, so Cargo builds it"
   prepare_cargo
   # Like bootstrap.sh with a compiler given.
-  build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
+  build_antt "${fast_antt[@]}"
 fi
 generate_sources
 

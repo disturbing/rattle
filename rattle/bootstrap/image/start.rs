@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The first instructions of the process. build_image in ../steps.sh makes `rattle_entry` the executable's entry, and
+//! The first instructions of the process. build_image in ../cargo.sh makes `rattle_entry` the executable's entry, and
 //! a static executable has no loader, so nothing runs before them: not musl's start, no constructor, no allocator and
 //! nothing of antt's or Rattle's.
 

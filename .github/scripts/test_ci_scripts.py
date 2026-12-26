@@ -14,6 +14,7 @@ import io
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,7 @@ class Keys(Tree):
             "rattle/antt/BUILD.bazel": "",
             "rattle/bazel/rust.bzl": "",
             "rattle/bootstrap.sh": "",
+            "rattle/bootstrap/cargo.sh": "",
             "rattle/bootstrap/for-musl.sh": "",
             "rattle/bootstrap/image/main.rs": "",
             "rattle/bootstrap/steps.sh": "",
@@ -117,6 +119,8 @@ class Keys(Tree):
         for path in [
             "antt/crates/a/src/lib.rs",
             "antt/lib/std/Bool.antt",
+            "rattle/bootstrap/cargo.sh",
+            "rattle/bootstrap/image/windows/host.rs",
             "rattle/bootstrap/steps.sh",
             "rattle/compiler/base/BUILD.bazel",
             "rattle/compiler/base/src/lib.rt",
@@ -154,6 +158,35 @@ class Keys(Tree):
         self.assertEqual(toolchain.image_key(self.root / "shims", self.root / "imports", self.root), first)
         self.write({"imports": "c"})
         self.assertNotEqual(toolchain.image_key(self.root / "shims", self.root / "imports", self.root), first)
+
+    def test_the_keys_of_antt_and_the_image_have_what_cargo_reads(self):
+        self.write({"shims": "a", "imports": "b"})
+
+        def keys():
+            antt = toolchain.key(toolchain.ANTT, toolchain.is_unread_by_cargo, root=self.root)
+            return antt, toolchain.image_key(self.root / "shims", self.root / "imports", self.root)
+
+        before = keys()
+        for path, antt, image in [
+            ("rattle/bootstrap/steps.sh", False, False),
+            ("rattle/bootstrap/image/windows/host.rs", False, False),
+            ("rattle/bootstrap/image/windows/.cargo/config.toml", False, False),
+            ("antt/crates/a/tests/new.rs", False, False),
+            ("rattle/compiler/base/src/lib.rt", False, False),
+            ("rattle/compiler/antt-facade/src/lib.rs", False, True),
+            ("rattle/bootstrap/cargo.sh", True, True),
+            ("rattle/bootstrap/for-musl.sh", True, True),
+            ("rattle/bootstrap/image/main.rs", True, True),
+            ("rattle/bootstrap/image/windows.rs", True, True),
+            ("rattle/bazel/rust.bzl", True, True),
+            ("antt/crates/a/src/lib.rs", True, True),
+            ("antt/.cargo/config.toml", True, True),
+        ]:
+            with self.subTest(path):
+                self.commit({path: "changed"})
+                after = keys()
+                self.assertEqual((after[0] != before[0], after[1] != before[1]), (antt, image))
+                before = after
 
     def release(self):
         for name, (_, place) in toolchain.FILES.items():
@@ -325,6 +358,100 @@ class Affected(Tree):
         subprocess.run(words, check=True, capture_output=True)
         self.assertEqual((self.root / "published").read_text(), "set()\n")
         self.assertEqual((self.root / "own").read_text(), affected.queries([])[1] + "\n")
+
+
+class Cargo(unittest.TestCase):
+    """The published antt and image are taken by a hash of the lists ANTT and IMAGE, so those have to be complete."""
+
+    ROOT = HERE.parents[1]
+    # The programs of the machine that cargo.sh may run. None of them reads a file that cargo.sh doesn't name.
+    PROGRAMS = ["awk", "bash", "cp", "echo", "env", "grep", "install", "ln", "mkdir", "xargs"]
+    BUILD = """set -euo pipefail
+        source bootstrap/{0}
+        build_antt "${{fast_antt[@]}}"
+        mkdir -p build/stage2
+        echo shims > build/stage2/antt.shims
+        echo imports > build/stage2/rattle.imports
+        build_image"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.files = toolchain.tree(cls.ROOT)
+        cls.image = cls.selected(toolchain.IMAGE, toolchain.is_unread_by_cargo)
+
+    @classmethod
+    def selected(cls, roots, leaving_out):
+        return toolchain.selected(cls.files, roots, leaving_out, lambda it: os.readlink(cls.ROOT / it))
+
+    def test_the_compilers_key_has_them_all(self):
+        self.assertIn("rattle/bootstrap/cargo.sh", self.image)
+        self.assertLessEqual(set(self.image), set(self.selected(toolchain.COMPILER, toolchain.is_unread)))
+
+    def test_no_file_that_cargo_finds_by_itself_is_left_out(self):
+        # Cargo runs in antt/, and reads the configuration of each folder above it too.
+        self.assertEqual([it for it in self.files if it.startswith(".cargo/")], [])
+
+    def test_nothing_leads_into_the_folder_that_is_left_out(self):
+        for path in self.image:
+            if path.startswith(("rattle/bootstrap/image/", "rattle/compiler/antt-facade/")) and self.files[path][0] != "120000":
+                text = (self.ROOT / path).read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"windows/|mod windows\b", path)
+
+    def test_cargo_sh_hides_no_failure(self):
+        # The next test sees a file or a function that is missing only if the script fails without it.
+        text = (self.ROOT / "rattle/bootstrap/cargo.sh").read_text(encoding="utf-8")
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.startswith("#"):
+                self.assertNotRegex(line, r"\|\| *(true|:)|2> */dev/null|(^|[;&|({]) *(source|eval|\.|command -v|declare -F) (?!\|)", f"line {number}")
+
+    @unittest.skipUnless(sys.platform == "linux", "cargo.sh needs GNU's install")
+    def test_it_builds_from_the_files_of_the_key_alone(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        top = Path(folder.name).resolve()
+        for path in self.image:
+            place = top / "tree" / path
+            place.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.ROOT / path, place, follow_symlinks=False)
+            if not place.is_symlink():
+                shutil.copymode(self.ROOT / path, place)
+        (top / "bin").mkdir()
+        for name in self.PROGRAMS:
+            (top / "bin" / name).symlink_to(shutil.which(name))
+        # It checks that all it is told to read is there, writes down how it is called, and leaves a file where Cargo would.
+        (top / "bin/cargo").write_text(f"""#!{sys.executable} -I
+import json, os, pathlib, re, sys
+told = [os.environ["RUSTC_WRAPPER"], "rust-toolchain.toml", "Cargo.toml", *re.findall("path='([^']*)'", " ".join(sys.argv))]
+if "--manifest-path" in sys.argv:
+    manifest = pathlib.Path(sys.argv[sys.argv.index("--manifest-path") + 1])
+    named = re.findall('path = "([^"]*)"', manifest.read_text())
+    told += [manifest, *(manifest.parent / it for it in [*named, "antt.shims", "rattle.imports"])]
+missing = [str(it) for it in told if not os.path.exists(it)]
+if missing:
+    sys.exit(f"Cargo lacks {{missing}}")
+if "antt" in sys.argv:
+    made = pathlib.Path(os.environ["CARGO_TARGET_DIR"], "x86_64-unknown-linux-musl/release/antt")
+    made.parent.mkdir(parents=True, exist_ok=True)
+    made.touch()
+own = {{name: it for name, it in os.environ.items() if name not in ("_", "SHLVL", "LC_CTYPE")}}
+with open({str(top / "calls")!r}, "a") as file:
+    print(json.dumps([sys.argv[1:], os.getcwd(), own], sort_keys=True), file=file)
+""", encoding="utf-8")
+        (top / "bin/cargo").chmod(0o755)
+
+        def build(script):
+            (top / "calls").write_text("")
+            shutil.rmtree(top / "tree/rattle/build", ignore_errors=True)
+            done = subprocess.run(["bash", "-c", self.BUILD.format(script)], cwd=top / "tree/rattle", capture_output=True,
+                                  text=True, check=False, env={"PATH": str(top / "bin"), "HOME": str(top)})
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            return (top / "calls").read_text().splitlines()
+
+        alone = build("cargo.sh")
+        self.assertEqual(len(alone), 2)
+        # steps.sh isn't in the key, so it must not change what Cargo is told.
+        shutil.copyfile(self.ROOT / "rattle/bootstrap/steps.sh", top / "tree/rattle/bootstrap/steps.sh")
+        self.assertEqual(build("steps.sh"), alone)
 
 
 class Store(http.server.BaseHTTPRequestHandler):
