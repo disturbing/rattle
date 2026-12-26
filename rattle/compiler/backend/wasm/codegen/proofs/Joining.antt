@@ -1,0 +1,42 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `syntax.rt` joins is what AnTT's syntax joins: the tokens of each are those of the nested code.
+
+from Rattle.wasm32.specs.Emitted use Names, function_type_of, token_of, tokens, tokens_in
+from Rattle.wasm32.specs.Joining use block_loop, if_else, nothing
+from Rattle.wasm32.types use syntax-FunctionType as FunctionType, syntax-Instr as Instr
+use Wasm.Syntax as W
+from Wasm.Syntax use done, ◌then◌, ◌⨾◌
+from std.List use List, append-nil, append_assoc, map, map-append, ◌++◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+tokens-then : (a b : W.Code) → tokens (a then b) ≡ tokens a ++ tokens b
+tokens-then done b = refl
+tokens-then (it ⨾ rest) b =
+    rw (tokens-then rest b) (sym (append_assoc (tokens_in it) (tokens rest) (tokens b)))
+
+abbrev Is : Names → List Instr → W.Code → Type 0
+Is names instrs code = map (token_of names) instrs ≡ tokens code
+
+pub plain_is : function_type_of nothing ≡ W.plain
+plain_is = refl
+
+pub then_is : (names : Names) (first rest : List Instr) (a b : W.Code)
+    → Is names first a
+    → Is names rest b
+    → Is names (first ++ rest) (a then b)
+then_is names first rest a b is_first is_rest =
+    map-append (token_of names) first rest ∙ rw (is_first, is_rest) (sym (tokens-then a b))
+
+pub if_is : (names : Names) (ty : FunctionType) (on_true on_false : List Instr) (a b : W.Code)
+    → Is names on_true a
+    → Is names on_false b
+    → Is names (if_else ty on_true on_false) (W.if (function_type_of ty) a b ⨾ done)
+if_is names ty on_true on_false a b is_true is_false =
+    grind (map-append, append-nil, is_true, is_false)
+
+pub block_loop_is : (names : Names) (round : List Instr) (code : W.Code)
+    → Is names round code
+    → Is names (block_loop round) (W.block W.plain (W.loop W.plain code ⨾ done) ⨾ done)
+block_loop_is names round code is = grind (map-append, append-nil, append_assoc, is)

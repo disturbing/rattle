@@ -1,0 +1,239 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole module.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Whole {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Digits use shown
+from Rattle.wasm32.crate.proofs.Modules use few_types, have_holes, whole
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Encoded use index_in
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.specs.Whole use
+    all_sections, code_section, data_section, first_sections, function_exports, own_types,
+    start_of_module, type_numbers, type_section, types_of
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from native.List use length, length-append, lengths
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What is written, and then what is left.
+then_part : {before new part left all : Bytes}
+    → new ≡ before ++ part
+    → before ++ (part ++ left) ≡ all
+    → new ++ left ≡ all
+then_part {before} {part = part} {left} written so_far =
+    rw written (append_assoc before part left ∙ so_far)
+
+abbrev host : Bytes
+host = [ 104, 111, 115, 116 ]
+
+host_named : E.vector 4 host ≡ 4 ∷ host
+unfolding E.number L.u32 L.unsigned_leb
+host_named = refl
+
+memory_named : E.vector 1 [ 109 ] ≡ [ 1, 109 ]
+unfolding E.number L.u32 L.unsigned_leb
+memory_named = refl
+
+one_entry : (entries : Bytes) → E.vector 1 entries ≡ 1 ∷ entries
+unfolding E.number L.u32 L.unsigned_leb
+one_entry entries = refl
+
+number_is : (n : ℕ) → E.number n ≡ L.u32 n
+unfolding E.number
+number_is n = refl
+
+no_imports : (index : W.FunctionType → ℕ) (start : ℕ) → E.import_entries index start [] ≡ []
+unfolding E.import_entries
+no_imports index start = refl
+
+no_elements : (start : ℕ) → E.joined (E.elements start []) ≡ []
+unfolding E.joined E.elements
+no_elements start = refl
+
+-- An import: the module's name, its own, and its kind and type.
+one_import : (out name kind : Bytes)
+    → ((out ++ E.vector 4 host) ++ name) ++ kind
+      ≡ out ++ (4 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ (name ++ kind))
+one_import out name kind =
+    rw host_named
+      (append_assoc (out ++ 4 ∷ host) name kind ∙ append_assoc out (4 ∷ host) (name ++ kind))
+
+pub encoder-encoded_as_importing-loop-ty-preserved :
+    goal.encoder-encoded_as_importing-loop-ty-preserved-goal
+unfolding E.import_entries
+encoder-encoded_as_importing-loop-ty-preserved known =
+    let (size, so_far) = known.loop-ty.invariant in
+    let index = known.loop-ty.index in
+    let number = index_in known.of-types.result in
+    let ty = function_type_of known.in-Some.field-0.now in
+    let next : known.loop-ty.ty-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+      grind usual in
+    let left : index + suc (length known.borrow-next.new) ≡ length known.args.m.now.imports =
+      rw next at size in
+    let below : index < 2 ^ 64 = grind (usual, left) in
+    let new_ = known.format!new.ensures.value in
+    let (_, _, filled_in) = known.format!display.ensures.value refl new_.0 in
+    let (_, digits, text_is) = filled_in new_.1 in
+    let text : known.deref.result.now ≡ E.digits index =
+      grind (usual, append-nil, digits, text_is, shown index below) in
+    let one : known.saturating_add-index.result ≡ suc index = grind (usual, left) in
+    let name = E.vector (length (E.digits index)) (E.digits index) in
+    let kind = 0x00 ∷ E.number (number ty) in
+    let named : known.borrow-name.new ≡ known.loop-ty.imports ++ E.vector 4 host =
+      known.name.ensures.value in
+    let numbered : known.borrow-name-2.new ≡ known.borrow-name.new ++ name =
+      known.name-2.ensures.value ∙ rw text refl in
+    let kinded : known.borrow-with_number.new ≡ known.borrow-name-2.new ++ kind =
+      known.with_number.ensures.value ∙ rw known.type_index.ensures.value refl in
+    let written = kinded ∙ rw (numbered, named) (one_import known.loop-ty.imports name kind) in
+    (grind (usual, one, left),
+      rw one (
+        then_part {part = 4 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ (name ++ kind)}
+          {left = E.import_entries number (suc index) (types_of known.borrow-next.new)} written
+          (rw next at so_far)))
+
+pub encoder-encoded_as_importing-loop-f-preserved :
+    goal.encoder-encoded_as_importing-loop-f-preserved-goal
+unfolding E.number
+encoder-encoded_as_importing-loop-f-preserved known =
+    grind (usual, append_assoc, known.loop-f.invariant)
+
+exported : (first index end : ℕ)
+    → index < end
+    → function_exports first index (end - index)
+      ≡ E.vector (length (102 ∷ E.digits index)) (102 ∷ E.digits index)
+        ++ 0x00 ∷ E.number (first + index)
+        ++ function_exports first (index + 1) (end - (index + 1))
+exported first index end below = by (end - index) (omega below)
+  where
+    by : (count : ℕ)
+        → count ≡ suc (end - (index + 1))
+        → function_exports first index count
+          ≡ E.vector (length (102 ∷ E.digits index)) (102 ∷ E.digits index)
+            ++ 0x00 ∷ E.number (first + index)
+            ++ function_exports first (index + 1) (end - (index + 1))
+    by _ is = rw is grind
+
+pub encoder-encoded_as_importing-loop-index-preserved :
+    goal.encoder-encoded_as_importing-loop-index-preserved-goal
+encoder-encoded_as_importing-loop-index-preserved known =
+    let (within, so_far) = known.loop-index.invariant in
+    let index = known.loop-index.index in
+    let below = known.loop-index-test.is in
+    let step = exported known.len.result index known.len-2.result below in
+    let one : (index + 1) % 2 ^ 64 ≡ index + 1 = grind usual in
+    rw one (omega below, grind (usual, append_assoc, step, so_far))
+
+pub encoder-encoded_as_importing-loop-x-preserved :
+    goal.encoder-encoded_as_importing-loop-x-preserved-goal
+unfolding E.elements E.joined
+encoder-encoded_as_importing-loop-x-preserved known =
+    let (size, grown, so_far) = known.loop-x.invariant in
+    let next : known.loop-x.x-iterator ≡ known.in-Some-next-2.field-0.now
+          ∷ known.borrow-next-3.new =
+      grind usual in
+    let left : known.loop-x.start + suc (length known.borrow-next-3.new)
+        ≡ length known.args.m.now.table =
+      rw next at size in
+    let one : known.saturating_add-start.result ≡ known.loop-x.start + 1 = grind (usual, left) in
+    (grind (usual, one, left), grind (usual, lengths, next, grown, known.constant.ensures.grows),
+      λ few.
+        let fits : known.loop-x.start < 2 ^ 32 = omega (few, left) in
+        let written = known.constant.ensures.value fits in
+        grind (usual, append_assoc, one, written, rw next at (so_far few)))
+
+length_in_section : (out : Bytes) (id count : ℕ) (entries : Bytes) {new : Bytes}
+    → new ≡ out ++ E.section id (E.vector count entries)
+    → length entries ≤ length new
+unfolding E.section
+length_in_section out id count entries is = omega (ap length is,
+    length-append out (E.section id (E.vector count entries)),
+    length-append (E.number (length (E.vector count entries))) (E.vector count entries),
+    length-append (E.number count) entries)
+
+-- The imports end with the memory.
+with_memory : (functions pages max_pages : Bytes)
+    → ((((functions ++ E.vector 4 host) ++ E.vector 1 [ 109 ]) ++ [ 2, 1 ]) ++ pages) ++ max_pages
+      ≡ functions ++ 0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ 0x01 ∷ 109 ∷ 0x02 ∷ 0x01 ∷ pages ++ max_pages
+with_memory functions pages max_pages =
+    rw (host_named, memory_named)
+      (ap (λ it. (it ++ pages) ++ max_pages)
+          (append_assoc (functions ++ 4 ∷ host) [ 1, 109 ] [ 2, 1 ]
+            ∙ append_assoc functions (4 ∷ host) [ 1, 109, 2, 1 ])
+        ∙ ap (λ it. it ++ max_pages)
+            (append_assoc functions [ 4, 104, 111, 115, 116, 1, 109, 2, 1 ] pages))
+
+pub encoder-encoded_as_importing-returns : goal.encoder-encoded_as_importing-returns-goal
+encoder-encoded_as_importing-returns known it same short =
+    let m = known.args.m.now in
+    let types = known.of-types.result in
+    let lists = known.of-types.ensures.value in
+    let number = index_in types in
+    let count = length m.functions in
+    let imports : known.loop-ty.imports ≡ E.import_entries number 0 (types_of m.imports) =
+      grind (usual, append-nil, known.loop-ty.invariant.1, no_imports) in
+    let indices : known.loop-f.indices ≡ type_numbers number (own_types m.functions) =
+      grind (usual, append-nil, known.loop-f.invariant) in
+    let (within, exports_so_far) = known.loop-index.invariant in
+    let last : known.loop-index.index ≡ count = grind (usual, within) in
+    let nothing_left : known.len-2.result - known.loop-index.index ≡ 0 = grind (usual, last) in
+    let exports : known.loop-index.exports ≡ function_exports (length m.imports) 0 count =
+      sym (append-nil _)
+      ∙ rw nothing_left at exports_so_far
+      ∙ rw (known.len.ensures.value, known.len-2.ensures.value) refl in
+    let (_, grown, elements_so_far) = known.loop-x.invariant in
+    let table_done : known.loop-x.x-iterator ≡ [] = grind usual in
+    let s1 = known.first_section-out.ensures.value in
+    let s2 = known.section.ensures.value in
+    let s3 = known.section-2.ensures.value in
+    let s4 = known.section-3.ensures.value in
+    let s6 = known.section-4.ensures.value in
+    let s7 = known.section-5.ensures.value in
+    let s9 = known.section-6.ensures.value in
+    let far : length known.borrow-section-6.new ≤ length known.borrow-code_and_data.new =
+      known.code_and_data.ensures.grows in
+    let begins : length known.first_section-out.result ≤ length known.borrow-section-6.new =
+      grind (lengths, s2, s3, s4, s6, s7, s9) in
+    let enough : length (start_of_module ++ type_section types)
+        ≤ length known.borrow-code_and_data.new =
+      omega (begins, far, ap length s1) in
+    let few = few_types types _ (length known.borrow-code_and_data.new) lists enough short in
+    let few_entries : length m.table < 2 ^ 32 = omega (rw table_done at grown,
+      length_in_section _ _ _ _ s9, far, short, ap length known.deref-7.ensures.value) in
+    let elements : known.loop-x.elements ≡ E.joined (E.elements 0 (map some m.table)) =
+      grind (append-nil, no_elements, rw table_done at (elements_so_far few_entries)) in
+    let holes = have_holes m m.functions it.functions same.functions in
+    let ends = known.code_and_data.ensures.value holes same.starts few in
+    let entries2 : known.deref-2.result.now ≡ E.import_entries number 0 (types_of m.imports)
+          ++ 0x04 ∷ 104 ∷ 111 ∷ 115 ∷ 116 ∷ 0x01 ∷ 109 ∷ 0x02 ∷ 0x01 ∷ E.number m.pages
+          ++ E.number m.max_pages =
+      grind (usual, imports, number_is)
+      ∙ with_memory (E.import_entries number 0 (types_of m.imports)) (E.number m.pages)
+          (E.number m.max_pages) in
+    let entries4 : known.deref-4.result.now ≡ 0x70 ∷ 0x00 ∷ E.number (length m.table) =
+      grind (usual, number_is) in
+    let written7 : known.deref-6.result.now ≡ (function_exports (length m.imports) 0 count
+            ++ E.vector 1 [ 109 ])
+          ++ [ 2, 0 ] =
+      grind (usual, exports) in
+    let entries7 : known.deref-6.result.now ≡ function_exports (length m.imports) 0 count
+          ++ [ 0x01, 109, 0x02, 0x00 ] =
+      written7
+      ∙ rw memory_named
+          (append_assoc (function_exports (length m.imports) 0 count) [ 1, 109 ] [ 2, 0 ]) in
+    let all : known.borrow-code_and_data.new ≡ all_sections m types =
+      ends
+      ∙ rw (s9, s7, s6, s4, s3, s2, s1, entries2, entries4, entries7, one_entry,
+            known.deref-3.ensures.value, known.deref-7.ensures.value, indices, elements,
+            known.len.ensures.value, known.len-2.ensures.value, known.len-5.ensures.value)
+          (sym (append_assoc (first_sections m types) (code_section m types) (data_section m))) in
+    all ∙ whole m types it same lists

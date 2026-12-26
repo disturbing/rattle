@@ -10,10 +10,14 @@ from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
 use Rattle.wasm32.crate.needs {𝓁} as goal
 from Rattle.wasm32.crate.proofs.Closing use first_left, just_added
 from Rattle.wasm32.crate.proofs.Same {𝓁} use function_type_eq, function_type_is, same_function_type
+from Rattle.wasm32.specs.Emitted use function_type_of
+from Rattle.wasm32.specs.Whole use types_of
 use Wasm.Encoder as E
+from Wasm.Step use same_type
 from native.List use length
-from std.List use [], append-nil, ◌++◌, ◌∷◌
-from std.Path use sym, ◌∙◌, ◌≡◌
+from std.Bool use false, true
+from std.List use [], append-nil, map-append, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub encoder-impl-Types-type_index-returns-then-eq :
     goal.encoder-impl-Types-type_index-returns-then-eq-goal
@@ -37,7 +41,7 @@ pub encoder-impl-Encoded-type_number-returns-then-eq :
     goal.encoder-impl-Encoded-type_number-returns-then-eq-goal
 encoder-impl-Encoded-type_number-returns-then-eq known fits =
     let kept : known.args.self.new ≡ known.args.self.old = grind usual in
-    let (_, left) = known.loop-it.invariant (rw kept at fits) in
+    let (_, left) = known.loop-it.invariant.1 (rw kept at fits) in
     let next : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
       grind usual in
     let (first, _) = first_left known.loop-it.index known.args.self.old.types (left ∙ next) in
@@ -46,20 +50,49 @@ encoder-impl-Encoded-type_number-returns-then-eq known fits =
 
 pub encoder-impl-Encoded-type_number-loop-it-preserved :
     goal.encoder-impl-Encoded-type_number-loop-it-preserved-goal
-encoder-impl-Encoded-type_number-loop-it-preserved known fits =
-    let (size, left) = known.loop-it.invariant fits in
-    let taken : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
-      grind usual in
-    let (_, after) = first_left known.loop-it.index known.args.self.old.types (left ∙ taken) in
-    let next : known.saturating_add-index.result ≡ known.loop-it.index + 1 = grind usual in
-    (grind usual, rw next after)
+unfolding E.is_among
+encoder-impl-Encoded-type_number-loop-it-preserved known =
+    let it = known.in-Some.field-0.now in
+    let other : same_type (function_type_of it) (function_type_of known.args.ty.now) ≡ false =
+      grind (usual, function_type_eq it known.args.ty.now) in
+    (grind (usual, known.loop-it.invariant.0, other),
+      λ fits.
+        let (size, left) = known.loop-it.invariant.1 fits in
+        let taken : known.loop-it.it-iterator ≡ known.in-Some.field-0.now ∷ known.borrow-next.new =
+          grind usual in
+        let (_, after) = first_left known.loop-it.index known.args.self.old.types (left ∙ taken) in
+        let next : known.saturating_add-index.result ≡ known.loop-it.index + 1 = grind usual in
+        (grind usual, rw next after))
 
 pub encoder-impl-Encoded-type_number-returns : goal.encoder-impl-Encoded-type_number-returns-goal
 encoder-impl-Encoded-type_number-returns known fits =
     let copy = same_function_type _ _ known.clone.ensures.value in
     let grown : known.args.self.new.types ≡ known.args.self.old.types ++ [ known.args.ty.now ] =
       grind (usual, copy) in
-    let (size, _) = known.loop-it.invariant (grind usual) in
+    let (size, _) = known.loop-it.invariant.1 (grind usual) in
     let last : known.loop-it.index ≡ length known.args.self.old.types = grind usual in
     ([ known.args.ty.now ], grown,
       rw (grown, last) (just_added known.args.self.old.types known.args.ty.now))
+
+pub encoder-impl-Encoded-type_number-returns-then-eq-clause-types :
+    goal.encoder-impl-Encoded-type_number-returns-then-eq-clause-types-goal
+unfolding E.is_among
+encoder-impl-Encoded-type_number-returns-then-eq-clause-types known =
+    let it = known.in-Some.field-0.now in
+    let same : same_type (function_type_of it) (function_type_of known.args.ty.now) ≡ true =
+      grind (usual, function_type_eq it known.args.ty.now) in
+    grind (usual, known.loop-it.invariant.0, same)
+
+pub encoder-impl-Encoded-type_number-returns-clause-types :
+    goal.encoder-impl-Encoded-type_number-returns-clause-types-goal
+unfolding E.is_among
+encoder-impl-Encoded-type_number-returns-clause-types known =
+    let copy = same_function_type _ _ known.clone.ensures.value in
+    let grown : known.args.self.new.types ≡ known.args.self.old.types ++ [ known.args.ty.now ] =
+      grind (usual, copy) in
+    let other : E.is_among (types_of known.args.self.old.types) (function_type_of known.args.ty.now)
+        ≡ false =
+      grind (usual, known.loop-it.invariant.0) in
+    ap types_of grown
+    ∙ map-append function_type_of known.args.self.old.types [ known.args.ty.now ]
+    ∙ rw other refl

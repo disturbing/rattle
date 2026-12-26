@@ -1,0 +1,104 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A section, and what goes into one.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Sections {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.Digits use decimal-large, decimal-small, enough
+from Rattle.wasm32.specs.Encoded use HasHoles
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.specs.Whole use closing, closings
+from Rattle.wasm32.types use encoder-Piece as Piece
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+use Wasm.Encoder as E
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub encoder-vector-returns : goal.encoder-vector-returns-goal
+unfolding E.number
+encoder-vector-returns known = grind (usual, append_assoc)
+
+pub encoder-section-returns : goal.encoder-section-returns-goal
+unfolding E.section
+encoder-section-returns known = grind (usual, append_assoc)
+
+pub encoder-data_entry-returns : goal.encoder-data_entry-returns-goal
+unfolding E.data_entries
+encoder-data_entry-returns known small =
+    grind (usual, append_assoc, append-nil, known.constant.ensures.value small)
+
+pub encoder-decimal-loop-left-init : goal.encoder-decimal-loop-left-init-goal
+unfolding E.digits
+encoder-decimal-loop-left-init known = (20, omega known.ranges, omega, grind (usual, append-nil))
+
+-- One more digit goes behind the others, which are the wrong way round.
+another : (fuel left : ℕ) (digits : Bytes) {all new : Bytes} {next : ℕ}
+    → left < 10 ^ fuel
+    → 1 ≤ fuel
+    → 10 ≤ left
+    → E.decimal fuel left ++ reverse digits ≡ all
+    → new ≡ digits ++ [ 48 + left % 10 ]
+    → next ≡ left / 10
+    → (fuel : ℕ) × (next < 10 ^ fuel) × (1 ≤ fuel) × (E.decimal fuel next ++ reverse new ≡ all)
+another zero _ _ _ some_ _ _ _ _ = absurd (omega only some_)
+another (suc fuel) left digits fits _ more whole new_is next_is =
+    let ten : 10 ^ suc fuel ≡ 10 * 10 ^ fuel = grind only in
+    let split = decimal-large fuel left more in
+    let turned : reverse (digits ++ [ 48 + left % 10 ]) ≡ (48 + left % 10) ∷ reverse digits =
+      reverse-append digits [ 48 + left % 10 ] in
+    rw (new_is, next_is) (fuel, omega (fits, ten), enough fuel fits more,
+        rw turned (
+          sym (append_assoc (E.decimal fuel (left / 10)) [ 48 + left % 10 ] (reverse digits))
+          ∙ rw split at whole))
+
+final : (fuel left : ℕ) (digits : Bytes) {all : Bytes}
+    → 1 ≤ fuel
+    → left < 10
+    → E.decimal fuel left ++ reverse digits ≡ all
+    → reverse (digits ++ [ 48 + left % 10 ]) ≡ all
+final zero _ _ some_ _ _ = absurd (omega only some_)
+final (suc fuel) left digits _ small whole =
+    let same : left % 10 ≡ left = omega only small in
+    rw (reverse-append digits [ 48 + left % 10 ], same)
+      (rw (decimal-small fuel left small) at whole)
+
+pub encoder-decimal-loop-left-preserved : goal.encoder-decimal-loop-left-preserved-goal
+encoder-decimal-loop-left-preserved known =
+    let (fuel, fits, some_, whole) = known.loop-left.invariant in
+    let left = known.loop-left.left in
+    let more : 10 ≤ left = grind usual in
+    another fuel left known.loop-left.digits {new = known.borrow-push.new}
+      {next = known.left.result} fits some_ more whole (grind usual) (grind usual)
+
+pub encoder-decimal-returns : goal.encoder-decimal-returns-goal
+encoder-decimal-returns known =
+    let (fuel, fits, some_, whole) = known.loop-left.invariant in
+    let last : known.loop-left.left < 10 = grind usual in
+    let all = final fuel known.loop-left.left known.loop-left.digits some_ last whole in
+    grind (usual, all)
+
+pub encoder-closed-loop-f-preserved : goal.encoder-closed-loop-f-preserved-goal
+encoder-closed-loop-f-preserved known holes few =
+    let m = known.args.m.now in
+    let types = known.args.types.now in
+    let f = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let Has = λ (piece : Piece). HasHoles piece.code.now in
+    let next : known.loop-f.f-iterator ≡ f ∷ rest = grind usual in
+    let (there, so_far) = rw next at (known.loop-f.invariant holes few) in
+    let here = All-head Has f rest there in
+    let grows = known.close.ensures.grows here few in
+    (All-tail Has f rest there,
+      λ short.
+        let written = known.close.ensures.value here few (omega (grows, short)) in
+        rw written (
+          append_assoc known.loop-f.bodies (closing m types f) (closings m types rest)
+          ∙ so_far (omega (grows, short))))
+
+pub encoder-closed-returns : goal.encoder-closed-returns-goal
+encoder-closed-returns known holes few short =
+    grind (usual, append-nil, (known.loop-f.invariant holes few).1 short)

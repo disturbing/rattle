@@ -14,15 +14,18 @@ from Rattle.wasm32.crate.proofs.Codes use
 from Rattle.wasm32.crate.proofs.Growing use
     and_then, by_number, goes_on, is_inside, starts_none, with_bytes, with_code, with_hole,
     with_instr, with_types
+from Rattle.wasm32.crate.proofs.Listing use types-then
 from Rattle.wasm32.specs.Emitted use
     binary_of, comparison_of, conversion_of, float_binary_of, float_comparison_of, float_ty_of,
     float_unary_of, function_type_of, sign_of, ty_of, unary_of, value_of, value_ty_of, width_of
 from Rattle.wasm32.specs.Encoded use Fits
-from Rattle.wasm32.types use encoder-Encoded as Encoded, encoder-Hole as Hole
+from Rattle.wasm32.specs.Whole use adding_all, type_named, types_named, types_of
+from Rattle.wasm32.types use encoder-Encoded as Encoded, encoder-Hole as Hole, syntax-Instr as Instr
 from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
 use Wasm.Encoder as E
+use Wasm.Syntax as W
 from native.List use length, lengths
-from std.List use [], append-nil, append_assoc, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -409,21 +412,31 @@ encoder-impl-Encoded-block_type-returns known types_fit before =
     with_code old new (and_then old numbered new first second)
       (λ _ index. by_number index ty not_short ∙ rw found refl) before
 
+-- The types that one instruction names, and then those of the rest.
+types_after : {found after all : List W.FunctionType} {it : Instr} {left rest : List Instr}
+    → left ≡ it ∷ rest
+    → after ≡ adding_all found (type_named it)
+    → adding_all found (types_named left) ≡ all
+    → adding_all after (types_named rest) ≡ all
+types_after {found} {it = it} {rest = rest} next step types =
+    rw step (sym (types-then found (type_named it) (types_named rest)) ∙ rw next at types)
+
 pub encoder-impl-Encoded-code-loop-it-preserved :
     goal.encoder-impl-Encoded-code-loop-it-preserved-goal
 encoder-impl-Encoded-code-loop-it-preserved known =
-    let (same_ty, bytes_grow, types_grow, whole) = known.loop-it.invariant in
+    let (same_ty, bytes_grow, types_grow, types, whole) = known.loop-it.invariant in
     let it = known.in-Some.field-0.now in
     let rest = known.borrow-next.new in
     let next : known.loop-it.it-iterator ≡ it ∷ rest = grind usual in
-    (grind (usual, same_ty), grind (usual, bytes_grow), grind (usual, types_grow),
+    let none =
+      starts_none it (λ _ is. grind_qf only (is, known.in_default.is))
+        (λ _ is. grind_qf only (is, known.in_default.is))
+        λ _ is. grind_qf only (is, known.in_default.is) in
+    let next_types = types_after next (known.instr.ensures.types none) types in
+    (grind (usual, same_ty), grind (usual, bytes_grow), grind (usual, types_grow), next_types,
       λ fit types_fit before.
         let (fit_now, holes, bytes) = whole fit (grind usual) before in
         let fit_next = rw next at fit_now in
-        let none =
-          starts_none it (λ _ is. grind_qf only (is, known.in_default.is))
-            (λ _ is. grind_qf only (is, known.in_default.is))
-            λ _ is. grind_qf only (is, known.in_default.is) in
         let step =
           known.instr.ensures.value (All-head Fits it rest fit_next) none types_fit in
         let (after, more) =
@@ -434,11 +447,23 @@ encoder-impl-Encoded-code-loop-it-preserved known =
 pub encoder-impl-Encoded-code-loop-it-preserved-2 :
     goal.encoder-impl-Encoded-code-loop-it-preserved-2-goal
 encoder-impl-Encoded-code-loop-it-preserved-2 known =
-    let (same_ty, bytes_grow, types_grow, whole) = known.loop-it.invariant in
+    let (same_ty, bytes_grow, types_grow, types, whole) = known.loop-it.invariant in
     let it = known.in-Some.field-0.now in
     let rest = known.borrow-next.new in
     let next : known.loop-it.it-iterator ≡ it ∷ rest = grind usual in
+    let named : type_named it ≡ [ function_type_of known.match-it.value-field-1.now ] =
+      elim known.match-it.branch [
+        | inl way ↦ rw (way.in-Block.is, way.value-field-1-is) refl
+        | inr (inl way) ↦ rw (way.in-Loop.is, way.value-field-1-is) refl
+        | inr (inr way) ↦ rw (way.in-If.is, way.value-field-1-is) refl
+      ] in
+    let next_types =
+      types_after next
+        (known.block_type.ensures.types
+          ∙ ap (adding_all (types_of known.loop-it.self.types)) (sym named))
+        types in
     (grind (usual, same_ty), grind (usual, lengths, bytes_grow), grind (usual, types_grow),
+      next_types,
       λ fit types_fit before.
         let (fit_now, holes, bytes) = whole fit (grind usual) before in
         let fit_next = rw next at fit_now in
@@ -464,6 +489,11 @@ pub encoder-impl-Encoded-code-returns : goal.encoder-impl-Encoded-code-returns-g
 encoder-impl-Encoded-code-returns known fit types_fit before =
     let same : known.args.self.new ≡ known.loop-it.self = known.end-self in
     let none_left : known.loop-it.it-iterator ≡ [] = grind usual in
-    let (_, _, _, whole) = known.loop-it.invariant in
+    let (_, _, _, _, whole) = known.loop-it.invariant in
     let (_, holes, bytes) = whole fit (rw same at types_fit) before in
     rw same (holes, λ names index. sym (append-nil _) ∙ rw none_left at (bytes names index))
+
+pub encoder-impl-Encoded-code-returns-clause-types :
+    goal.encoder-impl-Encoded-code-returns-clause-types-goal
+encoder-impl-Encoded-code-returns-clause-types known =
+    let (_, _, _, types, _) = known.loop-it.invariant in grind (usual, types)

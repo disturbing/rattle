@@ -1,0 +1,177 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function here and the same function in AnTT, and that each type that it names has a number.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm32.crate.proofs.Flat use nested
+from Rattle.wasm32.crate.proofs.Listing use among-then, distinct-is, itself, listed
+from Rattle.wasm32.specs.Emitted use
+    Names, Token, block_begins, ends, function_type_of, if_begins, loop_begins, otherwise, single,
+    token_of, tokens, tokens_in, value_ty_of
+from Rattle.wasm32.specs.Encoded use HasHoles, bytes_of, filled, names_in, with_length
+from Rattle.wasm32.specs.Whole use
+    IsFunction, ListsTypes, all_types, body_types, own_types, type_named, types_named, types_of
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, encoder-Types as Types,
+    syntax-Function as Function, syntax-FunctionType as FunctionType, syntax-Instr as Instr
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+from Wasm.Step use same_type
+use Wasm.Syntax as W
+from Wasm.Syntax use done, ◌⨾◌
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- The types that tokens name
+
+named : Token → List W.FunctionType
+named (single (W.call_indirect ty)) = [ ty ]
+named (block_begins ty) = [ ty ]
+named (loop_begins ty) = [ ty ]
+named (if_begins ty) = [ ty ]
+named _ = []
+
+all_named : List Token → List W.FunctionType
+all_named [] = []
+all_named (it ∷ rest) = named it ++ all_named rest
+
+named-then : (a b : List Token) → all_named (a ++ b) ≡ all_named a ++ all_named b
+unfolding all_named
+named-then [] b = refl
+named-then (it ∷ a) b =
+    ap (λ rest. named it ++ rest) (named-then a b)
+    ∙ sym (append_assoc (named it) (all_named a) (all_named b))
+
+one_named : (names : Names) (it : Instr) → type_named it ≡ named (token_of names it)
+unfolding named
+one_named names (Instr.Block _) = refl
+one_named names (Instr.Loop _) = refl
+one_named names (Instr.If _) = refl
+one_named names (Instr.CallIndirect _) = refl
+one_named names _ = refl
+
+by_tokens :
+    (names : Names) (code : List Instr) → types_named code ≡ all_named (map (token_of names) code)
+unfolding all_named
+by_tokens names [] = refl
+by_tokens names (it ∷ rest) = rw (one_named names it, by_tokens names rest) refl
+
+mutual
+  unfolding all_named named E.code_names E.instr_names
+
+  of_code : (code : W.Code) → all_named (tokens code) ≡ E.code_names code
+  of_code done = refl
+  of_code (it ⨾ rest) = rw (named-then (tokens_in it) (tokens rest), of_instr it, of_code rest) refl
+
+  of_instr : (it : W.Instr) → all_named (tokens_in it) ≡ E.instr_names it
+  of_instr (W.block ty code) =
+      ap (λ rest. ty ∷ rest)
+        (named-then (tokens code) [ ends ] ∙ append-nil (all_named (tokens code)) ∙ of_code code)
+  of_instr (W.loop ty code) =
+      ap (λ rest. ty ∷ rest)
+        (named-then (tokens code) [ ends ] ∙ append-nil (all_named (tokens code)) ∙ of_code code)
+  of_instr (W.if ty a b) =
+      ap (λ rest. ty ∷ rest)
+        (named-then (tokens a) (otherwise ∷ (tokens b ++ [ ends ]))
+          ∙ rw (named-then (tokens b) [ ends ], append-nil (all_named (tokens b)), of_code a,
+                of_code b)
+              refl)
+  of_instr (W.call_indirect _) = refl
+  of_instr _ = refl
+
+pub same_names : (names : Names) (instrs : List Instr) (code : W.Code)
+    → map (token_of names) instrs ≡ tokens code
+    → types_named instrs ≡ E.code_names code
+same_names names instrs code same = by_tokens names instrs ∙ ap all_named same ∙ of_code code
+
+-- ---- The same function
+
+-- The types, locals and tokens are the same.
+abbrev pub IsWritten : Module → Piece → Function → W.Function → Type 0
+IsWritten m piece f it =
+    (function_type_of f.ty ≡ it.type)
+    × (map value_ty_of f.locals ≡ it.locals)
+    × (map (token_of (names_in m piece)) f.body ≡ tokens it.body)
+
+pub is_function_from : (m : Module) (piece : Piece) (f : Function) (it : W.Function)
+    → IsWritten m piece f it
+    → piece.code.now.ty ≡ f.ty
+    → types_of piece.code.now.types ≡ E.distinct [] (types_named f.body)
+    → HasHoles piece.code.now
+    → ((names : Names) (index : W.FunctionType → ℕ)
+        → filled names index piece.code.now
+          ≡ E.vector
+              (length (E.runs_of (map value_ty_of f.locals)))
+              (E.local_groups (E.runs_of (map value_ty_of f.locals)))
+            ++ (bytes_of names index f.body ++ [ 0x0b ]))
+    → IsFunction m piece it
+unfolding E.function_body
+is_function_from m piece f it (type, locals, code) same_type types holes bytes =
+    let names = names_in m piece in
+    let groups = E.vector (length (E.runs_of it.locals)) (E.local_groups (E.runs_of it.locals)) in
+    record {
+      type = ap function_type_of same_type ∙ type;
+      types = types ∙ ap (E.distinct []) (same_names names f.body it.body code);
+      holes = holes;
+      bytes = λ index. ap with_length (
+          bytes names index
+          ∙ rw (locals, nested names index f.body it.body code)
+              (sym (append_assoc groups (E.code index it.body) [ 0x0b ])));
+    }
+
+-- ---- Each type that code names has a number
+
+each : (types : List FunctionType) (whole : List W.FunctionType)
+    → ((it : W.FunctionType) → E.is_among (types_of types) it ≡ true → E.is_among whole it ≡ true)
+    → All (λ ty. E.is_among whole (function_type_of ty) ≡ true) types
+unfolding E.is_among
+each [] whole _ = All-nil λ ty. E.is_among whole (function_type_of ty) ≡ true
+each (ty ∷ rest) whole there =
+    All-cons (λ ty. E.is_among whole (function_type_of ty) ≡ true) ty rest
+      (there (function_type_of ty) (rw (itself (function_type_of ty)) refl))
+      (each rest whole λ it is. there it (either (same_type (function_type_of ty) it) is))
+  where
+    either : (b : Bool) {c : Bool} → c ≡ true → cond b true c ≡ true
+    either true _ = refl
+    either false is = is
+
+in_front : (a b : List W.FunctionType) (it : W.FunctionType)
+    → E.is_among a it ≡ true
+    → E.is_among (a ++ b) it ≡ true
+in_front a b it is = among-then a b it ∙ rw is refl
+
+behind : (a b : List W.FunctionType) (it : W.FunctionType)
+    → E.is_among b it ≡ true
+    → E.is_among (a ++ b) it ≡ true
+behind a b it is = among-then a b it ∙ rw is (always (E.is_among a it))
+  where
+    always : (b : Bool) → cond b true true ≡ true
+    always true = refl
+    always false = refl
+
+in_bodies : (before after : List Piece) (piece : Piece) (it : W.FunctionType)
+    → E.is_among (types_of piece.code.now.types) it ≡ true
+    → E.is_among (body_types (before ++ piece ∷ after)) it ≡ true
+in_bodies [] after piece it is = in_front (types_of piece.code.now.types) (body_types after) it is
+in_bodies (first ∷ before) after piece it is =
+    behind (types_of first.code.now.types) (body_types (before ++ piece ∷ after)) it
+      (in_bodies before after piece it is)
+
+-- `HasAllNumbers.numbers`, for a list that `Types::of` gives. So nobody owes that one.
+pub have_numbers : (m : Module) (types : Types) (before after : List Piece) (piece : Piece)
+    → ListsTypes types (E.distinct [] (all_types m))
+    → m.functions ≡ before ++ piece ∷ after
+    → All
+        (λ ty. E.is_among (types_of types.found) (function_type_of ty) ≡ true)
+        piece.code.now.types
+have_numbers m types before after piece (found, _) split =
+    each piece.code.now.types (types_of types.found) λ it is.
+      let all = all_types m in
+      let there : E.is_among all it ≡ true =
+        behind (types_of m.imports ++ own_types m.functions) (body_types m.functions) it
+          (rw split (in_bodies before after piece it is)) in
+      rw (found, sym (distinct-is all)) (listed [] all it there)

@@ -1,0 +1,55 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A number's decimal digits: in AnTT's encoder, as `format!` shows them, and as `decimal` finds them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Decimal use digits_within, of_natural
+use Wasm.Encoder as E
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub decimal-small : (fuel n : ℕ) → n < 10 → E.decimal (suc fuel) n ≡ [ 48 + n ]
+unfolding E.decimal
+decimal-small fuel n small = grind small
+
+pub decimal-large :
+    (fuel n : ℕ) → 10 ≤ n → E.decimal (suc fuel) n ≡ E.decimal fuel (n / 10) ++ [ 48 + n % 10 ]
+unfolding E.decimal
+decimal-large fuel n large = grind large
+
+pub enough : (fuel : ℕ) {n : ℕ} → n < 10 ^ suc fuel → 10 ≤ n → 1 ≤ fuel
+enough zero fits least = absurd (omega only (fits, least))
+enough (suc _) _ _ = omega only
+
+same_digits : (fuel other n : ℕ)
+    → 1 ≤ fuel
+    → n < 10 ^ fuel
+    → n ≤ other
+    → E.decimal fuel n ≡ digits_within other n
+same_digits zero _ _ some_ _ _ = absurd (omega only some_)
+same_digits (suc fuel) zero n _ _ none_ = decimal-small fuel n (omega only none_)
+same_digits (suc fuel) (suc other) n _ fits within =
+    by (ltb n 10) refl (same_digits fuel other (n / 10))
+  where
+    by : (b : Bool)
+        → ltb n 10 ≡ b
+        → (1 ≤ fuel
+            → n / 10 < 10 ^ fuel
+            → n / 10 ≤ other
+            → E.decimal fuel (n / 10) ≡ digits_within other (n / 10))
+        → E.decimal (suc fuel) n ≡ digits_within (suc other) n
+    by true small _ = grind (small, decimal-small fuel n)
+    by false large before =
+        let least : 10 ≤ n = grind large in
+        let some_ : 1 ≤ fuel = enough fuel fits least in
+        let whole : 10 ^ suc fuel ≡ 10 * 10 ^ fuel = grind only in
+        let less : n / 10 < 10 ^ fuel = omega only (fits, whole) in
+        let same = before some_ less (omega only (within, least)) in
+        rw (decimal-large fuel n least, large, same) refl
+
+pub shown : (n : ℕ) → n < 2 ^ 64 → of_natural n ≡ E.digits n
+unfolding E.digits
+shown n fits = grind (same_digits 20 n n (omega only) (omega only fits) (omega only))

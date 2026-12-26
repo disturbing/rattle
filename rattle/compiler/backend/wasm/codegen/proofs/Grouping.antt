@@ -1,0 +1,66 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Functions in groups, each of which gives its bytes, are all of the functions.
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Sequences.Slice.Chunks use Cuts, Cutting
+from Rattle.core.specs.Traits.Iterator use Drains, Lifted
+from Rattle.wasm32.crate.proofs.Modules use closings-then
+from Rattle.wasm32.specs.Encoded use HasHoles
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.specs.Whole use AllHaveHoles, closings
+from Rattle.wasm32.types use
+    encoder-Module as Module, encoder-Piece as Piece, encoder-Types as Types
+from RattleLemmas.Proofs.Quantifiers use All_split
+from RattleLemmas.Quantifiers use AllZip
+from RattleOwnership.References use RefValue
+use Wasm.Encoder as E
+from native.List use length, length-append, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub all_of : {A : Type 0} → List (RefValue (List A)) → List A
+all_of [] = []
+all_of (group ∷ rest) = group.now ++ all_of rest
+
+nothing_left : {A : Type 0} (xs : List A) → length xs ≡ 0 → [] ≡ xs
+nothing_left [] _ = refl
+nothing_left (_ ∷ _) none_ = absurd (omega only none_)
+
+pub all_there {ℓ} : {A : Type 0} (before : Cutting A) (groups : List (RefValue (List A)))
+    → Drains (Lifted {ℓ} (Cuts {A = A})) before groups
+    → all_of groups ≡ before.rest
+unfolding all_of
+all_there before [] (_, step) = nothing_left before.rest step.lower.0
+all_there before (group ∷ rest) (next, step, others) =
+    let (_, first, (after, _)) = step.lower in
+    rw (all_there next rest others, first, after) (take-append-drop before.size before.rest)
+
+-- What a call of `closed` ensures.
+abbrev pub Closes : Module → Types → RefValue (List Piece) → Bytes → Type 0
+Closes m types group body =
+    AllHaveHoles group.now
+    → length types.found < 2 ^ 32
+    → length body < 2 ^ 64
+    → body ≡ closings m types group.now
+
+pub joined_is :
+    (m : Module) (types : Types) (groups : List (RefValue (List Piece))) (bodies : List Bytes)
+    → AllZip (Closes m types) groups bodies
+    → AllHaveHoles (all_of groups)
+    → length types.found < 2 ^ 32
+    → length (E.joined bodies) < 2 ^ 64
+    → E.joined bodies ≡ closings m types (all_of groups)
+unfolding all_of E.joined
+joined_is m types [] [] _ _ _ _ = refl
+joined_is m types [] (_ ∷ _) never _ _ _ = absurd never
+joined_is m types (_ ∷ _) [] never _ _ _ = absurd never
+joined_is m types (group ∷ rest) (body ∷ bodies) (first, others) holes few short =
+    let (here, there) =
+      All_split (λ piece. HasHoles piece.code.now) group.now (all_of rest) holes in
+    let size = length-append body (E.joined bodies) in
+    rw (first here few (omega only (short, size)),
+        joined_is m types rest bodies others there few (omega only (short, size)),
+        closings-then m types group.now (all_of rest))
+      refl

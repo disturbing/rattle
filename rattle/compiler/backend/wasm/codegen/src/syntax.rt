@@ -6,6 +6,8 @@
 //!
 //! `Code` there is a list. Here it is a vector, and `then` appends.
 
+ghost { from Rattle.wasm32.specs.Joining use block_loop, if_else, nothing };
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Ty {
     I32,
@@ -133,7 +135,9 @@ pub struct FunctionType {
 }
 
 /// Takes nothing and leaves nothing.
-pub fn plain() -> FunctionType {
+pub fn plain() -> FunctionType
+    ensures { result ≡ nothing }
+{
     FunctionType {
         parameters: Vec::new(),
         results: Vec::new(),
@@ -184,7 +188,9 @@ pub enum Instr {
 pub type Code = Vec<Instr>;
 
 /// `if`, with the first arm for a test that isn't 0.
-pub fn push_if(out: &mut Code, ty: FunctionType, mut on_true: Code, mut on_false: Code) {
+pub fn push_if(out: &mut Code, ty: FunctionType, mut on_true: Code, mut on_false: Code)
+    ensures { out.new ≡ out.old ++ if_else ty on_true on_false }
+{
     out.push(Instr::If(ty));
     out.append(&mut on_true);
     out.push(Instr::Else);
@@ -193,7 +199,9 @@ pub fn push_if(out: &mut Code, ty: FunctionType, mut on_true: Code, mut on_false
 }
 
 /// A block with nothing in it but this loop, which goes on until something leaves the block.
-pub fn push_block_loop(out: &mut Code, mut round: Code) {
+pub fn push_block_loop(out: &mut Code, mut round: Code)
+    ensures { out.new ≡ out.old ++ block_loop round }
+{
     out.push(Instr::Block(plain()));
     out.push(Instr::Loop(plain()));
     out.append(&mut round);
@@ -201,7 +209,9 @@ pub fn push_block_loop(out: &mut Code, mut round: Code) {
     out.push(Instr::End);
 }
 
-pub fn then(mut first: Code, mut rest: Code) -> Code {
+pub fn then(mut first: Code, mut rest: Code) -> Code
+    ensures { result ≡ first ++ rest }
+{
     first.append(&mut rest);
     first
 }
