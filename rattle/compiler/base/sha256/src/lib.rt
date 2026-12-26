@@ -1,0 +1,195 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! SHA-256.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+macro_rules! sha_round {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:ident) => {{
+        let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+        let ch = ($e & $f) ^ ((!$e) & $g);
+        let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add($k).wrapping_add($w);
+        let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+        $d = $d.wrapping_add(t1);
+        $h = t1.wrapping_add(s0).wrapping_add(maj);
+    }};
+}
+
+macro_rules! sha_sched {
+    ($w0:ident, $w1:ident, $w9:ident, $w14:ident) => {{
+        let s0 = $w1.rotate_right(7) ^ $w1.rotate_right(18) ^ ($w1 >> 3);
+        let s1 = $w14.rotate_right(17) ^ $w14.rotate_right(19) ^ ($w14 >> 10);
+        $w0 = $w0.wrapping_add(s0).wrapping_add($w9).wrapping_add(s1);
+    }};
+}
+
+macro_rules! sha_sched_block16 {
+    (
+        $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident,
+        $w0:ident, $w1:ident, $w2:ident, $w3:ident, $w4:ident, $w5:ident, $w6:ident, $w7:ident,
+        $w8:ident, $w9:ident, $w10:ident, $w11:ident, $w12:ident, $w13:ident, $w14:ident, $w15:ident,
+        $k0:expr, $k1:expr, $k2:expr, $k3:expr, $k4:expr, $k5:expr, $k6:expr, $k7:expr,
+        $k8:expr, $k9:expr, $k10:expr, $k11:expr, $k12:expr, $k13:expr, $k14:expr, $k15:expr
+    ) => {{
+        sha_sched!($w0, $w1, $w9, $w14);
+        sha_round!($a, $b, $c, $d, $e, $f, $g, $h, $k0, $w0);
+        sha_sched!($w1, $w2, $w10, $w15);
+        sha_round!($h, $a, $b, $c, $d, $e, $f, $g, $k1, $w1);
+        sha_sched!($w2, $w3, $w11, $w0);
+        sha_round!($g, $h, $a, $b, $c, $d, $e, $f, $k2, $w2);
+        sha_sched!($w3, $w4, $w12, $w1);
+        sha_round!($f, $g, $h, $a, $b, $c, $d, $e, $k3, $w3);
+        sha_sched!($w4, $w5, $w13, $w2);
+        sha_round!($e, $f, $g, $h, $a, $b, $c, $d, $k4, $w4);
+        sha_sched!($w5, $w6, $w14, $w3);
+        sha_round!($d, $e, $f, $g, $h, $a, $b, $c, $k5, $w5);
+        sha_sched!($w6, $w7, $w15, $w4);
+        sha_round!($c, $d, $e, $f, $g, $h, $a, $b, $k6, $w6);
+        sha_sched!($w7, $w8, $w0, $w5);
+        sha_round!($b, $c, $d, $e, $f, $g, $h, $a, $k7, $w7);
+        sha_sched!($w8, $w9, $w1, $w6);
+        sha_round!($a, $b, $c, $d, $e, $f, $g, $h, $k8, $w8);
+        sha_sched!($w9, $w10, $w2, $w7);
+        sha_round!($h, $a, $b, $c, $d, $e, $f, $g, $k9, $w9);
+        sha_sched!($w10, $w11, $w3, $w8);
+        sha_round!($g, $h, $a, $b, $c, $d, $e, $f, $k10, $w10);
+        sha_sched!($w11, $w12, $w4, $w9);
+        sha_round!($f, $g, $h, $a, $b, $c, $d, $e, $k11, $w11);
+        sha_sched!($w12, $w13, $w5, $w10);
+        sha_round!($e, $f, $g, $h, $a, $b, $c, $d, $k12, $w12);
+        sha_sched!($w13, $w14, $w6, $w11);
+        sha_round!($d, $e, $f, $g, $h, $a, $b, $c, $k13, $w13);
+        sha_sched!($w14, $w15, $w7, $w12);
+        sha_round!($c, $d, $e, $f, $g, $h, $a, $b, $k14, $w14);
+        sha_sched!($w15, $w0, $w8, $w13);
+        sha_round!($b, $c, $d, $e, $f, $g, $h, $a, $k15, $w15);
+    }};
+}
+
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let &[
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23,
+        b24, b25, b26, b27, b28, b29, b30, b31,
+        b32, b33, b34, b35, b36, b37, b38, b39,
+        b40, b41, b42, b43, b44, b45, b46, b47,
+        b48, b49, b50, b51, b52, b53, b54, b55,
+        b56, b57, b58, b59, b60, b61, b62, b63,
+    ] = block;
+
+    let mut w0 = u32::from_be_bytes([b0, b1, b2, b3]);
+    let mut w1 = u32::from_be_bytes([b4, b5, b6, b7]);
+    let mut w2 = u32::from_be_bytes([b8, b9, b10, b11]);
+    let mut w3 = u32::from_be_bytes([b12, b13, b14, b15]);
+    let mut w4 = u32::from_be_bytes([b16, b17, b18, b19]);
+    let mut w5 = u32::from_be_bytes([b20, b21, b22, b23]);
+    let mut w6 = u32::from_be_bytes([b24, b25, b26, b27]);
+    let mut w7 = u32::from_be_bytes([b28, b29, b30, b31]);
+    let mut w8 = u32::from_be_bytes([b32, b33, b34, b35]);
+    let mut w9 = u32::from_be_bytes([b36, b37, b38, b39]);
+    let mut w10 = u32::from_be_bytes([b40, b41, b42, b43]);
+    let mut w11 = u32::from_be_bytes([b44, b45, b46, b47]);
+    let mut w12 = u32::from_be_bytes([b48, b49, b50, b51]);
+    let mut w13 = u32::from_be_bytes([b52, b53, b54, b55]);
+    let mut w14 = u32::from_be_bytes([b56, b57, b58, b59]);
+    let mut w15 = u32::from_be_bytes([b60, b61, b62, b63]);
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+    sha_round!(a, b, c, d, e, f, g, h, 0x428a2f98u32, w0);
+    sha_round!(h, a, b, c, d, e, f, g, 0x71374491u32, w1);
+    sha_round!(g, h, a, b, c, d, e, f, 0xb5c0fbcfu32, w2);
+    sha_round!(f, g, h, a, b, c, d, e, 0xe9b5dba5u32, w3);
+    sha_round!(e, f, g, h, a, b, c, d, 0x3956c25bu32, w4);
+    sha_round!(d, e, f, g, h, a, b, c, 0x59f111f1u32, w5);
+    sha_round!(c, d, e, f, g, h, a, b, 0x923f82a4u32, w6);
+    sha_round!(b, c, d, e, f, g, h, a, 0xab1c5ed5u32, w7);
+    sha_round!(a, b, c, d, e, f, g, h, 0xd807aa98u32, w8);
+    sha_round!(h, a, b, c, d, e, f, g, 0x12835b01u32, w9);
+    sha_round!(g, h, a, b, c, d, e, f, 0x243185beu32, w10);
+    sha_round!(f, g, h, a, b, c, d, e, 0x550c7dc3u32, w11);
+    sha_round!(e, f, g, h, a, b, c, d, 0x72be5d74u32, w12);
+    sha_round!(d, e, f, g, h, a, b, c, 0x80deb1feu32, w13);
+    sha_round!(c, d, e, f, g, h, a, b, 0x9bdc06a7u32, w14);
+    sha_round!(b, c, d, e, f, g, h, a, 0xc19bf174u32, w15);
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32
+    );
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32
+    );
+
+    sha_sched_block16!(
+        a, b, c, d, e, f, g, h,
+        w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+    );
+
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = *state;
+    *state = [
+        s0.wrapping_add(a),
+        s1.wrapping_add(b),
+        s2.wrapping_add(c),
+        s3.wrapping_add(d),
+        s4.wrapping_add(e),
+        s5.wrapping_add(f),
+        s6.wrapping_add(g),
+        s7.wrapping_add(h),
+    ];
+}
+
+#[partial]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut rest = data;
+    while let Some((chunk, tail)) = rest.split_first_chunk::<64>() {
+        compress(&mut state, chunk);
+        rest = tail;
+    }
+
+    let mut block = [0u8; 64];
+    for (to, from) in block.iter_mut().zip(rest) {
+        *to = *from;
+    }
+    if let Some(end) = block.get_mut(rest.len()) {
+        *end = 0x80;
+    }
+    if rest.len() >= 56 {
+        compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+    let bits = (data.len() as u64).wrapping_mul(8);
+    if let Some(end) = block.last_chunk_mut::<8>() {
+        *end = bits.to_be_bytes();
+    }
+    compress(&mut state, &block);
+
+    let mut digest = [0u8; 32];
+    for (index, to) in digest.iter_mut().enumerate() {
+        let word = state.get(index / 4).unwrap_or(&0).to_be_bytes();
+        *to = *word.get(index % 4).unwrap_or(&0);
+    }
+    digest
+}

@@ -24,6 +24,10 @@ DEFAULT_ANTT = REPO_DIR / "antt" / "target" / "release" / "antt"
 
 
 def deps_of(crate: str) -> list[str]:
+    """A crate in a folder `refused` stands for the one in the folder above, in the programs that get a verdict.
+
+    The compiler that is built here gets none, so it has the crate itself, as in ../steps.sh.
+    """
     bazel = RATTLE_DIR / crate.split(":")[0] / "BUILD.bazel"
     out = []
     if crate != "library/core":
@@ -31,7 +35,7 @@ def deps_of(crate: str) -> list[str]:
     for line in bazel.read_text(encoding="utf-8").splitlines():
         m = re.match(r'^ *(?:deps = \[)?"//([^"]*)', line)
         if m:
-            out.append(m.group(1))
+            out.append(m.group(1).replace("/refused:", ":"))
     return out
 
 
@@ -156,8 +160,9 @@ def generate_source_hash() -> None:
     crates = [c for c in all_crates("compiler/cli/rattle") if "cli/source-hash" not in c]
     rt_files: list[str] = []
     seen_dirs: set[Path] = set()
-    for c in crates:
-        d = crate_root(c).parent
+    folders = [crate_root(c).parent for c in crates]
+    folders += [it for c in crates if (it := RATTLE_DIR / c.split(":")[0] / "refused/src").is_dir()]
+    for d in folders:
         if d in seen_dirs:
             continue
         seen_dirs.add(d)

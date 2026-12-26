@@ -25,9 +25,11 @@ root() {
   ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
+# A crate in a folder `refused` stands for the one in the folder above, in the programs that get a verdict.
+# The compiler that is built here gets none, so it has the crate itself.
 dependencies() {
   [ "$1" = library/core ] || echo library/core
-  sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel"
+  sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel" | sed 's|/refused:|:|'
 }
 
 # Lists a crate and all those below it, each after its dependencies.
@@ -77,6 +79,7 @@ hash_compiler() {
   local crate folders=()
   for crate in $(crates compiler/cli/rattle | grep -v cli/source-hash); do
     folders+=("$(dirname "$(root "$crate")")")
+    [ ! -d "${crate%:*}/refused" ] || folders+=("${crate%:*}/refused/src")
   done
   bazel/hash_sources.sh $(find "${folders[@]}" -name '*.rt')
 }
