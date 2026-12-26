@@ -271,6 +271,7 @@ fn laid_out(
     if let Some(library) = library {
         let firsts = library.functions();
         let mut layout = things.survey(&shared, &firsts, &[], pool)?;
+        has_all_tables(things, &layout)?;
         let callees = layout.callees.iter().copied().take(firsts.len()).collect();
         let refused = library::refused(things, &layout.callees, firsts.len(), false);
         let made = library::module_of(&shared, things, library, &mut layout, pool)?;
@@ -280,6 +281,7 @@ fn laid_out(
         return Ok((layout, compiled));
     }
     let layout = things.survey(&shared, &[source.main], &listed, pool)?;
+    has_all_tables(things, &layout)?;
     let module = program::module_of(&shared, things, source.main, &layout, pool)?;
     let firsts = layout.callees.iter().copied().take(1).collect();
     let mut compiled = answer(things, &layout, firsts, bodies::FIRST_OWN, module)?;
@@ -287,6 +289,24 @@ fn laid_out(
         compiled.refused = library::refused(things, &layout.callees, 1, true);
     }
     Ok((layout, compiled))
+}
+
+/// If a table has no bytes: the functions that name it, or a table that leads to it. For a table that only a static
+/// names, `datum_of` gives the error.
+fn has_all_tables(things: &Things, layout: &program::Layout) -> Result<(), Error> {
+    if !layout.datums.iter().any(|it| things.is_empty_table(*it)) {
+        return Ok(());
+    }
+    let mut naming = Vec::new();
+    for callee in &layout.callees {
+        if let Some(Thing::Function(id, _)) = things.table.thing(*callee)
+            && things.names_empty_table(*callee)
+            && !naming.contains(id)
+        {
+            naming.push(*id);
+        }
+    }
+    if naming.is_empty() { Ok(()) } else { Err(Error::Tables(naming)) }
 }
 
 /// `firsts` are those that a host or the entry calls, and `first_own` is the number of the first of `layout.callees`.

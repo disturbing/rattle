@@ -462,12 +462,23 @@ impl<'a> Program<'a> {
         Some(chunks)
     }
 
+    /// `None` if this compiler doesn't know the type's layout, though the type may have one: the table would give a
+    /// wrong size to whoever reads it. A type with no layout has zeros, as in `RattleMini.Data`.
     pub fn table_datum(&mut self, it: Concrete) -> Option<Datum> {
         let chunks = match self.impl_of(it) {
             Some(found) => self.rows(it, &found)?,
-            None => match self.layout_of(it) {
-                Some(found) => vec![word(found.size()), word(found.align())],
-                None => vec![Chunk::Zeros(16)],
+            None if !self.types.owns(it) => return None,
+            None => match self.types.layout(it) {
+                Ok(found) => vec![word(found.size()), word(found.align())],
+                Err(layout::Error::Malformed | layout::Error::TooDeep | layout::Error::TooLarge) => {
+                    vec![Chunk::Zeros(16)]
+                }
+                Err(
+                    layout::Error::BadRepr
+                    | layout::Error::TooComplex
+                    | layout::Error::Open
+                    | layout::Error::Missing(_),
+                ) => return None,
             },
         };
         Some(Datum { chunks, align: 8 })

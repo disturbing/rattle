@@ -127,6 +127,60 @@ fn main() {
 END
 refuses "can't compile yet" --unproved
 
+# So is one that makes a `dyn` of a type whose layout isn't worked out, since it has too many parts: 70,000 here, and
+# 65,536 are the most. The type's table would say that its size is 0.
+too_wide() {
+    awk 'BEGIN {
+        for (i = 0; i < 200; i++) {
+            printf "struct G%d(", i
+            for (j = 1; j <= 350; j++) printf "[(); %d], ", i * 350 + j
+            print ");"
+        }
+        printf "struct Wide("
+        for (i = 0; i < 200; i++) printf "G%d, ", i
+        print "[u8; 1000]);"
+    }'
+    echo 'trait Shows { fn number(&self) -> u64; }'
+    echo 'impl Shows for Wide { fn number(&self) -> u64 { 7 } }'
+}
+{
+    echo '#![dialect(Rust)]'
+    too_wide
+    cat << 'END'
+fn show(at: *const u8) -> u64 {
+    let it: &dyn Shows = unsafe { &*(at as *const Wide) };
+    it.number()
+}
+fn main() {
+    let bytes = [0u8; 1000];
+    println!("{}", show(std::hint::black_box(bytes.as_ptr())));
+}
+END
+} > app.rt
+refuses "can't compile yet:" --unproved
+grep -qx '  app::show' errors || { echo 'the error should name the function'; cat errors; exit 1; }
+refuses 'whose layout this compiler' --unproved -O3
+
+# With that table, freeing such a box did nothing, so a library module ran out of memory here.
+{
+    echo '#![dialect(Rust)]'
+    too_wide
+    cat << 'END'
+#[unsafe(no_mangle)]
+pub extern "C" fn rounds(count: u64) -> u64 {
+    let mut sum = 0;
+    for _ in 0..count {
+        let at = Box::into_raw(Box::new([0u8; 1000]));
+        let it: Box<dyn Shows> = unsafe { Box::from_raw(at as *mut Wide) };
+        sum += it.number();
+    }
+    sum
+}
+END
+} > app.rt
+refuses "can't compile yet:" --unproved --wasm-library
+grep -qx '  app::rounds' errors || { echo 'the error should name the function'; cat errors; exit 1; }
+
 # ---- A build that runs again gives the module that a fresh one does, after each edit
 
 cat > app.rt << 'END'

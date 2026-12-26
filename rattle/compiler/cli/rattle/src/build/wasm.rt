@@ -133,6 +133,8 @@ impl<'a> Names<'a> {
     }
 }
 
+const CANT_COMPILE: &str = "error: the program reaches functions that `--target wasm32` can't compile yet:";
+
 /// The names of some functions, for a message.
 #[never_panics]
 fn named(names: Names<'_>, ids: &[ItemId]) -> String {
@@ -325,6 +327,10 @@ fn finished(
             let main = format!("{}::main", arguments.crate_name);
             return Err(Unmade::from(format!("error: {}", messages::no_main(&main))));
         }
+        Err(Error::Tables(ids)) => {
+            let text = format!("{CANT_COMPILE}{}", named(texts, &ids));
+            return Err(Unmade::from(format!("{text}\nEach makes a `dyn` of a type whose layout this compiler can't work out.")));
+        }
         Err(Error::Stopped) => return Err(Unmade::from(String::from(STOPPED))),
         Err(Error::Export(id, text)) => {
             let symbol = exports.iter().find(|it| it.function == id).map_or("", |it| it.symbol.as_str());
@@ -348,7 +354,7 @@ fn finished(
     }
     if !built.reachable_stubs.is_empty() {
         let names = named(texts, &built.reachable_stubs);
-        let text = format!("error: the program reaches functions that `--target wasm32` can't compile yet:{names}");
+        let text = format!("{CANT_COMPILE}{names}");
         return Err(Unmade { text, ways });
     }
     if !built.starting_threads.is_empty() {
