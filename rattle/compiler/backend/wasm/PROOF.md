@@ -30,6 +30,12 @@ pub fn compile(source: &Source<'_>, rewrites: Rewrites) -> Result<Compiled, Erro
 
 where `indices` is `with_inputs own`, or `checked_indices (sunk_indices (with_inputs own))` for `-O3`. The layout is
 only a hint: by77er's theorem holds for every one that `module_of` takes, so nothing has to be proved about the order in `survey.rt`.
+The layout also has `choices`, which say for each function which homes it keeps in locals, or that it is a stub. They are hints too:
+`compiled_with` checks the homes, and a stub only overflows. So nothing has to be proved about how `bodies/choices.rt`
+and `bodies/uses.rt` pick, and they can change without a change in `backend`.
+
+The theorem doesn't say which functions are stubs, and never did: every claim allows an overflow at any call. With `choices`, even
+a function that `backend` can compile may be one. That a program which reaches a stub is refused is up to `reachable_stubs` in `lib.rt` and to `build/wasm.rt`, which only tests cover.
 From this, `module_meets_claim` (or `module_meets_claim_checked`, with what `optimize_mir` ensures as `ArePassed`)
 gives the claim for the module, and a verdict can write one.
 
@@ -51,7 +57,8 @@ AnTT function gives, or `None` where that gives `none`.
       commands. This rests on what `compiler/backend/abi/layout` already ensures about types and layouts.
 - [ ] 5. `mini/frames.rt`, `mini/calls.rt`, `calls.rt`: the same frames and call numbers.
 - [ ] 6. `selecting.rt`, `words.rt`: the same instructions for a word and for a command.
-- [ ] 7. `bodies.rt`, `bodies/uses.rt`, `bodies/choices.rt`, `bodies/functions.rt`: the same function.
+- [ ] 7. `bodies.rt`, `bodies/functions.rt`: the same function, for the homes that `Choice` says, or a stub where it says none.
+      `bodies/uses.rt` and `bodies/choices.rt` pick the homes, and need nothing but step 0.
 - [ ] 8. `mini/data.rt`, `loading.rt`, `table.rt`, `survey.rt`, `program.rt`: the same data and the same module.
 - [ ] 9. `resume.rt`, `sinking.rt`, `checks.rt`: the same MIR.
 - [ ] 10. `lib.rt`: the theorem above.
@@ -67,9 +74,6 @@ These need a lemma of their own, not just an induction along both functions.
 
 | Rattle | AnTT | Why the same |
 |---|---|---|
-| `bodies/uses.rt` `kept_parts` merges sorted ranges and looks parts up by halving | `kept_parts` looks through all uses | Whether a range touches a part doesn't depend on the order |
-| `bodies/choices.rt` `number_apart` compares with the last two parts | compares with all | Homes don't overlap, and go ever deeper |
-| `bodies/choices.rt` `hottest` sorts | takes the largest again and again | The order is total, with ties by position |
 | `checks.rt` keeps facts as a set, and what a body changes as a set | lists, looked through for each fact | Only membership is ever asked |
 | `sinking.rt` goes on after a window | starts over without it | If the rest fails, both fail |
 | `mini/data.rt` `scalar_bytes`, `is_within` | `by_semantics` encodes a value by the semantics | One case for each scalar type |
@@ -141,6 +145,8 @@ the repository's CI does. It has Node make an instance of each module, and looks
 `tests/proof_list.py` checks that each function of `codegen` is here. A name with nothing after it is that of the
 AnTT function too. Tick a file when all in it that equal something are proved. Of the three in `encoder.rt` that equal
 nothing, `encoded_library` has the contract above, and `own_calls` and `calls_by_table` have none.
+The functions of `bodies/choices.rt` and `bodies/uses.rt` were written after the AnTT functions given here, but
+needn't give the same.
 
 - [ ] **`bodies.rt`**
   - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_whole`, `float_unary_op`, `just_below_half`, `float_steps`, `operand_pushed`, `nan_constant`, `comparison`, `compared_in`, `reads_home`, `store_flag`, `float_change`, `sign_of`, `whole_code`, `int_to_float`, `float_to_int`, `cast_code`, `number_form`, `passed_word`, `number_cast`, `number_cast_in`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`
@@ -178,7 +184,7 @@ nothing, `encoded_library` has the contract above, and `own_calls` and `calls_by
   - otherwise: `check_slices` (none: only a library module uses it, and no proof of a program needs it); `compare` (the same); `element_size` (the same); `end` (the same); `float_type` (the same); `function_made` (the same); `functions` (the same); `give` (the same); `host_function` (the same); `int` (the same); `int_size` (the same); `is_not_empty` (the same); `map_code` (the same); `mode_of` (the same); `module_of` (the same); `number_passing` (the same); `op` (the same); `order_callees` (the same); `outside_of` (the same); `pages_for` (the same); `panics` (the same); `parameter` (the same); `passing` (the same); `reason_of` (the same); `refused` (the same); `signature_of` (the same); `store` (the same); `term_of` (the same); `types` (the same); `word` (the same); `wrapper` (the same)
 - [ ] **`listing.rt`**
   - as in `RattleMini.Survey`: `int_name`, `format_name`, `scalar_text`, `arguments_text`, `callee_text`
-  - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `layout_text` (none: only the comparison uses it)
+  - otherwise: `type_texts` (`type_text`, for all types); `text_of` (`type_text`); `thing_text` (`item_text`); `choice_text` (none: only the comparison uses it); `layout_text` (none: only the comparison uses it)
 - [ ] **`loading.rt`**
   - otherwise: `read_only_array` (`input_statics` in `RattleLinuxInputs.Inputs`); `input_statics` (`input_statics no_inputs`, in the order of `with_inputs`)
 - [ ] **`mini/arithmetic.rt`**

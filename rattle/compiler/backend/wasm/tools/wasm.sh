@@ -148,7 +148,8 @@ term() {
   while read -r it; do printf '(%s) ∷ ' "$it"; done < datums
   printf '[]; statics = '
   while read -r it; do printf '%s ∷ ' "$it"; done < statics
-  printf '[] }'
+  # The backend chooses the homes itself.
+  printf '[]; choices = [] }'
 }
 { echo "(callee $main C.no_args)"; sed 's/^/(/; s/$/)/' callees; } > callees_all
 term | define Laid Layout

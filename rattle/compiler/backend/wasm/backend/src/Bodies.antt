@@ -1889,30 +1889,47 @@ best_homes frame stack_limit context plan count locals result bytes body =
         (first_temporary count + length all) body)
       all (chosen_homes frame stack_limit context plan count locals result body)
 
--- With the homes that the choice above keeps in locals, if the function has code with them; else with none.
-unfoldable pub compiled_in : Frame → (stack_limit : ℕ) → Declarations → Context → Function → Option W.Function
-compiled_in frame stack_limit declarations context f = do
+-- What a layout says of a function: that this backend chooses its homes, as above; that it is a stub; or the
+-- homes that its body keeps in locals, and whether the result's address stays in its parameter. It is only a
+-- hint. `compiled_with` checks any homes, and a stub only overflows, which every function may do as it starts:
+-- so the proof takes any choice for any function.
+pub data Choice : Type 0 where
+  own_choice : Choice
+  as_stub : Choice
+  with_homes : (own : List Promoted) (kept : Bool) → Choice
+
+-- The homes to keep in locals, and whether the result's address stays in its parameter; none for a stub.
+abbrev pub homes_by : Choice → Frame → (stack_limit : ℕ) → Context → Plan → (count locals : ℕ) → Concrete
+    → (bytes : ℕ) → Body → Option (List Promoted × Bool)
+homes_by own_choice frame stack_limit context plan count locals result bytes body =
+    let own = promoted_for plan count (best_homes frame stack_limit context plan count locals result bytes body) in
+    some (own, keeps_address frame stack_limit context plan count bytes body own)
+homes_by as_stub _ _ _ _ _ _ _ _ _ = none
+homes_by (with_homes own kept) _ _ _ _ _ _ _ _ _ = some (own, kept)
+
+-- With the chosen homes in locals, if the function has code with them; else with none.
+unfoldable pub compiled_in :
+    Frame → (stack_limit : ℕ) → Declarations → Choice → Context → Function → Option W.Function
+compiled_in frame stack_limit declarations choice context f = do
     _ ← only_if (all is_some context.environment) tt
     result ← concrete context f.result
     bytes ← size declarations result
     plan ← plan_for context f
     let count = length f.parameters
-    let own = promoted_for plan count
-      (best_homes frame stack_limit context plan count (length (local_types f)) result bytes f.body)
-    elim (compiled_with frame stack_limit context plan count result bytes f.body own
-        (keeps_address frame stack_limit context plan count bytes f.body own)) [
+    chosen ← homes_by choice frame stack_limit context plan count (length (local_types f)) result bytes f.body
+    elim (compiled_with frame stack_limit context plan count result bytes f.body chosen.0 chosen.1) [
       | some it ↦ some it
       | none ↦ compiled_with frame stack_limit context plan count result bytes f.body [] false
     ]
 
 unfoldable pub function_code :
-    Frame → (stack_limit : ℕ) → Declarations → (functions : FunctionId → Option Function) → Callee
+    Frame → (stack_limit : ℕ) → Declarations → (functions : FunctionId → Option Function) → Choice → Callee
     → W.Function
-function_code frame stack_limit declarations functions callee = elim (functions callee.id) [
+function_code frame stack_limit declarations functions choice callee = elim (functions callee.id) [
   | none ↦ stub frame stack_limit 0
   | some f ↦
       elim (bind (context_of declarations f callee.generic_args)
-          λ context. compiled_in frame stack_limit declarations context f) [
+          λ context. compiled_in frame stack_limit declarations choice context f) [
         | some it ↦ it
         | none ↦ stub frame stack_limit (length f.parameters)
       ]
