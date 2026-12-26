@@ -1,0 +1,29 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The numbers that go into fields of a Mach-O or an ELF file, which may have fewer bits than they need.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+/// The most that a field of 32 bits holds.
+pub const WORD: u32 = 0xFFFF_FFFF;
+
+/// The most that a Mach-O import holds for where its name starts, which has 23 bits.
+pub const IMPORT_NAME: u32 = 0x7F_FFFF;
+
+/// The bytes that the header of a Mach-O file has here: one page, and the first section is after it.
+pub const HEADER: u32 = 0x4000;
+
+/// `n` for a field that holds at most `most`. A larger one is an error that says `what` it is, never a part of it.
+pub fn fit(n: u64, most: u32, what: &str) -> Result<u32, String>
+    ensures whole { (field : _) → result ≡ Ok field → field ≡ n }
+    ensures takes { n ≤ most → result ≡ Ok n }
+{
+    if n > most as u64 {
+        return Err(format!(
+            "arm64: the program is too large for its file format: {what} would be {n}, and the most is {most}"
+        ));
+    }
+    Ok(n as u32)
+}

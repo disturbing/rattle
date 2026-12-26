@@ -19,6 +19,7 @@
 //!
 //! A program that gives C no pointer has none of this.
 
+use ::fields::{WORD, fit};
 use crate::arm64::*;
 use crate::buf::*;
 use crate::darwin::{DylibImport, IMP_MMAP, IMP_MUNMAP};
@@ -47,27 +48,27 @@ impl ThreadSlots {
         imports: &mut Vec<DylibImport>,
         linux_imports: &mut Vec<String>,
         slots: &mut HashMap<String, u32>,
-    ) -> ThreadSlots {
-        let mut add = |name: &str| -> u32 {
+    ) -> Result<ThreadSlots, String> {
+        let mut add = |name: &str| -> Result<u32, String> {
             if !is_linux {
-                let slot = imports.len() as u32;
+                let slot = fit(imports.len() as u64, WORD, "the number of imports")?;
                 imports.push(DylibImport { symbol: format!("_{name}"), ordinal: 1 });
-                return slot;
+                return Ok(slot);
             }
             let symbol = String::from(name);
             if let Some(&slot) = slots.get(&symbol) {
-                return slot;
+                return Ok(slot);
             }
-            let slot = linux_imports.len() as u32;
+            let slot = fit(linux_imports.len() as u64, WORD, "the number of imports")?;
             linux_imports.push(symbol.clone());
             slots.insert(symbol, slot);
-            slot
+            Ok(slot)
         };
-        ThreadSlots {
-            create: add("pthread_key_create"),
-            get: add("pthread_getspecific"),
-            set: add("pthread_setspecific"),
-        }
+        Ok(ThreadSlots {
+            create: add("pthread_key_create")?,
+            get: add("pthread_getspecific")?,
+            set: add("pthread_setspecific")?,
+        })
     }
 }
 
@@ -293,8 +294,8 @@ pub(crate) fn emit_entry_code(
             ),
             CArgAction::CopyPtrToStack { off, r_idx, .. } => {
                 let home = *homes.get(r_idx).unwrap_or(&0);
-                b.load_at(Width::B64, X10, FP, FRAME_SIZE.wrapping_add(off) as i64);
-                b.store_at(Width::B64, X10, SP, home as i64);
+                b.load_at(Width::B64, X10, FP, FRAME_SIZE.wrapping_add(off).cast_signed());
+                b.store_at(Width::B64, X10, SP, home.cast_signed());
                 continue;
             }
         };
@@ -313,9 +314,9 @@ pub(crate) fn emit_entry_code(
             if it.size == 0 {
                 b.emit(movz(to, DANGLING, 0));
             } else if matches!(by_address.get(i), Some(true)) {
-                b.load_at(Width::B64, to, SP, home as i64);
+                b.load_at(Width::B64, to, SP, home.cast_signed());
             } else if it.is_word {
-                b.load_at(Width::from_bytes(it.size), to, SP, home as i64);
+                b.load_at(Width::from_bytes(it.size), to, SP, home.cast_signed());
                 if it.is_bool {
                     b.emit(movz(X9, 1, 0));
                     b.emit(and_reg(to, to, X9));
@@ -323,11 +324,11 @@ pub(crate) fn emit_entry_code(
             } else {
                 if crossing.is_slice(i) {
                     // C may leave an empty slice's address null.
-                    b.load_at(Width::B64, X9, SP, home as i64);
+                    b.load_at(Width::B64, X9, SP, home.cast_signed());
                     b.emit(movz(X11, DANGLING, 0));
                     b.emit(cmp_imm(X9, 0));
                     b.emit(csel(X9, X11, X9, Cond::Eq));
-                    b.store_at(Width::B64, X9, SP, home as i64);
+                    b.store_at(Width::B64, X9, SP, home.cast_signed());
                 }
                 b.add_const(to, SP, home);
             }
@@ -352,14 +353,14 @@ pub(crate) fn emit_entry_code(
         b.emit(fmov_from_gpr(is_double, 0, X0));
     } else if let Some((is_double, parts)) = plan.ret_hfa {
         if plan.ret_is_word {
-            b.store_at(Width::B64, X0, SP, result_at as i64);
+            b.store_at(Width::B64, X0, SP, result_at.cast_signed());
         }
         let width = if is_double { Width::B64 } else { Width::B32 };
-        let mut k: usize = 0;
+        let mut k: u32 = 0;
         while k < parts {
             let at = result_at.wrapping_add((k as u64).wrapping_mul(width.bytes()));
-            b.load_at(width, X9, SP, at as i64);
-            b.emit(fmov_from_gpr(is_double, k as u32, X9));
+            b.load_at(width, X9, SP, at.cast_signed());
+            b.emit(fmov_from_gpr(is_double, k, X9));
             k = k.wrapping_add(1);
         }
     } else if plan.ret_is_word {
@@ -375,7 +376,7 @@ pub(crate) fn emit_entry_code(
     } else if plan.ret_sz <= 8 {
         emit_load_nbytes(&mut b, X0, SP, result_at, plan.ret_sz);
     } else {
-        b.load_at(Width::B64, X0, SP, result_at as i64);
+        b.load_at(Width::B64, X0, SP, result_at.cast_signed());
         emit_load_nbytes(&mut b, X1, SP, result_at.wrapping_add(8), plan.ret_sz.wrapping_sub(8));
     }
 

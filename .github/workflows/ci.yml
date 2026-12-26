@@ -15,7 +15,8 @@
 #
 # The check is light (affected.py). The compiler that full.yml published last runs the tests
 # and proofs of the changed crates, and the tests of the crates that name them. Then a small
-# suite and the tests of the other changed packages run:
+# suite and the tests that the other changed packages reach run (every test and proof, if a
+# file changes that Bazel reads for each rule):
 # - with the published compiler, if nothing that a compiler is built from has changed
 #   (toolchain.py).
 # - or else with the changed one, which this builds once (build-from-published.sh).
@@ -563,7 +564,8 @@ jobs:
             base=$(git merge-base origin/main HEAD)
           fi
           mkdir "$RUNNER_TEMP/affected"
-          python3 -I .github/scripts/affected.py "$RUNNER_TEMP/affected/published.query" "$RUNNER_TEMP/affected/own.query" "$base"
+          python3 -I .github/scripts/affected.py "$RUNNER_TEMP/affected/published.query" "$RUNNER_TEMP/affected/own.query" "$base" |
+            tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Hand the queries to bazel-test
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
