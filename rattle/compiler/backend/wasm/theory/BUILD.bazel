@@ -1,0 +1,38 @@
+# Copyright 2026 d-rattle contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+load(":share.bzl", "shared_specs")
+
+# The bootstrap would take a label on a line of its own for a dependency.
+shared_specs(
+    name = "shared",
+    srcs = ["//bootstrap/backend:definitions", "//bootstrap/mounts:listing"] +
+           ["//compiler/backend/runtime:listing", "//compiler/backend/wasm/backend:definitions"],
+)
+
+rattle_library(
+    name = "wasm_theory",
+    proves_on_build = False,
+    const_eval = True,
+    logic = "//compiler:wasm_logic",
+    specs = ["specs/Lib.antt", ":shared"],
+    deps = [
+        "//compiler/backend/codegen/baseline/refinement:x64_refinement",
+        "//compiler/backend/link",
+        "//compiler/backend/object",
+        "//compiler/backend/runtime",
+        "//compiler/backend/x86/assembler",
+        "//compiler/base",
+        "//compiler/limits",
+        "//library/std",
+    ],
+)
+
+theorem_test(
+    name = "wasm_theory_test",
+    size = "small",
+    crate = ":wasm_theory",
+    tags = ["manual"],
+)
