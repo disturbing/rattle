@@ -91,3 +91,13 @@ echo "OK   under.exe: 1500 MiB of statics link"
 rm -f "$limit/over.exe"
 refused "$linker" "takes 2 GiB or more of memory" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$limit/over.exe" "$limit/over.object" "$lib"/*.object
 [ ! -e "$limit/over.exe" ] || { echo "FAIL: the refused link left a file"; exit 1; }
+# The tables count too, and a size that no 32-bit address reaches is an error like any other.
+hello=(--library-crates $libs --crate-name app --output "$limit/over.exe" "$out/hello.object" "$lib"/*.object)
+for space in 2147483648 4294967296 1099511627776 18446744073709551615; do
+  refused "$linker" "takes 2 GiB or more of memory" link --unproved --target x86_64-windows --table-space $space "${hello[@]}"
+done
+
+# The header asks for a stack of 8 MiB, and nothing else can be asked for. The size itself may be named.
+"$linker" link --unproved --target x86_64-windows --stack-size 8388608 "${hello[@]}"
+cmp "$limit/over.exe" "$out/hello.exe"; rm "$limit/over.exe"
+refused "$linker" "\`--stack-size\` can only be 8388608 for Windows" link --unproved --target x86_64-windows --stack-size 16777216 "${hello[@]}"

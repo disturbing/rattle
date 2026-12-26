@@ -4,8 +4,10 @@
 """broken.py GOOD.dll OUTDIR: writes broken copies of a DLL that mkdll.py made, each as CASE.dll with the text that the link's
 message has to contain in CASE.expect. The cases: the file cut at each structure, a count or an address of 0xFFFFFFFF, an address outside
 the file, a name without a zero at its end, names out of order, a name that is not printable, a file that is an ELF, a 32-bit PE, a program
-and a DLL with no exports. Each is made from the good file by changing the bytes of one field (or by cutting it), and nothing else."""
+and a DLL with no exports. Each is made from the good file by changing the bytes of one field (or by cutting it), and nothing else, but for the two with a
+forwarder that is too long, which mkdll.py makes."""
 import os, struct, sys
+import mkdll
 
 good = open(sys.argv[1], 'rb').read()
 out = sys.argv[2]
@@ -114,6 +116,11 @@ d = bytearray(good)
 dot = good.index(b'KERNEL32.GetCurrentProcessId', data_ptr) + len('KERNEL32')
 d = bytearray(good); d[dot] = ord('X')
 put('forwarder-no-dot', d, "a forwarder has no dot")
+# A forwarder may have two names of 512 bytes and a dot, and no more, however large the export directory is.
+code = {name: bytes.fromhex(text) for name, text in mkdll.CODE.items()}
+put('forwarder-1026', mkdll.pe(code, [('image_forward', 'a' * 513 + '.' + 'b' * 512)], 'image_test.dll'), "a forwarder is empty, too long")
+huge = 'a.' + 'b' * (16 << 20)
+put('forwarders-huge', mkdll.pe(code, [(f'forward_{i:05}', huge) for i in range(60000)], 'image_test.dll'), "a forwarder is empty, too long")
 # Not a DLL at all.
 put('elf', b'\x7fELF\x02\x01\x01' + b'\0' * 100, "is an ELF file")
 put('empty', b'', "is not a PE file")
