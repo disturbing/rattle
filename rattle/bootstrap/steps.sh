@@ -27,9 +27,13 @@ root() {
 
 # A crate in a folder `refused` stands for the one in the folder above, in the programs that get a verdict.
 # The compiler that is built here gets none, so it has the crate itself.
+#
+# TARGET=x86_64-windows (windows.sh) adds what a crate lists in `windows.deps` beside its BUILD.bazel: one crate a line.
+# Bazel does not read the file, and a Linux build never sets TARGET.
 dependencies() {
   [ "$1" = library/core ] || echo library/core
   sed -En 's|^ *(deps = \[)?"//([^"]*).*|\2|p' "${1%:*}/BUILD.bazel" | sed 's|/refused:|:|'
+  if [ "${TARGET:-}" = x86_64-windows ] && [ -f "${1%:*}/windows.deps" ]; then cat "${1%:*}/windows.deps"; fi
 }
 
 # Lists a crate and all those below it, each after its dependencies.
