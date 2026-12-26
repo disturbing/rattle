@@ -3,7 +3,7 @@
 
 //! The command line.
 
-use crate::host;
+use crate::{host, paths};
 use driver::{Tests, Written};
 use limits::{CompilationConfig, EffortConfig};
 use runtime::RuntimeConfig;
@@ -124,7 +124,8 @@ options:
                             x86_64-windows, or wasm32, for `build --unproved`. The default of build, of
                             arm64-link and of the steps that read source and write no proof is the system that
                             rattle runs on, and x86_64-linux for the others: object, link and each step that
-                            makes or checks a proof, verdict included. No machine-code theorem covers ARM64 yet:
+                            makes or checks a proof, verdict included. On Windows it is x86_64-windows for link
+                            and for object with --baseline too. No machine-code theorem covers ARM64 yet:
                             a verdict for these targets is about MIR only. For Windows, NAME.windows.rt takes
                             the place of NAME.rt, and for wasm32 NAME.wasm32.rt; a step that makes or checks a
                             proof refuses both. For ARM64, NAME.aarch64-linux.rt or NAME.arm64-macos.rt does, in
@@ -195,8 +196,9 @@ mir, bodies, expand, test-list, and object with --baseline), and of link:
   --target NAME     x86_64-linux, x86_64-windows, or for all but object and link one of ARM64's.
                     Without it, see --target above. For Windows, a file NAME.windows.rt
                     takes the place of NAME.rt where both are there. A step that makes or checks
-                    a proof refuses it, since nothing models Windows yet, and so does build, which
-                    writes only ELF files. `link` takes it only through the program `link_windows`
+                    a proof refuses it, since nothing models Windows yet. build takes it only in a
+                    rattle that runs on Windows, with --unproved and --baseline, and says that no proof
+                    covers the program. `link` takes it only through the program `link_windows`
                     (compiler/cli/link_windows), which writes a PE executable with no theorem. With
                     an `--image` it is a DLL, whose functions the program calls in C's convention.
                     The other programs refuse the target.
@@ -291,6 +293,8 @@ pub struct Arguments<'a> {
     editions: Vec<(&'a str, u16)>,
     pub output: &'a str,
     pub inputs: Vec<&'a str>,
+    /// Where in the words each of them was.
+    input_at: Vec<usize>,
     pub interfaces: Vec<&'a str>,
     pub codegen_interfaces: Vec<&'a str>,
     pub codegen_output: Option<&'a str>,
@@ -345,6 +349,8 @@ pub struct Arguments<'a> {
     pub foreign_stack: u64,
     /// Whether a `.windows.rt` file stands in for its `.rt` file.
     pub is_windows: bool,
+    /// Whether the system that the program runs on takes `X\A.o` and `x/a.o` for one file, as Windows does.
+    folds_paths: bool,
     /// How the program has the paths of the crate's files. No option sets it, only `rattle build`.
     pub written: Option<Written>,
     search_depth: u32,
@@ -362,9 +368,15 @@ pub struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     pub fn parse(words: &'a [String]) -> Result<Self, String> {
-        let mut words = words.iter();
+        Arguments::parse_on(words, host::links_windows())
+    }
+
+    /// `links_windows` is whether the program that parses can write a Windows program, which only a `rattle`
+    /// that runs on Windows can. A test passes it, to take every branch on one machine.
+    pub fn parse_on(words: &'a [String], links_windows: bool) -> Result<Self, String> {
+        let mut words = words.iter().enumerate();
         let mut arguments = Arguments {
-            step: parse_step(words.next().map_or("", |word| word.as_str()))?,
+            step: parse_step(words.next().map_or("", |(_, word)| word.as_str()))?,
             crate_name: "",
             library_crates: Vec::new(),
             features: Vec::new(),
@@ -376,6 +388,7 @@ impl<'a> Arguments<'a> {
             editions: Vec::new(),
             output: "",
             inputs: Vec::new(),
+            input_at: Vec::new(),
             interfaces: Vec::new(),
             codegen_interfaces: Vec::new(),
             codegen_output: None,
@@ -425,6 +438,7 @@ impl<'a> Arguments<'a> {
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             is_windows: false,
+            folds_paths: links_windows,
             written: None,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -439,11 +453,12 @@ impl<'a> Arguments<'a> {
         };
 
         let (mut allows_unproved, mut has_stack_size) = (false, false);
-        while let Some(word) = words.next() {
+        while let Some((position, word)) = words.next() {
             if word.starts_with("-O") || word.as_str() == "--baseline" {
                 arguments.set_level(word.as_str())?;
             } else if !word.starts_with("--") {
                 arguments.inputs.push(word.as_str());
+                arguments.input_at.push(position);
             } else if word.as_str() == "--help" {
                 return Err(String::from(USAGE));
             } else if word.as_str() == "--unproved" {
@@ -481,7 +496,7 @@ impl<'a> Arguments<'a> {
                 arguments.confirms_alone = true;
             } else if word.as_str() == "--no-fallback" {
                 arguments.refuses_fallback = true;
-            } else if let Some(value) = words.next() {
+            } else if let Some((_, value)) = words.next() {
                 has_stack_size |= word.as_str() == "--stack-size";
                 arguments.set(word.as_str(), value.as_str())?;
             } else {
@@ -490,7 +505,9 @@ impl<'a> Arguments<'a> {
         }
 
         if !arguments.names_target {
-            arguments.target = arguments.default_target(host::target());
+            let runs_on = if links_windows { Target::X86_64Windows } else { host::target() };
+            arguments.target = arguments.default_target(runs_on);
+            arguments.is_windows = matches!(arguments.target, Target::X86_64Windows);
         }
         if arguments.crate_name.is_empty() || arguments.output.is_empty() {
             return Err(String::from("error: `--crate-name` and `--output` are required"));
@@ -530,7 +547,7 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `interpret` takes `--seed`"));
         }
         arguments.check_image()?;
-        arguments.check_target()?;
+        arguments.check_target(links_windows)?;
         // It takes the default of its own only if none is given, even if that is the usual default.
         if arguments.is_wasm_library && !has_stack_size {
             arguments.stack_size = DEFAULT_WASM_LIBRARY_STACK_BYTES;
@@ -630,7 +647,9 @@ impl<'a> Arguments<'a> {
         match self.codegen_output.or(self.export_output) {
             _ if self.may_read(self.output) => Err(overwrites(self.output)),
             Some(path) if self.may_read(path) => Err(overwrites(path)),
-            Some(path) if path == self.output => Err(format!("error: both outputs are {path}")),
+            Some(path) if self.spelled(path) == self.spelled(self.output) => {
+                Err(format!("error: both outputs are {path}"))
+            }
             _ => Ok(()),
         }
     }
@@ -640,6 +659,69 @@ impl<'a> Arguments<'a> {
             return Err(String::from("error: only `build` takes `--incremental` or `--watch`"));
         }
         Ok(())
+    }
+
+    /// The words, with each source root spelled with `/` if the program that runs the compiler gets paths with
+    /// `\`, which is Windows. The loader reads only `/`. On another host the words are as they came.
+    pub fn for_this_host(words: Vec<String>) -> Result<Vec<String>, String> {
+        if host::splits_at_backslash() {
+            Arguments::with_slashed_roots(words)
+        } else {
+            Ok(words)
+        }
+    }
+
+    /// The words, with the source root of the step (or of each crate, for `build`) spelled by [`paths`]. No other
+    /// word changes, since the others are options and files that are not source, and Windows reads those as
+    /// they are. The words have to parse.
+    pub fn with_slashed_roots(mut words: Vec<String>) -> Result<Vec<String>, String> {
+        let (reads_roots, is_build, at) = {
+            let arguments = Arguments::parse(&words)?;
+            (
+                arguments.reads_roots(),
+                matches!(arguments.step, Step::Build),
+                arguments.input_at.clone(),
+            )
+        };
+        if !reads_roots {
+            return Ok(words);
+        }
+        for position in at {
+            if let Some(word) = words.get_mut(position) {
+                *word = if is_build {
+                    paths::slashed_crate(word)?
+                } else {
+                    paths::slashed(word)?
+                };
+            }
+        }
+        Ok(words)
+    }
+
+    /// Whether the step's inputs are the roots of crates, which the loader reads.
+    fn reads_roots(&self) -> bool {
+        match self.step {
+            Step::Build
+            | Step::Interface
+            | Step::CodegenInterface
+            | Step::Shims
+            | Step::Mir
+            | Step::Bodies
+            | Step::Expand
+            | Step::Contracts
+            | Step::Questions
+            | Step::Theorem
+            | Step::TestList => true,
+            Step::Object => matches!(self.level(), Level::Baseline),
+            Step::Export
+            | Step::Imports
+            | Step::Link
+            | Step::Arm64Link
+            | Step::Interpret
+            | Step::Logic
+            | Step::Typing
+            | Step::Verdict => false,
+        }
     }
 
     /// Whether the step reads a crate's source, and makes no proof of it.
@@ -674,8 +756,10 @@ impl<'a> Arguments<'a> {
     /// another system then has to be made with `--target x86_64-linux`, or they need its `--target` too.
     pub fn default_target(&self, runs_on: Target) -> Target {
         let is_for_this_system = match runs_on {
-            // `rattle` doesn't run on Windows or in WebAssembly.
-            Target::X86_64Linux | Target::X86_64Windows | Target::Wasm32 => false,
+            // `rattle` doesn't run in WebAssembly.
+            Target::X86_64Linux | Target::Wasm32 => false,
+            // There `link` writes Windows programs, and `object` with `--baseline` reads source.
+            Target::X86_64Windows => self.reads_source() || matches!(self.step, Step::Link),
             Target::Arm64Macos | Target::Arm64Linux => {
                 // `object` makes x86-64 code whatever its target.
                 matches!(self.step, Step::Arm64Link)
@@ -706,11 +790,9 @@ impl<'a> Arguments<'a> {
     /// step that reads no source has nothing for the target to change, so it refuses it too, except `link`, which
     /// is parsed so that `link_windows` can take it (the other programs refuse it when they link), with or without an
     /// `--image`, which for Windows is a DLL.
-    fn check_target(&self) -> Result<(), String> {
+    fn check_target(&self, links_windows: bool) -> Result<(), String> {
         if self.is_windows && matches!(self.step, Step::Build) {
-            return Err(String::from(
-                "error: `build` writes only ELF files, so it can't make a program for `--target x86_64-windows` yet: `object --baseline --target x86_64-windows` compiles a crate for it",
-            ));
+            self.check_windows_build(links_windows)?;
         }
         if !self.is_windows || self.reads_source() || matches!(self.step, Step::Link) {
             return Ok(());
@@ -818,6 +900,28 @@ impl<'a> Arguments<'a> {
             if is_given {
                 return Err(format!("error: only the `questions` step takes `{option}`"));
             }
+        }
+        Ok(())
+    }
+
+    /// `build` makes a Windows program only with `--unproved` (which `check_unproved` has seen), in a `rattle` that
+    /// runs on Windows, and with the one generator that makes code for Windows. A program with a verdict never
+    /// links for Windows, and the others write ELF files.
+    fn check_windows_build(&self, links_windows: bool) -> Result<(), String> {
+        if !links_windows {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` is done only by a `rattle` that runs on Windows. Here `object --baseline --target x86_64-windows` compiles a crate, and the program `link_windows` (compiler/cli/link_windows) links them",
+            ));
+        }
+        if !matches!(self.level(), Level::Baseline) {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet. It is the default target of a `rattle` that runs on Windows, and `--target x86_64-linux` asks for the other",
+            ));
+        }
+        if self.is_incremental {
+            return Err(String::from(
+                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file. `--target x86_64-linux` takes them",
+            ));
         }
         Ok(())
     }
@@ -931,20 +1035,36 @@ impl<'a> Arguments<'a> {
 
     /// A step also reads source files that no argument names.
     fn may_read(&self, path: &str) -> bool {
+        let own = self.spelled(path);
+        let path = own.as_str();
         path.ends_with(".rt")
             || (path.ends_with(".rs") && !matches!(self.step, Step::Shims))
             || path.ends_with(".antt")
             || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
-            || has_name(&self.inputs, path)
-            || has_name(&self.interfaces, path)
-            || has_name(&self.codegen_interfaces, path)
-            || has_name(&self.if_io_tests, path)
-            || has_name(&self.contracts, path)
-            || has_name(&self.records, path)
-            || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
-            || matches!(self.logic_hashes, Some(it) if it == path)
-            || matches!(self.profile, Some(it) if it == path)
+            || self.has_file(&self.inputs, path)
+            || self.has_file(&self.interfaces, path)
+            || self.has_file(&self.codegen_interfaces, path)
+            || self.has_file(&self.if_io_tests, path)
+            || self.has_file(&self.contracts, path)
+            || self.has_file(&self.records, path)
+            || self.has_file(&self.bodies, path)
+            || matches!(self.image, Some(it) if self.spelled(it).as_str() == path)
+            || matches!(self.logic_hashes, Some(it) if self.spelled(it).as_str() == path)
+            || matches!(self.profile, Some(it) if self.spelled(it).as_str() == path)
+    }
+
+    /// A path that is equal to another's if the system takes them for one file by their names.
+    fn spelled(&self, path: &str) -> String {
+        if self.folds_paths { paths::folded(path) } else { String::from(path) }
+    }
+
+    fn has_file(&self, files: &[&str], path: &str) -> bool {
+        for &it in files {
+            if self.spelled(it).as_str() == path {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn level(&self) -> Level {
@@ -1088,8 +1208,8 @@ impl<'a> Arguments<'a> {
             "--wasm-memory" => self.wasm_memory = Some(parse_size(value)?),
             "--target" => {
                 self.target = parse_target(value)?;
-                self.is_windows = matches!(self.target, Target::X86_64Windows);
                 self.names_target = true;
+                self.is_windows = matches!(self.target, Target::X86_64Windows);
             }
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
