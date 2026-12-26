@@ -21,17 +21,20 @@
 # Nothing in here is proved: every step is `--unproved`, and the steps that prove refuse a Windows program.
 # Two runs write the same bytes (rattle/tests/windows/compiler/README.md says how to check).
 # Environment: RATTLE (the compiler), OUT (default build/windows). REUSE=1 keeps the objects of an earlier run in OUT (steps 2 and 3).
+# DLL, RATTLE and OUT are paths from the folder that the script is called in. It deletes folders in OUT. So OUT has to be the default, a
+# folder that this script made (it holds the file .made-by-windows-sh), an empty one, or none.
 set -euo pipefail
 
 usage() { echo "usage: windows.sh PATH-TO-rattle_host.dll" >&2; exit 2; }
 [ $# = 1 ] || usage
-dll=$1
+root=$(realpath "$(dirname "$0")/..")
+dll=$(realpath -m -- "$1")
+compiler=$(realpath -m -- "${RATTLE:-$root/build/rattle}")
+default=$(realpath -m -- "$root/build/windows")
+out=$(realpath -m -- "${OUT:-$default}")
 
-cd "$(dirname "$0")/.."
+cd "$root"
 source bootstrap/steps.sh
-
-compiler=${RATTLE:-$PWD/build/rattle}
-out=${OUT:-$PWD/build/windows}
 
 # 1. Inputs.
 missing=()
@@ -45,10 +48,13 @@ if [ ${#missing[@]} -gt 0 ]; then
   printf '  %s\n' "${missing[@]}" >&2
   exit 1
 fi
-compiler=$(realpath "$compiler")
-dll=$(realpath "$dll")
+if [ "$out" != "$default" ] && [ -e "$out" ] && [ ! -f "$out/.made-by-windows-sh" ] &&
+  { [ ! -d "$out" ] || [ -n "$(ls -A -- "$out")" ]; }; then
+  echo "windows.sh: $out isn't empty and this script didn't make it, so it stays" >&2
+  exit 1
+fi
 mkdir -p "$out"
-out=$(realpath "$out")
+touch "$out/.made-by-windows-sh"
 export ANTT_CACHE_DIR=$out/antt-cache
 target=x86_64-windows
 libraries=core,os,access,heap,global,alloc,std
