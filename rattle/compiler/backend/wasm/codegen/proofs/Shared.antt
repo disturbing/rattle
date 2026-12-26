@@ -1,0 +1,28 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The file of a module that AnTT's `module_of` gives is AnTT's `bytes_of`. Its `encoded_as` is the one that the
+-- contracts of `encoder.rt` name, and its `module_of` comes from the crate `wasm_theory`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm32.specs.Whole use IsModule
+from Rattle.wasm32.types use encoder-Module as Module
+from Rattle.wasm_theory.specs.Backend.Program use Layout, bytes_of, module_of
+from Rattle.wasm_theory.specs.Mini.Source use Source
+from Wasm.Encoder use encoded_as
+use Wasm.Syntax as W
+from std.Bool use true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+abbrev file_of : Option W.Module → List ℕ
+file_of o = elim o [ some m ↦ encoded_as true m | none ↦ [] ]
+
+-- `if_same` is what `encoded_as_importing` ensures of its result.
+pub is_file_of : (source : Source) (layout : Layout) {m : Module} {it : W.Module} {file : List ℕ}
+    → module_of source layout ≡ some it
+    → IsModule m it
+    → (if_same : IsModule m it → file ≡ encoded_as true it)
+    → file ≡ bytes_of source layout
+is_file_of source layout made same if_same = if_same same ∙ sym (ap file_of made)
