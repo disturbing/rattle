@@ -5,7 +5,7 @@
 -- so on. It takes the host's functions `0`, `1` and so on from `host`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
-from Wasm.Step use same_type, same_types, ty_of
+from Wasm.Step use same_ty, same_type, same_types, ty_of
 from Wasm.Syntax use
     BinaryOp, Code, Comparison, Conversion, FloatBinaryOp, FloatComparison, FloatTy, FloatUnaryOp,
     Function, FunctionType, Instr, Module, Segment, Sign, Ty, UnaryOp, Value, ValueTy, Width, abs, add, and,
@@ -46,6 +46,24 @@ ty_code (float f64) = 0x7c
 tys : List ValueTy → Bytes
 tys [] = []
 tys (ty ∷ rest) = ty_code ty ∷ tys rest
+
+-- How many locals in a row have one type, and the type.
+abbrev Run : Type 0
+Run = ℕ × ValueTy
+
+with_local : ValueTy → List Run → List Run
+with_local ty [] = [ (1, ty) ]
+with_local ty ((count, next) ∷ rest) =
+    cond (same_ty ty next) ((suc count, next) ∷ rest) ((1, ty) ∷ (count, next) ∷ rest)
+
+-- A function declares its locals in runs that are as long as possible. (Added by d-rattle.)
+runs_of : List ValueTy → List Run
+runs_of [] = []
+runs_of (ty ∷ rest) = with_local ty (runs_of rest)
+
+local_groups : List Run → Bytes
+local_groups [] = []
+local_groups ((count, ty) ∷ rest) = number count ++ ty_code ty ∷ local_groups rest
 
 function_type : FunctionType → Bytes
 function_type it =
@@ -225,13 +243,10 @@ mod _ (types : FunctionType → ℕ) where
     code done = []
     code (first ⨾ rest) = instr first ++ code rest
 
-  local_groups : List ValueTy → Bytes
-  local_groups [] = []
-  local_groups (ty ∷ rest) = 0x01 ∷ ty_code ty ∷ local_groups rest
-
   function_body : Function → Bytes
   function_body f =
-      let body = vector (length f.locals) (local_groups f.locals) ++ code f.body ++ [ 0x0b ] in
+      let runs = runs_of f.locals in
+      let body = vector (length runs) (local_groups runs) ++ code f.body ++ [ 0x0b ] in
       number (length body) ++ body
 
   bodies : List Function → Bytes
@@ -291,6 +306,45 @@ indices index (f ∷ rest) = number (index f.type) ++ indices index rest
 data Listed (type : FunctionType) : List FunctionType → Type 0 where
   here : {rest : List FunctionType} → Listed type (type ∷ rest)
   later : {other : FunctionType} {rest : List FunctionType} → Listed type rest → Listed type (other ∷ rest)
+
+-- What the runs say: the same locals in the same order, so each keeps its number. (Added by d-rattle.)
+repeated : (count : ℕ) → ValueTy → List ValueTy → List ValueTy
+repeated zero _ rest = rest
+repeated (suc count) ty rest = ty ∷ repeated count ty rest
+
+declared : List Run → List ValueTy
+declared [] = []
+declared ((count, ty) ∷ rest) = repeated count ty (declared rest)
+
+one_type : (a b : ValueTy) → same_ty a b ≡ true → a ≡ b
+one_type (int i32) (int i32) _ = refl
+one_type (int i64) (int i64) _ = refl
+one_type (float f32) (float f32) _ = refl
+one_type (float f64) (float f64) _ = refl
+one_type (int i32) (int i64) same = absurd (cc only same)
+one_type (int i32) (float _) same = absurd (cc only same)
+one_type (int i64) (int i32) same = absurd (cc only same)
+one_type (int i64) (float _) same = absurd (cc only same)
+one_type (float f32) (int _) same = absurd (cc only same)
+one_type (float f32) (float f64) same = absurd (cc only same)
+one_type (float f64) (int _) same = absurd (cc only same)
+one_type (float f64) (float f32) same = absurd (cc only same)
+
+with_local_declares : (ty : ValueTy) (runs : List Run) → declared (with_local ty runs) ≡ ty ∷ declared runs
+unfolding declared with_local repeated
+with_local_declares ty [] = refl
+with_local_declares ty ((count, next) ∷ rest) = by (same_ty ty next) refl
+  where
+    by : (b : Bool) → same_ty ty next ≡ b
+        → declared (cond b ((suc count, next) ∷ rest) ((1, ty) ∷ (count, next) ∷ rest))
+          ≡ ty ∷ repeated count next (declared rest)
+    by true same = ap (λ first. first ∷ repeated count next (declared rest)) (sym (one_type ty next same))
+    by false _ = refl
+
+runs_declare : (locals : List ValueTy) → declared (runs_of locals) ≡ locals
+unfolding declared runs_of
+runs_declare [] = refl
+runs_declare (ty ∷ rest) = with_local_declares ty (runs_of rest) ∙ ap (λ others. ty ∷ others) (runs_declare rest)
 
 same_itself : (types : List ValueTy) → same_types types types ≡ true
 same_itself [] = refl

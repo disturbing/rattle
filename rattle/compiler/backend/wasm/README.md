@@ -287,7 +287,8 @@ which every claim allows, so you still need to run a program to know that it mak
   checks that earlier checks decide (`Checks`), are computed in AnTT during the build and proved, so
   they add nothing to this list.
 - **The encoding**: the theorem is about the module as a syntax tree. Its numbers are written as
-  shortest LEB128, with a proved decoder (`Wasm.Leb`). The rest of the encoding, and `tools/bytes.py`,
+  shortest LEB128, with a proved decoder (`Wasm.Leb`), and a function's locals in runs of one type, proved to
+  declare the same locals in the same order (`runs_declare` in `Wasm.Encoder`). The rest of the encoding, and `tools/bytes.py`,
   which writes the bytes to a file, are trusted.
 - **AnTT's checker**, and what Rattle trusts for its x86-64 claim on the way to MIR, such as its front
   end (see Rattle's threat model).
@@ -345,7 +346,7 @@ twenty-three in the square root, the whole numbers, the sign, `copy_sign` and co
 `tools/plant-fill.sh` does so with ten in the copies that fill an array, and `tools/plant-tests.sh` with twelve in
 the tests that take a comparison.
 `tools/plant-narrow.sh` does so with seven in how an operand of fewer than 8 bytes is read, and `tools/plant-masks.sh` with nine
-in when a store leaves out its mask.
+in when a store leaves out its mask. `tools/plant-runs.sh` does so with eight in the runs that declare a function's locals.
 
 ## Speed
 

@@ -267,12 +267,25 @@ pub struct Encoded {
     types: Vec<FunctionType>,
 }
 
+/// How many locals in a row have one type, and the type, in runs that are as long as possible.
+fn runs_of(locals: &[ValueTy]) -> Vec<(u64, ValueTy)> {
+    let mut runs: Vec<(u64, ValueTy)> = Vec::new();
+    for ty in locals {
+        match runs.last_mut() {
+            Some((count, last)) if *last == *ty => *count = count.saturating_add(1),
+            _ => runs.push((1, *ty)),
+        }
+    }
+    runs
+}
+
 impl Encoded {
     pub fn of(f: &Function) -> Encoded {
         let mut it = Encoded { ty: f.ty.clone(), bytes: Vec::new(), holes: Vec::new(), types: Vec::new() };
-        number(&mut it.bytes, f.locals.len() as u64);
-        for ty in &f.locals {
-            it.bytes.push(0x01);
+        let runs = runs_of(&f.locals);
+        number(&mut it.bytes, runs.len() as u64);
+        for (count, ty) in &runs {
+            number(&mut it.bytes, *count);
             it.bytes.push(ty_code(*ty));
         }
         it.code(&f.body);
