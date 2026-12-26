@@ -114,7 +114,7 @@ encoder-impl-Encoded-instr-returns-clause-grows known = elim known.match-it.bran
 
 pub encoder-impl-Encoded-instr-returns : goal.encoder-impl-Encoded-instr-returns-goal
 unfolding E.instr E.constant E.number
-encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit before =
+encoder-impl-Encoded-instr-returns known fits no_block types_fit before =
     let old = known.args.self.old in
     let new = known.args.self.new in
     elim known.match-it.branch [
@@ -144,7 +144,6 @@ encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit befor
           let holed_types = way.hole.ensures.rest.1 in
           let (more, types, found) =
             way.type_number-index.ensures.value (grind (usual, holed_types)) in
-          let short : length pushed.bytes < 2 ^ 32 = grind (usual, way.hole.ensures.rest.0) in
           let first =
             with_types old numbered more (way.type_number-index.ensures.rest.0 ∙ way.end-out)
               way.type_number-index.ensures.rest.1 types in
@@ -152,7 +151,7 @@ encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit befor
             with_bytes numbered pushed [ 0x11 ] way.push-in-CallIndirect.ensures.value refl refl in
           let third =
             with_hole pushed holed (Hole.Type at) way.hole.ensures.rest.0
-              (way.hole.ensures.value short) holed_types (is_inside numbered.types at found) in
+              way.hole.ensures.value holed_types (is_inside numbered.types at found) in
           let fourth = with_bytes holed new [ 0x00 ] (grind usual) (grind usual) (grind usual) in
           let all =
             and_then old numbered new first
@@ -162,22 +161,18 @@ encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit befor
       | inr (inr (inr (inr (inr (inl way))))) ↦
           let middle : Encoded = record old { bytes = known.borrow-out.new } in
           let pushed = with_bytes old middle [ 0x42 ] (grind usual) refl refl in
-          let short : length middle.bytes < 2 ^ 32 =
-            grind (usual, way.hole-in-Address.ensures.rest.0) in
           let holed =
             with_hole middle new (Hole.Address way.in-Address.field-0)
-              way.hole-in-Address.ensures.rest.0 (way.hole-in-Address.ensures.value short)
+              way.hole-in-Address.ensures.rest.0 way.hole-in-Address.ensures.value
               way.hole-in-Address.ensures.rest.1 tt in
           with_instr old new known.args.it.now (and_then old middle new pushed holed)
             (λ _ _. rw way.in-Address.is refl) before
       | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
           let middle : Encoded = record old { bytes = known.borrow-out.new } in
           let pushed = with_bytes old middle [ 0x10 ] (grind usual) refl refl in
-          let short : length middle.bytes < 2 ^ 32 =
-            grind (usual, way.hole-in-CallNamed.ensures.rest.0) in
           let holed =
             with_hole middle new (Hole.Callee way.in-CallNamed.field-0)
-              way.hole-in-CallNamed.ensures.rest.0 (way.hole-in-CallNamed.ensures.value short)
+              way.hole-in-CallNamed.ensures.rest.0 way.hole-in-CallNamed.ensures.value
               way.hole-in-CallNamed.ensures.rest.1 tt in
           with_instr old new known.args.it.now (and_then old middle new pushed holed)
             (λ _ _. rw way.in-CallNamed.is refl) before
@@ -198,11 +193,9 @@ encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit befor
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
           let middle : Encoded = record old { bytes = known.borrow-out.new } in
           let pushed = with_bytes old middle [ 0x10 ] (grind usual) refl refl in
-          let short : length middle.bytes < 2 ^ 32 =
-            grind (usual, way.hole-in-Call.ensures.rest.0) in
           let holed =
             with_hole middle new (Hole.Own way.in-Call.field-0) way.hole-in-Call.ensures.rest.0
-              (way.hole-in-Call.ensures.value short) way.hole-in-Call.ensures.rest.1 tt in
+              way.hole-in-Call.ensures.value way.hole-in-Call.ensures.rest.1 tt in
           with_instr old new known.args.it.now (and_then old middle new pushed holed)
             (λ _ _. rw way.in-Call.is refl) before
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦
@@ -359,7 +352,7 @@ encoder-impl-Encoded-instr-returns known fits no_block bytes_fit types_fit befor
 pub encoder-impl-Encoded-block_type-returns-then-is_empty :
     goal.encoder-impl-Encoded-block_type-returns-then-is_empty-goal
 unfolding E.block_type
-encoder-impl-Encoded-block_type-returns-then-is_empty known bytes_fit types_fit before =
+encoder-impl-Encoded-block_type-returns-then-is_empty known types_fit before =
     let old = known.args.self.old in
     let new = known.args.self.new in
     let numbered = known.borrow-type_number.new in
@@ -376,7 +369,7 @@ encoder-impl-Encoded-block_type-returns-then-is_empty known bytes_fit types_fit 
 pub encoder-impl-Encoded-block_type-returns-then-len-eq1 :
     goal.encoder-impl-Encoded-block_type-returns-then-len-eq1-goal
 unfolding E.block_type
-encoder-impl-Encoded-block_type-returns-then-len-eq1 known bytes_fit types_fit before =
+encoder-impl-Encoded-block_type-returns-then-len-eq1 known types_fit before =
     let old = known.args.self.old in
     let new = known.args.self.new in
     let numbered = known.borrow-type_number.new in
@@ -394,7 +387,7 @@ encoder-impl-Encoded-block_type-returns-then-len-eq1 known bytes_fit types_fit b
       (λ _ _. rw (no_parameters, one_result) refl) before
 
 pub encoder-impl-Encoded-block_type-returns : goal.encoder-impl-Encoded-block_type-returns-goal
-encoder-impl-Encoded-block_type-returns known bytes_fit types_fit before =
+encoder-impl-Encoded-block_type-returns known types_fit before =
     let old = known.args.self.old in
     let new = known.args.self.new in
     let numbered = known.borrow-type_number.new in
@@ -405,10 +398,9 @@ encoder-impl-Encoded-block_type-returns known bytes_fit types_fit before =
     let first =
       with_types old numbered more known.type_number-index.ensures.rest.0
         known.type_number-index.ensures.rest.1 types in
-    let short : length numbered.bytes < 2 ^ 32 = grind (usual, known.hole.ensures.rest.0) in
     let second =
       with_hole numbered new (Hole.BlockType at) known.hole.ensures.rest.0
-        (known.hole.ensures.value short) same_types (is_inside numbered.types at found) in
+        known.hole.ensures.value same_types (is_inside numbered.types at found) in
     let not_short : (ty.parameters ≡ [] → ⊥) ⊎ (1 < length ty.results) =
       elim known.if-is_empty.branch [
         | inl way ↦ inr (grind usual)
@@ -425,15 +417,15 @@ encoder-impl-Encoded-code-loop-it-preserved known =
     let rest = known.borrow-next.new in
     let next : known.loop-it.it-iterator ≡ it ∷ rest = grind usual in
     (grind (usual, same_ty), grind (usual, bytes_grow), grind (usual, types_grow),
-      λ fit bytes_fit types_fit before.
-        let (fit_now, holes, bytes) = whole fit (grind usual) (grind usual) before in
+      λ fit types_fit before.
+        let (fit_now, holes, bytes) = whole fit (grind usual) before in
         let fit_next = rw next at fit_now in
         let none =
           starts_none it (λ _ is. grind_qf only (is, known.in_default.is))
             (λ _ is. grind_qf only (is, known.in_default.is))
             λ _ is. grind_qf only (is, known.in_default.is) in
         let step =
-          known.instr.ensures.value (All-head Fits it rest fit_next) none bytes_fit types_fit in
+          known.instr.ensures.value (All-head Fits it rest fit_next) none types_fit in
         let (after, more) =
           goes_on known.args.self.old known.loop-it.self known.borrow-instr.new it rest
             known.args.code.now step holes (rw next at bytes) in
@@ -447,8 +439,8 @@ encoder-impl-Encoded-code-loop-it-preserved-2 known =
     let rest = known.borrow-next.new in
     let next : known.loop-it.it-iterator ≡ it ∷ rest = grind usual in
     (grind (usual, same_ty), grind (usual, lengths, bytes_grow), grind (usual, types_grow),
-      λ fit bytes_fit types_fit before.
-        let (fit_now, holes, bytes) = whole fit (grind (usual, lengths)) (grind usual) before in
+      λ fit types_fit before.
+        let (fit_now, holes, bytes) = whole fit (grind usual) before in
         let fit_next = rw next at fit_now in
         let now = known.loop-it.self in
         let after = known.borrow-block_type.new in
@@ -456,7 +448,7 @@ encoder-impl-Encoded-code-loop-it-preserved-2 known =
         let first =
           with_bytes now pushed [ known.match-it.value-field-0 ] known.push.ensures.value refl
             refl in
-        let second = known.block_type.ensures.value bytes_fit types_fit in
+        let second = known.block_type.ensures.value types_fit in
         let both = and_then now pushed after first second in
         let step = with_instr now after it both λ _ _. elim known.match-it.branch [
           | inl way ↦ rw (way.in-Block.is, way.value-field-0-is, way.value-field-1-is) refl
@@ -469,9 +461,9 @@ encoder-impl-Encoded-code-loop-it-preserved-2 known =
         (All-tail Fits it rest fit_next, done, more))
 
 pub encoder-impl-Encoded-code-returns : goal.encoder-impl-Encoded-code-returns-goal
-encoder-impl-Encoded-code-returns known fit bytes_fit types_fit before =
+encoder-impl-Encoded-code-returns known fit types_fit before =
     let same : known.args.self.new ≡ known.loop-it.self = known.end-self in
     let none_left : known.loop-it.it-iterator ≡ [] = grind usual in
     let (_, _, _, whole) = known.loop-it.invariant in
-    let (_, holes, bytes) = whole fit (rw same at bytes_fit) (rw same at types_fit) before in
+    let (_, holes, bytes) = whole fit (rw same at types_fit) before in
     rw same (holes, λ names index. sym (append-nil _) ∙ rw none_left at (bytes names index))
