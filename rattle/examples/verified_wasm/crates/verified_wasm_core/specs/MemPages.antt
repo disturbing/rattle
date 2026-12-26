@@ -1,0 +1,24 @@
+-- s2-mem-size-grow. Both predicates say that the frozen small-step rule `exec_instr`, run on a store whose linear
+-- memory is the code's memory, pushes exactly the code's result and leaves exactly the code's memory. They hold in
+-- every module, for every continuation, store and frame.
+from Prim.Native.Nat use ℕ
+from VerifiedWasmSpec.Semantics use Frame, InstrOutcome, Store, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use List, ◌#◌, ◌∷◌
+use X86.Std.List
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecMemSize : List ℕ → ℕ → Type 0
+MatchesSpecMemSize mem result =
+    (m : WasmModule) → (rest : InstrSeq) → (s : Store) → (fr : Frame) →
+      exec_instr m Instr.memory_size rest (record s { mem = List.map (λ b. b # 8) mem }) fr
+        ≡ InstrOutcome.Next (record s { mem = List.map (λ b. b # 8) mem })
+            (record fr { stack = WasmVal.v32 (result # 32) ∷ fr.stack }) rest
+
+abbrev pub MatchesSpecMemGrow : List ℕ → ℕ → ℕ → List ℕ → ℕ → Type 0
+MatchesSpecMemGrow old delta_pages max_pages new result =
+    (m : WasmModule) → (rest : InstrSeq) → (s : Store) → (fr : Frame) →
+      exec_instr m Instr.memory_grow rest (record s { mem = List.map (λ b. b # 8) old; max_pages = max_pages })
+          (record fr { stack = WasmVal.v32 (delta_pages # 32) ∷ fr.stack })
+        ≡ InstrOutcome.Next (record s { mem = List.map (λ b. b # 8) new; max_pages = max_pages })
+            (record fr { stack = WasmVal.v32 (result # 32) ∷ fr.stack }) rest

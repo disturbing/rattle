@@ -1,0 +1,234 @@
+-- s2-mem-load64-store64: the code against the frozen load and store rules.
+from RattleGenerated.Prelude use ThisTarget
+mod MemWide {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.MemBytes use
+    bytes_of, drop_map_at, first_byte, length_map, map_set, no_bytes, sext32_64, word_value, zext_word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from VerifiedWasmSpec.Semantics use Result, WasmVal, decode_load_val, effective_addr, encode_store_val, mem_load_bytes, mem_store_bytes, write_bytes_at
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+from X86.Init use List, [], false, true, ◌#◌, ◌∷◌
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use get_elem?, length
+from native.Bool use leb-eq-false_iff
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub payload8 : (val : ℕ) → [ (val % 256) # 8, ((val / 256) % 256) # 8, (((val / 256) / 256) % 256) # 8, ((((val / 256) / 256) / 256) % 256) # 8,
+    (((((val / 256) / 256) / 256) / 256) % 256) # 8, ((((((val / 256) / 256) / 256) / 256) / 256) % 256) # 8,
+    (((((((val / 256) / 256) / 256) / 256) / 256) / 256) % 256) # 8,
+    ((((((((val / 256) / 256) / 256) / 256) / 256) / 256) / 256) % 256) # 8 ] ≡ bytes_of 8 val
+payload8 val =
+    rw (← first_byte 8 val omega, ← first_byte 7 (val / 256) omega, ← first_byte 6 ((val / 256) / 256) omega,
+        ← first_byte 5 (((val / 256) / 256) / 256) omega, ← first_byte 4 ((((val / 256) / 256) / 256) / 256) omega,
+        ← first_byte 3 (((((val / 256) / 256) / 256) / 256) / 256) omega, ← first_byte 2 ((((((val / 256) / 256) / 256) / 256) / 256) / 256) omega,
+        ← first_byte 1 (((((((val / 256) / 256) / 256) / 256) / 256) / 256) / 256) omega,
+        no_bytes ((((((((val / 256) / 256) / 256) / 256) / 256) / 256) / 256) / 256))
+
+pub mem_wide-exec_i64_load-returns-then-ea-len : needs.mem_wide-exec_i64_load-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_wide-exec_i64_load-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 8 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 8) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_wide-exec_i64_load-returns : needs.mem_wide-exec_i64_load-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_wide-exec_i64_load-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 8 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 8) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let v1 = it.element-mem-2.value in
+    let n1 = word_value 8 v1 it.ranges-mem-2.value in
+    let h1 : it.idx.result + 1 ≡ a + o + 1 = omega only here in
+    let e1 : get_elem? m (a + o + 1) ≡ some v1 = sym (ap (get_elem? m) h1) ∙ it.element-mem-2.is in
+    let v2 = it.element-mem-3.value in
+    let n2 = word_value 8 v2 it.ranges-mem-3.value in
+    let h2 : it.idx.result + 2 ≡ a + o + 1 + 1 = omega only here in
+    let e2 : get_elem? m (a + o + 1 + 1) ≡ some v2 = sym (ap (get_elem? m) h2) ∙ it.element-mem-3.is in
+    let v3 = it.element-mem-4.value in
+    let n3 = word_value 8 v3 it.ranges-mem-4.value in
+    let h3 : it.idx.result + 3 ≡ a + o + 1 + 1 + 1 = omega only here in
+    let e3 : get_elem? m (a + o + 1 + 1 + 1) ≡ some v3 = sym (ap (get_elem? m) h3) ∙ it.element-mem-4.is in
+    let v4 = it.element-mem-5.value in
+    let n4 = word_value 8 v4 it.ranges-mem-5.value in
+    let h4 : it.idx.result + 4 ≡ a + o + 1 + 1 + 1 + 1 = omega only here in
+    let e4 : get_elem? m (a + o + 1 + 1 + 1 + 1) ≡ some v4 = sym (ap (get_elem? m) h4) ∙ it.element-mem-5.is in
+    let v5 = it.element-mem-6.value in
+    let n5 = word_value 8 v5 it.ranges-mem-6.value in
+    let h5 : it.idx.result + 5 ≡ a + o + 1 + 1 + 1 + 1 + 1 = omega only here in
+    let e5 : get_elem? m (a + o + 1 + 1 + 1 + 1 + 1) ≡ some v5 = sym (ap (get_elem? m) h5) ∙ it.element-mem-6.is in
+    let v6 = it.element-mem-7.value in
+    let n6 = word_value 8 v6 it.ranges-mem-7.value in
+    let h6 : it.idx.result + 6 ≡ a + o + 1 + 1 + 1 + 1 + 1 + 1 = omega only here in
+    let e6 : get_elem? m (a + o + 1 + 1 + 1 + 1 + 1 + 1) ≡ some v6 = sym (ap (get_elem? m) h6) ∙ it.element-mem-7.is in
+    let v7 = it.element-mem-8.value in
+    let n7 = word_value 8 v7 it.ranges-mem-8.value in
+    let h7 : it.idx.result + 7 ≡ a + o + 1 + 1 + 1 + 1 + 1 + 1 + 1 = omega only here in
+    let e7 : get_elem? m (a + o + 1 + 1 + 1 + 1 + 1 + 1 + 1) ≡ some v7 = sym (ap (get_elem? m) h7) ∙ it.element-mem-8.is in
+    let joined : v0 + 2 ^ 8 * (v1 + 2 ^ 8 * (v2 + 2 ^ 8 * (v3 + 2 ^ 8 * (v4 + 2 ^ 8 * (v5 + 2 ^ 8 * (v6 + 2 ^ 8 * (v7 + 2 ^ 8 * (0))))))))
+      ≡ v0 + 256 * (v1 + 256 * (v2 + 256 * (v3 + 256 * (v4 + 256 * (v5 + 256 * (v6 + 256 * (v7))))))) = omega in
+    let range : v0 + 256 * (v1 + 256 * (v2 + 256 * (v3 + 256 * (v4 + 256 * (v5 + 256 * (v6 + 256 * (v7))))))) < 2 ^ 64 =
+      omega (it.ranges-mem.value, it.ranges-mem-2.value, it.ranges-mem-3.value, it.ranges-mem-4.value, it.ranges-mem-5.value, it.ranges-mem-6.value, it.ranges-mem-7.value, it.ranges-mem-8.value) in
+    (f v0 ∷ f v1 ∷ f v2 ∷ f v3 ∷ f v4 ∷ f v5 ∷ f v6 ∷ f v7 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0,
+        drop_map_at f m (a + o + 1) e1,
+        drop_map_at f m (a + o + 1 + 1) e2,
+        drop_map_at f m (a + o + 1 + 1 + 1) e3,
+        drop_map_at f m (a + o + 1 + 1 + 1 + 1) e4,
+        drop_map_at f m (a + o + 1 + 1 + 1 + 1 + 1) e5,
+        drop_map_at f m (a + o + 1 + 1 + 1 + 1 + 1 + 1) e6,
+        drop_map_at f m (a + o + 1 + 1 + 1 + 1 + 1 + 1 + 1) e7) refl,
+      rw (n0, n1, n2, n3, n4, n5, n6, n7, it.b0.is, it.b1.is, it.b2.is, it.b3.is, it.b4.is, it.b5.is, it.b6.is, it.b7.is)
+        (ap (λ z. WasmVal.v64 (z # 64)) joined))
+
+pub mem_wide-exec_i64_store-returns-then-ea-len : needs.mem_wide-exec_i64_store-returns-then-ea-len-goal
+unfolding mem_store_bytes effective_addr encode_store_val
+mem_wide-exec_i64_store-returns-then-ea-len it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 8 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 8) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, ← payload8 it.args.val, past) refl
+
+pub mem_wide-exec_i64_store-returns : needs.mem_wide-exec_i64_store-returns-goal
+unfolding mem_store_bytes effective_addr encode_store_val write_bytes_at
+mem_wide-exec_i64_store-returns it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 8 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 8) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let s1 : a + o + 1 ≡ suc (a + o) = omega in
+    let s2 : a + o + 2 ≡ suc (suc (a + o)) = omega in
+    let s3 : a + o + 3 ≡ suc (suc (suc (a + o))) = omega in
+    let s4 : a + o + 4 ≡ suc (suc (suc (suc (a + o)))) = omega in
+    let s5 : a + o + 5 ≡ suc (suc (suc (suc (suc (a + o))))) = omega in
+    let s6 : a + o + 6 ≡ suc (suc (suc (suc (suc (suc (a + o)))))) = omega in
+    let s7 : a + o + 7 ≡ suc (suc (suc (suc (suc (suc (suc (a + o))))))) = omega in
+    rw (word_value 32 a it.ranges.base, ← payload8 it.args.val, fits,
+        it.end-mem, here, map_set, map_set, map_set, map_set, map_set, map_set, map_set, map_set, s1, s2, s3, s4, s5, s6, s7) refl
+
+pub mem_wide-exec_i64_load32_u-returns-then-ea-len : needs.mem_wide-exec_i64_load32_u-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_wide-exec_i64_load32_u-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 4 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 4) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_wide-exec_i64_load32_u-returns : needs.mem_wide-exec_i64_load32_u-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_wide-exec_i64_load32_u-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 4 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 4) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let v1 = it.element-mem-2.value in
+    let n1 = word_value 8 v1 it.ranges-mem-2.value in
+    let h1 : it.idx.result + 1 ≡ a + o + 1 = omega only here in
+    let e1 : get_elem? m (a + o + 1) ≡ some v1 = sym (ap (get_elem? m) h1) ∙ it.element-mem-2.is in
+    let v2 = it.element-mem-3.value in
+    let n2 = word_value 8 v2 it.ranges-mem-3.value in
+    let h2 : it.idx.result + 2 ≡ a + o + 1 + 1 = omega only here in
+    let e2 : get_elem? m (a + o + 1 + 1) ≡ some v2 = sym (ap (get_elem? m) h2) ∙ it.element-mem-3.is in
+    let v3 = it.element-mem-4.value in
+    let n3 = word_value 8 v3 it.ranges-mem-4.value in
+    let h3 : it.idx.result + 3 ≡ a + o + 1 + 1 + 1 = omega only here in
+    let e3 : get_elem? m (a + o + 1 + 1 + 1) ≡ some v3 = sym (ap (get_elem? m) h3) ∙ it.element-mem-4.is in
+    let joined : v0 + 2 ^ 8 * (v1 + 2 ^ 8 * (v2 + 2 ^ 8 * (v3 + 2 ^ 8 * (0)))) ≡ v0 + 256 * (v1 + 256 * (v2 + 256 * (v3))) = omega in
+    let range : v0 + 256 * (v1 + 256 * (v2 + 256 * (v3))) < 2 ^ 32 = omega (it.ranges-mem.value, it.ranges-mem-2.value, it.ranges-mem-3.value, it.ranges-mem-4.value) in
+    (f v0 ∷ f v1 ∷ f v2 ∷ f v3 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0,
+        drop_map_at f m (a + o + 1) e1,
+        drop_map_at f m (a + o + 1 + 1) e2,
+        drop_map_at f m (a + o + 1 + 1 + 1) e3) refl,
+      rw (n0, n1, n2, n3, it.b0.is, it.b1.is, it.b2.is, it.b3.is)
+        (ap (λ z. WasmVal.v64 (Bits.zext 64 (z # 32))) joined ∙ ap WasmVal.v64 (zext_word 32 64 (v0 + 256 * (v1 + 256 * (v2 + 256 * (v3)))) range)))
+
+pub mem_wide-exec_i64_load32_s-returns-then-ea-len : needs.mem_wide-exec_i64_load32_s-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_wide-exec_i64_load32_s-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 4 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 4) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_wide-exec_i64_load32_s-returns : needs.mem_wide-exec_i64_load32_s-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_wide-exec_i64_load32_s-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 4 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 4) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let v1 = it.element-mem-2.value in
+    let n1 = word_value 8 v1 it.ranges-mem-2.value in
+    let h1 : it.idx.result + 1 ≡ a + o + 1 = omega only here in
+    let e1 : get_elem? m (a + o + 1) ≡ some v1 = sym (ap (get_elem? m) h1) ∙ it.element-mem-2.is in
+    let v2 = it.element-mem-3.value in
+    let n2 = word_value 8 v2 it.ranges-mem-3.value in
+    let h2 : it.idx.result + 2 ≡ a + o + 1 + 1 = omega only here in
+    let e2 : get_elem? m (a + o + 1 + 1) ≡ some v2 = sym (ap (get_elem? m) h2) ∙ it.element-mem-3.is in
+    let v3 = it.element-mem-4.value in
+    let n3 = word_value 8 v3 it.ranges-mem-4.value in
+    let h3 : it.idx.result + 3 ≡ a + o + 1 + 1 + 1 = omega only here in
+    let e3 : get_elem? m (a + o + 1 + 1 + 1) ≡ some v3 = sym (ap (get_elem? m) h3) ∙ it.element-mem-4.is in
+    let joined : v0 + 2 ^ 8 * (v1 + 2 ^ 8 * (v2 + 2 ^ 8 * (v3 + 2 ^ 8 * (0)))) ≡ v0 + 256 * (v1 + 256 * (v2 + 256 * (v3))) = omega in
+    let range : v0 + 256 * (v1 + 256 * (v2 + 256 * (v3))) < 2 ^ 32 = omega (it.ranges-mem.value, it.ranges-mem-2.value, it.ranges-mem-3.value, it.ranges-mem-4.value) in
+    let loaded : it.w.result ≡ v0 + 256 * (v1 + 256 * (v2 + 256 * (v3))) = rw (it.w.is, it.b0.is, it.b1.is, it.b2.is, it.b3.is) refl in
+    (f v0 ∷ f v1 ∷ f v2 ∷ f v3 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0,
+        drop_map_at f m (a + o + 1) e1,
+        drop_map_at f m (a + o + 1 + 1) e2,
+        drop_map_at f m (a + o + 1 + 1 + 1) e3) refl,
+      rw (n0, n1, n2, n3)
+      (ap (λ z. WasmVal.v64 (Bits.sext 64 (z # 32))) joined ∙ ap WasmVal.v64 (sext32_64 (v0 + 256 * (v1 + 256 * (v2 + 256 * (v3)))) range)
+        ∙ ap (λ z. WasmVal.v64 ((z + z / 2147483648 * 18446744069414584320) # 64)) (sym loaded)))

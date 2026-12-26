@@ -1,0 +1,310 @@
+-- Proofs of brick `s1-export-section` (src/exports.rt, specs/ExportSection.antt).
+from RattleGenerated.Prelude use ThisTarget
+mod ExportSection {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.verified_wasm_core.types use Func, Global, Mem, Table, types-ExportDef, types-ExportKind
+from Rattle.verified_wasm_core.crate.proofs.ByteReads {𝓁} use
+    bytes_from, drop_length, drop_none, left_of, parse_name, take_of_drop, unread_rest
+from Rattle.verified_wasm_core.crate.proofs.ExportName {𝓁} use after_prefix, parse_name_unread, slice_none, slice_some
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use drop_here, fewer, no_bytes
+from Rattle.verified_wasm_core.specs.ExportSection use ExactExportSection, ExportRun
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ◌++◌, ◌&&◌, ◌∷◌
+from VerifiedWasmSpec.Validation use decode_uleb32
+from X86.Base.Bits use Byte
+from X86.Init use none, some, ◌#◌
+use X86.Std.Nat
+from native.List use get_elem?
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from Rattle.verified_wasm_core.crate.proofs.ExportWalk {𝓁} use
+    Run, taken, kind_of, run, run_one, after_name, by_name, step_by_name, no_bytes_left, get_take, get_drop, get_split, only_one, taken_at, taken_not, cond_none, one_entry, kind_none, halves
+
+pub exports-is_taken-returns-then-len-eq1-clause-found : needs.exports-is_taken-returns-then-len-eq1-clause-found-goal
+exports-is_taken-returns-then-len-eq1-clause-found it =
+    λ yes.
+      let compared = it.eq.ensures.value in
+      let copy : it.as_slice.result.now ≡ it.element-seen.value.name = it.as_slice.ensures.value in
+      let equal : it.as_slice.result.now ≡ it.args.name.now =
+        (same_bytes it.as_slice.result.now it.args.name.now).0 (sym compared ∙ yes) in
+      (it.element-seen.value, 0, it.element-seen.is, sym copy ∙ equal)
+
+pub exports-is_taken-returns-then-len-eq1-clause-missing : needs.exports-is_taken-returns-then-len-eq1-clause-missing-goal
+exports-is_taken-returns-then-len-eq1-clause-missing it =
+    λ no i e got same.
+      let compared = it.eq.ensures.value in
+      let size : length it.args.seen.now ≡ 1 = omega only (it.len-2.ensures.value, it.if-len-eq1.is) in
+      let is_it = only_one it.args.seen.now i it.element-seen.value e size it.element-seen.is got in
+      let copy : it.as_slice.result.now ≡ it.element-seen.value.name = it.as_slice.ensures.value in
+      let equal : it.as_slice.result.now ≡ it.args.name.now = copy ∙ ap (λ x. x.name) (sym is_it) ∙ same in
+      let yes = (same_bytes it.as_slice.result.now it.args.name.now).1 equal in
+      absurd (cc only (compared, yes, no))
+
+pub exports-is_taken-returns-then-is_taken-clause-found : needs.exports-is_taken-returns-then-is_taken-clause-found-goal
+exports-is_taken-returns-then-is_taken-clause-found it =
+    λ _.
+      let sub = it.is_taken.ensures.found it.if-is_taken.is in
+      let cut : it.index.result.now ≡ take it.half.result it.args.seen.now = it.index.ensures.value in
+      let got = rw cut at sub.2 in
+      (sub.0, sub.1, get_take it.args.seen.now it.half.result sub.1 sub.0 got, sub.3)
+
+pub exports-is_taken-returns-clause-found : needs.exports-is_taken-returns-clause-found-goal
+exports-is_taken-returns-clause-found it =
+    λ yes.
+      let sub = it.is_taken-2.ensures.found yes in
+      let cut : it.index-2.result.now ≡ drop it.half.result it.args.seen.now = it.index-2.ensures.value in
+      let got = rw cut at sub.2 in
+      let at = get_drop it.args.seen.now it.half.result sub.1 sub.0 got in
+      (sub.0, at.0, at.1, sub.3)
+
+pub exports-is_taken-returns-clause-missing : needs.exports-is_taken-returns-clause-missing-goal
+exports-is_taken-returns-clause-missing it =
+    λ no i e got.
+      let low : it.is_taken.result ≡ false = it.if-is_taken.is in
+      let cut : it.index.result.now ≡ take it.half.result it.args.seen.now = it.index.ensures.value in
+      let cut2 : it.index-2.result.now ≡ drop it.half.result it.args.seen.now = it.index-2.ensures.value in
+      elim (get_split it.args.seen.now it.half.result i e got) [
+        | inl found ↦ it.is_taken.ensures.missing low found.0 e (rw (sym cut) at found.1)
+        | inr found ↦ it.is_taken-2.ensures.missing no found.0 e (rw (sym cut2) at found.1)
+      ]
+
+-- ---- `export_run`
+
+pub exports-export_run-returns-then-count-gt1-clause-exact :
+    needs.exports-export_run-returns-then-count-gt1-clause-exact-goal
+exports-export_run-returns-then-count-gt1-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in let count = it.args.count in
+    let half = it.half.result in
+    let rest = drop pos body in
+    let low : half ≤ count = omega only (it.half.is, it.if-count-gt1.is) in
+    let split = halves count half rest it.args.seen low in
+    let first = it.export_run.ensures.exact in
+    elim it.match-export_run.branch [
+      | inl way ↦
+          let all = way.in-Some.field-0.0 in let next = way.in-Some.field-0.1 in
+          let done : run half rest it.args.seen ≡ Some (all, drop next body) = rw way.in-Some.is at first in
+          let second = way.export_run-in-Some.ensures.exact in
+          rw way.value-2-is (split ∙ rw done second)
+      | inr way ↦
+          let done : run half rest it.args.seen ≡ None = rw way.in-None.is at first in
+          rw way.value-2-is (split ∙ rw done refl)
+    ]
+
+pub exports-export_run-returns-else-decode_name-clause-exact :
+    needs.exports-export_run-returns-else-decode_name-clause-exact-goal
+exports-export_run-returns-else-decode_name-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in
+    let one : it.args.count ≡ 1 = omega only (it.if-count-eq0.is, it.if-count-gt1.is) in
+    let unread = slice_none body pos it.decode_name-name.result it.decode_name-name.ensures.value
+      it.in-None-decode_name.is in
+    one_entry it.args.count (drop pos body) it.args.seen None one (rw unread refl)
+
+pub exports-export_run-returns-then-is_taken-clause-exact :
+    needs.exports-export_run-returns-then-is_taken-clause-exact-goal
+exports-export_run-returns-then-is_taken-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in let seen = it.args.seen in
+    let name = it.in-Some-decode_name.field-0.0 in let after = it.in-Some-decode_name.field-0.1 in
+    let read = slice_some body pos it.decode_name-name.result name after it.decode_name-name.ensures.value
+      it.in-Some-decode_name.is in
+    let one : it.args.count ≡ 1 = omega only (it.if-count-eq0.is, it.if-count-gt1.is) in
+    one_entry it.args.count (drop pos body) seen None one (rw read.0 (elim it.after-if-after-len-2.branch [
+      | inl way ↦
+          let size : length (drop after body) ≡ length body - after = drop_length body after in
+          let empty : drop after body ≡ [] = no_bytes_left (drop after body) (omega only (size, way.if-after-len.is, it.len.ensures.value)) in
+          rw empty (cond_none (taken seen name))
+      | inr way ↦
+          let found = way.is_taken.ensures.found way.if-is_taken.is in
+          let cut : way.as_slice.result.now ≡ seen = way.as_slice.ensures.value in
+          let same_name : way.as_slice-else-after-len.result.now ≡ name = way.as_slice-else-after-len.ensures.value in
+          let yes : taken seen name ≡ true =
+            taken_at seen found.1 found.0 name (rw cut at found.2) (found.3 ∙ same_name) in
+          rw yes refl
+    ]))
+
+-- What the two later failures and the success share: the name is new and a kind byte follows it.
+pub at_kind : (body : List ℕ) (pos after b : ℕ) (name : List ℕ) (seen : List types-ExportDef)
+    → parse_name (drop pos body) ≡ Some (name, drop after body) → taken seen name ≡ false
+    → get_elem? body after ≡ Some b
+    → by_name (parse_name (drop pos body)) seen ≡ after_name name (b ∷ drop (after + 1) body) seen
+at_kind body pos after b name seen read new_name found =
+    let next : after + 1 ≡ suc after = omega in
+    let shape : drop after body ≡ b ∷ drop (after + 1) body =
+      drop_here body after b found ∙ ap (λ k. b ∷ drop k body) (sym next) in
+    rw (read, new_name, shape) refl
+
+pub exports-export_run-returns-in_default-clause-exact :
+    needs.exports-export_run-returns-in_default-clause-exact-goal
+exports-export_run-returns-in_default-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in let seen = it.args.seen in
+    let name = it.in-Some-decode_name.field-0.0 in let after = it.in-Some-decode_name.field-0.1 in
+    let b = it.element-body.value in
+    let read = slice_some body pos it.decode_name-name.result name after it.decode_name-name.ensures.value
+      it.in-Some-decode_name.is in
+    let one : it.args.count ≡ 1 = omega only (it.if-count-eq0.is, it.if-count-gt1.is) in
+    let cut : it.as_slice.result.now ≡ seen = it.as_slice.ensures.value in
+    let same_name : it.as_slice-else-after-len.result.now ≡ name = it.as_slice-else-after-len.ensures.value in
+    let new_name : taken seen name ≡ false = taken_not seen name (λ i e got same.
+      it.is_taken.ensures.missing it.if-is_taken.is i e (rw (sym cut) at got) (same ∙ sym same_name)) in
+    let at = at_kind body pos after b name seen read.0 new_name it.element-body.is in
+    let none_of = it.in_default.is in
+    let unknown = kind_none b none_of.0 none_of.1.0 none_of.1.1.0 none_of.1.1.1.0 in
+    one_entry it.args.count (drop pos body) seen None one (at ∙ rw unknown refl)
+
+pub exports-export_run-returns-else-uleb_at-clause-exact :
+    needs.exports-export_run-returns-else-uleb_at-clause-exact-goal
+exports-export_run-returns-else-uleb_at-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in let seen = it.args.seen in
+    let name = it.in-Some-decode_name.field-0.0 in let after = it.in-Some-decode_name.field-0.1 in
+    let b = it.element-body.value in
+    let read = slice_some body pos it.decode_name-name.result name after it.decode_name-name.ensures.value
+      it.in-Some-decode_name.is in
+    let one : it.args.count ≡ 1 = omega only (it.if-count-eq0.is, it.if-count-gt1.is) in
+    let cut : it.as_slice.result.now ≡ seen = it.as_slice.ensures.value in
+    let same_name : it.as_slice-else-after-len.result.now ≡ name = it.as_slice-else-after-len.ensures.value in
+    let new_name : taken seen name ≡ false = taken_not seen name (λ i e got same.
+      it.is_taken.ensures.missing it.if-is_taken.is i e (rw (sym cut) at got) (same ∙ sym same_name)) in
+    let at = at_kind body pos after b name seen read.0 new_name it.element-body.is in
+    let kind_ok : ◌≡◌ {A = Option types-ExportKind} (kind_of b) (Some it.match-body.kind) = elim it.match-body.branch [
+      | inl way ↦ rw (way.in_0.is, way.kind-is) refl
+      | inr (inl way) ↦ rw (way.in_1.is, way.kind-is) refl
+      | inr (inr (inl way)) ↦ rw (way.in_2.is, way.kind-is) refl
+      | inr (inr (inr way)) ↦ rw (way.in_3.is, way.kind-is) refl
+    ] in
+    let unread : decode_uleb32 (bytes_from body (after + 1)) ≡ none =
+      unread_rest 5 32 body (after + 1) it.uleb_at-index.result it.uleb_at-index.ensures.exact it.in-None-uleb_at.is in
+    let unread2 : decode_uleb32 (map (λ b. b # 8) (drop (after + 1) body)) ≡ none = unread in
+    one_entry it.args.count (drop pos body) seen None one (at ∙ rw (kind_ok, unread2) refl)
+
+pub exports-export_run-returns-clause-exact : needs.exports-export_run-returns-clause-exact-goal
+exports-export_run-returns-clause-exact it =
+    let body = it.args.body.now in let pos = it.args.pos in let seen = it.args.seen in
+    let name = it.in-Some-decode_name.field-0.0 in let after = it.in-Some-decode_name.field-0.1 in
+    let b = it.element-body.value in
+    let read = slice_some body pos it.decode_name-name.result name after it.decode_name-name.ensures.value
+      it.in-Some-decode_name.is in
+    let one : it.args.count ≡ 1 = omega only (it.if-count-eq0.is, it.if-count-gt1.is) in
+    let cut : it.as_slice.result.now ≡ seen = it.as_slice.ensures.value in
+    let same_name : it.as_slice-else-after-len.result.now ≡ name = it.as_slice-else-after-len.ensures.value in
+    let new_name : taken seen name ≡ false = taken_not seen name (λ i e got same.
+      it.is_taken.ensures.missing it.if-is_taken.is i e (rw (sym cut) at got) (same ∙ sym same_name)) in
+    let at = at_kind body pos after b name seen read.0 new_name it.element-body.is in
+    let kind_ok : ◌≡◌ {A = Option types-ExportKind} (kind_of b) (Some it.match-body.kind) = elim it.match-body.branch [
+      | inl way ↦ rw (way.in_0.is, way.kind-is) refl
+      | inr (inl way) ↦ rw (way.in_1.is, way.kind-is) refl
+      | inr (inr (inl way)) ↦ rw (way.in_2.is, way.kind-is) refl
+      | inr (inr (inr way)) ↦ rw (way.in_3.is, way.kind-is) refl
+    ] in
+    let index = it.in-Some-uleb_at.field-0.0 in let next = it.in-Some-uleb_at.field-0.1 in
+    let bounds = it.uleb_at-index.ensures.bounded index next it.in-Some-uleb_at.is in
+    let is_read : decode_uleb32 (map (λ b. b # 8) (drop (after + 1) body)) ≡ some (index, bytes_from body next) =
+      it.uleb_at-index.ensures.exact.0 index next it.in-Some-uleb_at.is in
+    let skipped : drop (length (drop (after + 1) body) - length (bytes_from body next)) (drop (after + 1) body)
+        ≡ drop next body =
+      after_prefix body (after + 1) next bounds.1 bounds.2 in
+    let pushed : it.borrow-push.new ≡ seen ++ [ record { name = name; kind = it.match-body.kind; index = index } ] =
+      it.push.ensures.value in
+    one_entry it.args.count (drop pos body) seen (Some (it.borrow-push.new, drop next body)) one
+      (at ∙ rw (kind_ok, is_read, skipped, sym pushed) refl)
+
+-- ---- The section
+
+abbrev pub count_of : List ℕ → ℕ
+count_of body = elim (decode_uleb32 (map (λ b. b # 8) body)) [ none ↦ 1 | some (count, _) ↦ count ]
+
+abbrev pub entries_of : List ℕ → List ℕ
+entries_of body = elim (decode_uleb32 (map (λ b. b # 8) body)) [
+    | none ↦ []
+    | some (_, tail) ↦ drop (length body - length tail) body
+  ]
+
+-- What `ExactExportSection` asks, once the run over the section body is known.
+pub section_spec : (raw : List ℕ) (start end : ℕ) (result : Option (List types-ExportDef)) (body : List ℕ) (ran : Run)
+    → body ≡ take (end - start) (drop start raw) → run (count_of body) (entries_of body) [] ≡ ran
+    → ((es : List types-ExportDef) → result ≡ Some es → ran ≡ Some (es, []))
+    → ((es : List types-ExportDef) → ran ≡ Some (es, []) → result ≡ Some es)
+    → ExactExportSection raw start end result
+section_spec raw start end result body ran shape is there back =
+    let here : run (count_of (take (end - start) (drop start raw))) (entries_of (take (end - start) (drop start raw))) []
+        ≡ ran = rw shape at is in
+    (λ es found. here ∙ there es found, λ es found. back es (sym here ∙ found))
+
+pub slice_shape : (raw : List ℕ) (start end : ℕ) → start ≤ end
+    → drop start (take end raw) ≡ take (end - start) (drop start raw)
+slice_shape raw start end low =
+    let whole : start + (end - start) ≡ end = omega only low in
+    sym (take_of_drop raw start (end - start) ∙ ap (λ k. drop start (take k raw)) whole)
+
+pub exports-decode_export_section-returns-else-uleb_at : needs.exports-decode_export_section-returns-else-uleb_at-goal
+exports-decode_export_section-returns-else-uleb_at it =
+    let body = it.index-body.result.now in
+    let cut : body ≡ drop it.args.start (take it.args.end it.args.bytes.now) = it.index-body.ensures.value in
+    let shape = cut ∙ slice_shape it.args.bytes.now it.args.start it.args.end it.requires.0 in
+    let unread0 : decode_uleb32 (bytes_from body 0) ≡ none =
+      unread_rest 5 32 body 0 it.uleb_at-count.result it.uleb_at-count.ensures.exact it.in-None.is in
+    let same : drop 0 body ≡ body = drop_none body in
+    let unread : decode_uleb32 (map (λ b. b # 8) body) ≡ none = rw same at unread0 in
+    let no_name : parse_name [] ≡ None = parse_name_unread [] (no_bytes 5 32) in
+    let nothing : run 1 [] [] ≡ None = run_one [] [] ∙ step_by_name [] [] ∙ rw no_name refl in
+    let ran : run (count_of body) (entries_of body) [] ≡ None = rw unread nothing in
+    section_spec it.args.bytes.now it.args.start it.args.end None body None shape ran
+      (λ es found. absurd (cc only found)) (λ es found. absurd (cc only found))
+
+pub exports-decode_export_section-returns : needs.exports-decode_export_section-returns-goal
+exports-decode_export_section-returns it =
+    let raw = it.args.bytes.now in let start = it.args.start in let end = it.args.end in
+    let body = it.index-body.result.now in
+    let count = it.in-Some.field-0.0 in let first = it.in-Some.field-0.1 in
+    let cut : body ≡ drop start (take end raw) = it.index-body.ensures.value in
+    let shape = cut ∙ slice_shape raw start end it.requires.0 in
+    let bounds = it.uleb_at-count.ensures.bounded count first it.in-Some.is in
+    let same : drop 0 body ≡ body = drop_none body in
+    let read0 : decode_uleb32 (bytes_from body 0) ≡ some (count, bytes_from body first) =
+      it.uleb_at-count.ensures.exact.0 count first it.in-Some.is in
+    let read : decode_uleb32 (map (λ b. b # 8) body) ≡ some (count, bytes_from body first) = rw same at read0 in
+    let skipped0 : drop (length (drop 0 body) - length (bytes_from body first)) (drop 0 body) ≡ drop first body =
+      after_prefix body 0 first bounds.1 bounds.2 in
+    let skipped : drop (length body - length (bytes_from body first)) body ≡ drop first body = rw same at skipped0 in
+    let empty : it.new.result ≡ [] = it.new.ensures.value in
+    let exact = it.export_run.ensures.exact in
+    let counted : count_of body ≡ count = rw read refl in
+    let placed : entries_of body ≡ drop first body = rw read skipped in
+    let lined : run (count_of body) (entries_of body) [] ≡ run count (drop first body) it.new.result =
+      rw (counted, placed, empty) refl in
+    elim it.match-export_run.branch [
+      | inl way ↦
+          let all = way.in-Some-export_run.field-0.0 in let next = way.in-Some-export_run.field-0.1 in
+          let done : run count (drop first body) it.new.result ≡ Some (all, drop next body) =
+            rw way.in-Some-export_run.is at exact in
+          let inside = it.export_run.ensures.inside all next way.in-Some-export_run.is in
+          let size : length (drop next body) ≡ length body - next = drop_length body next in
+          rw way.value-2-is (elim way.if-next-len.branch [
+            | inl full ↦
+                let none_left : drop next body ≡ [] =
+                  no_bytes_left (drop next body) (omega only (size, full.if-next-len.is, way.len.ensures.value)) in
+                rw full.value-is
+                  (section_spec raw start end (Some all) body (Some (all, [])) shape
+                    (lined ∙ done ∙ rw none_left refl)
+                    (λ es found. let e : all ≡ es = cc only found in rw e refl)
+                    (λ es found. cc only found))
+            | inr short ↦
+                rw short.value-is
+                  (section_spec raw start end None body (Some (all, drop next body)) shape (lined ∙ done)
+                    (λ es found. absurd (cc only found))
+                    (λ es found.
+                      let both : ◌≡◌ {A = List types-ExportDef × List ℕ} (all, drop next body) (es, []) = cc only found in
+                      let left : drop next body ≡ [] = ap (λ x. x.1) both in
+                      let zero_left : length (drop next body) ≡ 0 = ap length left in
+                      absurd (short.if-next-len.is (omega only (size, zero_left, inside, way.len.ensures.value)))))
+          ])
+      | inr way ↦
+          let done : run count (drop first body) it.new.result ≡ None = rw way.in-None-export_run.is at exact in
+          rw way.value-2-is
+            (section_spec raw start end None body None shape (lined ∙ done)
+              (λ es found. absurd (cc only found)) (λ es found. absurd (cc only found)))
+    ]

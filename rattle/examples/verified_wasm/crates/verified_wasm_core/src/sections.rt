@@ -1,0 +1,69 @@
+//! Stage 1 vector sections of the binary format (W3C Core 2.0 §5.5).
+use crate::leb128::decode_u32_leb128;
+use crate::prefix::uleb_prefix;
+use crate::types::DecodeErr;
+
+ghost { from Rattle.verified_wasm_core.specs.Sections use U32Appended, ExactFuncSection };
+
+/// Append `n` numbers of a vector. It halves the count, so the stack stays 32 frames deep for any `u32`.
+fn u32_elems_into(bytes: &[u8], pos: usize, end: usize, n: u32, out: &mut Vec<u32>) -> Option<usize>
+    requires { (pos ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { U32Appended bytes.now pos end n out.old out.new result }
+    ensures cursor { (next : ℕ) → result ≡ Some next → (pos ≤ next) × (next ≤ end) }
+{
+    if n == 0 {
+        return Some(pos);
+    }
+    if n == 1 {
+        let item = match uleb_prefix(bytes, pos, end, 5, 32) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        out.push(item.0);
+        return Some(item.1);
+    }
+    let half = n / 2;
+    let mid = match u32_elems_into(bytes, pos, end, half, out) {
+        Some(next) => next,
+        None => return None,
+    };
+    u32_elems_into(bytes, mid, end, n - half, out)
+}
+
+/// Brick `s1-func-section`: the body of Section 3 is one vector of type indices and nothing else.
+pub fn decode_func_section(bytes: &[u8], start: usize, end: usize) -> Option<Vec<u32>>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { ExactFuncSection bytes.now start end result }
+{
+    let header = match uleb_prefix(bytes, start, end, 5, 32) {
+        Some(parsed) => parsed,
+        None => return None,
+    };
+    let mut out = Vec::new();
+    let next = match u32_elems_into(bytes, header.1, end, header.0, &mut out) {
+        Some(cursor) => cursor,
+        None => return None,
+    };
+    if next != end {
+        return None;
+    }
+    Some(out)
+}
+
+/// The error of a rejected vector of indices: the first number that does not read, else the section's bounds.
+pub fn index_vector_error(bytes: &[u8]) -> DecodeErr {
+    let (count, mut pos) = match decode_u32_leb128(bytes, 0) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let mut i: u32 = 0;
+    while i < count {
+        let (_, next) = match decode_u32_leb128(bytes, pos) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        pos = next;
+        i += 1;
+    }
+    DecodeErr::SectionOrderOrBounds
+}

@@ -1,0 +1,160 @@
+-- s2-mem-alloc-init: the code against the initial memory built from the frozen `mem_store_bytes`.
+from RattleGenerated.Prelude use ThisTarget
+mod MemInit {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.MemBytes use length_map
+from Rattle.verified_wasm_core.crate.proofs.MemListFacts use clones_same, take_all, zeros
+from Rattle.verified_wasm_core.crate.proofs.MemInitFacts use
+    compose_failed, compose_ok, fold_one, init_failed, init_ok, init_over, min_of, one_segment, segment_step,
+    segment_stored, segment_trapped
+from RattleGenerated.Prelude use Ok
+from Rattle.verified_wasm_core.specs.MemInit use AppliesSegments, ValidInitialMemory
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from VerifiedWasmSpec.Semantics use Result, zero_bytes
+from X86.Init use Bool, List, [], false, true, inl, inr, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.List
+from native.List use drop, length, replicate, take
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub mem_init-apply_segments-returns-then-start-len : needs.mem_init-apply_segments-returns-then-start-len-goal
+mem_init-apply_segments-returns-then-start-len it =
+    let f = λ (b : ℕ). b # 8 in
+    let old = it.args.mem.old in
+    let datas = it.args.datas.now in
+    let seg = it.element-datas.value in
+    let over : length old < seg.offset + length seg.bytes =
+      elim it.after-if-n-len-then-hi-eq1.branch [
+        | inl way ↦ omega (way.if-n-len.is, it.len-n.ensures.value, it.len.ensures.value)
+        | inr way ↦ omega (way.if-start-len.is, way.if-n-len.is, way.len-else-n-len.ensures.value,
+              it.len-n.ensures.value, it.start.is)
+      ] in
+    let one : take (it.args.hi - it.args.lo) (drop it.args.lo datas) ≡ [ seg ] =
+      ap (λ n. take n (drop it.args.lo datas)) it.if-hi-eq1.is ∙ one_segment datas it.args.lo it.element-datas.is in
+    let trapped = ap (List.foldl segment_step (Result.ok (List.map f old))) one ∙ fold_one seg (List.map f old)
+      ∙ segment_trapped old seg.bytes seg.offset (omega it.ranges-seg.seg-offset) over in
+    trapped
+
+pub mem_init-apply_segments-returns-then-hi-eq1 : needs.mem_init-apply_segments-returns-then-hi-eq1-goal
+mem_init-apply_segments-returns-then-hi-eq1 it =
+    let f = λ (b : ℕ). b # 8 in
+    let old = it.args.mem.old in
+    let datas = it.args.datas.now in
+    let seg = it.element-datas.value in
+    let n = it.len-n.result in
+    let start = it.start.result in
+    let at : start ≡ seg.offset = it.start.is in
+    let size : n ≡ length seg.bytes = it.len-n.ensures.value in
+    let inside : seg.offset + length seg.bytes ≤ length old =
+      omega (it.if-n-len.is, it.if-start-len.is, it.len-else-n-len.ensures.value, at, size) in
+    let written : it.borrow-copy_from_slice.new ≡ seg.bytes = it.copy_from_slice.ensures.value ∙ it.deref.ensures.value in
+    let after : it.split_at_mut-dst.result.1.new ≡ drop (length seg.bytes) (drop seg.offset old) =
+      it.end-value-field-1 ∙ it.split_at_mut-dst.ensures.rest
+        ∙ (λ i. drop (size i) (it.split_at_mut-tail.ensures.rest i))
+        ∙ ap (λ k. drop (length seg.bytes) (drop k old)) at in
+    let front : it.split_at_mut-tail.result.0.new ≡ take seg.offset old =
+      it.end-value-field-0 ∙ it.split_at_mut-tail.ensures.front ∙ ap (λ k. take k old) at in
+    let back : it.split_at_mut-tail.result.1.new ≡ seg.bytes ++ drop (length seg.bytes) (drop seg.offset old) =
+      it.end-tail ∙ it.split_at_mut-dst.ensures.writes_back ∙ (λ i. (it.end-dst ∙ written) i ++ after i) in
+    let new : it.args.mem.new ≡ take seg.offset old ++ (seg.bytes ++ drop (length seg.bytes) (drop seg.offset old)) =
+      it.end-mem ∙ it.split_at_mut-tail.ensures.writes_back ∙ (λ i. front i ++ back i) in
+    let one : take (it.args.hi - it.args.lo) (drop it.args.lo datas) ≡ [ seg ] =
+      ap (λ k. take k (drop it.args.lo datas)) it.if-hi-eq1.is ∙ one_segment datas it.args.lo it.element-datas.is in
+    let stored = ap (List.foldl segment_step (Result.ok (List.map f old))) one ∙ fold_one seg (List.map f old)
+      ∙ segment_stored old seg.bytes seg.offset (omega it.ranges-seg.seg-offset) inside
+      ∙ ap (λ xs. Result.ok (List.map f xs)) (sym new) in
+    stored
+
+pub mem_init-apply_segments-returns-then-not-apply_segments : needs.mem_init-apply_segments-returns-then-not-apply_segments-goal
+mem_init-apply_segments-returns-then-not-apply_segments it =
+    let datas = it.args.datas.now in
+    let mid = it.mid.result in
+    let low : it.args.lo ≤ mid = omega it.mid.is in
+    let high : mid ≤ it.args.hi = omega (it.mid.is, it.requires.ordered) in
+    let first = subst (λ r. Rattle.verified_wasm_core.specs.MemInit.AppliesSegments datas it.args.lo mid it.args.mem.old
+          it.borrow-apply_segments.new r) it.if-not-apply_segments.is it.apply_segments.ensures.value in
+    compose_failed datas it.args.lo mid it.args.hi it.args.mem.old it.args.mem.new low high first
+
+pub mem_init-apply_segments-returns : needs.mem_init-apply_segments-returns-goal
+mem_init-apply_segments-returns it =
+    let datas = it.args.datas.now in
+    let mid = it.mid.result in
+    let low : it.args.lo ≤ mid = omega it.mid.is in
+    let high : mid ≤ it.args.hi = omega (it.mid.is, it.requires.ordered) in
+    let first = subst (λ r. AppliesSegments datas it.args.lo mid it.args.mem.old it.borrow-apply_segments.new r)
+          it.if-not-apply_segments.is it.apply_segments.ensures.value in
+    rw (it.end-mem) (compose_ok datas it.args.lo mid it.args.hi it.args.mem.old it.borrow-apply_segments.new _ _
+      low high first it.apply_segments-2.ensures.value)
+
+pub mem_init-init_linear_memory-returns-then-min_pages-max_pages : needs.mem_init-init_linear_memory-returns-then-min_pages-max_pages-goal
+mem_init-init_linear_memory-returns-then-min_pages-max_pages it =
+    let m = it.args.mod_ref.now in
+    let pages : min_of m.memory ≡ it.match-memory.min_pages =
+      elim it.match-memory.branch [
+        | inl way ↦ ap min_of way.in-Some.is ∙ sym way.min_pages-is
+        | inr way ↦ ap min_of way.in-None.is ∙ sym way.min_pages-is
+      ] in
+    init_over m it.args.max_pages (omega (pages, it.if-min_pages-max_pages.is))
+
+pub mem_init-init_linear_memory-returns-then-not-apply_segments : needs.mem_init-init_linear_memory-returns-then-not-apply_segments-goal
+mem_init-init_linear_memory-returns-then-not-apply_segments it =
+    let m = it.args.mod_ref.now in
+    let max = it.args.max_pages in
+    let pages : min_of m.memory ≡ it.match-memory.min_pages =
+      elim it.match-memory.branch [
+        | inl way ↦ ap min_of way.in-Some.is ∙ sym way.min_pages-is
+        | inr way ↦ ap min_of way.in-None.is ∙ sym way.min_pages-is
+      ] in
+    let size = min_of m.memory * 65536 in
+    let asked : it.match-memory.min_pages * 65536 ≡ size = ap (λ k. k * 65536) (sym pages) in
+    let grown = it.resize.ensures.value in
+    let empty : length it.new-mem.result ≡ 0 = ap length it.new-mem.ensures.value in
+    let taken : take (it.match-memory.min_pages * 65536) it.new-mem.result ≡ [] =
+      ap (take (it.match-memory.min_pages * 65536)) it.new-mem.ensures.value
+        ∙ take_all [] (it.match-memory.min_pages * 65536) (omega empty) in
+    let count : it.match-memory.min_pages * 65536 - length it.new-mem.result ≡ size = omega (empty, asked) in
+    let filled : grown.0 ≡ replicate size 0 = clones_same _ grown.0 grown.1 ∙ ap (λ k. replicate k 0) count in
+    let zeroed : it.deref_mut.result.old ≡ replicate size 0 =
+      it.deref_mut.ensures.before ∙ grown.2 ∙ (λ i. taken i ++ filled i) in
+    let model : List.map (λ (b : ℕ). b # 8) it.deref_mut.result.old ≡ zero_bytes size =
+      ap (List.map (λ b. b # 8)) zeroed ∙ zeros size in
+    let fits : min_of m.memory ≤ max = omega (pages, it.if-min_pages-max_pages.is) in
+    let ran = subst (λ r. AppliesSegments it.deref.result.now 0 it.len.result it.deref_mut.result.old it.deref_mut.result.new r)
+          it.if-not-apply_segments.is it.apply_segments.ensures.value in
+    let counted = subst (λ k. AppliesSegments it.deref.result.now 0 k it.deref_mut.result.old it.deref_mut.result.new false)
+          it.len.ensures.value ran in
+    let applied = subst (λ d. AppliesSegments d 0 (length m.datas) it.deref_mut.result.old it.deref_mut.result.new false)
+          it.deref.ensures.value counted in
+    init_failed m max it.deref_mut.result.old it.deref_mut.result.new fits model applied
+
+pub mem_init-init_linear_memory-returns : needs.mem_init-init_linear_memory-returns-goal
+mem_init-init_linear_memory-returns it =
+    let m = it.args.mod_ref.now in
+    let max = it.args.max_pages in
+    let pages : min_of m.memory ≡ it.match-memory.min_pages =
+      elim it.match-memory.branch [
+        | inl way ↦ ap min_of way.in-Some.is ∙ sym way.min_pages-is
+        | inr way ↦ ap min_of way.in-None.is ∙ sym way.min_pages-is
+      ] in
+    let size = min_of m.memory * 65536 in
+    let asked : it.match-memory.min_pages * 65536 ≡ size = ap (λ k. k * 65536) (sym pages) in
+    let grown = it.resize.ensures.value in
+    let empty : length it.new-mem.result ≡ 0 = ap length it.new-mem.ensures.value in
+    let taken : take (it.match-memory.min_pages * 65536) it.new-mem.result ≡ [] =
+      ap (take (it.match-memory.min_pages * 65536)) it.new-mem.ensures.value
+        ∙ take_all [] (it.match-memory.min_pages * 65536) (omega empty) in
+    let count : it.match-memory.min_pages * 65536 - length it.new-mem.result ≡ size = omega (empty, asked) in
+    let filled : grown.0 ≡ replicate size 0 = clones_same _ grown.0 grown.1 ∙ ap (λ k. replicate k 0) count in
+    let zeroed : it.deref_mut.result.old ≡ replicate size 0 =
+      it.deref_mut.ensures.before ∙ grown.2 ∙ (λ i. taken i ++ filled i) in
+    let model : List.map (λ (b : ℕ). b # 8) it.deref_mut.result.old ≡ zero_bytes size =
+      ap (List.map (λ b. b # 8)) zeroed ∙ zeros size in
+    let fits : min_of m.memory ≤ max = omega (pages, it.if-min_pages-max_pages.is) in
+    let ran = subst (λ r. AppliesSegments it.deref.result.now 0 it.len.result it.deref_mut.result.old it.deref_mut.result.new r)
+          it.if-not-apply_segments.is it.apply_segments.ensures.value in
+    let counted = subst (λ k. AppliesSegments it.deref.result.now 0 k it.deref_mut.result.old it.deref_mut.result.new true)
+          it.len.ensures.value ran in
+    let applied = subst (λ d. AppliesSegments d 0 (length m.datas) it.deref_mut.result.old it.deref_mut.result.new true)
+          it.deref.ensures.value counted in
+    subst (λ xs. ValidInitialMemory m max (Ok xs)) it.deref_mut.ensures.after
+      (init_ok m max it.deref_mut.result.old it.deref_mut.result.new fits model applied)

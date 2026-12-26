@@ -1,0 +1,190 @@
+//! Stage 1 brick `s1-type-section`: Section 1 is one vector of function types (W3C Core 2.0 §5.3.6 and §5.5.4).
+use crate::decoder::decode_enabled_valtype;
+use crate::leb128::{decode_u32_leb128, read_u8};
+use crate::prefix::uleb_prefix;
+use crate::types::{DecodeErr, EngineConfig, FuncTypeDef, ValType};
+
+ghost { from Rattle.verified_wasm_core.specs.TypeSection use ValsAppended, FnsAppended, ExactTypeSection };
+ghost { from Rattle.verified_wasm_core.types use types-FuncTypeDef as ModelFuncType };
+
+pub type WasmFuncType = FuncTypeDef;
+
+/// Append `n` value types. It halves the count, so the stack stays 32 frames deep for any `u32`.
+fn valtypes_into(bytes: &[u8], pos: usize, end: usize, n: u32, out: &mut Vec<ValType>) -> Option<usize>
+    requires { (pos ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { ValsAppended bytes.now pos end n out.old out.new result }
+    ensures cursor { (next : ℕ) → result ≡ Some next → (pos ≤ next) × (next ≤ end) }
+{
+    if n == 0 {
+        return Some(pos);
+    }
+    if n == 1 {
+        if pos == end {
+            return None;
+        }
+        let b = bytes[pos];
+        let ty = if b == 0x7F {
+            ValType::I32
+        } else if b == 0x7E {
+            ValType::I64
+        } else if b == 0x7D {
+            ValType::F32
+        } else if b == 0x7C {
+            ValType::F64
+        } else if b == 0x7B {
+            ValType::V128
+        } else {
+            return None;
+        };
+        out.push(ty);
+        return Some(pos + 1);
+    }
+    let half = n / 2;
+    let mid = match valtypes_into(bytes, pos, end, half, out) {
+        Some(next) => next,
+        None => return None,
+    };
+    valtypes_into(bytes, mid, end, n - half, out)
+}
+
+/// Append `n` function types: `0x60`, the vector of parameters, the vector of results.
+fn functypes_into(bytes: &[u8], pos: usize, end: usize, n: u32, out: &mut Vec<WasmFuncType>) -> Option<usize>
+    requires { (pos ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { FnsAppended bytes.now pos end n out.old out.new result }
+    ensures cursor { (next : ℕ) → result ≡ Some next → (pos ≤ next) × (next ≤ end) }
+{
+    if n == 0 {
+        return Some(pos);
+    }
+    if n == 1 {
+        if pos == end {
+            return None;
+        }
+        if bytes[pos] != 0x60 {
+            return None;
+        }
+        let params_header = match uleb_prefix(bytes, pos + 1, end, 5, 32) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        let mut params = Vec::new();
+        let after_params = match valtypes_into(bytes, params_header.1, end, params_header.0, &mut params) {
+            Some(next) => next,
+            None => return None,
+        };
+        let results_header = match uleb_prefix(bytes, after_params, end, 5, 32) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        let mut results = Vec::new();
+        let after_results = match valtypes_into(bytes, results_header.1, end, results_header.0, &mut results) {
+            Some(next) => next,
+            None => return None,
+        };
+        out.push(FuncTypeDef { params, results });
+        return Some(after_results);
+    }
+    let half = n / 2;
+    let mid = match functypes_into(bytes, pos, end, half, out) {
+        Some(next) => next,
+        None => return None,
+    };
+    functypes_into(bytes, mid, end, n - half, out)
+}
+
+/// Brick `s1-type-section`: the body of Section 1 is one vector of function types and nothing else.
+pub fn decode_type_section(bytes: &[u8], start: usize, end: usize) -> Option<Vec<WasmFuncType>>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { ExactTypeSection bytes.now start end result }
+{
+    let header = match uleb_prefix(bytes, start, end, 5, 32) {
+        Some(parsed) => parsed,
+        None => return None,
+    };
+    let mut out = Vec::new();
+    let next = match functypes_into(bytes, header.1, end, header.0, &mut out) {
+        Some(cursor) => cursor,
+        None => return None,
+    };
+    if next != end {
+        return None;
+    }
+    Some(out)
+}
+
+fn multi_value_unsupported() -> DecodeErr {
+    DecodeErr::UnverifiedStubSocket(135)
+}
+
+/// What this engine does not run among accepted types, in the order of the bytes: `v128`, floats if they are
+/// disabled, and more than one result.
+pub fn check_type_support(types: &[WasmFuncType], cfg: EngineConfig) -> Result<(), DecodeErr> {
+    let mut i: usize = 0;
+    while i < types.len() {
+        let def = &types[i];
+        check_value_types(def.params.as_slice(), cfg)?;
+        if def.results.len() > 1 {
+            return Err(multi_value_unsupported());
+        }
+        check_value_types(def.results.as_slice(), cfg)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_value_types(types: &[ValType], cfg: EngineConfig) -> Result<(), DecodeErr> {
+    let mut i: usize = 0;
+    while i < types.len() {
+        let byte: u8 = match types[i] {
+            ValType::I32 => 0x7F,
+            ValType::I64 => 0x7E,
+            ValType::F32 => 0x7D,
+            ValType::F64 => 0x7C,
+            ValType::V128 => 0x7B,
+        };
+        decode_enabled_valtype(byte, cfg)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The error of a rejected type section: the first thing wrong in the order of the bytes.
+pub fn type_section_error(bytes: &[u8], cfg: EngineConfig) -> DecodeErr {
+    let (count, mut pos) = match decode_u32_leb128(bytes, 0) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+    let mut i: u32 = 0;
+    while i < count {
+        pos = match check_func_type(bytes, pos, cfg) {
+            Ok(next) => next,
+            Err(err) => return err,
+        };
+        i += 1;
+    }
+    DecodeErr::SectionOrderOrBounds
+}
+
+fn check_func_type(bytes: &[u8], pos: usize, cfg: EngineConfig) -> Result<usize, DecodeErr> {
+    let (form, p_form) = read_u8(bytes, pos)?;
+    if form != 0x60 {
+        return Err(DecodeErr::InvalidTypeByte);
+    }
+    let after_params = check_value_bytes(bytes, p_form, cfg, false)?;
+    check_value_bytes(bytes, after_params, cfg, true)
+}
+
+fn check_value_bytes(bytes: &[u8], pos: usize, cfg: EngineConfig, results: bool) -> Result<usize, DecodeErr> {
+    let (count, mut cur) = decode_u32_leb128(bytes, pos)?;
+    if results && count > 1 {
+        return Err(multi_value_unsupported());
+    }
+    let mut i: u32 = 0;
+    while i < count {
+        let (tb, next) = read_u8(bytes, cur)?;
+        decode_enabled_valtype(tb, cfg)?;
+        cur = next;
+        i += 1;
+    }
+    Ok(cur)
+}

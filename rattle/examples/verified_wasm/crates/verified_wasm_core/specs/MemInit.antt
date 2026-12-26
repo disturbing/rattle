@@ -1,0 +1,58 @@
+-- s2-mem-alloc-init. The frozen specification has no instantiation function, so the initial memory is built from
+-- its primitives: `zero_bytes` for the `min_pages` pages, then `mem_store_bytes` at each active segment's offset,
+-- in order (W3C Core 2.0, 4.5.4). The first segment out of bounds traps with OutOfBoundsMemory.
+from Prim.Native.Nat use zero, ℕ, ◌*◌, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result as Actual
+from Rattle.verified_wasm_core.types use types-DataSegmentDef as DataSegmentDef, types-MemLimits as MemLimits,
+    types-TrapCode as TrapCode, types-VerifiedModule as VerifiedModule
+from VerifiedWasmSpec.Semantics use Result, Trap, mem_store_bytes, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use Bool, List, [], ◌#◌, ◌∷◌, false, true
+use X86.Std.List
+from native.List use drop, take
+from std.Bool use cond
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- Writing segments `lo` to `hi` succeeds exactly when `result` is true, then gives the new memory.
+abbrev pub AppliesSegments : List DataSegmentDef → ℕ → ℕ → List ℕ → List ℕ → Bool → Type 0
+AppliesSegments datas lo hi old new result =
+    List.foldl
+        (λ image (seg : DataSegmentDef).
+          elim image [
+            | Result.ok bytes ↦ mem_store_bytes bytes (seg.offset # 32) (record { align = 0; offset = 0 })
+                (List.map (λ b. b # 8) seg.bytes)
+            | Result.trap t ↦ Result.trap t
+          ])
+        (Result.ok (List.map (λ b. b # 8) old))
+        (take (hi - lo) (drop lo datas))
+        ≡ cond result (Result.ok (List.map (λ b. b # 8) new)) (Result.trap Trap.OutOfBoundsMemory)
+
+abbrev pub ValidInitialMemory : VerifiedModule → ℕ → Actual (List ℕ) TrapCode → Type 0
+ValidInitialMemory m max_pages (Ok mem) =
+    List.foldl
+        (λ image (seg : DataSegmentDef).
+          elim image [
+            | Result.ok bytes ↦ mem_store_bytes bytes (seg.offset # 32) (record { align = 0; offset = 0 })
+                (List.map (λ b. b # 8) seg.bytes)
+            | Result.trap t ↦ Result.trap t
+          ])
+        (cond ((elim m.memory [ none ↦ 0 | some lim ↦ lim.min_pages ]) ≤ᵇ max_pages) (Result.ok (zero_bytes ((elim m.memory [ none ↦ 0 | some lim ↦ lim.min_pages ]) * 65536)))
+          (Result.trap Trap.OutOfBoundsMemory))
+        m.datas
+      ≡ Result.ok (List.map (λ b. b # 8) mem)
+ValidInitialMemory m max_pages (Err e) =
+    (let pair : TrapCode × Result (List Byte) =
+        (e, List.foldl
+        (λ image (seg : DataSegmentDef).
+          elim image [
+            | Result.ok bytes ↦ mem_store_bytes bytes (seg.offset # 32) (record { align = 0; offset = 0 })
+                (List.map (λ b. b # 8) seg.bytes)
+            | Result.trap t ↦ Result.trap t
+          ])
+        (cond ((elim m.memory [ none ↦ 0 | some lim ↦ lim.min_pages ]) ≤ᵇ max_pages) (Result.ok (zero_bytes ((elim m.memory [ none ↦ 0 | some lim ↦ lim.min_pages ]) * 65536)))
+          (Result.trap Trap.OutOfBoundsMemory))
+        m.datas) in
+      pair) ≡ (TrapCode.OutOfBoundsMemory, Result.trap Trap.OutOfBoundsMemory)

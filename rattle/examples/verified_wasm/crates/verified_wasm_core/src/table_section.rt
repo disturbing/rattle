@@ -1,0 +1,90 @@
+//! Stage 1 brick `s1-table-section`: Section 4 is one vector of table types (W3C Core 2.0 §5.3.9 and §5.5.7).
+use crate::limits::{decode_limits, WasmLimits};
+use crate::prefix::uleb_prefix;
+use crate::types::{DecodeErr, TableDef};
+
+ghost { from Rattle.verified_wasm_core.specs.TableSection use TablesAppended, ExactTableSection };
+ghost { from Rattle.verified_wasm_core.types use types-TableDef as ModelTable };
+
+pub type WasmTableType = TableDef;
+
+/// Append `n` table types. It halves the count, so the stack stays 32 frames deep for any `u32`.
+fn tables_into(bytes: &[u8], pos: usize, end: usize, n: u32, out: &mut Vec<WasmTableType>) -> Option<usize>
+    requires { (pos ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { TablesAppended bytes.now pos end n out.old out.new result }
+    ensures cursor { (next : ℕ) → result ≡ Some next → (pos ≤ next) × (next ≤ end) }
+{
+    if n == 0 {
+        return Some(pos);
+    }
+    if n == 1 {
+        if pos == end {
+            return None;
+        }
+        let elem_type = bytes[pos];
+        if elem_type != 0x70 && elem_type != 0x6F {
+            return None;
+        }
+        if pos + 1 == end {
+            return None;
+        }
+        let flag = bytes[pos + 1];
+        let section = &bytes[0..end];
+        let entry = match decode_limits(section, pos + 1, 4294967295) {
+            Some(decoded) => decoded,
+            None => return None,
+        };
+        out.push(TableDef { elem_type, limits: entry.0 });
+        return Some(entry.1);
+    }
+    let half = n / 2;
+    let mid = match tables_into(bytes, pos, end, half, out) {
+        Some(next) => next,
+        None => return None,
+    };
+    tables_into(bytes, mid, end, n - half, out)
+}
+
+/// Brick `s1-table-section`: the body of Section 4 is one vector of table types and nothing else.
+pub fn decode_table_section(bytes: &[u8], start: usize, end: usize) -> Option<Vec<WasmTableType>>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { ExactTableSection bytes.now start end result }
+{
+    let header = match uleb_prefix(bytes, start, end, 5, 32) {
+        Some(parsed) => parsed,
+        None => return None,
+    };
+    let mut out = Vec::new();
+    let next = match tables_into(bytes, header.1, end, header.0, &mut out) {
+        Some(cursor) => cursor,
+        None => return None,
+    };
+    if next != end {
+        return None;
+    }
+    Some(out)
+}
+
+/// The error of a rejected table section: a bad reference type, bad limits, or the section's bounds.
+pub fn table_section_error(bytes: &[u8]) -> DecodeErr {
+    let (count, mut pos) = match uleb_prefix(bytes, 0, bytes.len(), 5, 32) {
+        Some(parsed) => parsed,
+        None => return DecodeErr::SectionOrderOrBounds,
+    };
+    let mut i: u32 = 0;
+    while i < count {
+        if pos >= bytes.len() {
+            return DecodeErr::UnexpectedEof;
+        }
+        let elem_type = bytes[pos];
+        if elem_type != 0x70 && elem_type != 0x6F {
+            return DecodeErr::InvalidTypeByte;
+        }
+        pos = match decode_limits(bytes, pos + 1, 4294967295) {
+            Some(entry) => entry.1,
+            None => return DecodeErr::MemoryLimitInvalid,
+        };
+        i += 1;
+    }
+    DecodeErr::SectionOrderOrBounds
+}

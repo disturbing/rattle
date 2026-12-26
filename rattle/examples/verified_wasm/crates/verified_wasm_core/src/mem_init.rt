@@ -1,0 +1,52 @@
+//! s2-mem-alloc-init. The initial linear memory is `min_pages` zeroed pages with every active data segment written
+//! at its offset, in order. A segment that passes the end, or a minimum above `max_pages`, traps.
+use crate::types::{DataSegmentDef, TrapCode, VerifiedModule};
+
+ghost { from Rattle.verified_wasm_core.specs.MemInit use AppliesSegments, ValidInitialMemory };
+
+/// Writes the segments `datas[lo..hi]` in order. Halving keeps the stack logarithmic in the segment count.
+pub fn apply_segments(mem: &mut [u8], datas: &[DataSegmentDef], lo: usize, hi: usize) -> bool
+    requires ordered { lo ≤ hi }
+    requires inside { hi ≤ length datas.now }
+    ensures { AppliesSegments datas.now lo hi mem.old mem.new result }
+{
+    if hi == lo {
+        return true;
+    }
+    if hi - lo == 1 {
+        let seg = &datas[lo];
+        let start = seg.offset as usize;
+        let n = seg.bytes.len();
+        if n > mem.len() || start > mem.len() - n {
+            return false;
+        }
+        let (_, tail) = mem.split_at_mut(start);
+        let (dst, _) = tail.split_at_mut(n);
+        dst.copy_from_slice(&seg.bytes);
+        return true;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if !apply_segments(mem, datas, lo, mid) {
+        return false;
+    }
+    apply_segments(mem, datas, mid, hi)
+}
+
+pub fn init_linear_memory(mod_ref: &VerifiedModule, max_pages: u32) -> Result<Vec<u8>, TrapCode>
+    requires { max_pages ≤ 65536 }
+    ensures { ValidInitialMemory mod_ref.now max_pages result }
+{
+    let min_pages = match mod_ref.memory {
+        Some(lim) => lim.min_pages,
+        None => 0,
+    };
+    if min_pages > max_pages {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    let mut mem = Vec::new();
+    mem.resize((min_pages as usize) * 65536, 0u8);
+    if !apply_segments(&mut mem, &mod_ref.datas, 0, mod_ref.datas.len()) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    Ok(mem)
+}

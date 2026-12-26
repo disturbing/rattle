@@ -1,0 +1,177 @@
+-- s2-mem-alloc-init: one segment written by the code is the model's `mem_store_bytes`, and segment ranges compose.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.MemBytes use length_map, word_value
+from Rattle.verified_wasm_core.crate.proofs.MemListFacts use map_append, write_splice
+from Rattle.verified_wasm_core.specs.MemInit use AppliesSegments, ValidInitialMemory
+from Rattle.verified_wasm_core.types use types-DataSegmentDef as DataSegmentDef, types-MemLimits as MemLimits,
+    types-TrapCode as TrapCode, types-VerifiedModule as VerifiedModule
+from RattleGenerated.Prelude use Err, Ok, Option
+from std.Bool use cond
+from VerifiedWasmSpec.Semantics use Result, Trap, effective_addr, mem_store_bytes, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+from X86.Init use Bool, List, [], false, true, ◌#◌, ◌∷◌, ◌++◌
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use drop, get_elem?, length, take
+from native.Bool use leb-eq-false_iff
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub map_take : (f : ℕ → Byte) (xs : List ℕ) (n : ℕ) → List.take n (List.map f xs) ≡ List.map f (take n xs)
+map_take f [] _ = grind
+map_take f (_ ∷ _) zero = grind
+map_take f (_ ∷ rest) (suc n) = grind only (map_take f rest n)
+
+pub map_drop : (f : ℕ → Byte) (xs : List ℕ) (n : ℕ) → List.drop n (List.map f xs) ≡ List.map f (drop n xs)
+map_drop f [] _ = grind
+map_drop f (_ ∷ _) zero = grind
+map_drop f (_ ∷ rest) (suc n) = grind only (map_drop f rest n)
+
+pub drop_add : {A : Type 0} (xs : List A) (i k : ℕ) → drop k (drop i xs) ≡ drop (i + k) xs
+drop_add [] _ _ = grind
+drop_add (_ ∷ _) zero _ = grind
+drop_add (_ ∷ rest) (suc i) k = grind only (drop_add rest i k)
+
+pub segment_stored : (old bytes : List ℕ) (start : ℕ) → start < 4294967296 → start + length bytes ≤ length old
+    → mem_store_bytes (List.map (λ (b : ℕ). b # 8) old) (start # 32) (record { align = 0; offset = 0 })
+          (List.map (λ (b : ℕ). b # 8) bytes)
+        ≡ Result.ok (List.map (λ (b : ℕ). b # 8) (take start old ++ (bytes ++ drop (length bytes) (drop start old))))
+unfolding mem_store_bytes effective_addr
+segment_stored old bytes start small inside =
+    let f = λ (b : ℕ). b # 8 in
+    let n = length bytes in
+    let room : start + n ≤ List.length (List.map f old) = rw (length_map f old) inside in
+    let fits : (start + n ≤ᵇ List.length (List.map f old)) ≡ true = (leb_iff (start + n) _).1 room in
+    let ea : BitVec.toNat (start # 32) + 0 ≡ start = omega (word_value 32 start (omega small)) in
+    let room2 : start + List.length (List.map f bytes) ≤ List.length (List.map f old) = rw (length_map f bytes) room in
+    let joined : List.map f (take start old ++ (bytes ++ drop n (drop start old)))
+        ≡ List.take start (List.map f old)
+            ++ (List.map f bytes ++ List.drop (start + List.length (List.map f bytes)) (List.map f old)) =
+      map_append f (take start old) (bytes ++ drop n (drop start old))
+      ∙ ap (λ rest. List.map f (take start old) ++ rest) (map_append f bytes (drop n (drop start old)))
+      ∙ ap (λ front. front ++ (List.map f bytes ++ List.map f (drop n (drop start old)))) (sym (map_take f old start))
+      ∙ ap (λ back. List.take start (List.map f old) ++ (List.map f bytes ++ back))
+          (ap (List.map f) (drop_add old start n) ∙ sym (map_drop f old (start + n))
+            ∙ ap (λ k. List.drop (start + k) (List.map f old)) (sym (length_map f bytes))) in
+    rw (ea, length_map f bytes, fits) (ap Result.ok
+      (write_splice (List.map f bytes) (List.map f old) start room2 ∙ sym joined))
+
+pub segment_trapped : (old bytes : List ℕ) (start : ℕ) → start < 4294967296 → length old < start + length bytes
+    → mem_store_bytes (List.map (λ (b : ℕ). b # 8) old) (start # 32) (record { align = 0; offset = 0 })
+          (List.map (λ (b : ℕ). b # 8) bytes)
+        ≡ Result.trap Trap.OutOfBoundsMemory
+unfolding mem_store_bytes effective_addr
+segment_trapped old bytes start small over =
+    let f = λ (b : ℕ). b # 8 in
+    let ea : BitVec.toNat (start # 32) + 0 ≡ start = omega (word_value 32 start (omega small)) in
+    let no : (start + length bytes ≤ᵇ length old) ≡ false = (leb-eq-false_iff (start + length bytes) _).1 (omega over) in
+    rw (ea, length_map f bytes, length_map f old, no) refl
+
+-- The fold of the contract: each segment is stored into what the earlier ones left.
+abbrev pub segment_step : Result (List Byte) → DataSegmentDef → Result (List Byte)
+segment_step image seg =
+    elim image [
+      | Result.ok bytes ↦ mem_store_bytes bytes (seg.offset # 32) (record { align = 0; offset = 0 })
+          (List.map (λ b. b # 8) seg.bytes)
+      | Result.trap t ↦ Result.trap t
+    ]
+
+pub fold_append : (xs ys : List DataSegmentDef) (image : Result (List Byte))
+    → List.foldl segment_step image (xs ++ ys) ≡ List.foldl segment_step (List.foldl segment_step image xs) ys
+fold_append [] _ _ = refl
+fold_append (seg ∷ rest) ys image = fold_append rest ys (segment_step image seg)
+
+pub fold_trapped : (xs : List DataSegmentDef) (t : Trap)
+    → List.foldl segment_step (Result.trap t) xs ≡ Result.trap t
+fold_trapped [] _ = refl
+fold_trapped (_ ∷ rest) t = fold_trapped rest t
+
+pub take_add : {A : Type 0} (xs : List A) (n m : ℕ) → take (n + m) xs ≡ take n xs ++ take m (drop n xs)
+take_add [] _ _ = grind
+take_add (_ ∷ _) zero _ = grind
+take_add (_ ∷ rest) (suc n) m = grind only (take_add rest n m)
+
+pub range_split : (datas : List DataSegmentDef) (lo mid hi : ℕ) → lo ≤ mid → mid ≤ hi
+    → take (hi - lo) (drop lo datas) ≡ take (mid - lo) (drop lo datas) ++ take (hi - mid) (drop mid datas)
+range_split datas lo mid hi low high =
+    let sum : hi - lo ≡ (mid - lo) + (hi - mid) = omega in
+    let at : lo + (mid - lo) ≡ mid = omega in
+    let shift : drop (mid - lo) (drop lo datas) ≡ drop mid datas =
+      drop_add datas lo (mid - lo) ∙ ap (λ k. drop k datas) at in
+    ap (λ k. take k (drop lo datas)) sum ∙ take_add (drop lo datas) (mid - lo) (hi - mid)
+      ∙ ap (λ tail. take (mid - lo) (drop lo datas) ++ take (hi - mid) tail) shift
+
+pub one_segment : (datas : List DataSegmentDef) (lo : ℕ) {seg : DataSegmentDef} → get_elem? datas lo ≡ some seg
+    → take 1 (drop lo datas) ≡ [ seg ]
+one_segment [] _ found = absurd (grind only found)
+one_segment (_ ∷ _) zero found = grind only found
+one_segment (_ ∷ rest) (suc lo) found = grind only (one_segment rest lo found)
+
+pub take_whole : (xs : List DataSegmentDef) → take (length xs - 0) (drop 0 xs) ≡ xs
+take_whole [] = grind
+take_whole (x ∷ rest) = grind only (take_whole rest)
+
+pub fold_one : (seg : DataSegmentDef) (mem : List Byte)
+    → List.foldl segment_step (Result.ok mem) [ seg ]
+        ≡ mem_store_bytes mem (seg.offset # 32) (record { align = 0; offset = 0 }) (List.map (λ b. b # 8) seg.bytes)
+fold_one _ _ = refl
+
+pub compose_ok : (datas : List DataSegmentDef) (lo mid hi : ℕ) (old between new : List ℕ) (result : Bool)
+    → lo ≤ mid → mid ≤ hi
+    → AppliesSegments datas lo mid old between true → AppliesSegments datas mid hi between new result
+    → AppliesSegments datas lo hi old new result
+compose_ok datas lo mid hi old between new result low high first second =
+    ap (List.foldl segment_step (Result.ok (List.map (λ b. b # 8) old))) (range_split datas lo mid hi low high)
+      ∙ fold_append (take (mid - lo) (drop lo datas)) (take (hi - mid) (drop mid datas)) _
+      ∙ ap (λ image. List.foldl segment_step image (take (hi - mid) (drop mid datas))) first ∙ second
+
+pub compose_failed : (datas : List DataSegmentDef) (lo mid hi : ℕ) (old new : List ℕ) → lo ≤ mid → mid ≤ hi
+    → AppliesSegments datas lo mid old new false → AppliesSegments datas lo hi old new false
+compose_failed datas lo mid hi old new low high first =
+    ap (List.foldl segment_step (Result.ok (List.map (λ b. b # 8) old))) (range_split datas lo mid hi low high)
+      ∙ fold_append (take (mid - lo) (drop lo datas)) (take (hi - mid) (drop mid datas)) _
+      ∙ ap (λ image. List.foldl segment_step image (take (hi - mid) (drop mid datas))) first
+      ∙ fold_trapped (take (hi - mid) (drop mid datas)) Trap.OutOfBoundsMemory
+
+-- ---- The whole initial memory
+
+abbrev pub min_of : Option MemLimits → ℕ
+min_of limits = elim limits [ none ↦ 0 | some lim ↦ lim.min_pages ]
+
+pub init_over : (m : VerifiedModule) (max : ℕ) → max < min_of m.memory
+    → ValidInitialMemory m max (Err TrapCode.OutOfBoundsMemory)
+init_over m max over =
+    let no : (min_of m.memory ≤ᵇ max) ≡ false = (leb-eq-false_iff (min_of m.memory) max).1 (omega over) in
+    let start = ap (λ fits. cond fits (Result.ok (zero_bytes (min_of m.memory * 65536)))
+          (Result.trap Trap.OutOfBoundsMemory)) no in
+    λ i. (TrapCode.OutOfBoundsMemory,
+      (ap (λ image. List.foldl segment_step image m.datas) start ∙ fold_trapped m.datas Trap.OutOfBoundsMemory) i)
+
+pub init_from : (m : VerifiedModule) (max : ℕ) (zeroed : List ℕ) → min_of m.memory ≤ max
+    → List.map (λ (b : ℕ). b # 8) zeroed ≡ zero_bytes (min_of m.memory * 65536)
+    → List.foldl segment_step
+          (cond (min_of m.memory ≤ᵇ max) (Result.ok (zero_bytes (min_of m.memory * 65536)))
+            (Result.trap Trap.OutOfBoundsMemory))
+          m.datas
+        ≡ List.foldl segment_step (Result.ok (List.map (λ b. b # 8) zeroed))
+            (take (length m.datas - 0) (drop 0 m.datas))
+init_from m max zeroed fits filled =
+    let yes : (min_of m.memory ≤ᵇ max) ≡ true = (leb_iff (min_of m.memory) max).1 fits in
+    let start = ap (λ ok. cond ok (Result.ok (zero_bytes (min_of m.memory * 65536)))
+          (Result.trap Trap.OutOfBoundsMemory)) yes ∙ ap Result.ok (sym filled) in
+    ap (λ image. List.foldl segment_step image m.datas) start
+      ∙ ap (List.foldl segment_step (Result.ok (List.map (λ b. b # 8) zeroed))) (sym (take_whole m.datas))
+
+pub init_ok : (m : VerifiedModule) (max : ℕ) (zeroed new : List ℕ) → min_of m.memory ≤ max
+    → List.map (λ (b : ℕ). b # 8) zeroed ≡ zero_bytes (min_of m.memory * 65536)
+    → AppliesSegments m.datas 0 (length m.datas) zeroed new true → ValidInitialMemory m max (Ok new)
+init_ok m max zeroed new fits filled applied = init_from m max zeroed fits filled ∙ applied
+
+pub init_failed : (m : VerifiedModule) (max : ℕ) (zeroed new : List ℕ) → min_of m.memory ≤ max
+    → List.map (λ (b : ℕ). b # 8) zeroed ≡ zero_bytes (min_of m.memory * 65536)
+    → AppliesSegments m.datas 0 (length m.datas) zeroed new false
+    → ValidInitialMemory m max (Err TrapCode.OutOfBoundsMemory)
+init_failed m max zeroed new fits filled applied =
+    λ i. (TrapCode.OutOfBoundsMemory, (init_from m max zeroed fits filled ∙ applied) i)

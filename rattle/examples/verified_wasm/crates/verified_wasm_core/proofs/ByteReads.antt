@@ -1,0 +1,317 @@
+-- Reading a bounded ULEB128 integer at a position: `uleb_at` in src/names.rt, against the frozen decoder.
+from RattleGenerated.Prelude use ThisTarget
+mod ByteReads {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use
+    byte_value, drop_here, fewer, fits_of, has_some, in_bits, in_word, large_of, last_byte, last_byte_large,
+    next_byte, no_bytes, no_fuel, no_room
+from Rattle.verified_wasm_core.specs.ExportName use
+    NameAt, UlebAt, ValidUtf8NameSlice
+from VerifiedWasmSpec.Validation use decode_uleb32, decode_uleb_bounded
+from X86.Base.Bits use Byte
+from X86.Init use List, Option, [], none, some, ◌#◌, ◌∷◌
+use X86.Std.BitVec
+use X86.Std.Nat
+from native.Nat use mod-eq_of_lt
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use map
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Text.Str use is_utf8
+from RattleGenerated.Prelude use Err, Ok, Result, Some, None, cond, leb, ◌&&◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Traits.Clone use AreClones, Equal
+
+abbrev pub bytes_from : List ℕ → ℕ → List Byte
+bytes_from raw pos = map (λ b. b # 8) (drop pos raw)
+
+
+-- A name at the front of `bytes`, and what is left.
+abbrev pub parse_name : List ℕ → Option (List ℕ × List ℕ)
+parse_name bytes = elim (decode_uleb32 (bytes_from bytes 0)) [
+    | none ↦ None
+    | some (n, tail) ↦
+        let after = drop (length bytes - length tail) bytes in
+        cond (leb n (length after) && is_utf8 (take n after)) (Some (take n after, drop n after)) None
+  ]
+
+-- ---- Lists
+
+pub drop_none : (xs : List ℕ) → drop 0 xs ≡ xs
+drop_none [] = refl
+drop_none (_ ∷ _) = refl
+
+pub drop_empty : (k : ℕ) → ◌≡◌ {A = List ℕ} (drop k []) []
+drop_empty zero = refl
+drop_empty (suc _) = refl
+
+pub drop_twice : (xs : List ℕ) (a b : ℕ) → drop b (drop a xs) ≡ drop (a + b) xs
+drop_twice xs zero b =
+    let same : zero + b ≡ b = omega in
+    rw (drop_none xs, same) refl
+drop_twice [] (suc a) b =
+    let next : suc a + b ≡ suc (a + b) = omega in
+    rw (next, drop_empty b) refl
+drop_twice (x ∷ xs) (suc a) b =
+    let next : suc a + b ≡ suc (a + b) = omega in
+    rw next (drop_twice xs a b)
+
+pub drop_bytes : (xs : List ℕ) (k : ℕ) → drop k (map (λ b. b # 8) xs) ≡ map (λ b. b # 8) (drop k xs)
+drop_bytes [] zero = refl
+drop_bytes [] (suc k) = refl
+drop_bytes (x ∷ xs) zero = refl
+drop_bytes (x ∷ xs) (suc k) = drop_bytes xs k
+
+pub bytes_drop : (raw : List ℕ) (p k : ℕ) → drop k (bytes_from raw p) ≡ bytes_from raw (p + k)
+bytes_drop raw p k = drop_bytes (drop p raw) k ∙ ap (map (λ b. b # 8)) (drop_twice raw p k)
+
+pub drop_length : (xs : List ℕ) (k : ℕ) → length (drop k xs) ≡ length xs - k
+drop_length [] zero = omega
+drop_length [] (suc k) = omega
+drop_length (x ∷ xs) zero = omega
+drop_length (x ∷ xs) (suc k) =
+    let size : length (x ∷ xs) ≡ suc (length xs) = refl in
+    drop_length xs k ∙ omega only size
+
+pub take_length : (xs : List ℕ) (k : ℕ) → k ≤ length xs → length (take k xs) ≡ k
+take_length [] zero _ = refl
+take_length [] (suc k) low = absurd (omega only low)
+take_length (x ∷ xs) zero _ = refl
+take_length (x ∷ xs) (suc k) low = ap suc (take_length xs k (omega only low))
+
+pub take_empty : (k : ℕ) → ◌≡◌ {A = List ℕ} (take k []) []
+take_empty zero = refl
+take_empty (suc _) = refl
+
+pub take_of_drop : (xs : List ℕ) (p n : ℕ) → take n (drop p xs) ≡ drop p (take (p + n) xs)
+take_of_drop xs zero n =
+    let same : zero + n ≡ n = omega in
+    rw (same, drop_none xs, drop_none (take n xs)) refl
+take_of_drop [] (suc p) n =
+    let next : suc p + n ≡ suc (p + n) = omega in
+    rw (next, take_empty n) refl
+take_of_drop (x ∷ xs) (suc p) n =
+    let next : suc p + n ≡ suc (p + n) = omega in
+    rw next (take_of_drop xs p n)
+
+pub length_bytes : (xs : List ℕ) → length (map (λ b. b # 8) xs) ≡ length xs
+length_bytes [] = refl
+length_bytes (_ ∷ xs) = ap suc (length_bytes xs)
+
+pub no_length : (xs : List Byte) → length xs ≡ 0 → xs ≡ []
+no_length [] _ = refl
+no_length (_ ∷ _) is = absurd (omega only is)
+
+-- ---- Suffixes
+
+pub left_of : (raw : List ℕ) (p : ℕ) → length (bytes_from raw p) ≡ length raw - p
+left_of raw p = length_bytes (drop p raw) ∙ drop_length raw p
+
+pub same_place : (raw : List ℕ) (p q : ℕ) → p ≤ length raw → q ≤ length raw → bytes_from raw p ≡ bytes_from raw q → p ≡ q
+same_place raw p q low high same =
+    let lengths : length raw - p ≡ length raw - q = sym (left_of raw p) ∙ ap length same ∙ left_of raw q in
+    omega only (low, high, lengths)
+
+pub from_next : (raw : List ℕ) (pos b : ℕ) → get_elem? raw pos ≡ some b → bytes_from raw pos ≡ b # 8 ∷ bytes_from raw (pos + 1)
+from_next raw pos b found =
+    let next : pos + 1 ≡ suc pos = omega in
+    rw (drop_here raw pos b found, next) refl
+
+pub from_end : (raw : List ℕ) (pos : ℕ) → length raw ≤ pos → bytes_from raw pos ≡ []
+from_end raw pos beyond = no_length (bytes_from raw pos) (left_of raw pos ∙ omega only beyond)
+
+-- ---- `uleb_at`
+
+pub uleb_none : (fuel rem : ℕ) (raw : List ℕ) (pos : ℕ) → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ none
+    → UlebAt fuel rem raw pos None
+uleb_none fuel rem raw pos fails = (λ v p is. absurd (cc only is), λ v p _ is. absurd (cc only (is, fails)))
+
+pub uleb_some : (fuel rem : ℕ) (raw : List ℕ) (pos value next : ℕ) → next ≤ length raw
+    → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ some (value, bytes_from raw next)
+    → UlebAt fuel rem raw pos (Some (value, next))
+uleb_some fuel rem raw pos value next inside is_read =
+    (λ v p is.
+      let same : ◌≡◌ {A = ℕ × ℕ} (value, next) (v, p) = cc only is in
+      let value_is : value ≡ v = ap (λ x. x.0) same in
+      let next_is : next ≡ p = ap (λ x. x.1) same in
+      rw (value_is, next_is) at is_read,
+    λ v p low is.
+      let both : some (value, bytes_from raw next) ≡ some (v, bytes_from raw p) = sym is_read ∙ is in
+      let parts : ◌≡◌ {A = ℕ × List Byte} (value, bytes_from raw next) (v, bytes_from raw p) = cc only both in
+      let at : next ≡ p =
+        same_place raw next p inside (Nat.le_of_ble p (length raw) low) (ap (λ t. t.1) parts) in
+      let value_is : value ≡ v = ap (λ t. t.0) parts in
+      rw (value_is, at) refl)
+
+-- ---- What a read leaves is a proper suffix of its input
+
+pub byte_parts : (byte : Byte) → (BitVec.toNat byte < 256) × (byte ≡ BitVec.toNat byte # 8)
+byte_parts byte =
+    let small = BitVec.toNat_lt byte in
+    let same = BitVec.toNat_ofNat 8 (BitVec.toNat byte) ∙ mod-eq_of_lt small in
+    (small, BitVec.ext byte (BitVec.toNat byte # 8) (sym same))
+
+-- The last step of a longer number, with the rest of it read already.
+pub suffix_more : (low : ℕ) (byte : Byte) (more : List Byte) (v : ℕ) (tail : List Byte)
+    (inner : Option (ℕ × List Byte))
+    → ((hi : ℕ) (rest : List Byte) → inner ≡ some (hi, rest)
+        → (k : ℕ) × (0 < k) × (k ≤ length more) × (rest ≡ drop k more))
+    → ◌≡◌ {A = Option (ℕ × List Byte)} (elim inner [ | none ↦ none | some (hi, rest) ↦ some (low + 128 * hi, rest) ])
+      (some (v, tail))
+    → (k : ℕ) × (0 < k) × (k ≤ length (byte ∷ more)) × (tail ≡ drop k (byte ∷ more))
+suffix_more low byte more v tail none back is = absurd (cc only is)
+suffix_more low byte more v tail (some (hi, rest)) back is =
+    let found = back hi rest refl in
+    let same : tail ≡ rest = sym (cc only is) in
+    let size : length (byte ∷ more) ≡ suc (length more) = refl in
+    (suc found.0, omega, omega (found.2, size), same ∙ found.3)
+
+pub suffix : (fuel rem : ℕ) (bytes : List Byte) (v : ℕ) (tail : List Byte)
+    → decode_uleb_bounded fuel rem bytes ≡ some (v, tail)
+    → (k : ℕ) × (0 < k) × (k ≤ length bytes) × (tail ≡ drop k bytes)
+suffix zero rem bytes v tail is = absurd (cc only (is, no_fuel rem bytes))
+suffix (suc fuel) rem [] v tail is = absurd (cc only (is, no_bytes (suc fuel) rem))
+suffix (suc fuel) rem (byte ∷ more) v tail is =
+    let n = BitVec.toNat byte in
+    let parts = byte_parts byte in
+    let now : decode_uleb_bounded (suc fuel) rem (n # 8 ∷ more) ≡ some (v, tail) =
+      rw (sym parts.1) is in
+    let cases : (n < 128) ⊎ (128 ≤ n) = omega only in
+    elim cases [
+      | inl low ↦
+          let fit : (n < 2 ^ rem) ⊎ (2 ^ rem ≤ n) = omega only in
+          elim fit [
+            | inl fits ↦
+                let both : some (n, more) ≡ some (v, tail) = sym (last_byte fuel rem n more low fits) ∙ now in
+                let size : length (byte ∷ more) ≡ suc (length more) = refl in
+                (1, omega, omega size, sym (cc only both))
+            | inr large ↦ absurd (cc only (now, last_byte_large fuel rem n more low large))
+          ]
+      | inr high ↦
+          let room : (rem ≤ 7) ⊎ (7 < rem) = omega only in
+          elim room [
+            | inl short ↦ absurd (cc only (now, no_room fuel rem n more high parts.0 short))
+            | inr enough ↦
+                suffix_more (n % 128) byte more v tail (decode_uleb_bounded fuel (rem - 7) more)
+                  (suffix fuel (rem - 7) more)
+                  (sym (next_byte fuel rem n more high parts.0 enough) ∙ now)
+          ]
+    ]
+
+-- ---- A read, seen as positions
+
+pub read_moves : (fuel rem : ℕ) (raw : List ℕ) (pos v : ℕ) (tail : List Byte)
+    → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ some (v, tail)
+    → (next : ℕ) × (pos < next) × (next ≤ length raw) × (tail ≡ bytes_from raw next)
+read_moves fuel rem raw pos v tail is =
+    let found = suffix fuel rem (bytes_from raw pos) v tail is in
+    let size : length (bytes_from raw pos) ≡ length raw - pos = left_of raw pos in
+    (pos + found.0, omega only (found.1), omega only (found.1, found.2, size), found.3 ∙ bytes_drop raw pos found.0)
+
+-- ---- `uleb_at`
+
+pub names-uleb_at-returns-then-pos-len-clause-exact : needs.names-uleb_at-returns-then-pos-len-clause-exact-goal
+names-uleb_at-returns-then-pos-len-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in
+    let fuel = it.args.fuel in let rem = it.args.rem in
+    elim it.after-if-fuel-eq0-2.branch [
+      | inl way ↦ rw way.if-fuel-eq0.is (uleb_none 0 rem raw pos (no_fuel rem (bytes_from raw pos)))
+      | inr way ↦
+          let beyond : length raw ≤ pos = omega only (way.if-pos-len.is, way.len.ensures.value) in
+          uleb_none fuel rem raw pos (rw (from_end raw pos beyond) (no_bytes fuel rem))
+    ]
+
+pub names-uleb_at-returns-then-payload-ne0-clause-exact :
+    needs.names-uleb_at-returns-then-payload-ne0-clause-exact-goal
+names-uleb_at-returns-then-payload-ne0-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let rem = it.args.rem in
+    let b = it.element-bytes.value in
+    let small : b < 128 = it.if-b-lt128.is in
+    let same : it.payload.result ≡ b = it.payload.is ∙ (omega only small) in
+    let large = large_of b rem (rw same at it.if-payload-ne0.is) in
+    rw (sym (fewer it.args.fuel it.if-fuel-eq0.is))
+      (uleb_none (suc (it.args.fuel - 1)) rem raw pos
+        (rw (from_next raw pos b it.element-bytes.is)
+          (last_byte_large (it.args.fuel - 1) rem b _ small large)))
+
+pub names-uleb_at-returns-then-b-lt128-clause-exact : needs.names-uleb_at-returns-then-b-lt128-clause-exact-goal
+names-uleb_at-returns-then-b-lt128-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let rem = it.args.rem in
+    let b = it.element-bytes.value in
+    let small : b < 128 = it.if-b-lt128.is in
+    let same : it.payload.result ≡ b = it.payload.is ∙ (omega only small) in
+    let fits = fits_of b rem (rw same at it.if-payload-ne0.is) in
+    let inside : pos + 1 ≤ length raw = omega only (it.if-pos-len.is, it.len.ensures.value) in
+    let value : decode_uleb_bounded (suc (it.args.fuel - 1)) rem (bytes_from raw pos) ≡ some (b, bytes_from raw (pos + 1)) =
+      rw (from_next raw pos b it.element-bytes.is) (last_byte (it.args.fuel - 1) rem b _ small fits) in
+    rw (sym (fewer it.args.fuel it.if-fuel-eq0.is), same)
+      (uleb_some (suc (it.args.fuel - 1)) rem raw pos b (pos + 1) inside value)
+
+pub names-uleb_at-returns-then-rem-le7-clause-exact : needs.names-uleb_at-returns-then-rem-le7-clause-exact-goal
+names-uleb_at-returns-then-rem-le7-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let rem = it.args.rem in
+    let b = it.element-bytes.value in
+    rw (sym (fewer it.args.fuel it.if-fuel-eq0.is))
+      (uleb_none (suc (it.args.fuel - 1)) rem raw pos
+        (rw (from_next raw pos b it.element-bytes.is)
+          (no_room (it.args.fuel - 1) rem b _ it.if-b-lt128.is it.ranges-b.b it.if-rem-le7.is)))
+
+pub names-uleb_at-overflow_mul-result : needs.names-uleb_at-overflow_mul-result-goal
+names-uleb_at-overflow_mul-result it =
+    let below = it.uleb_at.ensures.bounded it.in-Some.field-0.0 it.in-Some.field-0.1 it.in-Some.is in
+    let word = in_word it.args.rem it.element-bytes.value it.in-Some.field-0.0 it.if-rem-le7.is it.requires.1 below.0 in
+    omega only word
+
+pub names-uleb_at-overflow_add-result-in-Some : needs.names-uleb_at-overflow_add-result-in-Some-goal
+names-uleb_at-overflow_add-result-in-Some it =
+    let below = it.uleb_at.ensures.bounded it.in-Some.field-0.0 it.in-Some.field-0.1 it.in-Some.is in
+    rw it.payload.is
+      (in_word it.args.rem it.element-bytes.value it.in-Some.field-0.0 it.if-rem-le7.is it.requires.1 below.0)
+
+-- The number goes on, and the rest of it cannot be read.
+pub unread_rest : (fuel rem : ℕ) (raw : List ℕ) (pos : ℕ) (result : Option (ℕ × ℕ))
+    → UlebAt fuel rem raw pos result → result ≡ None → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ none
+unread_rest fuel rem raw pos result exact nothing = go (decode_uleb_bounded fuel rem (bytes_from raw pos)) refl
+  where
+    go : (way : Option (ℕ × List Byte)) → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ way
+      → decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ none
+    go none eq = eq
+    go (some (v, tail)) eq =
+        let moved = read_moves fuel rem raw pos v tail eq in
+        let is_read : decode_uleb_bounded fuel rem (bytes_from raw pos) ≡ some (v, bytes_from raw moved.0) =
+          rw (sym moved.3) eq in
+        let found = exact.1 v moved.0 (Nat.ble_of_le moved.0 (length raw) moved.2) is_read in
+        absurd (cc only (found, nothing))
+
+pub names-uleb_at-returns-clause-exact : needs.names-uleb_at-returns-clause-exact-goal
+names-uleb_at-returns-clause-exact it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let rem = it.args.rem in
+    let b = it.element-bytes.value in
+    let fuel = it.args.fuel - 1 in
+    let inner = it.uleb_at.ensures.exact in
+    let shape : decode_uleb_bounded (suc fuel) rem (bytes_from raw pos)
+        ≡ elim (decode_uleb_bounded fuel (rem - 7) (bytes_from raw (pos + 1))) [
+            | none ↦ none
+            | some (hi, tail) ↦ some (b % 128 + 128 * hi, tail)
+          ] =
+      rw (from_next raw pos b it.element-bytes.is)
+        (next_byte fuel rem b _ it.if-b-lt128.is it.ranges-b.b it.if-rem-le7.is) in
+    rw (sym (fewer it.args.fuel it.if-fuel-eq0.is)) (elim it.match-uleb_at.branch [
+      | inl way ↦
+          let high = way.in-Some.field-0.0 in let next = way.in-Some.field-0.1 in
+          let below = it.uleb_at.ensures.bounded high next way.in-Some.is in
+          let rest : decode_uleb_bounded fuel (rem - 7) (bytes_from raw (pos + 1)) ≡ some (high, bytes_from raw next) =
+            inner.0 high next way.in-Some.is in
+          let value : decode_uleb_bounded (suc fuel) rem (bytes_from raw pos)
+              ≡ some (b % 128 + 128 * high, bytes_from raw next) =
+            shape ∙ rw rest refl in
+          rw (way.value-is, it.payload.is)
+            (uleb_some (suc fuel) rem raw pos (b % 128 + 128 * high) next below.2 value)
+      | inr way ↦
+          let rest = unread_rest fuel (rem - 7) raw (pos + 1) it.uleb_at.result inner way.in-None.is in
+          rw way.value-is (uleb_none (suc fuel) rem raw pos (shape ∙ rw rest refl))
+    ])

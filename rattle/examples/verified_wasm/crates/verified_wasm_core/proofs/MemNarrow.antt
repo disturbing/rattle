@@ -1,0 +1,231 @@
+-- s2-mem-load8-store8, s2-mem-load16-store16: the code against the frozen load and store rules.
+from RattleGenerated.Prelude use ThisTarget
+mod MemNarrow {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.MemBytes use
+    bytes_of, drop_map_at, first_byte, length_map, map_set, narrow32_16, narrow32_8, no_bytes, sext16_32, sext8_32,
+    word_value, zext_word
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from VerifiedWasmSpec.Semantics use Result, WasmVal, decode_load_val, effective_addr, encode_store_val, mem_load_bytes, mem_store_bytes, write_bytes_at
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+from X86.Init use List, [], false, true, ◌#◌, ◌∷◌
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use get_elem?, length
+from native.Bool use leb-eq-false_iff
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub payload1 : (val : ℕ) → [ (val % 256) # 8 ] ≡ bytes_of 1 val
+payload1 val =
+    rw (← first_byte 1 val omega,
+        no_bytes (val / 256))
+
+pub payload2 : (val : ℕ) → [ (val % 256) # 8, ((val / 256) % 256) # 8 ] ≡ bytes_of 2 val
+payload2 val =
+    rw (← first_byte 2 val omega, ← first_byte 1 (val / 256) omega,
+        no_bytes ((val / 256) / 256))
+
+pub mem_narrow-exec_i32_load8_u-returns-then-ea-len : needs.mem_narrow-exec_i32_load8_u-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_narrow-exec_i32_load8_u-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_narrow-exec_i32_load8_u-returns : needs.mem_narrow-exec_i32_load8_u-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_narrow-exec_i32_load8_u-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let joined : v0 + 2 ^ 8 * (0) ≡ v0 = omega in
+    let range : v0 < 2 ^ 8 = omega (it.ranges-mem.value, it.ranges-mem.value) in
+    (f v0 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0) refl,
+      rw (n0, it.b0.is)
+        (ap (λ z. WasmVal.v32 (Bits.zext 32 (z # 8))) joined ∙ ap WasmVal.v32 (zext_word 8 32 (v0) range)))
+
+pub mem_narrow-exec_i32_load8_s-returns-then-ea-len : needs.mem_narrow-exec_i32_load8_s-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_narrow-exec_i32_load8_s-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_narrow-exec_i32_load8_s-returns : needs.mem_narrow-exec_i32_load8_s-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_narrow-exec_i32_load8_s-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let joined : v0 + 2 ^ 8 * (0) ≡ v0 = omega in
+    let range : v0 < 2 ^ 8 = omega (it.ranges-mem.value, it.ranges-mem.value) in
+    (f v0 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0) refl,
+      rw (n0, it.b0.is)
+        (ap (λ z. WasmVal.v32 (Bits.sext 32 (z # 8))) joined ∙ ap WasmVal.v32 (sext8_32 (v0) range)))
+
+pub mem_narrow-exec_i32_store8-returns-then-ea-len : needs.mem_narrow-exec_i32_store8-returns-then-ea-len-goal
+unfolding mem_store_bytes effective_addr encode_store_val
+mem_narrow-exec_i32_store8-returns-then-ea-len it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, narrow32_8 it.args.val, ← payload1 it.args.val, past) refl
+
+pub mem_narrow-exec_i32_store8-returns : needs.mem_narrow-exec_i32_store8-returns-goal
+unfolding mem_store_bytes effective_addr encode_store_val write_bytes_at
+mem_narrow-exec_i32_store8-returns it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 1 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 1) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, narrow32_8 it.args.val, ← payload1 it.args.val, fits,
+        it.end-mem, here, map_set) refl
+
+pub mem_narrow-exec_i32_load16_u-returns-then-ea-len : needs.mem_narrow-exec_i32_load16_u-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_narrow-exec_i32_load16_u-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_narrow-exec_i32_load16_u-returns : needs.mem_narrow-exec_i32_load16_u-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_narrow-exec_i32_load16_u-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let v1 = it.element-mem-2.value in
+    let n1 = word_value 8 v1 it.ranges-mem-2.value in
+    let h1 : it.idx.result + 1 ≡ a + o + 1 = omega only here in
+    let e1 : get_elem? m (a + o + 1) ≡ some v1 = sym (ap (get_elem? m) h1) ∙ it.element-mem-2.is in
+    let joined : v0 + 2 ^ 8 * (v1 + 2 ^ 8 * (0)) ≡ v0 + 256 * (v1) = omega in
+    let range : v0 + 256 * (v1) < 2 ^ 16 = omega (it.ranges-mem.value, it.ranges-mem-2.value) in
+    (f v0 ∷ f v1 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0,
+        drop_map_at f m (a + o + 1) e1) refl,
+      rw (n0, n1, it.b0.is, it.b1.is)
+        (ap (λ z. WasmVal.v32 (Bits.zext 32 (z # 16))) joined ∙ ap WasmVal.v32 (zext_word 16 32 (v0 + 256 * (v1)) range)))
+
+pub mem_narrow-exec_i32_load16_s-returns-then-ea-len : needs.mem_narrow-exec_i32_load16_s-returns-then-ea-len-goal
+unfolding mem_load_bytes effective_addr
+mem_narrow-exec_i32_load16_s-returns-then-ea-len it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, past) refl
+
+pub mem_narrow-exec_i32_load16_s-returns : needs.mem_narrow-exec_i32_load16_s-returns-goal
+unfolding mem_load_bytes effective_addr decode_load_val Bits.ofBytes Bits.ofList
+mem_narrow-exec_i32_load16_s-returns it =
+    let m = it.args.mem.now in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let v0 = it.element-mem.value in
+    let n0 = word_value 8 v0 it.ranges-mem.value in
+    let e0 : get_elem? m (a + o) ≡ some v0 = sym (ap (get_elem? m) here) ∙ it.element-mem.is in
+    let v1 = it.element-mem-2.value in
+    let n1 = word_value 8 v1 it.ranges-mem-2.value in
+    let h1 : it.idx.result + 1 ≡ a + o + 1 = omega only here in
+    let e1 : get_elem? m (a + o + 1) ≡ some v1 = sym (ap (get_elem? m) h1) ∙ it.element-mem-2.is in
+    let joined : v0 + 2 ^ 8 * (v1 + 2 ^ 8 * (0)) ≡ v0 + 256 * (v1) = omega in
+    let range : v0 + 256 * (v1) < 2 ^ 16 = omega (it.ranges-mem.value, it.ranges-mem-2.value) in
+    let loaded : it.w.result ≡ v0 + 256 * (v1) = rw (it.w.is, it.b0.is, it.b1.is) refl in
+    (f v0 ∷ f v1 ∷ [],
+      rw (word_value 32 a it.ranges.base, fits,
+        drop_map_at f m (a + o) e0,
+        drop_map_at f m (a + o + 1) e1) refl,
+      rw (n0, n1)
+      (ap (λ z. WasmVal.v32 (Bits.sext 32 (z # 16))) joined ∙ ap WasmVal.v32 (sext16_32 (v0 + 256 * (v1)) range)
+        ∙ ap (λ z. WasmVal.v32 ((z + z / 32768 * 4294901760) # 32)) (sym loaded)))
+
+pub mem_narrow-exec_i32_store16-returns-then-ea-len : needs.mem_narrow-exec_i32_store16-returns-then-ea-len-goal
+unfolding mem_store_bytes effective_addr encode_store_val
+mem_narrow-exec_i32_store16-returns-then-ea-len it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let past : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ false =
+      rw len ((leb-eq-false_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    rw (word_value 32 a it.ranges.base, narrow32_16 it.args.val, ← payload2 it.args.val, past) refl
+
+pub mem_narrow-exec_i32_store16-returns : needs.mem_narrow-exec_i32_store16-returns-goal
+unfolding mem_store_bytes effective_addr encode_store_val write_bytes_at
+mem_narrow-exec_i32_store16-returns it =
+    let m = it.args.mem.old in
+    let a = it.args.base in
+    let o = it.args.offset in
+    let f = λ (b : ℕ). b # 8 in
+    let here : it.idx.result ≡ a + o = it.idx.is ∙ it.ea.is in
+    let len : List.length (List.map f m) ≡ it.len.result = length_map f m ∙ sym it.len.ensures.value in
+    let fits : (a + o + 2 ≤ᵇ List.length (List.map f m)) ≡ true =
+      rw len ((leb_iff (a + o + 2) it.len.result).1 (omega only (it.if-ea-len.is, it.ea.is))) in
+    let s1 : a + o + 1 ≡ suc (a + o) = omega in
+    rw (word_value 32 a it.ranges.base, narrow32_16 it.args.val, ← payload2 it.args.val, fits,
+        it.end-mem, here, map_set, map_set, s1) refl
