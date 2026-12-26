@@ -10,6 +10,7 @@
 # - the AnTT backend has to compute the same bytes and find the same layout (compare.py --survey);
 #   The survey asks the bootstrap's x86 backend what a function names. That one refuses the operations of each program
 #   named `*casts` or `*float_ops`, so only their bytes are compared, with our layout: the theorem holds for each.
+# - for `shapes` with -O3, false choices of homes and stubs have to give a module that runs right or overflows (choices.py);
 # - in Node, the module has to print what the interpreter prints for the same MIR, and end the same way.
 #   `clocks` and `channel` are left out of that: the interpreter has no such calls. workerd.mjs runs `channel`.
 #
@@ -87,6 +88,11 @@ for program; do
         python3 "$here/compare.py" ${survey[@]+"${survey[@]}"} --path "$path" --main "$main" --depth "$depth" \
             "$antt" "$at.terms" "$at.layout" "$at.wasm" "$at.work" > "$at.compared" 2>&1 || fail "$at: compare.py"
         echo "$at: $(paste -sd' ' "$at.compared")"
+        # One program with false choices of homes and stubs is enough: the theorem is about each.
+        if [[ $at == shapes.checked ]]; then
+            python3 "$here/choices.py" --path "$path" --main "$main" --depth "$depth" \
+                "$antt" "$at.terms" "$at.layout" "$at.wasm" "$at.choices" || fail "$at: choices.py"
+        fi
         [[ $program != clocks && $program != channel ]] || continue
 
         "$rattle" interpret --crate-name "$program" --output "$at.end" "${mir[@]}" "host/$program.mir" \

@@ -34,8 +34,8 @@ The layout also has `choices`, which say for each function which homes it keeps 
 `compiled_with` checks the homes, and a stub only overflows. So nothing has to be proved about how `bodies/choices.rt`
 and `bodies/uses.rt` pick, and they can change without a change in `backend`.
 
-The theorem doesn't say which functions are stubs, as it never did: every claim allows an overflow at any call. That a
-program which reaches one is refused is up to `reachable_stubs` in `lib.rt` and to `build/wasm.rt`, which only tests cover.
+The theorem doesn't say which functions are stubs, and never did: every claim allows an overflow at any call. With `choices`, even
+a function that `backend` can compile may be one. That a program which reaches a stub is refused is up to `reachable_stubs` in `lib.rt` and to `build/wasm.rt`, which only tests cover.
 From this, `module_meets_claim` (or `module_meets_claim_checked`, with what `optimize_mir` ensures as `ArePassed`)
 gives the claim for the module, and a verdict can write one.
 
