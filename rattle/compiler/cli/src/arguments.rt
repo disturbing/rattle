@@ -349,6 +349,8 @@ pub struct Arguments<'a> {
     pub foreign_stack: u64,
     /// Whether a `.windows.rt` file stands in for its `.rt` file.
     pub is_windows: bool,
+    /// Whether the system that the program runs on takes `X\A.o` and `x/a.o` for one file, as Windows does.
+    folds_paths: bool,
     /// How the program has the paths of the crate's files. No option sets it, only `rattle build`.
     pub written: Option<Written>,
     search_depth: u32,
@@ -436,6 +438,7 @@ impl<'a> Arguments<'a> {
             uses_avx512: false,
             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
             is_windows: false,
+            folds_paths: links_windows,
             written: None,
             search_depth: limits::DEFAULT_SEARCH_DEPTH,
             effort: EffortConfig::default(),
@@ -644,7 +647,9 @@ impl<'a> Arguments<'a> {
         match self.codegen_output.or(self.export_output) {
             _ if self.may_read(self.output) => Err(overwrites(self.output)),
             Some(path) if self.may_read(path) => Err(overwrites(path)),
-            Some(path) if path == self.output => Err(format!("error: both outputs are {path}")),
+            Some(path) if self.spelled(path) == self.spelled(self.output) => {
+                Err(format!("error: both outputs are {path}"))
+            }
             _ => Ok(()),
         }
     }
@@ -1030,20 +1035,36 @@ impl<'a> Arguments<'a> {
 
     /// A step also reads source files that no argument names.
     fn may_read(&self, path: &str) -> bool {
+        let own = self.spelled(path);
+        let path = own.as_str();
         path.ends_with(".rt")
             || (path.ends_with(".rs") && !matches!(self.step, Step::Shims))
             || path.ends_with(".antt")
             || (matches!(self.step, Step::Build) && is_of_a_built_crate(path))
-            || has_name(&self.inputs, path)
-            || has_name(&self.interfaces, path)
-            || has_name(&self.codegen_interfaces, path)
-            || has_name(&self.if_io_tests, path)
-            || has_name(&self.contracts, path)
-            || has_name(&self.records, path)
-            || has_name(&self.bodies, path)
-            || matches!(self.image, Some(it) if it == path)
-            || matches!(self.logic_hashes, Some(it) if it == path)
-            || matches!(self.profile, Some(it) if it == path)
+            || self.has_file(&self.inputs, path)
+            || self.has_file(&self.interfaces, path)
+            || self.has_file(&self.codegen_interfaces, path)
+            || self.has_file(&self.if_io_tests, path)
+            || self.has_file(&self.contracts, path)
+            || self.has_file(&self.records, path)
+            || self.has_file(&self.bodies, path)
+            || matches!(self.image, Some(it) if self.spelled(it).as_str() == path)
+            || matches!(self.logic_hashes, Some(it) if self.spelled(it).as_str() == path)
+            || matches!(self.profile, Some(it) if self.spelled(it).as_str() == path)
+    }
+
+    /// A path that is equal to another's if the system takes them for one file by their names.
+    fn spelled(&self, path: &str) -> String {
+        if self.folds_paths { paths::folded(path) } else { String::from(path) }
+    }
+
+    fn has_file(&self, files: &[&str], path: &str) -> bool {
+        for &it in files {
+            if self.spelled(it).as_str() == path {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn level(&self) -> Level {

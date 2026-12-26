@@ -35,6 +35,25 @@ fn leads_elsewhere(part: &str) -> bool {
     part == ".." || (MAIN_SEPARATOR == '\\' && is_odd)
 }
 
+/// A file's path in the folder, with the system's own separator. A part that says nothing (`.`, or none between two `/`)
+/// is left out, since after `\\?\`, with which `canonicalize` starts a path on Windows, `.` is a name like any other.
+/// The front end asks for such paths: a root with no folder has its modules in `./`. The last part stays as it is.
+#[never_panics]
+fn joined(folder: &str, path: &str) -> String {
+    let mut full = String::from(folder);
+    let mut rest = path;
+    while let Some((part, after)) = rest.split_once('/') {
+        if part != "" && part != "." {
+            full.push(MAIN_SEPARATOR);
+            full.push_str(part);
+        }
+        rest = after;
+    }
+    full.push(MAIN_SEPARATOR);
+    full.push_str(rest);
+    full
+}
+
 impl Files for Place {
     ghost files = { λ _ _. None };
 
@@ -51,8 +70,7 @@ impl Files for Place {
                 if path.starts_with("/") || path.contains("\\") || path.split('/').any(leads_elsewhere) {
                     return Err(OUTSIDE.into());
                 }
-                // `canonicalize` gives a path with the system's own separator, and after `\\?\` Windows knows no other.
-                let full = format!("{folder}{MAIN_SEPARATOR}{}", path.replace("/", MAIN_SEPARATOR_STR));
+                let full = joined(folder, path);
                 let Ok(real) = fs::canonicalize(&full) else {
                     // It isn't there, or is a link that leads nowhere.
                     return Disk.read(&full).and_then(|_| Err(ErrorKind::NotFound.into()));

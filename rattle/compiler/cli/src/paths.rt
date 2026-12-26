@@ -8,7 +8,8 @@
 /// The path with each `\` as `/`, so that `C:\x\lib.rt` is `C:/x/lib.rt`. Windows reads both. The error names
 /// the path as it was written, for a form that has no such spelling:
 /// - `\\server\share\x` and `\\?\C:\x` begin with two separators. The second is not read the same way when
-///   it has `/`, and the first is not one that a source root is likely to be.
+///   it has `/`, and the first is not one that a source root is likely to be. `//server/share/x` has its
+///   spelling already, so it stays.
 /// - `C:lib.rt` is in the current folder of the drive C, which a path with `/` can't say.
 pub fn slashed(path: &str) -> Result<String, String> {
     let mut chars = path.chars();
@@ -32,6 +33,16 @@ pub fn slashed(path: &str) -> Result<String, String> {
         spelled.push(if c == '\\' { '/' } else { c });
     }
     Ok(spelled)
+}
+
+/// The path as Windows tells one file from another: `X\A.o` and `x/a.o` are the same. Only letters of ASCII lose their
+/// case. Two paths that differ here can still be one file, as `.\a.o` and `a.o` are, or a link and what it leads to.
+pub fn folded(path: &str) -> String {
+    let mut folded = String::new();
+    for c in path.chars() {
+        folded.push(if c == '\\' { '/' } else { c.to_ascii_lowercase() });
+    }
+    folded
 }
 
 /// A word of `build`, which is `NAME=ROOT,DEPENDENCY...`, with its root spelled by [`slashed`]. A crate that is
