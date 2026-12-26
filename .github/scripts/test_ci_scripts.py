@@ -419,6 +419,14 @@ class Cache(unittest.TestCase):
 class Rules(unittest.TestCase):
     WORKFLOWS = HERE.parent / "workflows"
 
+    def test_a_train_that_waited_starts_from_the_newest_main(self):
+        jobs = rules.load(self.WORKFLOWS / "train.yml")["jobs"]
+        found = {name: [it["with"]["ref"] for it in job["steps"] if it.get("uses", "").startswith("actions/checkout@")]
+                 for name, job in jobs.items()}
+        tested = ["${{ needs.board.outputs.main }}"]
+        self.assertEqual(found, {"board": ["main"], "ride": tested, "next": [], "land": tested})
+        self.assertEqual(jobs["board"]["outputs"]["main"], "${{ steps.board.outputs.main }}")
+
     def test_the_workflows_keep_them(self):
         self.assertEqual(rules.check(self.WORKFLOWS), [])
 
