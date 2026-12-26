@@ -41,13 +41,22 @@ The last line works only if there is no such branch yet, so the first one wins. 
 
 ```python
 load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
 
 rattle_library(
     name = "tidy",
     unproved = ["clamp"],
     deps = ["//library/std"],
 )
+
+theorem_test(
+    name = "tidy_test",
+    size = "small",
+    crate = ":tidy",
+)
 ```
+
+**The `theorem_test` is needed.** CI only asks for tests, so without one it is green and has proved nothing of the goal. Look for `//goals/tidy:tidy_test` in the log of `bazel-test`.
 
 `rattle/goals/tidy/src/lib.rt` says in one sentence what is true in the end, and has a `pub mod` for each part:
 
