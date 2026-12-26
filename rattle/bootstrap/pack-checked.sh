@@ -2,7 +2,7 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# Checks the logic and the library with build/rattle, and packs the results as build/checked.tar.gz.
+# Checks the logic and the library with build/rattle-checker, and packs the results as build/checked.tar.gz.
 # BAZEL_TEST replaces the command "bazel test".
 
 set -euo pipefail
@@ -15,7 +15,7 @@ bazel clean
 
 crates=(library/*/BUILD.bazel)
 crates=("${crates[@]%/*}")
-${BAZEL_TEST:-bazel test --//bazel:rattle=//:bootstrapped} --disk_cache= --remote_cache= --define checked=record \
+${BAZEL_TEST:-bazel test --//bazel:rattle=//:bootstrapped --//bazel:checker=//:bootstrapped_checker} --disk_cache= --remote_cache= --define checked=record \
   "${crates[@]/#///}" //tests/programs/cat:cat_test
 
 # An option of the user's could have left a step out.

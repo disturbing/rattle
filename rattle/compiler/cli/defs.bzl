@@ -35,6 +35,6 @@ def all_sources(name, crate, leaving_out = []):
     _sources(
         name = name,
         srcs = native.glob(["src/**/*.rt"]),
-        visibility = ["//compiler/cli:__pkg__"],
+        visibility = ["//compiler/cli:__pkg__", "//compiler/cli/checker:__pkg__"],
         deps = [dep for dep in native.existing_rule(crate)["deps"] if native.package_relative_label(dep) not in left_out],
     )

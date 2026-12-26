@@ -4,7 +4,7 @@
 //! Refuses a file that another compiler wrote, or one of another kind.
 
 use crate::disk::damaged;
-use crate::source_hash::SOURCE_HASH;
+use crate::source_hash::{PROVING_HASH, SOURCE_HASH};
 use file_header::Header;
 use link_versions::Versions;
 
@@ -38,6 +38,19 @@ impl Kind {
         }
     }
 
+    /// What tells the program that wrote such a file from others. The proof checker writes the first three too, so they
+    /// depend on nothing but the sources that it has in common with this compiler.
+    fn writer(self) -> &'static [u8] {
+        match self {
+            Kind::Interface | Kind::CodegenInterface | Kind::Proof => PROVING_HASH,
+            Kind::Mir
+            | Kind::Bodies
+            | Kind::Wasm32Bodies
+            | Kind::Wasm32LibraryBodies
+            | Kind::Object => SOURCE_HASH,
+        }
+    }
+
     /// Such a file ends with the length of its directory.
     pub fn is_of_bodies(self) -> bool {
         self.purpose().is_some()
@@ -56,14 +69,14 @@ impl Kind {
     }
 }
 
-/// What tells this compiler from others. Every file that it writes has it.
+/// What tells this compiler from others. Every file that only a compiler writes has it.
 pub fn compiler() -> &'static [u8] {
     SOURCE_HASH
 }
 
 pub fn new(kind: Kind, versions: Versions) -> Vec<u8> {
     let header = Header {
-        compiler: SOURCE_HASH,
+        compiler: kind.writer(),
         kind: kind.name().as_bytes(),
     };
     let mut file = header.to_bytes();
@@ -76,13 +89,13 @@ pub fn check<'a>(path: &str, file: &'a [u8], kind: Kind) -> Result<(Versions, &'
     let Some((header, rest)) = Header::split(file) else {
         return Err(damaged(path));
     };
-    if header.compiler != SOURCE_HASH {
+    if header.kind != kind.name().as_bytes() {
+        return Err(wrong_purpose(path, header.kind, kind).unwrap_or_else(|| wrong_kind(path, header.kind, kind)));
+    }
+    if header.compiler != kind.writer() {
         return Err(format!(
             "error: {path} was written by another version of the compiler; build it again"
         ));
-    }
-    if header.kind != kind.name().as_bytes() {
-        return Err(wrong_purpose(path, header.kind, kind).unwrap_or_else(|| wrong_kind(path, header.kind, kind)));
     }
 
     split_versions(rest).ok_or_else(|| damaged(path))

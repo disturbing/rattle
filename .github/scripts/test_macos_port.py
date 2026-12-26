@@ -72,6 +72,16 @@ class Port(unittest.TestCase):
         self.assertGreater(len(usual), 20)
         self.assertEqual(usual - older, set())
 
+    def test_the_checker_has_the_modules_that_it_shares(self):
+        # A module that is moved would leave a link to nothing, and a new one of cli would be missing.
+        cli = ROOT / "rattle/compiler/cli"
+        modules = {it.relative_to(cli / "src") for it in (cli / "src").rglob("*.rt")}
+        # Nobody builds the checker for Windows.
+        modules = {it for it in modules if not it.name.endswith(".windows.rt")}
+        self.assertEqual(modules, {it.relative_to(cli / "checker/cli/src") for it in (cli / "checker/cli/src").rglob("*.rt")})
+        for link in (cli / "checker").rglob("*.rt"):
+            self.assertTrue(link.exists(), link)
+
 
 if __name__ == "__main__":
     unittest.main()
