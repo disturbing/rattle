@@ -11,6 +11,15 @@ Rattle is a Rust-like language whose contracts and proofs are written in AnTT, a
 
 The compiler has to be [built from source](rattle/README.md#building-from-source) first, which takes hours. Check for `rattle/build/rattle` before you start that.
 
+## Claim work before you start it
+
+Several people and agents work here at once, and they can't all see each other's sessions.
+
+- **Work that takes more than an hour or so belongs to a goal:** a crate in `rattle/goals/`, whose open parts are contracts in Rattle with `todo!()` for a body. [skills/goals/SKILL.md](skills/goals/SKILL.md) shows how to propose, claim and finish one.
+- **Claim a part before you write any of it,** by pushing the branch `claim.GOAL.PART`. The first push wins. If yours is refused, take another part.
+- **No goal for it yet?** Propose one as a draft pull request, and wait until a person has approved it.
+- A small fix needs no claim. Look at the open pull requests first, then open one.
+
 ## How changes land
 
 - `main` takes a pull request only after its check `ci` has passed. That check is light, and takes about 10 minutes, or about an hour if the change touches `antt/`.
