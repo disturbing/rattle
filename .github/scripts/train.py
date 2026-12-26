@@ -539,6 +539,7 @@ def main(words):
             _, conflicts = combine(commit, riders)
             riders = [it for it in riders if it not in conflicts]
             write(plan, {"main": commit, "window": window, "riders": riders, "waiting": waiting, "conflicts": conflicts})
+            output("main", commit)
             output("riders", len(riders))
         case ["ride", plan, result]:
             plan = read(plan)
