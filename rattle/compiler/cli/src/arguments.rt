@@ -124,7 +124,8 @@ options:
                             x86_64-windows, or wasm32, for `build --unproved`. The default of build, of
                             arm64-link and of the steps that read source and write no proof is the system that
                             rattle runs on, and x86_64-linux for the others: object, link and each step that
-                            makes or checks a proof, verdict included. No machine-code theorem covers ARM64 yet:
+                            makes or checks a proof, verdict included. On Windows it is x86_64-windows for link
+                            and for object with --baseline too. No machine-code theorem covers ARM64 yet:
                             a verdict for these targets is about MIR only. For Windows, NAME.windows.rt takes
                             the place of NAME.rt, and for wasm32 NAME.wasm32.rt; a step that makes or checks a
                             proof refuses both. For ARM64, NAME.aarch64-linux.rt or NAME.arm64-macos.rt does, in
@@ -501,7 +502,9 @@ impl<'a> Arguments<'a> {
         }
 
         if !arguments.names_target {
-            arguments.target = arguments.default_target(host::target());
+            let runs_on = if links_windows { Target::X86_64Windows } else { host::target() };
+            arguments.target = arguments.default_target(runs_on);
+            arguments.is_windows = matches!(arguments.target, Target::X86_64Windows);
         }
         if arguments.crate_name.is_empty() || arguments.output.is_empty() {
             return Err(String::from("error: `--crate-name` and `--output` are required"));
@@ -748,8 +751,10 @@ impl<'a> Arguments<'a> {
     /// another system then has to be made with `--target x86_64-linux`, or they need its `--target` too.
     pub fn default_target(&self, runs_on: Target) -> Target {
         let is_for_this_system = match runs_on {
-            // `rattle` doesn't run on Windows or in WebAssembly.
-            Target::X86_64Linux | Target::X86_64Windows | Target::Wasm32 => false,
+            // `rattle` doesn't run in WebAssembly.
+            Target::X86_64Linux | Target::Wasm32 => false,
+            // There `link` writes Windows programs, and `object` with `--baseline` reads source.
+            Target::X86_64Windows => self.reads_source() || matches!(self.step, Step::Link),
             Target::Arm64Macos | Target::Arm64Linux => {
                 // `object` makes x86-64 code whatever its target.
                 matches!(self.step, Step::Arm64Link)
@@ -905,12 +910,12 @@ impl<'a> Arguments<'a> {
         }
         if !matches!(self.level(), Level::Baseline) {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet",
+                "error: `build --target x86_64-windows` takes `--baseline`, the one generator that makes code for Windows yet. It is the default target of a `rattle` that runs on Windows, and `--target x86_64-linux` asks for the other",
             ));
         }
         if self.is_incremental {
             return Err(String::from(
-                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file",
+                "error: `build --target x86_64-windows` takes neither `--incremental` nor `--watch` yet, which patch an ELF file. `--target x86_64-linux` takes them",
             ));
         }
         Ok(())
@@ -1182,8 +1187,8 @@ impl<'a> Arguments<'a> {
             "--wasm-memory" => self.wasm_memory = Some(parse_size(value)?),
             "--target" => {
                 self.target = parse_target(value)?;
-                self.is_windows = matches!(self.target, Target::X86_64Windows);
                 self.names_target = true;
+                self.is_windows = matches!(self.target, Target::X86_64Windows);
             }
             "--threads" => self.threads = Some(parse_count(value)?),
             "--seed" => self.seed = Some(parse_amount(value)?),
