@@ -20,7 +20,7 @@ from RattleMini.Source use Source
 from RattleMiniProof.Link.Directory use same_item-eq
 use Wasm.Syntax as W
 from Wasm.Syntax use Module, function_in, host, own
-from WasmBackend.Bodies use first_own, function_code, host_index, host_type, host_types
+from WasmBackend.Bodies use Choice, first_own, function_code, host_index, host_type, host_types
 use WasmBackend.Bodies as B
 from WasmBackend.Helpers use helpers
 from WasmBackend.Proof.Helped use helps_of
@@ -29,8 +29,8 @@ from Wasm.Interpreter use Host
 from std.List use ◌++◌
 from WasmBackend.Words use Frame
 from WasmBackend.Program use
-    Layout, Tree, datum_of, find, frame_for, functions_of, insert, laid, leaf, module_of, node,
-    numbered, page, pieces_of, places_in, stack_bottom, data_bytes, has_static, image, main_is_first
+    Layout, Tree, datum_of, find, first_choice, frame_for, functions_of, insert, laid, later_choices, leaf,
+    module_of, node, numbered, page, pieces_of, places_in, stack_bottom, data_bytes, has_static, image, main_is_first
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, false, true, ◌&&◌
@@ -129,15 +129,21 @@ laid_keeps source statics offset (item ∷ rest) t t' end is c q found =
       | inr before ↦ before
     ]
 
+-- The choice for the `j`th callee.
+unfoldable pub choice_at : List Choice → (j : ℕ) → Choice
+choice_at choices zero = first_choice choices
+choice_at choices (suc j) = choice_at (later_choices choices) j
+
 -- The callees' code, in order.
-pub code_at : (source : Source) (frame : Frame) (callees : List Callee) (j : ℕ) (c : Callee)
+pub code_at : (source : Source) (frame : Frame) (choices : List Choice) (callees : List Callee) (j : ℕ) (c : Callee)
     → get_elem? callees j ≡ some c
-    → get_elem? (functions_of source frame callees) j
-      ≡ some (function_code frame stack_bottom source.declarations source.functions c)
-unfolding functions_of
-code_at _ _ [] _ _ never = absurd (none-ne-some _ never)
-code_at _ _ (first ∷ _) zero _ is = ap (λ x. some (function_code _ stack_bottom _ _ x)) (some-injective _ _ is)
-code_at source frame (_ ∷ rest) (suc j) c is = code_at source frame rest j c is
+    → get_elem? (functions_of source frame choices callees) j
+      ≡ some (function_code frame stack_bottom source.declarations source.functions (choice_at choices j) c)
+unfolding functions_of choice_at
+code_at _ _ _ [] _ _ never = absurd (none-ne-some _ never)
+code_at _ _ _ (first ∷ _) zero _ is =
+    ap (λ x. some (function_code _ stack_bottom _ _ _ x)) (some-injective _ _ is)
+code_at source frame choices (_ ∷ rest) (suc j) c is = code_at source frame (later_choices choices) rest j c is
 
 -- The three helpers come first.
 pub after_helpers : (fs : List W.Function) (j : ℕ)
@@ -145,14 +151,14 @@ pub after_helpers : (fs : List W.Function) (j : ℕ)
 after_helpers fs j = refl
 
 -- What the link step gives: the callee that the frame places at `index` has its code at
--- `first_own + index`.
+-- `first_own + index`, with some choice.
 pub placed : (source : Source) (layout : Layout) (m : Module) → module_of source layout ≡ some m
     → (tree : Tree) × (end : ℕ)
       × (laid source layout.statics 0 layout.datums (numbered 0 layout.callees leaf) ≡ some (tree, end))
       × ((c : Callee) (index : ℕ) → places_in tree (function_item c) ≡ some index
-          → function_in m (first_own + index)
+          → (choice : Choice) × (function_in m (first_own + index)
             ≡ some (own (function_code (frame_for source tree) stack_bottom source.declarations
-                source.functions c)))
+                source.functions choice c))))
 unfolding module_of find
 placed source layout m is_module =
     let (found, is_laid, r1) =
@@ -172,13 +178,14 @@ placed source layout m is_module =
         omega only in
       let three : suc (suc (suc (suc (suc (suc (suc (suc (suc index)))))))) - 6 ≡ suc (suc (suc index)) =
         omega only in
-      subst
+      (choice_at layout.choices j, subst
         (λ mm. function_in mm (first_own + index)
           ≡ some (own (function_code (frame_for source found.0) stack_bottom source.declarations
-              source.functions c)))
+              source.functions (choice_at layout.choices j) c)))
         is_m
-        (rw (nine, three, is_index, after_helpers _ j, code_at source (frame_for source found.0) layout.callees j c is_j)
-          refl))
+        (rw (nine, three, is_index, after_helpers _ j,
+            code_at source (frame_for source found.0) layout.choices layout.callees j c is_j)
+          refl)))
   where
     from_numbered : (c : Callee) (index : ℕ)
         → find (numbered 0 layout.callees leaf) (hash (function_item c)) (function_item c) ≡ some index
@@ -319,7 +326,7 @@ pub at_index : (source : Source) (layout : Layout) (m : Module) → module_of so
       × ((j : ℕ) (c : Callee) → get_elem? layout.callees j ≡ some c
           → function_in m (first_own + j)
             ≡ some (own (function_code (frame_for source tree) stack_bottom source.declarations
-                source.functions c)))
+                source.functions (choice_at layout.choices j) c)))
 unfolding module_of find
 at_index source layout m is_module =
     let (found, is_laid, r1) =
@@ -340,9 +347,10 @@ at_index source layout m is_module =
       subst
         (λ mm. function_in mm (first_own + j)
           ≡ some (own (function_code (frame_for source found.0) stack_bottom source.declarations
-              source.functions c)))
+              source.functions (choice_at layout.choices j) c)))
         is_m
-        (rw (nine, three, after_helpers _ j, code_at source (frame_for source found.0) layout.callees j c is_j)
+        (rw (nine, three, after_helpers _ j,
+            code_at source (frame_for source found.0) layout.choices layout.callees j c is_j)
           refl))
 
 -- Laying out gives one tree.

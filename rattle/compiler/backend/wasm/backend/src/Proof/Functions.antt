@@ -298,12 +298,12 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
   abbrev pub enter_of : Invocation → Tree (Op ⊕ Call) RattleLanguage.Value.Value
   enter_of = enter setting.program
 
-  -- The module's function `f` runs the call `i`: it is the code for the callee.
+  -- The module's function `f` runs the call `i`: it is the code for the callee, with some choice.
   abbrev pub IsFor : ℕ → W.Function → Invocation → Type 0
   IsFor _ f i =
       (callee : RattleLanguage.Value.Callee) × (arguments : List RattleLanguage.Value.Value)
       × (result : Concrete) × (i ≡ Invocation.call callee arguments result)
-      × (f ≡ B.function_code cf stack_limit setting.program.declarations setting.program.functions callee)
+      × (choice : B.Choice) × (f ≡ B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee)
 
   abbrev pub answers : ℕ → WasmBackend.Proof.Reaches.Answers
   answers depth = answers_at platform enter_of depth
@@ -328,10 +328,10 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
 
   mod _ (rest : (this : Activation) → this.setting ≡ setting → (t depth : ℕ) (result : Concrete)
           → Rest this t depth result)
-      -- What the link step gives: each function's code at its item's place.
+      -- What the link step gives: each function's code, with some choice, at its item's place.
       (placed : (callee : RattleLanguage.Value.Callee) (index : ℕ) → places (function_item callee) ≡ some index
-          → function_in wasm (first_own + index)
-            ≡ some (own (B.function_code cf stack_limit setting.program.declarations setting.program.functions callee)))
+          → (choice : B.Choice) × (function_in wasm (first_own + index)
+            ≡ some (own (B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee))))
       -- What the link step gives for the table: the entry at each function's number is its code.
       (entries : (callee : RattleLanguage.Value.Callee) (index : ℕ) → places (function_item callee) ≡ some index
           → entry_in wasm index ≡ some (first_own + index)) where
@@ -364,15 +364,18 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
       pub same_body : fw.body ≡ enter_code then (body_code then one W.unreachable)
       pub same_type : fw.type ≡ B.function_type 0
 
-    pub compiled_facts : (context : Context) (mf : Function) (fw : W.Function)
-        → B.compiled_in cf stack_limit setting.program.declarations context mf ≡ some fw
+    -- Whatever the choice: the proof reads the homes from the code's own checks.
+    pub compiled_facts : (choice : B.Choice) (context : Context) (mf : Function) (fw : W.Function)
+        → B.compiled_in cf stack_limit setting.program.declarations choice context mf ≡ some fw
         → Compiled context mf fw
     unfolding B.compiled_in B.compiled_with
-    compiled_facts context mf fw is_compiled =
+    compiled_facts choice context mf fw is_compiled =
         let (_, env_ok, r1) = bind_found (only_if (all is_some context.environment) tt) _ is_compiled in
         let (result, has_result, r2) = bind_found (concrete context mf.result) _ r1 in
         let (bytes, has_size, r3) = bind_found (size setting.program.declarations result) _ r2 in
         let (plan, has_plan, r4) = bind_found (plan_for context mf) _ r3 in
+        let (chosen, _, r5) = bind_found (B.homes_by choice cf stack_limit context plan (length mf.parameters)
+          (length (local_types mf)) result bytes mf.body) _ r4 in
         let count : ℕ = length mf.parameters in
         let with_homes : (homes : List Promoted) (kept : Bool)
             → B.compiled_with cf stack_limit context plan count result bytes mf.body homes kept ≡ some fw
@@ -409,43 +412,40 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
                   same_type = ap (λ (g : W.Function). g.type) (sym is_fw);
                 })
               λ unchecked. absurd (cc only (rw unchecked at found)) in
-        let chosen : List Promoted = B.promoted_for plan count
-          (B.best_homes cf stack_limit context plan count (length (local_types mf)) result bytes mf.body) in
-        let kept : Bool = B.keeps_address cf stack_limit context plan count bytes mf.body chosen in
-        by_option (B.compiled_with cf stack_limit context plan count result bytes mf.body chosen kept)
-          (λ is_none. with_homes [] false (rw is_none at r4))
-          λ it is_it. with_homes chosen kept (is_it ∙ rw is_it at r4)
+        by_option (B.compiled_with cf stack_limit context plan count result bytes mf.body chosen.0 chosen.1)
+          (λ is_none. with_homes [] false (rw is_none at r5))
+          λ it is_it. with_homes chosen.0 chosen.1 (is_it ∙ rw is_it at r5)
 
-    abbrev code_for : (callee : RattleLanguage.Value.Callee) → Option Function → W.Function
-    code_for callee o = elim o [
+    abbrev code_for : B.Choice → (callee : RattleLanguage.Value.Callee) → Option Function → W.Function
+    code_for choice callee o = elim o [
       | none ↦ B.stub cf stack_limit 0
       | some f ↦
           elim (bind (context_of setting.program.declarations f callee.generic_args)
-              λ context. B.compiled_in cf stack_limit setting.program.declarations context f) [
+              λ context. B.compiled_in cf stack_limit setting.program.declarations choice context f) [
             | some it ↦ it
             | none ↦ B.stub cf stack_limit (length f.parameters)
           ]
     ]
 
     -- Every function takes six words and gives two.
-    pub code_type : (callee : RattleLanguage.Value.Callee)
-        → (B.function_code cf stack_limit setting.program.declarations setting.program.functions callee).type
+    pub code_type : (choice : B.Choice) (callee : RattleLanguage.Value.Callee)
+        → (B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee).type
           ≡ B.function_type 0
     unfolding B.function_code
-    code_type callee = by_function (setting.program.functions callee.id)
+    code_type choice callee = by_function (setting.program.functions callee.id)
       where
         by_compiled : (mf : Function) (o : Option W.Function)
             → bind (context_of setting.program.declarations mf callee.generic_args)
-                (λ context. B.compiled_in cf stack_limit setting.program.declarations context mf) ≡ o
+                (λ context. B.compiled_in cf stack_limit setting.program.declarations choice context mf) ≡ o
             → (elim o as (λ _. W.Function) [ | some it ↦ it | none ↦ B.stub cf stack_limit (length mf.parameters) ]).type
               ≡ B.function_type 0
         by_compiled mf none _ = refl
         by_compiled mf (some fw) is =
             let (context, _, is_compiled) =
               bind_found (context_of setting.program.declarations mf callee.generic_args) _ is in
-            (compiled_facts context mf fw is_compiled).same_type
+            (compiled_facts choice context mf fw is_compiled).same_type
 
-        by_function : (o : Option Function) → (code_for callee o).type ≡ B.function_type 0
+        by_function : (o : Option Function) → (code_for choice callee o).type ≡ B.function_type 0
         by_function none = refl
         by_function (some mf) = by_compiled mf _ refl
 
@@ -455,10 +455,10 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
             stack_limit result IsFor
     unfolding native.List.replicate
     linked this same_places t depth result callee index is_placed =
-        let fw = B.function_code cf stack_limit setting.program.declarations setting.program.functions callee in
-        (fw, placed callee index (rw (← same_places) is_placed),
-          rw (code_type callee) refl, rw (code_type callee) refl,
-          λ values result'. (callee, values, result', refl, refl))
+        let (choice, is_at) = placed callee index (rw (← same_places) is_placed) in
+        let fw = B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee in
+        (fw, is_at, rw (code_type choice callee) refl, rw (code_type choice callee) refl,
+          λ values result'. (callee, values, result', refl, choice, refl))
 
     -- The calls through a method, a pointer or a table go through the table to the same code.
     pub tabled : (this : Activation) → this.places ≡ places
@@ -467,9 +467,9 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
             stack_limit result IsFor
     tabled this same_places t depth result callee index is_placed =
         let at : places (function_item callee) ≡ some index = rw (← same_places) is_placed in
+        let (choice, is_at) = placed callee index at in
         (entries callee index at,
-          λ f is_own.
-            ap W.type_of (some-injective _ _ (sym is_own ∙ placed callee index at)) ∙ code_type callee)
+          λ f is_own. ap W.type_of (some-injective _ _ (sym is_own ∙ is_at)) ∙ code_type choice callee)
 
     -- ---- A compiled function
 
@@ -758,7 +758,8 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
           by_checked (some tt) checked = runs_checked checked fuel within
 
     for_call : (depth : ℕ) (prev : Answered h wasm platform enter_of setting image places IsFor depth)
-        (callee : RattleLanguage.Value.Callee) (arguments : List RattleLanguage.Value.Value) (result : Concrete)
+        (choice : B.Choice) (callee : RattleLanguage.Value.Callee) (arguments : List RattleLanguage.Value.Value)
+        (result : Concrete)
         (memory : Memory) (trace : Trace) (store : Store) (params : List W.Value) (fuel : ℕ)
         (entry : Entry setting image places (Invocation.call callee arguments result) memory store params)
         → Seen platform store.history (calls_in trace)
@@ -767,10 +768,10 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
             (run h wasm fuel
               (record { store = store;
                 locals = params ++ map zero_of
-                  (B.function_code cf stack_limit setting.program.declarations setting.program.functions callee).locals })
-              [] (B.function_code cf stack_limit setting.program.declarations setting.program.functions callee).body)
+                  (B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee).locals })
+              [] (B.function_code cf stack_limit setting.program.declarations setting.program.functions choice callee).body)
     unfolding B.function_code
-    for_call depth prev callee arguments result memory trace store params fuel entry heard within =
+    for_call depth prev choice callee arguments result memory trace store params fuel entry heard within =
         by_function (setting.program.functions callee.id) refl
       where
         Then : W.Function → Type 0
@@ -780,7 +781,7 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
         by_compiled : (mf : Function) → setting.program.functions callee.id ≡ some mf
             → (o : Option W.Function)
             → bind (context_of setting.program.declarations mf callee.generic_args)
-                (λ context. B.compiled_in cf stack_limit setting.program.declarations context mf) ≡ o
+                (λ context. B.compiled_in cf stack_limit setting.program.declarations choice context mf) ≡ o
             → Then (elim o [ | some it ↦ it | none ↦ B.stub cf stack_limit (length mf.parameters) ])
         by_compiled mf _ none _ =
             stops_at_start h wasm stops target setting image places (suc depth) entry fuel _ heard
@@ -788,22 +789,22 @@ mod _ (h : Host) (wasm : Module) (helps : Helps h wasm) (stops : Stops h wasm) (
             let (context, has_context, is_compiled) =
               bind_found (context_of setting.program.declarations mf callee.generic_args) _ is in
             runs_compiled depth prev callee arguments result memory trace store params entry heard mf has_function context
-              has_context fw (compiled_facts context mf fw is_compiled) fuel within
+              has_context fw (compiled_facts choice context mf fw is_compiled) fuel within
 
-        by_function : (o : Option Function) → setting.program.functions callee.id ≡ o → Then (code_for callee o)
+        by_function : (o : Option Function) → setting.program.functions callee.id ≡ o → Then (code_for choice callee o)
         by_function none _ = stops_at_start h wasm stops target setting image places (suc depth) entry fuel _ heard
         by_function (some mf) has_function = by_compiled mf has_function _ refl
 
     pub step : (depth : ℕ) → Answered h wasm platform enter_of setting image places IsFor depth
         → Answered h wasm platform enter_of setting image places IsFor (suc depth)
-    step depth prev x f i memory trace store params fuel (callee, arguments, result, is_i, is_f) entry heard within =
+    step depth prev x f i memory trace store params fuel (callee, arguments, result, is_i, choice, is_f) entry heard within =
         subst (λ j. (e : Entry setting image places j memory store params)
             → Ends h platform setting image places (answers (suc (suc depth)) (now_of memory trace) j) e
                 (run h wasm fuel (record { store = store; locals = params ++ map zero_of f.locals }) [] f.body))
           (sym is_i)
           (λ e. subst (λ g. Ends h platform setting image places (answers (suc (suc depth)) (now_of memory trace) (Invocation.call callee arguments result)) e
                 (run h wasm fuel (record { store = store; locals = params ++ map zero_of g.locals }) [] g.body))
-              (sym is_f) (for_call depth prev callee arguments result memory trace store params fuel e heard within))
+              (sym is_f) (for_call depth prev choice callee arguments result memory trace store params fuel e heard within))
           entry
 
     -- Every function, at every depth.

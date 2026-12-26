@@ -22,7 +22,8 @@ from Wasm.Encoder use encoded_as
 use Wasm.Syntax as W
 from Wasm.Syntax use Module, done, ◌then◌, ◌⨾◌
 from WasmBackend.Helpers use helpers
-from WasmBackend.Bodies use calls_system, first_own, function_code, host_index, host_types, exit_number
+from WasmBackend.Bodies use
+    Choice, calls_system, first_own, function_code, host_index, host_types, exit_number, own_choice
 from WasmBackend.Words use Frame, number_code
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length, replicate, take
@@ -179,11 +180,13 @@ has_static source places id = elim (source.statics id) [
   | none ↦ false
 ]
 
--- What the survey found: the functions, `main` first, and the data, in the order to lay them out.
+-- What the survey found: the functions, `main` first, and the data, in the order to lay them out. And a choice
+-- for each function, in the same order: those after the last have `own_choice`.
 pub record Layout : Type 0 where
   pub callees : List Callee
   pub datums : List Item
   pub statics : List StaticId
+  pub choices : List Choice
 
 -- Calls `main`, and exits with what it returns, as Rattle's runtime does: a byte, in the first of its
 -- two words. It is the module's last function. `main`'s frame ends at the image.
@@ -203,15 +206,23 @@ unfoldable pub table_of : (start count : ℕ) → List (Option ℕ)
 table_of _ zero = []
 table_of start (suc count) = some (first_own + start) ∷ table_of (suc start) count
 
+abbrev pub first_choice : List Choice → Choice
+first_choice [] = own_choice
+first_choice (choice ∷ _) = choice
+
+abbrev pub later_choices : List Choice → List Choice
+later_choices [] = []
+later_choices (_ ∷ later) = later
+
 mod _ (source : Source) where
   abbrev pub frame_for : Tree → Frame
   frame_for tree = record { places = places_in tree; image = image; thread = 0; promoted = [] }
 
-  unfoldable pub functions_of : Frame → List Callee → List W.Function
-  functions_of _ [] = [ entry ]
-  functions_of frame (first ∷ rest) =
-      function_code frame stack_bottom source.declarations source.functions first
-      ∷ functions_of frame rest
+  unfoldable pub functions_of : Frame → List Choice → List Callee → List W.Function
+  functions_of _ _ [] = [ entry ]
+  functions_of frame choices (first ∷ rest) =
+      function_code frame stack_bottom source.declarations source.functions (first_choice choices) first
+      ∷ functions_of frame (later_choices choices) rest
 
   unfoldable pub module_of : Layout → Option Module
   module_of layout = do
@@ -226,7 +237,7 @@ mod _ (source : Source) where
     _ ← only_if (ltb (image + length bytes + 8) (2 ^ 31)) tt
     some (record {
       imports = host_types;
-      functions = helpers ++ functions_of frame layout.callees;
+      functions = helpers ++ functions_of frame layout.choices layout.callees;
       table = table_of 0 (length layout.callees);
       globals = [];
       pages = (image + length bytes) / page + 2;

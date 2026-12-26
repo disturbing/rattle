@@ -10,7 +10,7 @@
 //! Each function is compiled once, by itself, and leaves open where the items that it names are. So a later build
 //! can take it as it is (`sources.rt`).
 
-use crate::bodies::functions::or_stub;
+use crate::bodies::functions::{Choice, or_stub};
 use crate::encoder::Encoded;
 use crate::mini::data::{Chunk, Datum};
 use crate::mini::program::{Places, Program};
@@ -57,7 +57,8 @@ pub enum Part {
 pub enum Contents {
     Function {
         code: Encoded,
-        is_stub: bool,
+        /// None for a stub.
+        choice: Option<Choice>,
         starts_thread: bool,
         builds_tables: bool,
         /// Each once, in the order of the code.
@@ -108,8 +109,11 @@ fn function_of(
         (Some(it), Some(all)) => program.function_code(it, all),
         _ => None,
     };
-    let is_stub = found.is_none();
-    let mut code = or_stub(found);
+    let (code, choice) = match found {
+        Some((code, choice)) => (Some(code), Some(choice)),
+        None => (None, None),
+    };
+    let mut code = or_stub(code);
     if shared.mode.has_canonical_nans {
         code = with_canonical_nans(code);
     }
@@ -120,7 +124,7 @@ fn function_of(
     Made {
         contents: Contents::Function {
             code: Encoded::of(&code),
-            is_stub,
+            choice,
             starts_thread: function.is_some_and(|it| starts_thread(it)),
             builds_tables: function.is_some_and(|it| builds_tables(it)),
             system_calls: function.map_or(Vec::new(), |it| system_calls(it)),

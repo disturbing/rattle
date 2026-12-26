@@ -37,6 +37,15 @@ fn numbered_from(index: u64, homes: &[Promoted]) -> bool {
     true
 }
 
+/// The homes that a function's body keeps in locals, and whether the result's address stays in its parameter.
+/// `WasmBackend.Bodies` takes them as a hint in the layout (`with_homes`), and a stub as `as_stub`. So the proof
+/// asks nothing of how they are picked: `compiled_with` checks them.
+#[derive(Drop)]
+pub struct Choice {
+    pub own: Vec<Promoted>,
+    pub kept: bool,
+}
+
 /// A function that can't be compiled overflows as it starts.
 fn stub() -> Function {
     let mut body = Vec::new();
@@ -85,7 +94,7 @@ impl<'c, 'a> Inside<'c, 'a> {
 }
 
 impl<'a> Program<'a> {
-    fn compiled_in(&mut self, environment: &Environment, f: &mir::Function<'_>) -> Option<Function> {
+    fn compiled_in(&mut self, environment: &Environment, f: &mir::Function<'_>) -> Option<(Function, Choice)> {
         if !environment.all_have_values() {
             return None;
         }
@@ -100,12 +109,13 @@ impl<'a> Program<'a> {
         // What the choices above looked at says nothing of what the code names.
         inside.program.places.take_noted();
         if let Some(it) = inside.compiled_with(count, result, bytes, &f.body, &own, kept) {
-            return Some(it);
+            return Some((it, Choice { own, kept }));
         }
-        inside.compiled_with(count, result, bytes, &f.body, &[], false)
+        let it = inside.compiled_with(count, result, bytes, &f.body, &[], false)?;
+        Some((it, Choice { own: Vec::new(), kept: false }))
     }
 
-    fn compiled(&mut self, function: &PackedFunction, generic_args: &[Concrete]) -> Option<Function> {
+    fn compiled(&mut self, function: &PackedFunction, generic_args: &[Concrete]) -> Option<(Function, Choice)> {
         let f = function.get();
         let environment = self.environment_of(&f.generics, generic_args)?;
         self.compiled_in(&environment, &f)
@@ -113,7 +123,11 @@ impl<'a> Program<'a> {
 
     /// `None` stands for `stub`, so that the caller knows which functions can't be compiled. `places` has the items
     /// that the code names.
-    pub fn function_code(&mut self, function: &PackedFunction, generic_args: &[Concrete]) -> Option<Function> {
+    pub fn function_code(
+        &mut self,
+        function: &PackedFunction,
+        generic_args: &[Concrete],
+    ) -> Option<(Function, Choice)> {
         self.places.take_noted();
         let found = self.compiled(function, generic_args);
         if found.is_none() {

@@ -242,6 +242,12 @@ pub module_meets_claim_checked {κ μ} :
 A run that ends keeps the claim as above. Of a run that runs out of fuel, what MIR's run had done so
 far keeps `always` and the limit, under a double negation if MIR's run hadn't halted.
 
+*(Added by d-rattle:)* A `Layout` is a hint, and any will do. Besides the order of the functions and data, it says for
+each function what to keep in WebAssembly locals, and whether the function is a stub, which only overflows
+(`Choice` in `Bodies.antt`; with none given, the backend chooses). `compiled_with` checks the homes as it compiles, and the
+proof takes any that pass. So a false hint gives slower code, a stub or no module, but none that breaks the claim.
+The theorem doesn't say which functions are stubs: `tools/stubs.py`, or `rattle build` itself, refuses a program that reaches one.
+
 The proof has no holes and no axioms. As in Rattle, a run may stop with a stack overflow at any call,
 which every claim allows, so you still need to run a program to know that it makes progress.
 
@@ -346,7 +352,9 @@ twenty-three in the square root, the whole numbers, the sign, `copy_sign` and co
 `tools/plant-fill.sh` does so with ten in the copies that fill an array, and `tools/plant-tests.sh` with twelve in
 the tests that take a comparison.
 `tools/plant-narrow.sh` does so with seven in how an operand of fewer than 8 bytes is read, and `tools/plant-masks.sh` with nine
-in when a store leaves out its mask. `tools/plant-runs.sh` does so with eight in the runs that declare a function's locals.
+in when a store leaves out its mask. `tools/plant-runs.sh` does so with eight in the runs that declare a function's locals,
+and `tools/plant-choices.sh` with seven in what makes any choice of homes or stubs safe. `tests/choices.py` gives false
+choices to the backend as it is, and runs what comes out.
 
 ## Speed
 

@@ -97,8 +97,11 @@ def write_modules(work, options):
         imports = file.read() + "from WasmBackend.Program use Layout, bytes_in_pieces\n"
     with open(options.layout, encoding="utf-8") as file:
         layout = file.read().strip()
+    # What the choices of a layout are made of (`codegen/src/listing.rt`).
+    choices = ("from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8\n"
+               "from WasmBackend.Bodies use as_stub, own_choice, with_homes\nfrom std.Bool use false, true\n")
     with open(os.path.join(source, "Laid.antt"), "w", encoding="utf-8") as file:
-        file.write(f"{imports}abbrev pub value : Layout\nvalue = {layout}\n")
+        file.write(f"{imports}{choices}abbrev pub value : Layout\nvalue = {layout}\n")
     with open(os.path.join(source, "Bytes.antt"), "w", encoding="utf-8") as file:
         file.write(imports + "from Build.Whole use value as Whole\nfrom Build.Laid use value as Laid\n")
         file.write("abbrev pub value : List (List ℕ)\nvalue = bytes_in_pieces Whole Laid\n")
@@ -177,12 +180,17 @@ def surveyed(work, options):
             f"statics = {' ∷ '.join(statics + ['[]'])} }}"), len(callees), len(datums)
 
 
+def without_choices(layout):
+    """The choices are the Rattle backend's own, and no survey has them."""
+    return re.sub(r"; choices = .*", " }", layout, flags=re.S)
+
+
 def compare_layouts(work, options):
     theirs, callees, datums = surveyed(work, options)
     with open(os.path.join(work, "survey.layout"), "w", encoding="utf-8") as file:
         file.write(theirs)
     with open(options.layout, encoding="utf-8") as file:
-        ours = file.read().strip()
+        ours = without_choices(file.read().strip())
     if ours != theirs:
         first = next((i for i in range(min(len(ours), len(theirs))) if ours[i] != theirs[i]), 0)
         at = max(first - 80, 0)
@@ -190,17 +198,22 @@ def compare_layouts(work, options):
     print(f"same layout: {callees} functions and {datums} other items")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+def arguments(about, *, has_survey=False):
+    parser = argparse.ArgumentParser(description=about.split("\n", 1)[0])
     parser.add_argument("--path", choices=sorted(INDICES), default="plain")
     parser.add_argument("--main", required=True)
     parser.add_argument("--depth", type=int, default=128)
     parser.add_argument("--memory", default="8GiB")
-    parser.add_argument("--survey", action="store_true",
-                        help="also compare LAYOUT with the one that the AnTT backend's own survey finds")
+    if has_survey:
+        parser.add_argument("--survey", action="store_true",
+                            help="also compare LAYOUT with the one that the AnTT backend's own survey finds")
     for name in ["antt", "listing", "layout", "module", "work"]:
         parser.add_argument(name)
-    options = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    options = arguments(__doc__, has_survey=True)
     options.antt = os.path.abspath(options.antt)
     work = os.path.abspath(options.work)
     os.makedirs(os.path.join(work, "src"))
@@ -228,4 +241,5 @@ def main():
     sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()
