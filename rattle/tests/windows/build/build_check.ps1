@@ -1,7 +1,7 @@
 # Copyright 2026 Open Rattle contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# build_check.ps1: tests `rattle.exe build --unproved --baseline --target x86_64-windows`. Windows PowerShell 5.1.
+# build_check.ps1: tests `rattle.exe build --unproved --baseline`, whose target is x86_64-windows. Windows PowerShell 5.1.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File build_check.ps1 [-Build DIR] [-Programs DIR] [-Work DIR] [-Plant NAME]
 #
@@ -38,9 +38,10 @@ foreach ($n in $names) {
 }
 $built = @($names | ForEach-Object { "$_=$lib\$_.rti" })
 
+# It gives no `--target`: Windows is the default of rattle.exe.
 function Build([string]$name, [string]$source, [string]$out, [string[]]$more) {
     # Runs `rattle.exe build`; returns the exit code and what it printed.
-    $arguments = @('build', '--unproved', '--baseline', '--target', 'x86_64-windows', '--library-crates', $libraries,
+    $arguments = @('build', '--unproved', '--baseline', '--library-crates', $libraries,
         '--crate-name', $name, '--output', $out) + $more + $built + @("$name=$source," + $libraries)
     $text = & $rattle @arguments 2>&1 | Out-String
     return @{ Code = $LASTEXITCODE; Text = $text }
@@ -178,7 +179,7 @@ Step 5 'building over a program that still runs: an error, the old file and the 
 # 6: what the other options do for Windows.
 Step 6 'a build with no --baseline, with -O3 or with --incremental is refused' {
     $p = $all[0]
-    foreach ($case in @(@('--target', 'x86_64-windows', '--unproved'), @('--target', 'x86_64-windows', '--unproved', '-O3'), @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'))) {
+    foreach ($case in @(@('--unproved'), @('--target', 'x86_64-windows', '--unproved'), @('--target', 'x86_64-windows', '--unproved', '-O3'), @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'))) {
         $arguments = @('build', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$work\no.exe") + $case + $built + @("app=$($p.FullName)\main.rt," + $libraries)
         $text = & $rattle @arguments 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) { return "accepted: $($case -join ' ')" }
