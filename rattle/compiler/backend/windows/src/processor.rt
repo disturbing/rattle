@@ -1,0 +1,195 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Stops a program on a processor without x86-64-v3, before any of Rattle's own code runs.
+//!
+//! Most of the instructions that such a processor lacks end the process with an exception. But it takes LZCNT and
+//! TZCNT for the older BSR and BSF, which give other numbers and no error.
+//!
+//! The check is the first thing that the executable's entry point does. So it runs before the tables are filled, before
+//! `main` and before any call into the DLL of an `--image`. Windows has loaded that DLL by then and run its own start
+//! code. Rust compiles that for its default processor, which has SSE3 but nothing else of the list below. The check
+//! itself uses only the first x86-64 processors' instructions.
+//!
+//! Every program that is linked for Windows has it, since all have such code. On Linux only the compiler has one
+//! (`bootstrap/image`), since a proved program's start can't change. A program whose newer instructions have all been
+//! replaced must not have this check.
+//!
+//! No theorem covers this module: this crate is not proved (see `lib.rt`).
+
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{Alu, Mov, Store, ZeroExtend};
+use assembler::Register::{R8, R9, R12, Rax, Rbx, Rcx, Rdi, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, Assembler, Condition, Register, Width};
+use base::{ItemId, Name};
+use object::{Code, Contents, Data, Declaration, Definition, Symbol};
+
+/// Where `cpuid` answers, as an offset in the frame of `require_version_3`.
+const LEAF_1: i32 = 0;
+const LEAF_7: i32 = 8;
+const EXTENDED: i32 = 16;
+const FRAME_BYTES: i32 = 32;
+
+/// What `FEATURES` in compiler/backend/refinement/assembly/specs/Features.antt lists: the name, which answer has its
+/// bit, and the bit.
+const FEATURES: [(&str, i32, u8); 11] = [
+    ("SSE3", LEAF_1, 0),
+    ("SSSE3", LEAF_1, 9),
+    ("SSE4.1", LEAF_1, 19),
+    ("SSE4.2", LEAF_1, 20),
+    ("POPCNT", LEAF_1, 23),
+    ("LZCNT", EXTENDED, 5),
+    ("BMI1", LEAF_7, 3),
+    ("BMI2", LEAF_7, 8),
+    ("AVX", LEAF_1, 28),
+    ("AVX2", LEAF_7, 5),
+    ("FMA", LEAF_1, 12),
+];
+
+/// These need the system to save the `ymm` registers.
+const AVX_IN_LEAF_1: i32 = 1 << 28 | 1 << 12;
+const AVX_IN_LEAF_7: i32 = 1 << 5;
+
+/// Whether the system uses `xgetbv`, in leaf 1.
+const OSXSAVE: i32 = 1 << 27;
+/// The bits of XCR0 for the `xmm` and `ymm` registers.
+const SAVES_VECTORS: i32 = 0b110;
+
+const BEFORE: &str = "error: this processor, or the system on it, lacks ";
+const BETWEEN: &str = ", ";
+const AFTER: &str = ". This build needs x86-64-v3 (AVX2, BMI and FMA), which Intel has had since Haswell and AMD since Excavator. Use the baseline build on this machine.\n";
+
+fn text_symbol() -> Symbol {
+    Symbol::Static(ItemId::root("windows").child("processor").child("TEXT"))
+}
+
+/// The message's parts: `BEFORE`, `BETWEEN`, `AFTER`, and then each feature's name.
+fn parts() -> Vec<&'static str> {
+    let mut parts = vec![BEFORE, BETWEEN, AFTER];
+    for (name, _, _) in FEATURES {
+        parts.push(name);
+    }
+    parts
+}
+
+pub fn text() -> Definition {
+    let mut bytes = Vec::new();
+    for part in parts() {
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    let declaration = Declaration::new(text_symbol(), Name::new("_processor_text"), Vec::new());
+    Definition::new(declaration, Contents::Constant(Data::new(bytes, Vec::new(), 1)))
+}
+
+fn at(offset: i32) -> Address {
+    Address { base: Rsp, offset }
+}
+
+/// `cpuid`, which changes `rax`, `rbx`, `rcx` and `rdx`.
+fn identify(asm: &mut Assembler, leaf: i32) {
+    asm.emit(Mov(Rax, Imm(leaf)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.append(&Code::new(vec![0x0F, 0xA2], Vec::new()));
+}
+
+/// `cpuid` for a leaf that an old processor may lack, whose answer is then 0. `first` is the leaf that gives the last
+/// one of its range.
+fn identify_if_there(asm: &mut Assembler, first: i32, leaf: i32, answer: Register, to: i32) {
+    let lacks = asm.new_label();
+    let to_lacks = lacks.label();
+    asm.emit(Mov(R8, Imm(0)));
+    identify(asm, first);
+    asm.emit(Mov(R9, Imm(leaf)));
+    asm.emit(ZeroExtend(R9, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Reg(R9)));
+    asm.jump(JumpIf(Condition::Below), to_lacks);
+    identify(asm, leaf);
+    asm.emit(Mov(R8, Reg(answer)));
+    asm.bind(lacks);
+    asm.emit(Store(Width::Bits64, at(to), R8));
+}
+
+/// Goes on if the processor and the system have all of `FEATURES`. Otherwise it writes which ones are missing with
+/// `report` (`fn(text, size)`), and `stop` ends the process. `rsp` is a multiple of 16, and any register may change.
+pub fn require_version_3(asm: &mut Assembler, report: Symbol, stop: fn(&mut Assembler)) {
+    let without_avx = asm.new_label();
+    let to_without_avx = without_avx.label();
+    let with_avx = asm.new_label();
+    let to_with_avx = with_avx.label();
+    let has_all = asm.new_label();
+    let to_has_all = has_all.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    identify_if_there(asm, 0, 7, Rbx, LEAF_7);
+    identify_if_there(asm, i32::MIN, i32::MIN + 1, Rcx, EXTENDED);
+    identify(asm, 1);
+    asm.emit(Store(Width::Bits64, at(LEAF_1), Rcx));
+
+    asm.emit(Alu(And, Rcx, Imm(OSXSAVE)));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_without_avx);
+    asm.emit(Mov(Rcx, Imm(0)));
+    // `xgetbv`, which changes `rax` and `rdx`.
+    asm.append(&Code::new(vec![0x0F, 0x01, 0xD0], Vec::new()));
+    asm.emit(Alu(And, Rax, Imm(SAVES_VECTORS)));
+    asm.emit(Alu(Cmp, Rax, Imm(SAVES_VECTORS)));
+    asm.jump(JumpIf(Condition::Equal), to_with_avx);
+    asm.bind(without_avx);
+    clear(asm, LEAF_1, AVX_IN_LEAF_1);
+    clear(asm, LEAF_7, AVX_IN_LEAF_7);
+    asm.bind(with_avx);
+
+    // `r12` counts what is missing, and calls keep it.
+    asm.emit(Mov(R12, Imm(0)));
+    let mut place = BEFORE.len() + BETWEEN.len() + AFTER.len();
+    for (name, answer, bit) in FEATURES {
+        missing(asm, report, (place, name.len()), answer, bit);
+        place += name.len();
+    }
+    asm.emit(Alu(Cmp, R12, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_has_all);
+    say(asm, report, BEFORE.len() + BETWEEN.len(), AFTER.len());
+    stop(asm);
+    asm.bind(has_all);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+}
+
+fn clear(asm: &mut Assembler, answer: i32, bits: i32) {
+    asm.emit(Mov(Rax, Mem(at(answer))));
+    asm.emit(Alu(And, Rax, Imm(!bits)));
+    asm.emit(Store(Width::Bits64, at(answer), Rax));
+}
+
+/// Says the name at this place if its bit isn't set, after what comes before it.
+fn missing(asm: &mut Assembler, report: Symbol, name: (usize, usize), answer: i32, bit: u8) {
+    let is_there = asm.new_label();
+    let to_is_there = is_there.label();
+    let not_first = asm.new_label();
+    let to_not_first = not_first.label();
+    let name_next = asm.new_label();
+    let to_name_next = name_next.label();
+
+    asm.emit(Mov(Rax, Mem(at(answer))));
+    asm.emit(Alu(And, Rax, Imm(1 << bit)));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_is_there);
+    asm.emit(Alu(Cmp, R12, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_first);
+    say(asm, report, 0, BEFORE.len());
+    asm.jump(Jump, to_name_next);
+    asm.bind(not_first);
+    say(asm, report, BEFORE.len(), BETWEEN.len());
+    asm.bind(name_next);
+    say(asm, report, name.0, name.1);
+    asm.emit(Alu(Add, R12, Imm(1)));
+    asm.bind(is_there);
+}
+
+fn say(asm: &mut Assembler, report: Symbol, place: usize, size: usize) {
+    asm.refer(LoadAddress(Rdi), text_symbol());
+    asm.emit(Alu(Add, Rdi, Imm(place as i32)));
+    asm.emit(Mov(Rsi, Imm(size as i32)));
+    asm.refer(Call, report);
+}

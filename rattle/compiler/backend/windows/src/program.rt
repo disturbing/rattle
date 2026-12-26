@@ -6,7 +6,8 @@
 use crate::dll::Image;
 use crate::image::{Dll, link_pe};
 use crate::imports::{self, Lists};
-use crate::routines::{self, MAX_RESERVE};
+use crate::routines::{self, MAX_RESERVE, STACK_BYTES};
+use crate::{stack, table_runtime};
 use base::{ItemId, Name};
 use codegen::program::{byte_routines, declare_main};
 use codegen::{BuildError, fills, system_calls};
@@ -37,7 +38,21 @@ pub enum Error {
     TooManyImports,
     /// Windows is to call this function of the program: a callback, or a pointer that is made for foreign code.
     Callback(Name),
+    /// The code of this function may keep something below `rsp`, where Windows may change it (`stack::above_rsp`).
+    BelowStackPointer(Name),
+    /// This static or thread local has a larger alignment, the number, than Windows gives the program's address.
+    Alignment(Name, u64),
+    /// `--stack-size` is not what the executable's header asks for.
+    StackSize,
+    /// `--foreign-stack` is more than this, the most that the first thread's stack has room for.
+    ForeignStack(u64),
+    /// `--foreign-stack` is given and no `--image`, so no code would use it.
+    ForeignStackUnused,
 }
+
+/// Windows loads a program at a multiple of 64 KiB (its allocation granularity), so nothing in it can be aligned to more.
+/// Rattle's `repr(align(..))` stops at 4,096 bytes (`limits::MAX_WRITTEN_ALIGN`), but an object is a file of its own.
+pub const MAX_ALIGN: u64 = 1 << 16;
 
 impl Error {
     /// The text of an error that is not the link's own (`Build`, which `cli::steps::link_error` says, and `Adapter`,
@@ -68,6 +83,21 @@ impl Error {
                 "a pointer to `{}` for Windows to call is made, which a Windows program cannot have yet",
                 name.as_str()
             )),
+            Error::BelowStackPointer(name) => Some(format!(
+                "the code of `{}` may keep something below `rsp`, which Windows may change, or has an instruction that this link doesn't know: compile it with `--baseline`",
+                name.as_str()
+            )),
+            Error::Alignment(name, align) => Some(format!(
+                "`{}` is aligned to {align} bytes, and Windows loads a program at a multiple of {MAX_ALIGN}, so no static or thread local can have a larger alignment",
+                name.as_str()
+            )),
+            Error::StackSize => Some(format!(
+                "`--stack-size` can only be {STACK_BYTES} for Windows, which is the stack of `main` and of each thread that names no size: give a spawned thread its size in the program"
+            )),
+            Error::ForeignStack(most) => Some(format!(
+                "`--foreign-stack` can be at most {most} bytes for Windows, where the stack of `main` has {STACK_BYTES}"
+            )),
+            Error::ForeignStackUnused => Some(String::from("`--foreign-stack` needs an `--image`")),
             Error::Build(_) | Error::Adapter(_) => None,
         }
     }
@@ -95,7 +125,11 @@ impl Error {
 /// - The DLL's functions are the last in the table, in the order of their names, under the DLL's file name.
 ///   When the program calls none, the table has no DLL, and the program starts without it.
 ///
-/// Without an image nothing changes: a call in C's convention is refused (`CalledAsC`).
+/// - The code of the DLL can count on `foreign_stack` bytes of stack in each call, on every thread, besides what the
+///   runtime keeps for Windows itself.
+///
+/// Without an image nothing changes: a call in C's convention is refused (`CalledAsC`), and so is a
+/// `foreign_stack` that isn't the default, since nothing would use it.
 ///
 /// No theorem covers it, and no proved program calls it.
 pub fn link_imports(
@@ -104,8 +138,12 @@ pub fn link_imports(
     limits: CompilationConfig,
     config: RuntimeConfig,
     image: Option<&Image>,
+    foreign_stack: u64,
     pool: &Pool,
 ) -> Result<Rope, Error> {
+    if image.is_none() && foreign_stack != limits::DEFAULT_FOREIGN_STACK_BYTES {
+        return Err(Error::ForeignStackUnused);
+    }
     if let Some(name) = imports::calls_c(&objects, image.is_some()) {
         return Err(Error::CalledAsC(name));
     }
@@ -151,7 +189,8 @@ pub fn link_imports(
         stripped.push(imports::without_declared(object, &unused));
     }
     stripped.push(imports::routines(&lists, &used));
-    link_with(stripped, main_crate, limits, config, &lists, pool).map_err(|error| Error::Build(error))
+    let foreign_stack = if image.is_some() { foreign_stack } else { 0 };
+    link_with(stripped, main_crate, limits, config, &lists, foreign_stack, pool)
 }
 
 /// Like `codegen::link_program`, for Windows: the runtime is written over `kernel32.dll`, and the file is a PE
@@ -165,9 +204,9 @@ pub fn link_windows(
     limits: CompilationConfig,
     config: RuntimeConfig,
     pool: &Pool,
-) -> Result<Rope, BuildError> {
+) -> Result<Rope, Error> {
     let lists: Lists = routines::lists();
-    link_with(objects, main_crate, limits, config, &lists, pool)
+    link_with(objects, main_crate, limits, config, &lists, 0, pool)
 }
 
 fn link_with(
@@ -176,19 +215,36 @@ fn link_with(
     limits: CompilationConfig,
     config: RuntimeConfig,
     lists: &Lists,
+    foreign_stack: u64,
     pool: &Pool,
-) -> Result<Rope, BuildError> {
+) -> Result<Rope, Error> {
+    if config.stack_size() != STACK_BYTES as u64 {
+        return Err(Error::StackSize);
+    }
     let main = declare_main(main_crate);
-    let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    let fills = fills::unproved(&[fills::holders(&objects, pool)]).map_err(|error| Error::Build(error))?;
     let reserve = tables::stack_reserve();
     if reserve > MAX_RESERVE || !config.is_for(reserve) {
-        return Err(BuildError::OtherReserve);
+        return Err(Error::Build(BuildError::OtherReserve));
     }
-    fills::check_short(&fills)?;
+    fills::check_short(&fills).map_err(|error| Error::Build(error))?;
     let calls = system_calls::in_objects(&objects, pool);
-    objects.push(routines::object(main, &calls, &fills, config, reserve));
-    objects.push(tables::object(limits));
+    // The tables' routines go a frame lower than in a Linux program.
+    let reserve = reserve + table_runtime::FRAME_BYTES as u32;
+    let Some(most) = routines::most_foreign_stack(reserve) else {
+        return Err(Error::Build(BuildError::OtherReserve));
+    };
+    if foreign_stack > most {
+        return Err(Error::ForeignStack(most));
+    }
+    // It is less than `STACK_BYTES`.
+    objects.push(routines::object(main, &calls, &fills, config, reserve, foreign_stack as u32));
+    objects.push(table_runtime::object(limits));
     objects.push(byte_routines());
+    if let Some((name, align)) = too_aligned(&objects) {
+        return Err(Error::Alignment(name, align));
+    }
+    let objects = stack::above_rsp(objects).map_err(|name| Error::BelowStackPointer(name))?;
 
     let mut names: Vec<Vec<&str>> = Vec::new();
     for (_, functions) in lists {
@@ -207,5 +263,20 @@ fn link_with(
         batches.append(&mut object.into_batches());
     }
     parallel::leave(pool, batches);
-    linked.map_err(|error| BuildError::Link(error))
+    linked.map_err(|error| Error::Build(BuildError::Link(error)))
+}
+
+/// The first static or thread local that is aligned to more than `MAX_ALIGN`, and its alignment.
+pub fn too_aligned(objects: &[Object]) -> Option<(Name, u64)> {
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                let align = definition.contents().align();
+                if align > MAX_ALIGN {
+                    return Some((definition.declaration().name().clone(), align));
+                }
+            }
+        }
+    }
+    None
 }

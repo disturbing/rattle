@@ -11,8 +11,8 @@
 //! The file is bytes that somebody else made, so the reader trusts nothing in it. Every offset, count and string is
 //! checked against the file, and a sum is made with `checked_add` or `checked_mul`, so no number wraps. A file that is
 //! cut, that has a count of 0xFFFFFFFF, an address outside the file or a name without an end gives an [`Error`] and never
-//! a panic. Work is bounded by the file's size (at most `MAX_DLL_BYTES`), by `MAX_NAMES` names and by `MAX_NAME_BYTES`
-//! bytes for each name.
+//! a panic. Work is bounded by the file's size (at most `MAX_DLL_BYTES`), by `MAX_NAMES` names, and for each name by
+//! `MAX_NAME_BYTES` bytes of its own and `MAX_FORWARDER_BYTES` of a forwarder, however many names share one.
 //!
 //! What counts as an export:
 //!
@@ -39,6 +39,9 @@ pub const MAX_NAMES: u64 = 1 << 18;
 /// The longest name, and the longest file name of a DLL.
 pub const MAX_NAME_BYTES: u64 = 512;
 
+/// The longest forwarder: two names and a dot.
+pub const MAX_FORWARDER_BYTES: u64 = 2 * MAX_NAME_BYTES + 1;
+
 /// A PE file has at most 96 sections.
 const MAX_SECTIONS: u64 = 96;
 
@@ -64,6 +67,11 @@ const DIRECTORIES_AT: u64 = 112;
 /// The DLLs that the closed list of imports names, and what the loader answers for itself. A DLL of the program may
 /// not take their names, or its import would be the system's file (see `Error::SystemName`).
 const SYSTEM_PREFIXES: [&str; 2] = ["api-ms-", "ext-ms-"];
+
+/// It is in every process before the program's imports are read, so Windows never looks for a file of this name. Other
+/// names that Windows takes from the system (its known DLLs, such as `user32.dll`) are not noticed here: the list is in
+/// each system's registry.
+const LOADED_ALREADY: &str = "ntdll.dll";
 
 /// Why a file is not a DLL that a program can be linked against.
 #[derive(Debug, Drop)]
@@ -133,6 +141,9 @@ impl Image {
                 return Err(Error::SystemName(name));
             }
         }
+        if same_letters(LOADED_ALREADY.as_bytes(), name.as_bytes()) {
+            return Err(Error::SystemName(name));
+        }
         for prefix in SYSTEM_PREFIXES {
             let (prefix, own) = (prefix.as_bytes(), name.as_bytes());
             if own.len() >= prefix.len() && same_letters(prefix, &own[..prefix.len()]) {
@@ -173,7 +184,7 @@ impl Image {
 
 /// The file's name: what follows the last `/` or `\`. It has to be a name that can sit in an import table and that
 /// Windows can find in a folder: 1 to `MAX_NAME_BYTES` printable ASCII bytes, none of which Windows forbids in a file
-/// name (`< > : " / \ | ? *`), and it can't end in a dot or a space.
+/// name (`< > : " / \ | ? *`), it has an extension, and it can't end in a dot or a space.
 fn file_name(path: &str) -> Result<String, Error> {
     let bytes = path.as_bytes();
     let mut start = 0;
@@ -196,6 +207,10 @@ fn file_name(path: &str) -> Result<String, Error> {
         if matches!(*byte, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*') {
             return Err(Error::FileName("the file name has a character that Windows doesn't allow in one"));
         }
+    }
+    // Windows adds `.dll` to a name without a dot, and looks for another file.
+    if !name.contains(&b'.') {
+        return Err(Error::FileName("the file name has no extension"));
     }
     let last = name[name.len() - 1];
     if last == b'.' || last == b' ' {
@@ -506,7 +521,9 @@ fn exported_names(bytes: &[u8]) -> Result<Vec<String>, Error> {
             let Some(rest) = sections.rest(bytes, address) else {
                 return Err(Error::Outside("a forwarder"));
             };
-            let forwarder = text(rest, directory_end - address, "a forwarder is empty, has no end or is not printable ASCII")?;
+            // The byte after the longest one has to be its zero.
+            let limit = (directory_end - address).min(MAX_FORWARDER_BYTES + 1);
+            let forwarder = text(rest, limit, "a forwarder is empty, too long, has no end or is not printable ASCII")?;
             if !forwarder.contains(&b'.') {
                 return Err(Error::Invalid("a forwarder has no dot"));
             }
