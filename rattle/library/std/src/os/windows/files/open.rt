@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `O_RDONLY`, `O_WRONLY`, `O_RDWR` | `GENERIC_READ`, `GENERIC_WRITE`, both (the page "Generic Access Rights"), as Rust's `OpenOptions` asks. Windows needs the bit `GENERIC_WRITE` itself for `TRUNCATE_EXISTING`. Access 3 is `EINVAL`. |
 //! | `O_APPEND` | `FILE_GENERIC_WRITE` without `FILE_WRITE_DATA`. The page of `WriteFile`, and Microsoft's "File Access Rights Constants": a handle that has `FILE_APPEND_DATA` and not `FILE_WRITE_DATA` writes at the end of the file, whatever offset is given, and Windows makes each write one step (two writers do not overwrite each other). Rust's `OpenOptions::append` does the same. |
-//! | `O_CREAT` with `O_EXCL` | `CREATE_NEW`. `O_EXCL` without `O_CREAT` is undefined on Linux, and is ignored. |
+//! | `O_CREAT` with `O_EXCL` | `CREATE_NEW` with `FILE_FLAG_OPEN_REPARSE_POINT`, so a link with that name is `EEXIST` and is not followed, even if what it names is missing. `O_EXCL` without `O_CREAT` is undefined on Linux, and is ignored. |
 //! | `O_CREAT` with `O_TRUNC` | `CREATE_ALWAYS` |
 //! | `O_CREAT` | `OPEN_ALWAYS` |
 //! | `O_TRUNC` | `TRUNCATE_EXISTING`, which needs `GENERIC_WRITE` (the page: "the calling process must open the file with the GENERIC_WRITE bit set"). With `O_APPEND` the handle has no `FILE_WRITE_DATA`, so that is `EOPNOTSUPP`. `O_TRUNC` without write access is `EINVAL`. |
@@ -47,6 +47,10 @@ const SHARE_ALL: u32 = 7;
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// `openat(directory, path, flags, mode, path_size)`: the descriptor, or minus an errno.
+///
+/// Unlike Linux, below a directory descriptor the file is opened by its name first, and only then is it seen whether it
+/// lies where the descriptor's directory is (`paths.rt`). If the directory was replaced in between, the answer is an
+/// error, but a file elsewhere may have been made (`O_CREAT`) or cut to nothing (`O_TRUNC`) by then.
 #[partial]
 #[unconfined]
 pub unsafe fn openat(directory: u32, path: *const u8, flags: u32, mode: u32, path_size: usize) -> isize {

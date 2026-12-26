@@ -4,8 +4,8 @@
 //! What the other parts of `files` ask of a descriptor: its handle, and what kind of file it is.
 
 use crate::os::windows::consts::{
-    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_TYPE_DISK, FILE_TYPE_UNKNOWN,
-    FileAttributeTagInfo as CLASS, OPEN_EXISTING, SOL_SOCKET, SO_TYPE,
+    ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK,
+    FILE_TYPE_UNKNOWN, FileAttributeTagInfo as CLASS, OPEN_EXISTING, SOL_SOCKET, SO_TYPE,
 };
 use crate::os::windows::error::{EBADF, EINVAL, ENOENT, ENOTDIR, errno_of};
 use crate::os::windows::handle::{handle_of, is_invalid};
@@ -15,8 +15,10 @@ use crate::os::windows::kernel32::{
     CloseHandle, CreateFileW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLastError,
     ReOpenFile,
 };
-use crate::os::windows::paths::{AT_FDCWD, final_path_of};
+use crate::os::windows::paths::{AT_FDCWD, c_string, final_path_of, resolve};
 use crate::os::windows::types::{ByHandleFileInformation, FileAttributeTagInfo, FileTime, Handle};
+use crate::os::windows::wide::from_wide;
+use crate::vec::Vec;
 
 /// The handle of a directory descriptor for `paths::resolve`: `None` for `AT_FDCWD`, else the handle that `file` stands
 /// for, or `EBADF`. A socket is a descriptor that is not a directory: `ENOTDIR`, as Linux has it for a name looked up
@@ -212,4 +214,23 @@ fn identity_of(handle: Handle) -> Result<(u32, u32, u32), u16> {
         return Err(errno_of(unsafe { GetLastError() }));
     }
     Ok((information.volume_serial_number, information.file_index_high, information.file_index_low))
+}
+
+/// The name of the file or folder that `path` (with its zero) leads to through all links, as `\\?\C:\dir\file`. Windows opens it and
+/// says where that is, so nothing here reads a link, and a junction is followed as a symbolic link is.
+/// A name with half a surrogate pair is `EINVAL`: the bytes of it would name another file.
+#[partial]
+#[unconfined]
+pub fn final_path(path: &[u8]) -> Result<Vec<u8>, u16> {
+    let bytes = unsafe { c_string(path.as_ptr(), path.len()) };
+    let target = resolve(None, bytes)?;
+    let name = target.name.as_ptr();
+    let flags = FILE_FLAG_BACKUP_SEMANTICS;
+    let handle = unsafe { CreateFileW(name, FILE_READ_ATTRIBUTES, 7, 0 as *mut u8, OPEN_EXISTING, flags, 0) };
+    if is_invalid(handle) {
+        return Err(errno_of(unsafe { GetLastError() }));
+    }
+    let found = final_path_of(handle);
+    unsafe { CloseHandle(handle) };
+    from_wide(found?.as_slice())
 }

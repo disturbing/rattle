@@ -96,7 +96,9 @@ pub fn plan_open(flags: u32, mode: u32) -> Result<Plan, u16> {
         access |= if append { FILE_GENERIC_WRITE & !FILE_WRITE_DATA } else { GENERIC_WRITE };
     }
     let mut attributes: u32 = FILE_FLAG_BACKUP_SEMANTICS;
-    if nofollow {
+    // `O_EXCL` makes the name itself: a link that is there is `EEXIST`, even one that leads nowhere, and what it names is
+    // not made. Rust's `OpenOptions` does the same. `nofollow` stays off, since a link is no `ELOOP` here.
+    if nofollow || disposition == CREATE_NEW {
         attributes |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
     if flags & O_DSYNC != 0 {
