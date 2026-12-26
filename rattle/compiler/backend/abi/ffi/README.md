@@ -70,7 +70,7 @@ An import can't be variadic, as for `"C"`. A block of `"win64"` must be `unsafe`
 
 What this does not do:
 
-- Rattle's own code, which an export calls, and the runtime that it enters through, still use the red zone, and no adapter has unwind data. A program for Windows needs both before it runs there.
+- Rattle's own code, which an export calls, and the runtime that it enters through, use the red zone in a Linux program. In a program for Windows the link changes that ([`compiler/backend/windows/src/stack.rt`](../../windows/src/stack.rt)). No adapter has unwind data.
 - No verdict covers a program that has a `"win64"` import or export: the prover refuses it.
 - The `xmm6` to `xmm15` of an export are kept by instructions that the adapters write as bytes, since the assembler can name no `xmm8` to `xmm14`. No proof covers those bytes.
 
