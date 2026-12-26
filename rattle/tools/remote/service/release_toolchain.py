@@ -9,6 +9,7 @@ kind below `git` and x86-64 Linux.
 
 - The first releases have only the compiler and the recorded results of the library's and the logic's proofs. The sources
   come from the commit, which Git checks, and this compiler makes the library's interfaces from them.
+  `made` has the SHA-256 of those that Bazel makes at that commit.
 - Later ones have an archive for each system and one with its proofs. That has everything.
 
 It keeps only what a proof reads, and leaves out the library's own theorems, its compiled code and other systems' files.
@@ -28,9 +29,17 @@ import urllib.request
 from toolchain import Toolchain
 
 REPOSITORY = "https://github.com/disturbing/rattle"
-# Each of the library's crates with those that it names, in the order of its build.
-CRATES = {"core": [], "os": ["core"], "global": ["core"], "access": ["core", "os"], "alloc": ["core", "global"], "heap": ["core", "os", "access", "alloc"]}
-CRATES["std"] = ["core", "os", "access", "heap", "global", "alloc"]
+# Each of the library's crates with those that it names. Their order counts, as the interfaces depend on it: it is that of the
+# BUILD files.
+CRATES = {
+    "core": [],
+    "os": ["core"],
+    "global": ["core"],
+    "access": ["core", "os"],
+    "alloc": ["core", "global"],
+    "heap": ["core", "access", "os"],
+    "std": ["core", "access", "alloc", "global", "heap", "os"],
+}
 READ = ["core", "access", "alloc", "os", "std"]
 ENDS = ("contracts", "contracts.below", "contracts.layouts", "contracts.records")
 
@@ -119,7 +128,7 @@ def list_logic(top, compiler, folder):
     (folder / "hashes").write_text("\n".join(lines) + "\n")
 
 
-def first_release(files, commit, work, folder):
+def first_release(files, commit, sums, work, folder):
     compiler = folder / "rattle"
     with gzip.open(files[0]) as source, compiler.open("wb") as target:
         shutil.copyfileobj(source, target)
@@ -153,8 +162,12 @@ def first_release(files, commit, work, folder):
         subprocess.run([compiler, *words, "--codegen-output", made / f"{crate}.rtc", f"library/{crate}/src/lib.rt"], cwd=top / "rattle", check=True)
     for crate in READ:
         for end in ("rti", "rtc"):
-            shutil.move(made / f"{crate}.{end}", folder / f"std/{crate}.{end}")
-            print(hashlib.sha256((folder / f"std/{crate}.{end}").read_bytes()).hexdigest(), f"{crate}.{end}", flush=True)
+            name = f"{crate}.{end}"
+            found = hashlib.sha256((made / name).read_bytes()).hexdigest()
+            print(found, name, flush=True)
+            if found != sums[name]:
+                raise SystemExit(f"{name} differs from that of the commit's own build, which is {sums[name]}")
+            shutil.move(made / name, folder / f"std/{name}")
     with tarfile.open(files[2]) as archive:
         archive.extractall(folder / "notices", filter="data")
 
@@ -174,7 +187,7 @@ def main():
         if files[0].name.endswith(".tar.xz"):
             whole_release(files, own, folder)
         else:
-            first_release(files, it["commit"], own, folder)
+            first_release(files, it["commit"], it["made"], own, folder)
     names = [line.split(" ", 1)[0] for line in (folder / "hashes").read_text().splitlines()]
     about = {"commit": it["commit"], "rattle": "rattle", "hashes": "hashes", "checked": "checked", "logic": [[name, f"logic/{name}"] for name in names]}
     about |= {"std": "std", "all": ["core", "os", "access", "global", "alloc", "heap", "std"], "read": READ}
