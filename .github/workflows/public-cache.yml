@@ -1,0 +1,93 @@
+# Once a day: gives the results of the newest good full run on main to everyone, through a public Bazel cache.
+#
+# Whoever builds the same sources with the same compiler then takes the proofs that main has checked, and needn't check
+# them again for hours. full.yml fills the shared cache, which only our own machines reach. This copies from there what
+# that run used, with all outputs. What the public cache has already isn't sent again.
+#
+# The public cache is a Worker of Battleship's in front of R2 (packages/public-bazel-cache there). It takes writes only
+# with the token that GitHub signs for this file on main. So nothing here has a password, and this must never run a
+# pull request's code, nor build or test anything (workflow_rules.py).
+#
+# Once a day, since each compiler changes nearly every result: about 20 GB.
+
+name: public-cache
+
+on:
+  schedule:
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-cache
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish
+    if: github.ref == 'refs/heads/main'
+    # The shared cache answers only our own machines.
+    runs-on: battleship-16core
+    # What a run sent before its time was up stays, so the next one goes on from there.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p \
+            "${JOB_CACHE_ROOT}/antt" \
+            "${JOB_CACHE_ROOT}/xdg" \
+            "${JOB_CACHE_ROOT}/tmp" \
+            "${JOB_CACHE_ROOT}/bazelisk"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+            echo "TEST_TMPDIR=${JOB_CACHE_ROOT}/tmp"
+            echo "BAZELISK_HOME=${JOB_CACHE_ROOT}/bazelisk"
+          } >> "$GITHUB_ENV"
+          echo "Isolated caches under ${JOB_CACHE_ROOT}"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Find the newest good full run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/public-cache.py find "$GITHUB_REPOSITORY" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+      - name: Take the names of its actions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: failures-full
+          path: ${{ runner.temp }}/d-rattle/${{ github.run_id }}/${{ github.job }}/full
+          run-id: ${{ steps.run.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Send what the public cache lacks
+        env:
+          BATTLESHIP_BAZEL_CACHE: ${{ vars.BATTLESHIP_BAZEL_CACHE }}
+          PUBLIC_BAZEL_CACHE: ${{ vars.PUBLIC_BAZEL_CACHE }}
+          COMMIT: ${{ steps.run.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          script=$GITHUB_WORKSPACE/.github/scripts/public-cache.py
+          python3 -I "$script" actions full/proofs.actions.zst full/tests.actions.zst actions
+          python3 -I "$script" publish actions full/host "$COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"

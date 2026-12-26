@@ -18,6 +18,7 @@ from pathlib import Path
 WRITER = "BATTLESHIP_BAZEL_CACHE_WRITER"
 ENVIRONMENT = "main-cache"
 FULL = "full.yml"
+PUBLIC = "public-cache.yml"
 TRAIN, LANDS = "train.yml", "vars.TRAIN_LANDS == 'on'"
 ON_MAIN = "github.ref == 'refs/heads/main'"
 # `publish` makes the prerelease and attests it. `record` only writes into its notes what passed with it.
@@ -87,7 +88,7 @@ def others(name, workflow):
             yield f"job {job_id} must not have a right to write"
 
 
-def steps_of_full(job_id, job):
+def steps_of_full(job_id, job, *, other_runs=False):
     """What the hygiene job also asks of ci.yml."""
     for step in job.get("steps") or []:
         uses, given = step.get("uses") or "", step.get("with") or {}
@@ -97,7 +98,7 @@ def steps_of_full(job_id, job):
             yield f"job {job_id} must not use actions/cache"
         if uses.startswith("actions/checkout@") and str(given.get("persist-credentials")) != "false":
             yield f"job {job_id} must check out with persist-credentials: false"
-        if uses.startswith("actions/download-artifact@") and {"run-id", "github-token", "repository"} & set(given):
+        if not other_runs and uses.startswith("actions/download-artifact@") and {"run-id", "github-token", "repository"} & set(given):
             yield f"job {job_id} must not download another run's artifact"
 
 
@@ -143,11 +144,38 @@ def train(name, workflow):
             yield f"job {job_id} must run nothing of the pull requests"
 
 
+def public(name, workflow):
+    """It writes to the public cache, which takes GitHub's token for this workflow on main in place of a password."""
+    yield from others(name, workflow)
+    if events(workflow) != {"schedule", "workflow_dispatch"}:
+        yield "must start only by its schedule or by hand"
+    for job_id, job in workflow["jobs"].items():
+        yield from steps_of_full(job_id, job, other_runs=True)
+        if ON_MAIN not in str(job.get("if")) or "||" in str(job.get("if")):
+            yield f"job {job_id} must need {ON_MAIN}"
+        if "secrets." in json.dumps(job) or environment(job) is not None:
+            yield f"job {job_id} must not take a secret"
+        if not writes(job.get("permissions")).items() <= {"id-token": "write"}.items():
+            yield f"job {job_id} must not have a right to write"
+        # Whatever it runs could write to the cache.
+        if "uses" in job:
+            yield f"job {job_id} must not call another workflow, which would get its token"
+        for step in job.get("steps") or []:
+            action = str(step.get("uses") or "").partition("@")[0]
+            if action not in ("", "actions/checkout", "actions/download-artifact"):
+                yield f"job {job_id} must not use {action}"
+            lines = str(step.get("run") or "").replace("\\\n", " ")
+            # The first word of each command, which may stand after another or after a variable's value.
+            commands = re.findall(r"(?:^|&&|[;|&(])\s*(?:\w+=[^\s$(]*\s+)*([^\s\"'${}()|;&=]+)(?=[\s;]|$)", lines, re.MULTILINE)
+            if odd := sorted(set(commands) - {"set", "test", "mkdir", "echo", "cd", "python3", "rm", "tee"}):
+                yield f"job {job_id} must build and test nothing, but runs {' '.join(odd)}"
+
+
 def check(folder):
     found = []
     paths = sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")])
     for path in paths:
-        rules = {FULL: full, TRAIN: train}.get(path.name, others)
+        rules = {FULL: full, TRAIN: train, PUBLIC: public}.get(path.name, others)
         found += [f"{path.name}: {it}" for it in rules(path.name, load(path))]
     if FULL not in [it.name for it in paths]:
         found.append(f"{FULL} is missing, so nothing would run all tests and proofs")
