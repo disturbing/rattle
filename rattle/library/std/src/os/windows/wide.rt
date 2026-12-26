@@ -118,6 +118,19 @@ pub fn from_wide_lossy(units: &[u16]) -> Vec<u8> {
     bytes
 }
 
+/// UTF-16 units to UTF-8 bytes, or `EINVAL` if a surrogate has no other half. For a name that has to lead back to its
+/// file: with U+FFFD in the surrogate's place it would name another one.
+#[partial]
+#[unconfined]
+pub fn from_wide(units: &[u16]) -> Result<Vec<u8>, u16> {
+    let bytes = from_wide_lossy(units);
+    let back = to_wide(bytes.as_slice())?;
+    if back.as_slice().split_at(units.len()).0 != units {
+        return Err(EINVAL);
+    }
+    Ok(bytes)
+}
+
 /// The length of a zero-ended string of units, without the zero.
 #[partial]
 #[unconfined]

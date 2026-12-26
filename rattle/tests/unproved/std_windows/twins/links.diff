@@ -1,0 +1,67 @@
+--- fs/links.rt
++++ fs/links.windows.rt
+@@ -8,6 +8,6 @@
+ // Modified by Anthropic, 2026-12-14
++// Modified by d-rattle contributors, 2026-12-25
+
+-//! Hard and symbolic links.
++//! The Windows twin of `links.rt`. Only `canonicalize` differs: Windows is asked for the name of the file that it opened, as in Rust.
+
+-use crate::env;
+ use crate::fs::extended::{self, AT_SYMLINK_NOFOLLOW};
+@@ -21,8 +21,4 @@
+ use crate::os::linux;
+-use crate::path::{PathBuf, RefPath};
+-use crate::vec::Vec;
+-
+-/// Linux's own limit for one path.
+-const MAX_LINKS: u32 = 40;
+-const TOO_MANY_LINKS: i32 = 40;
++use crate::os::windows::files::final_path;
++use crate::path::PathBuf;
+
+@@ -86,3 +82,3 @@
+
+-/// An absolute path to the same file, with no `..` or symbolic link.
++/// An absolute path to the same file, with no `..` or link. It begins with `\\?\`, as Rust's does on Windows.
+ #[partial]
+@@ -91,35 +87,6 @@
+ pub fn canonicalize<P: AsPath + Drop>(path: P) -> io::Result<PathBuf> {
+-    // Components don't show that `file/` or `file/..` is an error.
+-    let path = path.as_ref();
+-    metadata(path)?;
+-
+-    let mut resolved = if path.is_absolute() { PathBuf::new() } else { env::current_dir()? };
+-    let (mut pending, mut links) = (Vec::new(), 0);
+-    push_reversed(&mut pending, path);
+-
+-    while let Some(name) = pending.pop() {
+-        if name.as_os_str().as_bytes() == "..".as_bytes() {
+-            resolved.pop();
+-            continue;
+-        }
+-        resolved.push(name);
+-        if symlink_metadata(&resolved)?.is_symlink() {
+-            if links >= MAX_LINKS {
+-                return Err(Error::from_raw_os_error(TOO_MANY_LINKS));
+-            }
+-            links += 1;
+-            push_reversed(&mut pending, read_link(&resolved)?.as_path());
+-            resolved.pop();
+-        }
+-    }
+-    Ok(resolved)
+-}
+-
+-#[partial]
+-#[never_panics]
+-fn push_reversed(pending: &mut Vec<OsString>, path: RefPath<'_>) {
+-    for name in path.iter().rev() {
+-        if name.as_bytes() != ".".as_bytes() {
+-            pending.push(name.to_os_string());
+-        }
++    let path = to_string(path)?;
++    match final_path(path.as_slice()) {
++        Ok(found) => Ok(PathBuf::from(OsString::from_vec(found))),
++        Err(errno) => Err(Error::from_raw_os_error(errno as i32)),
+     }
