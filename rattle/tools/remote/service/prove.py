@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # Copyright 2026 d-rattle contributors
 # SPDX-License-Identifier: Apache-2.0
-"""prove.py [--service URL] [--root FOLDER] [--tests] [--again] CRATE...: proves crates on the service, with all crates below them.
+"""prove.py [--service URL] [--root FOLDER] [--compiler C] [--tests] [--again] CRATE...: proves crates on the service, with all crates below them.
 
 A crate is a folder or a label such as //tools/remote/jobs. The person's key comes from PROOF_KEY, and the address from
 PROOF_SERVICE if there is no --service. It passes only if each crate, and each below it, is proved.
+
+The service has to have the compiler that the checkout pins (sources.py says where it looks). --compiler names another one,
+by its commit or the SHA-256 of the program.
 """
 import argparse
 import os
+import re
 import sys
 import time
 
 from common import Away, Client, Refused, pack, sha256
-from sources import Checkout
+from sources import Checkout, pinned
 
 
 def pieces(them, most):
@@ -33,8 +37,23 @@ def send(client, content):
         client.ask("/keep", {"files": pack(group)})
 
 
-def prove(client, specs, content, again=False, tell=lambda name, end: None, wait=lambda left: None):
-    """Gives how each job ended, by its place in `specs`. It can go on after anything stops and starts again."""
+def same_compiler(wanted, has):
+    """The SHA-256 of the service's compiler `has`, if it is the one that `wanted` pins. Each pin is a commit or a SHA-256."""
+    if not has:
+        raise SystemExit("this service doesn't say which compiler it has: it is older than this command, or its settings lack `compiler`")
+    for pin in wanted:
+        if not (pin == has["sha256"] if len(pin) == 64 else (has["commit"] or "").startswith(pin)):
+            text = f"it has the compiler of commit {has['commit'] or 'unknown'} (SHA-256 {has['sha256']}), and this checkout needs {' with '.join(wanted)}"
+            raise SystemExit(f"NOTHING WAS PROVED: {text}. Use a service with that one: a result of another compiler says nothing here")
+    return has["sha256"]
+
+
+def prove(client, specs, content, again=False, tell=lambda name, end: None, wait=lambda left: None, compiler=None):
+    """Gives how each job ended, by its place in `specs`. It can go on after anything stops and starts again.
+
+    `compiler` is a SHA-256. Without it, this takes the one that the service has now, to the end.
+    """
+    compiler = compiler or (client.ask("/state", {})["compiler"] or {}).get("sha256")
     if any(sha256(data) != name for name, data in content.items()):
         raise ValueError("a source has a wrong name")
     ends, place, left = {}, {}, {}
@@ -47,7 +66,7 @@ def prove(client, specs, content, again=False, tell=lambda name, end: None, wait
 
     def ask(some, again=False):
         for group in pieces(some, 200):
-            answer = client.ask("/prove", {"specs": [specs[at] for at in group], "again": again})
+            answer = client.ask("/prove", {"specs": [specs[at] for at in group], "again": again, "compiler": compiler})
             for at, key in zip(group, answer["keys"]):
                 if at not in place.setdefault(key, []):
                     place[key].append(at)
@@ -80,6 +99,8 @@ def prove(client, specs, content, again=False, tell=lambda name, end: None, wait
 def status(client):
     state = client.ask("/state", {})
     print("jobs: " + (", ".join(f"{count} {name}" for name, count in sorted(state["jobs"].items())) or "none"))
+    if state.get("compiler"):
+        print(f"compiler: commit {state['compiler']['commit'] or 'unknown'}, SHA-256 {state['compiler']['sha256']}")
     for name, text in sorted(state["about"].items()):
         print(f"{name}: {text}")
     if state["closed"]:
@@ -95,6 +116,7 @@ def main():
     ask = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ask.add_argument("--service", default=os.environ.get("PROOF_SERVICE", "http://127.0.0.1:8470"))
     ask.add_argument("--root", default=".")
+    ask.add_argument("--compiler", type=str.lower, help="the commit or the SHA-256 of the compiler, instead of the pinned one")
     ask.add_argument("--tests", action="store_true", help="prove the named crates with their tests")
     ask.add_argument("--again", action="store_true", help="prove even what is proved already")
     ask.add_argument("--status", action="store_true", help="say what the service does now")
@@ -110,6 +132,15 @@ def main():
             raise SystemExit(f"the service doesn't answer: {error}") from None
     if not it.crates:
         ask.error("no crate is named")
+    if it.compiler and not re.fullmatch("[0-9a-f]{9,40}|[0-9a-f]{64}", it.compiler):
+        ask.error("--compiler takes 9 to 40 digits of a commit, or a SHA-256")
+    wanted = [it.compiler] if it.compiler else pinned(it.root)
+    if not wanted:
+        raise SystemExit("this checkout doesn't pin a compiler where sources.py looks, so name it with --compiler")
+    try:
+        compiler = same_compiler(wanted, client.ask("/state", {}).get("compiler"))
+    except (Away, Refused) as error:
+        raise SystemExit(f"the service doesn't answer: {error}") from None
     checkout = Checkout(it.root)
     specs = checkout.specs(it.crates, it.tests)
 
@@ -127,7 +158,7 @@ def main():
         print(f"still waiting for {left} crates; {workers}, and {state['jobs'].get('waiting', 0)} jobs wait in all", flush=True)
 
     try:
-        ends = prove(client, specs, checkout.content, it.again, tell, wait)
+        ends = prove(client, specs, checkout.content, it.again, tell, wait, compiler)
     except Refused as error:
         raise SystemExit(f"refused: {error}") from None
     except Away as error:

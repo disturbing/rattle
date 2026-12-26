@@ -42,12 +42,13 @@ for w in w1 w2; do ssh-keygen -t ed25519 -N '' -C "proofs $w" -f ~/proof-keys/wo
 
 ## 3. The toolchain, once
 
-From a release of this repository, the archive for x86-64 Linux and the one of its proofs. Compare both with the release's `SHA256SUMS`.
+It comes from the release that your checkouts pin. [`toolchains.json`](service/toolchains.json) has the known ones, with the SHA-256 of each file.
 
 ```sh
-mkdir unpacked && for it in rattle-*-x86_64-linux.tar.xz rattle-*-x86_64-linux-proofs.tar.xz; do tar -xJf $it -C unpacked; done
-./service/release_toolchain.py unpacked ~/proof-toolchain      # prints the DIGEST; 1.2 GB
+./service/release_toolchain.py 22a629a34 ~/proof-toolchain      # downloads and checks it; 1.2 GB
 ```
+
+It prints two fields for the settings below: `toolchain`, here `DIGEST`, and `compiler`, here `COMPILER`.
 
 ## 4. The front
 
@@ -56,7 +57,7 @@ ssh FRONT 'sudo useradd --system --create-home --home-dir /srv/proofs --shell /u
 tar cz service | ssh FRONT 'sudo -u proofs tar xz -C /srv/proofs'
 ssh FRONT 'sudo -u proofs sh -c "umask 077; cat > /srv/proofs/keys.json"' < ~/proof-keys/front/keys.json
 ssh FRONT 'sudo -u proofs tee /srv/proofs/settings.json' <<'END'
-{"toolchain": "DIGEST", "confirm": 2, "keys": "keys.json", "store": "file:/srv/proofs/store",
+{"toolchain": "DIGEST", "compiler": COMPILER, "confirm": 2, "keys": "keys.json", "store": "file:/srv/proofs/store",
  "board": "http://127.0.0.1:8471", "board_listen": "127.0.0.1:8471", "board_file": "/srv/proofs/board.sqlite",
  "listen": "127.0.0.1:8470"}
 END
@@ -159,7 +160,7 @@ Don't give a person's key to CI jobs that run code from pull requests.
 | A worker leaves for a while | `systemctl stop proof-worker@W`. Its job goes to another |
 | A worker isn't trusted any more | Delete its line from the front's `keys.json` and from `authorized_keys`, and restart `proofs@front`. Its results stop counting at once, old ones too |
 | New service code | Copy `service` again and restart: queue, front, workers. Nothing is lost |
-| New compiler | Step 3 again. Copy the toolchain and put the new `DIGEST` into all `settings.json`, then restart. Workers with the old one are refused, and old results don't count. To go back, put the old digest and files back: the old results count again |
+| New compiler | Step 3 again. Copy the toolchain and put the new `DIGEST` into all `settings.json` and `COMPILER` into the front's, then restart. Workers with the old one are refused, and old results don't count. To go back, put the old digest and files back: the old results count again |
 
 ## 8. Back to local proofs
 

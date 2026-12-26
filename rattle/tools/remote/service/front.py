@@ -19,7 +19,7 @@ from store import open_store
 class Front:
     def __init__(self, it):
         self.toolchain, self.store = it["toolchain"], open_store(it["store"])
-        self.confirm = it.get("confirm", 2)
+        self.confirm, self.compiler = it.get("confirm", 2), it.get("compiler")
         self.people, self.workers = it["keys"]["people"], it["keys"]["workers"]
         self.board = Client(it["board"], it["keys"]["board"])
         # What people should know, and why this takes no jobs, if it doesn't.
@@ -52,10 +52,15 @@ class Front:
         list(self.many.map(lambda it: self.store.put(f"source/{it[0]}", it[1]), unpack(files).items()))
         return {}
 
-    def prove(self, _, specs, again=False):
-        """Gives each job's key, and queues those that nobody has proved. `again` proves all of them anew."""
+    def prove(self, _, specs, again=False, compiler=None):
+        """Gives each job's key, and queues those that nobody has proved. `again` proves all of them anew.
+
+        `compiler` is the SHA-256 of the one that whoever asks expects. While they wait, another service may take this one's place.
+        """
         if self.closed:
             raise Refused(409, f"this service takes no jobs: {self.closed}")
+        if self.compiler and compiler != self.compiler["sha256"]:
+            raise Refused(409, f"this service proves with the compiler {self.compiler['sha256']}, and you asked for {compiler or 'none'}")
         jobs = {job_key(self.toolchain, check_spec(spec)): spec for spec in specs}
         known = {} if again else {key: entries for key, entries in zip(jobs, self.many.map(self.proof, jobs)) if entries}
         new = {key: spec for key, spec in jobs.items() if key not in known}
@@ -82,7 +87,7 @@ class Front:
         return found
 
     def state(self, _):
-        return self.board.ask("/state", {}) | {"about": self.about, "closed": self.closed}
+        return self.board.ask("/state", {}) | {"about": self.about, "closed": self.closed, "compiler": self.compiler}
 
     # For workers
 

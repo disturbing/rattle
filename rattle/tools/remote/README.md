@@ -11,7 +11,7 @@ prove.py ──► any balancer ──► front ┐        ┌ store: a folder, 
 worker ────► (the same) ────► front ┘        └ board: the queue, one process with one SQLite file
 ```
 
-**State.** It works on one machine, with tests, and as [one container](Dockerfile), which CI builds and tests. It hasn't run across several machines, on Cloudflare or against R2 yet. The parts are Python with nothing but its standard library.
+**State.** It works on one machine, with tests, and as [one container](Dockerfile), which CI builds and tests. That container has also run on Cloudflare. It hasn't run across several machines yet. The parts are Python with nothing but its standard library.
 
 | To run it | |
 |---|---|
@@ -21,7 +21,7 @@ worker ────► (the same) ────► front ┘        └ board: th
 
 ## Try it
 
-`toolchain.json` names a built compiler and what it reads. [`release_toolchain.py`](service/release_toolchain.py) makes it from a release, and [`toolchain.py`](service/toolchain.py) has its fields.
+`toolchain.json` names a built compiler and what it reads. [`release_toolchain.py`](service/release_toolchain.py) makes it from one of the releases in [`toolchains.json`](service/toolchains.json), and [`toolchain.py`](service/toolchain.py) has its fields.
 
 ```sh
 cd rattle/tools/remote/service
@@ -30,6 +30,8 @@ export PROOF_SERVICE=http://127.0.0.1:PORT PROOF_KEY=…
 ./prove.py --root ~/my/checkout //some/crate //another/crate     # with all crates below them
 ./prove.py --root ~/my/checkout --tests //some/crate             # together with its tests
 ```
+
+**The compiler has to be the one that the checkout pins.** A service has one, and compilers differ in what they can prove. `prove.py` finds the pin in the checkout's top folder or `tools/`: the address of a release (`…/releases/download/toolchain-COMMIT`), a line `compiler_sha=SHA256`, or both. Otherwise name it with `--compiler`. If the service has another one, it says so and proves nothing. Results of one compiler never count for another.
 
 It ends with 0 only if each crate, and each one below it, is proved. `prove.py --status` says who works on what. `test_service.py` runs the tests, and `measure.py` the measurement below.
 
@@ -91,6 +93,7 @@ One JSON file for all parts, and one with the secrets (`keys`), readable by the 
 | Field | What |
 |---|---|
 | `toolchain`, `toolchain_files` | The pinned digest, and where a worker has the files |
+| `compiler` | Its `commit` and the `sha256` of the program, for the front. `prove.py` compares them with the checkout |
 | `store` | `file:/some/folder`, `http://HOST` for a plain server on a private network, or `s3://BUCKET/PREFIX?endpoint=https://ACCOUNT.r2.cloudflarestorage.com` |
 | `board`, `board_listen`, `board_file` | Where fronts find the queue, where it listens, and its file |
 | `listen`, `front` | Where a front listens, and the address that workers use |

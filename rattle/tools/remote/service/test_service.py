@@ -28,9 +28,11 @@ sys.dont_write_bytecode = True
 
 from common import Client, Refused, Server, canonical, check_spec, job_key, pass_word, settings, sha256, signed
 from local import Local
-from prove import prove
+from prove import prove, same_compiler
 from small import job
+from sources import pinned
 import store
+from toolchain import Toolchain
 
 COMPILER = """#!/bin/sh
 step=$1; for root; do :; done
@@ -389,6 +391,65 @@ class Service(unittest.TestCase):
         self.assertEqual(self.one("good")["state"], "passed")
         self.assertEqual(len(self.ran()), 2)
 
+    def test_another_compiler_shares_no_result(self):
+        self.up()
+        spec, content = crate("good")
+        mine = self.me.ask("/state", {})["compiler"]
+        self.assertEqual(self.one("good")["state"], "passed")
+        for compiler in ("0" * 64, None):
+            with self.assertRaisesRegex(Refused, "proves with the compiler"):
+                self.me.ask("/prove", {"specs": [spec], "again": False, "compiler": compiler})
+        with self.assertRaisesRegex(Refused, "proves with the compiler"):
+            prove(self.me, [spec], content, compiler="0" * 64)
+        # Another compiler with the same store and the same keys: it has to prove anew, and the first one's result stays.
+        self.local.down()
+        with (self.at / "rattle").open("a") as file:
+            file.write("\n# another one\n")
+        tools = Toolchain(self.at / "toolchain.json")
+        first = json.loads((self.at / "service/settings.json").read_text())
+        self.local.write("settings.json", first | {"toolchain": tools.digest(), "compiler": tools.compiler()})
+        self.assertNotEqual(tools.digest(), first["toolchain"])
+        self.local.up().start("w0")
+        self.assertNotEqual(self.me.ask("/state", {})["compiler"], mine)
+        self.assertIsNone(self.one("good").get("stored"))
+        self.assertEqual(len(self.ran()), 2)
+        self.assertTrue(self.one("good")["stored"])
+        self.assertTrue(self.result_file("good").exists(), "the first compiler's result")
+
+    def test_pinned_compiler(self):
+        has = {"commit": "abcdef012" + "3" * 31, "sha256": "4" * 64}
+        cases = (
+            ("get https://x.org/releases/download/toolchain-abcdef012/a\ncompiler_sha=" + "4" * 64 + "\n", ["abcdef012", "4" * 64], True),
+            ("get https://x.org/releases/download/toolchain-abcdef012/a\ncompiler_sha=" + "5" * 64 + "\n", ["abcdef012", "5" * 64], False),
+            ("get https://x.org/releases/download/toolchain-abcdef013/a\n", ["abcdef013"], False),
+            ("compiler_sha=" + "4" * 64 + "\n", ["4" * 64], True),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(pinned(folder), [])
+            tools = Path(folder) / "tools"
+            tools.mkdir()
+            for text, wanted, fits in cases:
+                (tools / "get.sh").write_text(text)
+                self.assertEqual(pinned(folder), wanted)
+                if fits:
+                    self.assertEqual(same_compiler(wanted, has), "4" * 64)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "NOTHING WAS PROVED"):
+                        same_compiler(wanted, has)
+            (tools / "get.sh").write_text(cases[0][0])
+            (Path(folder) / "other.sh").write_text("https://x.org/releases/download/toolchain-999999999/a")
+            with self.assertRaisesRegex(SystemExit, "several compilers"):
+                pinned(folder)
+        with self.assertRaisesRegex(SystemExit, "doesn't say which compiler"):
+            same_compiler(["abcdef012"], None)
+
+    def test_releases_are_pinned(self):
+        for name, it in json.loads((Path(__file__).resolve().parent / "toolchains.json").read_text()).items():
+            self.assertRegex(it["commit"], f"^{name}[0-9a-f]{{31}}$")
+            self.assertTrue(it["files"])
+            for sum in it["files"].values():
+                self.assertRegex(sum, "^[0-9a-f]{64}$")
+
     def test_service_that_takes_no_jobs(self):
         self.up(workers=0, closed="no sandbox", about={"note": "a trial"})
         with self.assertRaisesRegex(Refused, "takes no jobs: no sandbox"):
@@ -447,6 +508,14 @@ class Service(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", HERE / "prove.py", "--root", tree, *words], env=env, capture_output=True, text=True)
             return done.returncode, done.stdout + done.stderr
 
+        for pin, says in (("", "doesn't pin a compiler"), (f"compiler_sha={'0' * 64}\n", "NOTHING WAS PROVED")):
+            (tree / "tools.sh").write_text(pin)
+            code, text = run("//top")
+            self.assertEqual((code, says in text, self.ran()), (1, True, []), text)
+        own = self.local.settings["compiler"]["sha256"]
+        code, text = run("--compiler", own, "//low")
+        self.assertEqual((code, "1 of 1" in text), (0, True), text)
+        (tree / "tools.sh").write_text(f"compiler_sha={own}\n")
         code, text = run("//top")
         self.assertEqual((code, "PASSED low" in text, "PASSED top" in text, "2 of 2" in text), (0, True, True, True), text)
         code, text = run("//top", "//bad")

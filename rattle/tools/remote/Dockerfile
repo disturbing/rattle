@@ -3,22 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The proof service in one container (service/container.py), for linux/amd64. Build it in this folder:
-#   docker build --platform linux/amd64 -t rattle-proof-server .
+#   docker build --platform linux/amd64 --build-arg TOOLCHAIN=22a629a34 -t rattle-proof-server .
 #
-# The compiler, the logic and the library's contracts are those of a release of this repository, checked against the
-# SHA-256 below. For another release, change its name in both addresses and both sums, which its SHA256SUMS has.
+# TOOLCHAIN names a release in service/toolchains.json, which has its commit and the SHA-256 of its files. The compiler, the
+# logic and the library's contracts come from there. An image has one compiler, and proves only for checkouts that pin it.
 
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 AS toolchain
-RUN apk add --no-cache python3 xz
-ADD --checksum=sha256:856fa5e31406f37736581b1db9a3b54c82df782e5ad99349a156cf055c81de72 \
-    https://github.com/disturbing/rattle/releases/download/toolchain-22a629a34/rattle-22a629a34-x86_64-linux.tar.xz /archives/
-ADD --checksum=sha256:17c342371dac8ebf24bf399f96ace17733589c8d54285ad41e5aad1634e11c86 \
-    https://github.com/disturbing/rattle/releases/download/toolchain-22a629a34/rattle-22a629a34-x86_64-linux-proofs.tar.xz /archives/
-COPY service/common.py service/toolchain.py service/release_toolchain.py /service/
-RUN mkdir /unpacked \
- && for it in /archives/*.tar.xz; do xz -dc "$it" | tar -x -C /unpacked --exclude '*.theorem' || exit 1; done \
- && python3 -B /service/release_toolchain.py /unpacked /toolchain \
- && chmod -R a+rX,go-w /toolchain
+RUN apk add --no-cache git python3 xz
+COPY service/common.py service/toolchain.py service/toolchains.json service/release_toolchain.py /service/
+ARG TOOLCHAIN=22a629a34
+RUN python3 -B /service/release_toolchain.py "$TOOLCHAIN" /toolchain && chmod -R a+rX,go-w /toolchain
 
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 RUN apk add --no-cache bubblewrap python3 \

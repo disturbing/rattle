@@ -1,5 +1,5 @@
-# The image of the proof service (rattle/tools/remote). It builds the image, tests it as a container and keeps it as the
-# artifact `proof-server-image`. On main it also publishes that same image, by its commit, on ghcr.io.
+# The images of the proof service (rattle/tools/remote), one for each compiler. It builds each, tests it as a container and
+# keeps it as the artifact `proof-server-image-COMPILER`. On main it also publishes them on ghcr.io, as COMPILER-COMMIT.
 #
 # It knows nothing of where the service runs: a person deploys the image (rattle/tools/remote/CLOUDFLARE.md).
 #
@@ -26,8 +26,15 @@ concurrency:
 
 jobs:
   image:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Names from rattle/tools/remote/service/toolchains.json, also below.
+        toolchain: ["22a629a34", "3237c1496"]
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -47,7 +54,7 @@ jobs:
           node --test rattle/tools/remote/cloudflare/test_worker.mjs
 
       - name: Build the image
-        run: docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t rattle-proof-server rattle/tools/remote
+        run: docker build --platform linux/amd64 --build-arg "TOOLCHAIN=$TOOLCHAIN" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t rattle-proof-server rattle/tools/remote
 
       - name: Test the image
         run: |
@@ -65,13 +72,14 @@ jobs:
         run: |
           set -euo pipefail
           docker save rattle-proof-server | gzip -6 > rattle-proof-server.tar.gz
-          { echo "Image: $(docker image inspect -f '{{.Id}}' rattle-proof-server)"
+          { echo "Compiler: $TOOLCHAIN"
+            echo "Image: $(docker image inspect -f '{{.Id}}' rattle-proof-server)"
             echo "Size: $(docker image inspect -f '{{.Size}}' rattle-proof-server | numfmt --to=si), packed $(stat -c %s rattle-proof-server.tar.gz | numfmt --to=si)"
             sha256sum rattle-proof-server.tar.gz
             echo '```'; cat test.log; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: proof-server-image
+          name: proof-server-image-${{ matrix.toolchain }}
           path: rattle-proof-server.tar.gz
           if-no-files-found: error
           compression-level: 0
@@ -79,6 +87,9 @@ jobs:
 
   publish:
     needs: image
+    strategy:
+      matrix:
+        toolchain: ["22a629a34", "3237c1496"]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -87,13 +98,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: proof-server-image
+          name: proof-server-image-${{ matrix.toolchain }}
       - name: Publish the image that was tested
         env:
           TOKEN: ${{ github.token }}
+          TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
           set -euo pipefail
-          to="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rattle-proof-server:$GITHUB_SHA"
+          to="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rattle-proof-server:$TOOLCHAIN-$GITHUB_SHA"
           gunzip -c rattle-proof-server.tar.gz | docker load
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
           docker tag rattle-proof-server "$to"

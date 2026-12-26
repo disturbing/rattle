@@ -10,6 +10,23 @@ KNOWN = {"name", "deps", "test_deps", "const_eval", "visibility", "o3"}
 LIBRARY = ("//library/", "@rattle//library/")
 
 
+def pinned(root):
+    """The compiler that a checkout pins, as a commit, a SHA-256 or both, from the files in its top folder and in tools/.
+
+    There it finds `…/releases/download/toolchain-COMMIT` and a line `compiler_sha=SHA256`.
+    """
+    commits, hashes = set(), set()
+    for file in sorted(it for top in (Path(root), Path(root) / "tools") if top.is_dir() for it in top.iterdir() if it.is_file()):
+        if file.stat().st_size < 1 << 20:
+            text = file.read_text(errors="replace")
+            commits |= set(re.findall(r"/releases/download/toolchain-([0-9a-f]{9,40})\b", text))
+            hashes |= set(re.findall(r"(?m)^compiler_sha=([0-9a-f]{64})$", text))
+    longest = max(commits, key=len, default="")
+    if len(hashes) > 1 or not all(longest.startswith(it) for it in commits):
+        raise SystemExit(f"this checkout names several compilers: {', '.join(sorted(commits | hashes))}. Choose one with --compiler")
+    return [it for it in (longest, *hashes) if it]
+
+
 class Checkout:
     def __init__(self, root):
         self.root, self.crates, self.content = Path(root).resolve(), {}, {}

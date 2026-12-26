@@ -8,6 +8,7 @@ namespaces (on Ubuntu 24.04: sysctl kernel.apparmor_restrict_unprivileged_userns
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -341,6 +342,34 @@ for at in glob.glob("/proc/[0-9]*"):
     def test_without_keys_it_ends(self):
         done = docker("run", "--rm", IMAGE, check=False)
         self.assertIn("PROOF_KEY and PROOF_SIGNING_KEY have to be set", done)
+
+    def test_another_compiler(self):
+        """A checkout that pins another compiler gets no proof, and one that pins this gets one."""
+        compiler = self.up(*OPEN)["compiler"]
+        print(f"compiler: {compiler}", flush=True)
+        spec, files = job(149)
+        name, one = spec["crate"], spec["crates"][0]
+        with tempfile.TemporaryDirectory() as at:
+            crate = Path(at) / name
+            for path, sum in one["files"].items():
+                (crate / path).parent.mkdir(parents=True, exist_ok=True)
+                (crate / path).write_bytes(files[sum])
+            (crate / "BUILD.bazel").write_text(f'rattle_library(\n    name = "{name}",\n)\n')
+            pin = Path(at) / "compiler.sh"
+            asked = [sys.executable, "-B", Path(__file__).resolve().parent / "service/prove.py", "--root", at, f"//{name}"]
+            environment = os.environ | {"PROOF_KEY": self.key, "PROOF_SERVICE": f"http://127.0.0.1:{self.port}"}
+            for text, code, says in (
+                ("nothing\n", 1, "doesn't pin a compiler"),
+                (f"compiler_sha={'0' * 64}\n", 1, "NOTHING WAS PROVED"),
+                ("url=https://example.com/releases/download/toolchain-000000000\n", 1, "NOTHING WAS PROVED"),
+                (f"url=https://example.com/releases/download/toolchain-{compiler['commit'][:9]}\ncompiler_sha={compiler['sha256']}\n", 0, "1 of 1 crates proved"),
+            ):
+                pin.write_text(text)
+                done = subprocess.run(asked, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+                self.assertEqual(done.returncode, code, done.stdout)
+                self.assertIn(says, done.stdout)
+        with self.assertRaisesRegex(Refused, "proves with the compiler"):
+            prove(self.client, [spec], files, compiler="0" * 64)
 
     def test_what_the_image_has(self):
         it = json.loads(docker("inspect", IMAGE))[0]

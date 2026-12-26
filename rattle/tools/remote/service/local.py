@@ -44,7 +44,7 @@ class Local:
         at = lambda port: f"127.0.0.1:{port}"
         self.address = f"http://{at(ports[1] if fronts > 1 else ports[2])}"
         self.settings = {
-            "toolchain": digest or Toolchain(toolchain_files).digest(), "toolchain_files": str(Path(toolchain_files).resolve()),
+            "toolchain": digest or Toolchain(toolchain_files).digest(), "compiler": Toolchain(toolchain_files).compiler(), "toolchain_files": str(Path(toolchain_files).resolve()),
             "keys": "keys.json", "store": f"file:{self.folder / 'store'}", "board": f"http://{at(ports[0])}",
             "board_listen": at(ports[0]), "board_file": str(self.folder / "board.sqlite"), "listen": at(ports[2]), "front": self.address, "confirm": 1,
         } | more  # fmt: skip

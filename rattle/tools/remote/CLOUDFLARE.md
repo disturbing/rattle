@@ -9,36 +9,38 @@ One container with 4 processors: the queue, one front and two workers. A Worker 
 
 ## Before you start
 
-- **No proof has run on Cloudflare yet.** The container starts there and answers. CI tests the image in Docker, also with the rights that processes have on Cloudflare, and the Worker with stand-ins.
-- **Which sandbox works there isn't documented.** There every process has what root may do, whatever its user is, and the kernel has no Landlock. The container tries four sandboxes, and in each one tries to read the keys, reach a network, see other processes and more. `prove.py --status` names the one that it uses, why it refused the others, and what the machine allows. If none is good, the service takes no jobs.
+- **It has run on Cloudflare**, on 26 December 2026: both workers proved crates in the sandbox `bwrap`, a false promise was refused, and results came back from the bucket. CI tests the image in Docker, also with the rights that processes have on Cloudflare, and the Worker with stand-ins.
+- **Cloudflare doesn't document which sandbox works there**, so this may change. The container was a small virtual machine with Linux 6.18, which allows user namespaces to a plain user. Every process has what root may do, whatever its user is, and the kernel has no Landlock. The container tries four sandboxes, and in each one tries to read the keys, reach a network, see other processes and more. `prove.py --status` names the one that it uses, why it refused the others, and what the machine allows. If none is good, the service takes no jobs.
 - You need Docker, Node and a Cloudflare plan that has containers.
 
 ## 1. The image
 
-`main` publishes each tested image as `ghcr.io/disturbing/rattle-proof-server:COMMIT`. A pull request's image is the artifact `proof-server-image` of its `proof-server` run:
+**An image has one compiler, the one that your checkouts pin.** [`toolchains.json`](service/toolchains.json) has those that CI builds. Below, `COMPILER` is its name there.
+
+`main` publishes each tested image as `ghcr.io/disturbing/rattle-proof-server:COMPILER-COMMIT`. A pull request's images are the artifacts `proof-server-image-COMPILER` of its `proof-server` run:
 
 ```sh
-gh run download RUN -R disturbing/rattle -n proof-server-image
+gh run download RUN -R disturbing/rattle -n proof-server-image-COMPILER
 gunzip -c rattle-proof-server.tar.gz | docker load
 ```
 
 Cloudflare can't read ghcr.io, so copy it. The last line prints the name for step 3, which ends with `@sha256:` and the image's digest:
 
 ```sh
-docker tag rattle-proof-server rattle-proof-server:COMMIT
-npx wrangler containers push rattle-proof-server:COMMIT
-docker image inspect --format '{{join .RepoDigests "\n"}}' rattle-proof-server:COMMIT | grep registry.cloudflare.com
+docker tag rattle-proof-server rattle-proof-server:COMPILER-COMMIT
+npx wrangler containers push rattle-proof-server:COMPILER-COMMIT
+docker image inspect --format '{{join .RepoDigests "\n"}}' rattle-proof-server:COMPILER-COMMIT | grep registry.cloudflare.com
 ```
 
-Without Docker, [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) can upload the artifact itself. The credentials end after 15 minutes. `crane digest` prints the digest for step 3:
+Without Docker, [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) can upload the artifact itself, which worked too. The credentials end after 15 minutes. `crane digest` prints the digest for step 3:
 
 ```sh
 gunzip -k rattle-proof-server.tar.gz
 npx wrangler containers registries credentials registry.cloudflare.com --push --pull --json > login.json
 jq -j .password login.json | crane auth login registry.cloudflare.com -u "$(jq -r .username login.json)" --password-stdin
 rm login.json
-crane push rattle-proof-server.tar registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMMIT
-crane digest registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMMIT
+crane push rattle-proof-server.tar registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMPILER-COMMIT
+crane digest registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMPILER-COMMIT
 crane auth logout registry.cloudflare.com
 ```
 
@@ -80,7 +82,7 @@ The next request replaces a container that runs with older keys.
 ```sh
 export PROOF_SERVICE=https://rattle-proof-server.SUBDOMAIN.workers.dev PROOF_KEY="$(cat ~/.proof-key)"
 curl "$PROOF_SERVICE/health"                          # {"ok":true}, and starts nothing
-./service/prove.py --status                           # starts it: see the sandbox, and two workers after a while
+./service/prove.py --status                           # starts it: see the compiler, the sandbox, and two workers after a while
 ./service/prove.py --root ~/my/checkout //some/crate
 ```
 
@@ -103,7 +105,7 @@ When the container stops, whoever waits sends the jobs again by itself. What was
 |---|---|
 | Another version | Steps 1 and 3 with its commit. The next request replaces the container that runs |
 | Back to the one before | Step 3 with the old commit, or `npx wrangler rollback -c wrangler.mine.jsonc` |
-| Another compiler | Change the release in [`Dockerfile`](Dockerfile). Older results don't count for it |
+| Another compiler | Steps 1 and 3 with its image. Each compiler has its own results in the bucket, so going back finds the old ones. For a new release, add its commit and SHA-256 to [`toolchains.json`](service/toolchains.json) and its name to the `proof-server` workflow |
 | Shut everybody out | `npx wrangler secret delete PROOF_KEY -c wrangler.mine.jsonc` |
 | Remove it | `npx wrangler delete -c wrangler.mine.jsonc`, then the image and the bucket |
 | Prove locally again | Nothing depends on the service. Use Bazel as before |

@@ -81,7 +81,7 @@ def settle():
     for name, text in machine.items():
         say(f"{name}: {text}")
     common = {
-        "toolchain": Path("/toolchain/DIGEST").read_text().strip(), "toolchain_files": str(TOOLCHAIN), "keys": "keys.json",
+        "toolchain": Path("/toolchain/DIGEST").read_text().strip(), "compiler": Toolchain(TOOLCHAIN).compiler(), "toolchain_files": str(TOOLCHAIN), "keys": "keys.json",
         "store": store, "confirm": 1, "limit": 900,
         "board": "http://127.0.0.1:8081", "board_listen": "127.0.0.1:8081", "board_file": str(WORK / "board.sqlite"),
         # The container has no address of its own on the internet. Only the Worker reaches this port.
