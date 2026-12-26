@@ -1,0 +1,85 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// What `std`'s comments say of Windows from reading alone, asked on each system. A line says what one call answered, so
+// the lines that differ from Linux's are what the run is for. It makes its files in the folder that it runs in, and
+// always ends with 0: watch.ps1 compares.
+#![dialect(Rust)]
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+fn said<T: Drop>(result: io::Result<T>) -> String {
+    match result {
+        Ok(_) => String::from("ok"),
+        Err(error) => match error.raw_os_error() {
+            Some(code) => format!("errno {code}"),
+            None => String::from("an error with no number"),
+        },
+    }
+}
+
+fn tried(result: Result<(), TryLockError>) -> &'static str {
+    match result {
+        Ok(()) => "ok",
+        Err(TryLockError::WouldBlock) => "would block",
+        Err(TryLockError::Error(_)) => "an error",
+    }
+}
+
+fn say(what: &str, answer: &str) {
+    println!("{what}: {answer}");
+}
+
+fn at_offsets(what: &str, file: &File) {
+    let mut four = [0u8; 4];
+    say(&format!("{what}, read_at"), &said(file.read_at(&mut four, 0)));
+    say(&format!("{what}, write_at"), &said(file.write_at(b"WXYZ", 2)));
+}
+
+fn in_order(what: &str, file: &mut File) {
+    let mut four = [0u8; 4];
+    say(&format!("{what}, seek"), &said(file.seek(SeekFrom::Start(0))));
+    say(&format!("{what}, read"), &said(file.read(&mut four)));
+    say(&format!("{what}, write"), &said(file.write(b"abcd")));
+}
+
+fn main() {
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(true);
+
+    let mut file = open.open("own-lock.txt").expect("a new file");
+    file.write_all(b"0123456789").expect("ten bytes");
+    say("own lock", &said(file.lock()));
+    at_offsets("own lock", &file);
+    in_order("own lock", &mut file);
+    say("own lock, unlock", &said(file.unlock()));
+    at_offsets("after unlock", &file);
+    say("own shared lock", &said(file.lock_shared()));
+    at_offsets("own shared lock", &file);
+    in_order("own shared lock", &mut file);
+    say("own shared lock, unlock", &said(file.unlock()));
+
+    let mut log = OpenOptions::new().append(true).create(true).open("append.txt").expect("a new log");
+    say("append only, lock", &said(log.lock()));
+    say("append only, write under the lock", &said(log.write(b"line")));
+    say("append only, unlock", &said(log.unlock()));
+    say("append only, try_lock", tried(log.try_lock()));
+    say("append only, unlock again", &said(log.unlock()));
+    say("append only, lock_shared", &said(log.lock_shared()));
+    say("append only, unlock at last", &said(log.unlock()));
+
+    let mut made = OpenOptions::new();
+    made.read(true).write(true).create_new(true).mode(0o444);
+    let mut file = made.open("read-only.txt").expect("a new read-only file");
+    say("made read-only, write", &said(file.write(b"0123456789")));
+    at_offsets("made read-only", &file);
+    in_order("made read-only", &mut file);
+
+    let mut file = open.open("deleted.txt").expect("a file to delete");
+    file.write_all(b"0123456789").expect("ten bytes");
+    say("deleted, remove_file", &said(fs::remove_file("deleted.txt")));
+    at_offsets("deleted", &file);
+    in_order("deleted", &mut file);
+}

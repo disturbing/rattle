@@ -1,0 +1,27 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// stack.exe STACK KIND BYTES: on a spawned thread, has the DLL's code use so many bytes of stack, in frames of 1 KiB
+// (KIND small) or 256 KiB (KIND large). STACK is the thread's size, and 0 the default. It prints `returned` if the
+// call came back, which it may do only if the stack had the room. stack.ps1 has the cases.
+#![dialect(Rust)]
+
+use std::env;
+use std::thread;
+
+unsafe extern "C" {
+    safe fn use_stack_small(bytes: u64) -> u64;
+    safe fn use_stack_large(bytes: u64) -> u64;
+}
+
+fn main() {
+    let words: Vec<String> = env::args().skip(1).collect();
+    let stack: usize = words[0].parse().expect("STACK");
+    let is_large = words[1] == "large";
+    let bytes: u64 = words[2].parse().expect("BYTES");
+    let builder = thread::Builder::new();
+    let builder = if stack == 0 { builder } else { builder.stack_size(stack) };
+    let work = move || if is_large { use_stack_large(bytes) } else { use_stack_small(bytes) };
+    let used = builder.spawn(work).expect("a thread").join().expect("the thread's answer");
+    println!("returned after {used} bytes");
+}

@@ -1,0 +1,22 @@
+// Copyright 2026 d-rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// console.exe FILE: writes the same letters to the console by standard output and by a copy of its descriptor, and into
+// FILE whether each says that it is a terminal. console.ps1 runs it in a console and reads what the console shows.
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
+
+fn main() {
+    let path = env::args().nth(1).expect("console.exe FILE");
+    let output = io::stdout();
+    let copy = output.as_fd().try_clone_to_owned().expect("a copy of the descriptor");
+    let answers = format!("output is a terminal: {}\ncopy is a terminal: {}\n", output.is_terminal(), copy.is_terminal());
+    println!("output äöü€");
+    let mut copy = File::from(copy);
+    let wrote = copy.write_all("copy äöü€\n".as_bytes()).is_ok();
+    fs::write(path, format!("{answers}copy, write: {wrote}\n")).expect("the answers' file");
+}

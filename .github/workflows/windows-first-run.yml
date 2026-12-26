@@ -1,0 +1,361 @@
+# TEMPORARY, on the branch work/win-first-run alone. It is never merged. rattle.exe's first run on a real Windows, from the
+# compiler that release-check.yml built from this tree.
+#
+#   linux-half    ubuntu-latest    takes that compiler (or builds it from the pinned seed), compares what it makes for Linux with
+#                                  what main's published compiler makes, and writes the DLL's source and the reference
+#   host-dll      windows-latest   rattle_host.dll, with bootstrap/image/windows/build.ps1
+#   link          ubuntu-latest    rattle.exe, with bootstrap/windows.sh
+#   run           windows-latest   the PowerShell tests, --serve, and what was only read of Windows (tests/windows/first_run)
+#
+# A push to the branch starts it, since GitHub starts a workflow by hand only if main has it. First give RELEASE_CHECK the number of
+# the run of release-check.yml. If it is empty, linux-half builds the compiler itself, which takes hours.
+#
+# It takes no secret but GitHub's own token, which can only read here. It publishes nothing: its artifacts are for its own jobs, and
+# are gone after five days. No theorem covers a Windows program.
+
+name: windows-first-run
+
+on:
+  push:
+    branches: [work/win-first-run]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_CHECK: ''
+
+concurrency:
+  group: windows-first-run
+  cancel-in-progress: false
+
+jobs:
+  linux-half:
+    name: linux-half
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read # for the artifact of the other run
+      attestations: read # for the published compiler
+    steps:
+      - name: Isolate AnTT and Bazel caches
+        run: |
+          set -euo pipefail
+          test -n "${RUNNER_TEMP}"
+          JOB_CACHE_ROOT="${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+          mkdir -p "${JOB_CACHE_ROOT}/antt" "${JOB_CACHE_ROOT}/xdg"
+          {
+            echo "ANTT_CACHE_DIR=${JOB_CACHE_ROOT}/antt"
+            echo "XDG_CACHE_HOME=${JOB_CACHE_ROOT}/xdg"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Make room for steps that need more memory than the machine has
+        run: |
+          set -euo pipefail
+          nproc; free -g; df -h .
+          sudo fallocate -l 24G /swap-for-rattle
+          sudo chmod 600 /swap-for-rattle
+          sudo mkswap /swap-for-rattle
+          sudo swapon /swap-for-rattle
+
+      - name: Is that run one of release-check.yml on main?
+        if: env.RELEASE_CHECK != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $RELEASE_CHECK =~ ^[0-9]+$ ]]
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_CHECK" --jq '"\(.path) \(.head_branch) \(.head_repository.full_name)"')
+          echo "$found"
+          [ "$found" = ".github/workflows/release-check.yml main $GITHUB_REPOSITORY" ]
+
+      - name: Take the compiler that it built
+        if: env.RELEASE_CHECK != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-compiler
+          run-id: ${{ env.RELEASE_CHECK }}
+          github-token: ${{ github.token }}
+          path: tested
+
+      # What build-rattle.sh leaves for windows.sh, without the build.
+      - name: Unpack it, and write the generated sources
+        if: env.RELEASE_CHECK != ''
+        run: |
+          set -euo pipefail
+          mkdir -p rattle/build
+          tar -xf tested/tested-compiler.tar -C rattle/build
+          rm -r tested
+          (cd antt && rustup target add x86_64-unknown-linux-musl)
+          cd rattle
+          source bootstrap/steps.sh
+          build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
+          generate_sources
+
+      - name: Or build it from the pinned seed, to its fixed point
+        if: env.RELEASE_CHECK == ''
+        run: |
+          set -euo pipefail
+          .github/scripts/build-rattle.sh 2>&1 | while IFS= read -r line; do printf '%(%T)T %s\n' -1 "$line"; done
+
+      # Only this tells that the other run built this tree's compiler.
+      - name: Is it this tree's compiler?
+        run: |
+          set -euo pipefail
+          hash=$(grep -oE '[0-9a-f]{16}' rattle/build/compiler/cli/source-hash/src/lib.rt)
+          echo "This tree's compiler has the source hash $hash"
+          grep --quiet --text --fixed-strings "$hash" rattle/build/rattle
+          { echo "The compiler, source hash $hash:"; echo '```'; sha256sum rattle/build/rattle; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch main's published compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py find "$GITHUB_REPOSITORY" "$RUNNER_TEMP/published" > "$RUNNER_TEMP/found"
+          cat "$RUNNER_TEMP/found"
+          tag=$(sed -n 's/^tag=//p' "$RUNNER_TEMP/found")
+          # Else this would compare a compiler with itself.
+          grep --quiet --line-regexp same=false "$RUNNER_TEMP/found"
+          python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$tag" "$(sed -n 's/^manifest_sha256=//p' "$RUNNER_TEMP/found")" "$RUNNER_TEMP/main"
+          echo "main's compiler is $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Both make the same for x86-64 Linux
+        id: same
+        run: |
+          set -euo pipefail
+          rattle/tests/windows/first_run/same_linux.sh "$RUNNER_TEMP/main/rattle" rattle/build/rattle "$RUNNER_TEMP/same" 2>&1 | tee same.log
+          { echo 'What both compilers make for x86-64 Linux:'; echo '```'; tail -3 same.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The rest doesn't depend on the comparison.
+      - name: Write the DLL's source
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/same" "$RUNNER_TEMP/main"
+          mkdir -p out/host
+          rattle/bootstrap/image/windows/write-shims.sh rattle/build/rattle out/shims
+          cp out/shims/antt.shims out/host/
+
+      - name: Write what the Linux compiler makes of the tests
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          rattle/tests/windows/compiler/reference.sh out/reference
+          crates=() below=''
+          for crate in core os access heap global alloc std; do
+            crates+=("$crate=$PWD/rattle/library/$crate/src/lib.rt$below")
+            below+=",$crate"
+          done
+          rattle/build/rattle build --unproved --target x86_64-linux --library-crates core,os,access,heap,global,alloc,std \
+            --crate-name watch --output out/watch "${crates[@]}" "watch=$PWD/rattle/tests/windows/first_run/watch.rt$below"
+          mkdir out/files
+          (cd out/files && ../watch) | tee out/reference/watch.txt
+          tar --create --gzip --file out/reference.tar.gz --directory out reference
+
+      - name: Pack what windows.sh needs
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        run: >-
+          tar --create --gzip --file out/build.tar.gz --directory rattle/build
+          rattle compiler cargo/release/antt
+
+      - name: Hand the DLL's source to job host-dll
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-run-host-source
+          path: out/host
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Hand the compiler to job link
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-run-build
+          path: out/build.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Hand the reference to job run
+        if: ${{ !cancelled() && steps.same.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-run-reference
+          path: out/reference.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+      - name: Discard job caches
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}"
+
+  host-dll:
+    name: host-dll
+    needs: linux-half
+    # Also if only the comparison failed: then the download below decides.
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    # Fat LTO over all of AnTT.
+    timeout-minutes: 180
+    steps:
+      # antt/ is a tree of symlinks, and its sources are hashed, so no line ending may change.
+      - name: Check out symlinks and line endings as they are
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take the DLL's source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-run-host-source
+          path: host-source
+
+      # It ends with test-host.ps1, which loads the DLL and calls it. windows.sh checks that the DLL has all that rattle.exe imports.
+      - name: Build rattle_host.dll and test it
+        shell: cmd
+        run: >-
+          powershell -NoProfile -ExecutionPolicy Bypass -File rattle\bootstrap\image\windows\build.ps1
+          -Shims host-source\antt.shims -Work "%RUNNER_TEMP%\host"
+
+      - name: Hand the DLL to job link
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-run-host-dll
+          path: ${{ runner.temp }}/host/rattle_host.dll
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+  link:
+    name: link
+    needs: host-dll
+    if: ${{ !cancelled() && needs.host-dll.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Make room for steps that need more memory than the machine has
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 24G /swap-for-rattle
+          sudo chmod 600 /swap-for-rattle
+          sudo mkswap /swap-for-rattle
+          sudo swapon /swap-for-rattle
+
+      - name: Take the compiler
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-run-build
+          path: in
+
+      - name: Take the DLL
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-run-host-dll
+          path: in
+
+      - name: Build rattle.exe with windows.sh
+        run: |
+          set -euo pipefail
+          mkdir -p rattle/build out
+          tar --extract --gzip --file in/build.tar.gz --directory rattle/build
+          OUT=windows rattle/bootstrap/windows.sh in/rattle_host.dll
+          cp -r windows/{rattle.exe,rattle_host.dll,SHA256SUMS,std} out/
+          { echo 'rattle.exe, not proved and not a release:'; echo '```'; cat out/SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand rattle.exe to job run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-run-rattle
+          path: out
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+  run:
+    name: run
+    needs: link
+    if: ${{ !cancelled() && needs.link.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out line endings as they are
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Take rattle.exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-run-rattle
+          path: windows
+
+      - name: Take the reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-run-reference
+          path: in
+
+      # Windows has its own tar, which knows drive letters. Git's doesn't.
+      - name: Unpack the reference
+        id: unpack
+        shell: cmd
+        run: '"%SystemRoot%\System32\tar.exe" -xzf in\reference.tar.gz'
+
+      - name: What was only read of Windows, tried
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File rattle\tests\windows\first_run\first_run.ps1 -Build windows -Expected reference\watch.txt -Work "$env:RUNNER_TEMP\first-run" | Tee-Object first_run.log
+          $status = $LASTEXITCODE
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Get-Content first_run.log | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          exit $status
+
+      # Its steps 4 and 5 prove a true claim and compare the verdict with the Linux compiler's. Step 6 has a false
+      # claim refused.
+      - name: rattle.exe against the Linux compiler, with one proof accepted and one refused
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        shell: cmd
+        run: >-
+          rattle\tests\windows\compiler\run.cmd -Build windows -Reference reference -Work "%RUNNER_TEMP%\compiler"
+
+      - name: rattle.exe build
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        shell: cmd
+        run: >-
+          rattle\tests\windows\build\run.cmd -Build windows -Programs reference\progs -Work "%RUNNER_TEMP%\build"
+
+      # With the library as files, since a checkout on Windows has no symlinks. It has roots at the top of `sources`.
+      - name: rattle.exe build --serve
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        shell: powershell
+        run: |
+          $env:PYTHONUTF8 = '1'
+          $env:RATTLE_LIBRARY = (Resolve-Path reference\lib).Path
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\serve" | Out-Null
+          python rattle\compiler\backend\wasm\tests\serve.py windows\rattle.exe "$env:RUNNER_TEMP\serve"
+          exit $LASTEXITCODE
