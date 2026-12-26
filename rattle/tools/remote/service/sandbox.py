@@ -55,26 +55,26 @@ class Sandbox:
             raise SystemExit(f"there is no {self.kind} here, so the compiler can't be kept from keys and network. On Debian and Ubuntu: apt install bubblewrap")
         self.reads = sorted({str(it) for it in (tools.rattle, *tools.loads, tools.hashes, tools.checked, tools.std, *(at for _, at in tools.logic))})
 
-    def words(self, command, writes):
-        """The command, in the sandbox. It may change only the folders in `writes`."""
-        writes = [str(Path(it).resolve()) for it in writes]
+    def words(self, command, writes, reads=()):
+        """The command, in the sandbox. It may change only the folders in `writes`, and also read those in `reads`."""
+        writes, reads = [str(Path(it).resolve()) for it in writes], self.reads + [str(Path(it).resolve()) for it in reads]
         if self.kind == "bwrap":
             words = [self.program, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev"]
             for it in SYSTEM:
                 words += ["--ro-bind-try", it, it]
-            words += [w for it in self.reads for w in ("--ro-bind", it, it)] + [w for it in writes for w in ("--bind", it, it)]
+            words += [w for it in reads for w in ("--ro-bind", it, it)] + [w for it in writes for w in ("--bind", it, it)]
             # What is around them is in memory, which nobody would count.
             return [*words, "--remount-ro", "/dev", "--remount-ro", "/", "--", *command]
         if self.kind == "landlock":
             devices = ["/dev/zero", "/dev/urandom", "/dev/random"]
             confine = str(Path(__file__).resolve().parent / "confine.py")
-            return [sys.executable, "-I", "-S", "-B", confine, *SYSTEM, *devices, *self.reads, "--", *writes, "/dev/null", "--", *command]
+            return [sys.executable, "-I", "-S", "-B", confine, *SYSTEM, *devices, *reads, "--", *writes, "/dev/null", "--", *command]
         if self.kind == "sandbox-exec":
             quoted = lambda paths: " ".join('(subpath "' + it.replace("\\", "\\\\").replace('"', '\\"') + '")' for it in paths)
             # A Mac's programs need too much of the system to list it all, so this hides where people and keys are.
             rules = f"""(version 1)(allow default)(deny network*)(deny signal)(allow signal (target same-sandbox))(deny file-write*)
 (deny file-read-data (subpath "/Users") (subpath "/private/var/folders") (subpath "/private/tmp") (subpath "/Volumes"))
-(allow file-read* file-read-data {quoted(self.reads + writes)})(allow file-write* {quoted(writes)} (literal "/dev/null"))"""
+(allow file-read* file-read-data {quoted(reads + writes)})(allow file-write* {quoted(writes)} (literal "/dev/null"))"""
             return [self.program, "-p", rules, *command]
         return command
 

@@ -81,8 +81,9 @@ def settle():
     if not kind:
         common["closed"] = "the compiler can't be kept from keys and network here. " + "; ".join(reasons)
     write(WORK / "settings.json", common)
-    # 12 GB in all: two compilers with 5, and the rest for everything else. 20 GB of disk have the image in them too.
-    mine = {"sandbox": kind, "threads": 2, "memory_mb": 5000, "keep_gb": 4}
+    # 12 GB in all: two compilers with 5, and the rest for everything else. Of 20 GB of disk the image takes 1.3, and
+    # the contracts that both workers share 10.
+    mine = {"sandbox": kind, "threads": 2, "memory_mb": 5000, "keep_gb": 10, "contracts": str(WORK / "contracts")}
     for name in WORKERS:
         write(WORK / name / "keys.json", {"workers": {name: keys["workers"][name]}})
         write(WORK / name / "settings.json", {it: common[it] for it in ("toolchain", "toolchain_files", "keys", "front")} | mine)

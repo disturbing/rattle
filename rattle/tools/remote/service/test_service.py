@@ -490,7 +490,50 @@ class Service(unittest.TestCase):
         top, more = crate("top", "top")
         top["crates"][0]["deps"] = ["low"]
         self.assertEqual(prove(self.me, [{"crate": "top", "tests": False, "crates": low["crates"] + top["crates"]}], content | more)[0]["state"], "passed")
-        self.until(lambda: not list((self.at / "service/w0/built").iterdir()))
+        self.until(lambda: not self.kept())
+
+    def kept(self, folder="service/w0/built"):
+        return [it for it in (self.at / folder).iterdir() if it.is_dir()]
+
+    def test_workers_that_share_contracts(self):
+        self.up(workers=0)
+        shared = self.folder("contracts")
+        self.local.down()
+        self.up(workers=2, contracts=str(shared))
+        low, content = crate("low", "low")
+        specs = [low]
+        for at in range(6):
+            top, more = crate(f"sleep 0.5 // {at}", f"top_{at}")
+            top["crates"][0]["deps"] = ["low"]
+            specs.append({"crate": f"top_{at}", "tests": False, "crates": low["crates"] + top["crates"]})
+            content |= more
+        self.assertEqual({end["state"] for end in prove(self.me, specs, content)}, {"passed"})
+        self.assertEqual(len([it for it in shared.iterdir() if it.is_dir()]), 1)
+        # Both may make them at once. After that nobody does.
+        self.assertIn(len(self.ran("contracts")), (1, 2))
+
+    def test_contracts_in_use_stay(self):
+        self.up(workers=0)
+        from sandbox import Sandbox
+        from toolchain import Toolchain
+        from worker import Prover
+
+        tools, shared = Toolchain(self.at / "toolchain.json"), self.folder("contracts")
+        one, two = (Prover(tools, "x", self.folder(name), 1, Sandbox("none", tools), built=shared, keep=250) for name in ("a", "b"))
+        for at, name in enumerate(("old", "used", "new")):
+            (shared / name).mkdir()
+            (shared / name / "file").write_text("x" * 100)
+            os.utime(shared / name, (at, at))
+        names = lambda: {it.name for it in self.kept("contracts")}
+        two.tidy(["used"])
+        self.assertEqual(names(), {"used", "new"})
+        one.keep = two.keep = 0
+        one.tidy(["new"])
+        self.assertEqual(names(), {"used", "new"})
+        two.tidy([])
+        self.assertEqual(names(), {"new"})
+        one.tidy([])
+        self.assertEqual(names(), set())
 
     def test_fronts_behind_one_address(self):
         self.up(workers=2, fronts=2)

@@ -6,8 +6,12 @@
 Start as many as you like, on any machine that reaches a front, and stop them at any time. A worker that is told to stop
 gives its job back at once. One that dies is missed after `lease` seconds, and then another gets its job.
 
-It keeps in FOLDER the contracts that it made itself, and reads results of nobody else.
+It keeps the contracts that it made itself, and may share them with the other workers of this machine. It reads results of
+nobody else.
 """
+from contextlib import contextmanager
+import fcntl
+import json
 import os
 from pathlib import Path
 import resource
@@ -25,6 +29,8 @@ from toolchain import Toolchain
 
 
 LARGEST_FILE = 4 << 30
+# What the contracts of one crate may take on the disk. Most take under 500 MB, as each has those of the library in it.
+ROOM = 500 * 10**6
 
 
 class Over(Exception):
@@ -57,14 +63,20 @@ def used(group):
 class Prover:
     """Runs the compiler's steps, as bazel/proofs.bzl has them, for one job at a time."""
 
-    def __init__(self, tools, digest, folder, threads, sandbox, most=None):
+    def __init__(self, tools, digest, folder, threads, sandbox, most=None, built=None, keep=20 * 10**9):
         self.tools, self.digest, self.folder = tools, digest, Path(folder).resolve()
         self.lock, self.child, self.over, self.sandbox = threading.Lock(), None, None, sandbox
-        self.most, self.peak = most, 0
+        self.most, self.peak, self.keep = most, 0, keep
+        self.built = Path(built).resolve() if built else self.folder / "built"
+        self.built.mkdir(parents=True, exist_ok=True)
+        self.using = self.built / f"using.{sha256(str(self.folder).encode())[:16]}"
+        with self.locked():
+            self.using.write_text("[]")
         self.common = ["--checked-logic", tools.checked, "--logic-hashes", tools.hashes, "--threads", threads]
         self.common += [word for name, at in tools.logic for word in ("--logic", f"{name}={at}")]
         for old in ("job", "new"):
             shutil.rmtree(self.folder / old, ignore_errors=True)
+            (self.folder / old).mkdir(parents=True)
 
     def stop(self, over):
         """Ends the job from another thread, with all processes that it started."""
@@ -82,7 +94,7 @@ class Prover:
                 raise self.over
             # It gets no secrets from the environment.
             self.child = subprocess.Popen(
-                self.sandbox.words([str(self.tools.rattle), step, *map(str, words)], [self.folder]), cwd=home, env=self.tools.env | {"PATH": "/usr/bin:/bin", "TMPDIR": str(home)},
+                self.sandbox.words([str(self.tools.rattle), step, *map(str, words)], [self.folder / "job", self.folder / "new"], [self.built]), cwd=home, env=self.tools.env | {"PATH": "/usr/bin:/bin", "TMPDIR": str(home)},
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
             )  # fmt: skip
         ended = threading.Event()
@@ -97,6 +109,8 @@ class Prover:
                 raise self.over
         if code < 0 or code > 1:
             raise Over("error", f"the {step} step crashed with {code}: {text[-2000:]}")
+        if code and ("os error 28" in text or "No space left" in text):
+            raise Over("large", f"the disk here is too small for it: {text[:500]}")
         if code:
             raise Over("failed", f"{step}: {text[:8000]}")
 
@@ -147,33 +161,55 @@ class Prover:
     def prove(self, spec, sources):
         """Returns if the crate is proved from its sources and the contracts of the crates before it. Otherwise raises Over."""
         self.peak = 0
-        home, built, new = self.folder / "job", self.folder / "built", self.folder / "new"
-        shutil.rmtree(home, ignore_errors=True)
-        (home / "out").mkdir(parents=True)
-        before, chain = {}, self.digest
+        home, new = self.folder / "job", self.folder / "new"
+        self.empty(home)
+        (home / "out").mkdir()
+        before, below, chain = {}, [], self.digest
         for one in spec["crates"][:-1]:
             chain = sha256(canonical([chain, one]))
-            if not (built / chain).is_dir():
-                shutil.rmtree(new, ignore_errors=True)
-                new.mkdir(parents=True)
+            below.append((one, chain))
+        self.tidy([chain for _, chain in below])
+        for one, chain in below:
+            made = self.built / chain
+            if not made.is_dir():
+                self.empty(new)
+                (new / chain).mkdir()
                 for step in ("interface", "contracts"):
-                    self.crate(one, before, sources, step, home, new)
-                built.mkdir(exist_ok=True)
-                shutil.rmtree(new / f"{one['name']}.contracts.cache", ignore_errors=True)
-                new.rename(built / chain)
-            os.utime(built / chain)
-            before[one["name"]] = built / chain
+                    self.crate(one, before, sources, step, home, new / chain)
+                shutil.rmtree(new / chain / f"{one['name']}.contracts.cache", ignore_errors=True)
+                try:
+                    (new / chain).rename(made)
+                except OSError:
+                    # Another worker was faster. Its files come from the same sources.
+                    if not made.is_dir():
+                        raise
+            os.utime(made)
+            before[one["name"]] = made
         self.crate(spec["crates"][-1], before, sources, "theorem", home, home / "out", spec["tests"])
-        shutil.rmtree(home, ignore_errors=True)
+        self.empty(home)
 
+    @staticmethod
+    def empty(folder):
+        for it in folder.iterdir():
+            shutil.rmtree(it) if it.is_dir() and not it.is_symlink() else it.unlink()
 
-    def tidy(self, most):
-        """Removes the contracts that weren't used for longest, until the rest is no larger than `most` bytes."""
-        built = self.folder / "built"
-        for at in sorted(built.iterdir(), key=lambda it: it.stat().st_mtime, reverse=True) if built.is_dir() else ():
-            most -= sum(file.stat().st_size for file in at.iterdir())
-            if most < 0:
-                shutil.rmtree(at)
+    @contextmanager
+    def locked(self):
+        with (self.built / "lock").open("a") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            yield
+
+    def tidy(self, wanted):
+        """Makes room for the contracts in `wanted`, which stay until this is called again. Those that weren't used for longest go first."""
+        with self.locked():
+            self.using.write_text(json.dumps(wanted))
+            used = {name for file in self.built.glob("using.*") for name in json.loads(file.read_text())}
+            kept = sorted((it for it in self.built.iterdir() if it.is_dir()), key=lambda it: it.stat().st_mtime, reverse=True)
+            left = self.keep - sum(ROOM for name in wanted if not (self.built / name).is_dir())
+            for at in sorted(kept, key=lambda it: it.name not in used):
+                left -= sum(file.stat().st_size for file in at.iterdir())
+                if left < 0 and at.name not in used:
+                    shutil.rmtree(at)
 
 
 class Worker:
@@ -186,10 +222,10 @@ class Worker:
         # Whoever sends a crate chooses what the compiler reads. So it can't see keys, or reach a network.
         sandbox = Sandbox(it.get("sandbox"), tools)
         sandbox.check(it["keys_file"], folder)
-        self.prover = Prover(tools, self.toolchain, folder, it.get("threads", 2), sandbox, it.get("memory_mb"))
+        self.prover = Prover(tools, self.toolchain, folder, it.get("threads", 2), sandbox, it.get("memory_mb"), it.get("contracts"), it.get("keep_gb", 20) * 10**9)
         if it.get("trial", True):
             self.trial()
-        self.leaving, self.keep = threading.Event(), it.get("keep_gb", 20) * 10**9
+        self.leaving = threading.Event()
 
     def trial(self):
         """Proves a crate that is right and refuses one that isn't, or else ends: something here is broken."""
@@ -258,7 +294,7 @@ class Worker:
                 job = self.client.ask("/take", {"toolchain": self.toolchain, "wait": 5.0})
                 if job:
                     self.work(job)
-                    self.prover.tidy(self.keep)
+                    self.prover.tidy([])
             except Away as error:
                 # The queue gives the job to somebody, us included, when the lease ends.
                 print(f"{self.name}: {error}", file=sys.stderr, flush=True)

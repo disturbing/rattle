@@ -80,7 +80,7 @@ Send a crate with a false promise too, and see it fail.
 |---|---|
 | One job's memory | 5 GB. With more it ends with `large`, and the container goes on. Prove such a crate on a larger machine |
 | One job's time | 15 minutes |
-| Contracts that a worker keeps | 4 GB. Its disk is empty after each start |
+| Contracts of the crates below | 10 GB, which both workers share. That is some 20 crates. The disk is empty after each start, and then they are made again |
 | At once | 2 jobs, with 2 threads each |
 
 When the container stops, whoever waits sends the jobs again by itself. What was proved is in the bucket.

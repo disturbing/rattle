@@ -97,6 +97,7 @@ One JSON file for all parts, and one with the secrets (`keys`), readable by the 
 | `confirm` | How many different workers have to prove a crate: 2 if it isn't there |
 | `sandbox` | `bwrap`, `landlock`, `sandbox-exec` or `none`. If it isn't there, `bwrap`, or `sandbox-exec` on a Mac |
 | `threads`, `memory_mb`, `keep_gb` | Processors and memory for a worker's compiler, and room for the contracts that it keeps |
+| `contracts` | A folder for them that all workers of one machine share. Without it each has its own |
 | `lease`, `limit`, `patience` | Seconds |
 
 For a bucket, each front needs `PROOF_STORE_KEY_ID` and `PROOF_STORE_SECRET` in its environment. Workers and people never see them. Give a worker only its own secret, not the whole file.

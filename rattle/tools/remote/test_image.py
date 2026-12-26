@@ -112,6 +112,18 @@ class Image(unittest.TestCase):
         self.assertIn("goal", ends[1]["bad"])
         print(f"{sandbox}: a proof takes {ends[0]['entries'][0]['record']}", flush=True)
         self.assertEqual(sum(name.startswith("/result/") for name in Kept.files), 2)
+        # With a crate below, whose contracts both workers share.
+        (low, files), tops = job(149), [job(at) for at in (152, 153, 154, 155)]
+        specs = []
+        for top, more in tops:
+            one = top["crates"][0] | {"deps": [low["crate"]]}
+            specs.append(top | {"crates": [*low["crates"], one]})
+            files = files | more
+        ends = prove(self.client, specs, files)
+        self.assertEqual([end["state"] for end in ends], ["passed"] * 4, ends)
+        made = docker("exec", self.name, "sh", "-c", "ls -d /work/contracts/*/ | wc -l; du -sm /work/contracts")
+        self.assertEqual(made.split()[0], "1")
+        print(f"{sandbox}: 4 crates with one below, contracts: {made.split()[1]} MB", flush=True)
 
     def test_bubblewrap(self):
         self.up(*OPEN, PROOF_SANDBOX="bwrap")
