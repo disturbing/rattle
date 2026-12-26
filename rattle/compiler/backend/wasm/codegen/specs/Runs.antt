@@ -1,0 +1,23 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs of locals, as `runs_of` builds them: from the first local, where the model starts at the last.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Wasm.Encoder use Run
+from Wasm.Step use same_ty
+from Wasm.Syntax use ValueTy
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- A run before others joins the first of them if that has its type.
+unfoldable pub joined : (count : ℕ) → ValueTy → List Run → List Run
+joined count ty [] = [ (count, ty) ]
+joined count ty ((more, next) ∷ rest) =
+    cond (same_ty ty next) ((count + more, next) ∷ rest) ((count, ty) ∷ (more, next) ∷ rest)
+
+-- The runs so far, of which the last may go on in the others.
+unfoldable pub into : (runs others : List Run) → List Run
+into [] others = others
+into [ (count, ty) ] others = joined count ty others
+into (run ∷ next ∷ rest) others = run ∷ into (next ∷ rest) others

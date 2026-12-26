@@ -42,7 +42,9 @@ AnTT function gives, or `None` where that gives `none`.
       and all its goals are proved. So `write_executable` in `build/whole.rt`, which is `#[never_panics]` and calls this
       crate through `build/wasm.rt`, promises what it did before, and says nothing about what a module does. Left: the
       `#[partial]` where the proof needs a value.
-- [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else.
+- [ ] 1. `syntax.rt`, `leb.rt`, `encoder.rt`: the same bytes for the same module. They need nothing else. Done: `leb.rt`,
+      and in `encoder.rt` a function's code, from its instructions to its bytes in the module (see "What the encoder's
+      proof says, and leaves"). Left: `Types::of`, the sections, and `encoded_as_importing`.
 - [ ] 2. `helpers.rt`: the same three functions. Closed terms, so by computing.
 - [ ] 3. `mini/words.rt`, `mini/terms.rt`, `mini/arithmetic.rt`: the same words, on numbers below their bounds.
 - [ ] 4. `mini/program.rt`, `mini/operands.rt`, `mini/objects.rt`, `mini/scalars.rt`, `mini/simple.rt`: the same
@@ -79,10 +81,33 @@ These need a lemma of their own, not just an induction along both functions.
 | `program.rt` `pieces_of` goes from the first byte to the last | from the last to the first | Both split at just the runs of 16 or more zeros between two other bytes, and leave out those at both ends |
 | `encoder.rt`, `words.rt`, `bodies.rt` append to one buffer | append lists | `◌++◌` is associative |
 
+## What the encoder's proof says, and leaves
+
+`Encoded::of` gives code with holes: for all addresses and numbers that the module may choose, the bytes with the holes
+filled are those of `Wasm.Encoder` for the same instructions. `close` appends just those bytes, for the module's own
+choice, after their length. `nested` in `codegen/proofs/Flat.antt` then says that they are the bytes of the nested code
+that AnTT's encoder takes, if both have the same tokens.
+
+Each contract has premises, and whoever calls it owes them:
+
+- **Nothing is missing.** `place_in` and `index_at` in `codegen/specs/Encoded.antt` give 0 for a name with no place and
+  a type with no number, as the code does. The bytes are then equal, and wrong in both. `HasAllNumbers` there says that
+  nothing is missing: each item of a hole is one of the piece's names, each name has a place, and each of the code's
+  types is in the module's list. No contract of `encoder.rt` asks for it, since none needs it to be equal.
+  **`program.rt` (step 8) has to prove it for every piece**, and the theorem about `compile` has to use it.
+- **The constants of an `i32` are below 2^32** (`Fits`). `selecting.rt` and `words.rt` (step 6) owe that.
+- **Sizes.** A function's code names fewer than 2^32 types (`TypesFit`). The module has fewer than 2^32 types, and a
+  filled function less than 2^64 bytes. `module_of` doesn't give these: it bounds the data and the places by 2^31, and
+  not the size of the code. So `codegen` has to test them, or show them from the size of what it wrote.
+- **Sums that stop.** `names_in` adds a place to the image's start, and to the first own function's number, and stops
+  at 2^64 - 1, as the code does. AnTT's encoder adds natural numbers. Step 8 has to show that no sum reaches that.
+
 ## Each function, and what it has to equal
 
 `tests/proof_list.py` checks that each function of `codegen` is here. A name with nothing after it is that of the
-AnTT function too. Tick a file when all in it are proved. **None is.**
+AnTT function too. Tick a file when all in it are proved. Of `encoder.rt`, these are: all that write a function's code or
+a type, that is, all but `add`, `of` of `Types`, `closed`, `vector`, `section`, `name`, `data_entry`, `decimal`,
+`first_section`, `code_and_data`, `encoded_as_importing`, and those that only a library module uses.
 
 - [ ] **`bodies.rt`**
   - as in `WasmBackend.Bodies`: `words`, `host_types`, `stops`, `trap_host`, `function_type`, `fits_two_words`, `first_half`, `second_half`, `part_width`, `part_of`, `spill_place`, `spare_place`, `to_float`, `from_float`, `float_operation`, `float_whole`, `float_unary_op`, `just_below_half`, `float_steps`, `operand_pushed`, `nan_constant`, `comparison`, `compared_in`, `reads_home`, `store_flag`, `float_change`, `sign_of`, `whole_code`, `int_to_float`, `float_to_int`, `cast_code`, `number_form`, `passed_word`, `number_cast`, `number_cast_in`, `call_modulus`, `is_access`, `passed_code`, `keep`, `place_code`, `keep_words`, `float_type`, `halves_of`, `argument_word`, `words_to_pass`, `is_passed`, `passed_homes`, `other_words`, `call_target`, `function_call`, `host_call`, `call_word`, `return_code`, `widest_part`, `receive_parts`, `receive_copy`, `receive_argument`, `prologue`, `begin_storage`, `placed_code`, `simply`, `call_statement`, `atomic_type`, `fetch_with`, `atomic`, `atomic_code`, `special`, `keep_mem`, `keep_in`, `float_pushed`, `keep_float`, `float_code`, `keep_pair`, `kept_call`, `direct_code`, `run_statement`, `run_body`
@@ -111,7 +136,7 @@ AnTT function too. Tick a file when all in it are proved. **None is.**
   - as in `WasmBackend.Helpers`: `get`, `put`, `k`, `op`, `division_round`, `division_choice`, `compare_round`, `compare_next`, `compare_answer`, `multiply_high_helper`, `long_division_helper`, `compare_bytes_helper`, `helpers`
   - as in `Wasm.Syntax`: `compare`
   - otherwise: `helper` (the record of a function); `multiply_high_body` (`multiply_high_helper`)
-- [ ] **`leb.rt`**
+- [x] **`leb.rt`**
   - as in `Wasm.Leb`: `unsigned_leb`, `signed_leb`, `u32`, `s32`, `s33`, `s64`
   - otherwise: `power` (`2 ^ n`)
 - [ ] **`lib.rt`**

@@ -1,3 +1,5 @@
+-- Modified by d-rattle: the encoders can be unfolded elsewhere.
+
 -- LEB128, the variable-length integers of the binary format (section 5.2.2), in their shortest
 -- form: an encoder for unsigned and signed numbers; a decoder that follows the specification's
 -- grammar, with its bounds; and proofs that the decoder gives back what was encoded.
@@ -19,7 +21,7 @@ Bytes = List ℕ
 
 -- Seven bits a byte, the lowest first; a top bit says that more follow. The fuel is the most bytes
 -- that it may take.
-pub unsigned_leb : (fuel n : ℕ) → Bytes
+unfoldable pub unsigned_leb : (fuel n : ℕ) → Bytes
 unsigned_leb zero _ = []
 unsigned_leb (suc fuel) n =
     cond (ltb n 128) [ n ] ((128 + n % 128) ∷ unsigned_leb fuel (n / 128))
@@ -27,7 +29,7 @@ unsigned_leb (suc fuel) n =
 -- Of the number that `bits` is in two's complement over `width` bits. It stops at the first byte
 -- whose seven bits, as a number in two's complement, are the whole number; the rest of the number
 -- is the arithmetic shift, which over `width - 7` bits is `bits / 128`.
-pub signed_leb : (fuel width bits : ℕ) → Bytes
+unfoldable pub signed_leb : (fuel width bits : ℕ) → Bytes
 signed_leb zero _ _ = []
 signed_leb (suc fuel) width bits =
     cond (leb (2 ^ (width - 1)) bits)
@@ -276,16 +278,16 @@ signed_shortest_negative (suc fuel) (suc j) width bits room below above =
 
 -- ---- The sizes that the binary format uses
 
-pub u32 : ℕ → Bytes
+unfoldable pub u32 : ℕ → Bytes
 u32 = unsigned_leb 5
 
-pub s32 : ℕ → Bytes
+unfoldable pub s32 : ℕ → Bytes
 s32 = signed_leb 5 32
 
-pub s33 : ℕ → Bytes
+unfoldable pub s33 : ℕ → Bytes
 s33 = signed_leb 5 33
 
-pub s64 : ℕ → Bytes
+unfoldable pub s64 : ℕ → Bytes
 s64 = signed_leb 10 64
 
 pub u32_round_trip : (n : ℕ) (rest : Bytes) → n < 2 ^ 32 → read_unsigned 5 32 (u32 n ++ rest) ≡ some (n, rest)

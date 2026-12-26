@@ -1,0 +1,210 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function's code becomes in one step, with its holes filled: bytes, a hole or a type more.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.wasm32.crate.proofs.HoleLaws use
+    filled-hole, filled-more, filled-still, in_order-hole, in_order-more, in_order-still
+from Rattle.wasm32.specs.Emitted use Names, function_type_of, token_of
+from Rattle.wasm32.specs.Encoded use
+    HasHoles, NamesType, StartsNoBlock, bytes_in, bytes_of, bytes_of_token, filled
+from Rattle.wasm32.specs.Holes use Bytes
+from Rattle.wasm32.types use
+    encoder-Encoded as Encoded, encoder-Hole as Hole, syntax-FunctionType as FunctionType,
+    syntax-Instr as Instr, syntax-ValueTy as ValueTy
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from native.List use get_elem?, length, length-append
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- With all holes filled, `new` is `old` and then `more`, whatever goes into the holes.
+abbrev pub Grows : (old new : Encoded) (more : Names → (W.FunctionType → ℕ) → Bytes) → Type 0
+Grows old new more =
+    HasHoles old
+    → HasHoles new
+      × ((names : Names) (index : W.FunctionType → ℕ)
+          → filled names index new ≡ filled names index old ++ more names index)
+
+-- Two codes with the same bytes, holes and types.
+pub alike : (old new other : Encoded) {more : _}
+    → Grows old new more
+    → other.bytes ≡ new.bytes
+    → other.holes ≡ new.holes
+    → other.types ≡ new.types
+    → Grows old other more
+alike _ _ _ step bytes holes types before =
+    let (after, whole) = step before in
+    (rw (bytes, holes, types) after, λ names index. rw (bytes, holes, types) (whole names index))
+
+pub with_code : (old new : Encoded) {more other : _}
+    → Grows old new more
+    → ((names : Names) (index : W.FunctionType → ℕ) → other names index ≡ more names index)
+    → Grows old new other
+with_code old _ step same before =
+    let (after, whole) = step before in
+    (after,
+      λ names index.
+        whole names index ∙ ap (λ it. filled names index old ++ it) (sym (same names index)))
+
+pub and_then : (old between new : Encoded) {first next : _}
+    → Grows old between first
+    → Grows between new next
+    → Grows old new λ names index. first names index ++ next names index
+and_then old between new {first} {next} step later before =
+    let (halfway, whole) = step before in
+    let (after, rest) = later halfway in
+    (after,
+      λ names index.
+        rest names index
+        ∙ ap (λ it. it ++ next names index) (whole names index)
+        ∙ append_assoc (filled names index old) (first names index) (next names index))
+
+pub with_bytes : (old new : Encoded) (more : Bytes)
+    → new.bytes ≡ old.bytes ++ more
+    → new.holes ≡ old.holes
+    → new.types ≡ old.types
+    → Grows old new λ _ _. more
+with_bytes old _ more bytes holes types before =
+    let size : length (old.bytes ++ more) ≡ length old.bytes + length more =
+      length-append old.bytes more in
+    (rw (bytes, holes, types, size)
+        (in_order-more (λ _. []) {IsGood = NamesType (length old.types)} 0 (length old.bytes)
+          (length more) old.holes before),
+      λ names index.
+        rw (bytes, holes, types)
+          (filled-more (bytes_in names index old.types) {IsGood = NamesType (length old.types)} 0
+            old.bytes more old.holes before))
+
+pub with_hole : (old new : Encoded) (hole : Hole)
+    → new.bytes ≡ old.bytes
+    → new.holes ≡ old.holes ++ [ (length old.bytes, hole) ]
+    → new.types ≡ old.types
+    → NamesType (length old.types) hole
+    → Grows old new λ names index. bytes_in names index old.types hole
+with_hole old _ hole bytes holes types good before =
+    (rw (bytes, holes, types)
+        (in_order-hole (λ _. []) {IsGood = NamesType (length old.types)} 0 (length old.bytes) hole
+          old.holes before good),
+      λ names index.
+        rw (bytes, holes, types)
+          (filled-hole (bytes_in names index old.types) {IsGood = NamesType (length old.types)} 0
+            old.bytes hole old.holes before))
+
+still_there : {A : Type 0} (xs more : List A) (at : ℕ)
+    → at < length xs
+    → get_elem? (xs ++ more) at ≡ get_elem? xs at
+still_there [] _ _ inside = absurd (omega inside)
+still_there (_ ∷ _) _ zero _ = refl
+still_there (_ ∷ xs) more (suc at) inside = still_there xs more at (omega inside)
+
+pub with_types : (old new : Encoded) (more : List FunctionType)
+    → new.bytes ≡ old.bytes
+    → new.holes ≡ old.holes
+    → new.types ≡ old.types ++ more
+    → Grows old new λ _ _. []
+with_types old new more bytes holes types before =
+    let size : length (old.types ++ more) ≡ length old.types + length more =
+      length-append old.types more in
+    (rw (bytes, holes, types)
+        (in_order-still (λ _. []) (λ _. []) (λ hole good. (still hole good, refl)) 0
+          (length old.bytes) old.holes before),
+      λ names index.
+        rw (bytes, holes, types)
+          (filled-still {IsGood = NamesType (length old.types)}
+              {IsBetter = NamesType (length (old.types ++ more))} (bytes_in names index old.types)
+              (bytes_in names index (old.types ++ more))
+              (λ hole good. (still hole good, fills names index hole good)) 0 old.bytes
+              (length old.bytes) old.holes before
+            ∙ sym (append-nil (filled names index old))))
+  where
+    still : (hole : Hole)
+        → NamesType (length old.types) hole
+        → NamesType (length (old.types ++ more)) hole
+    still (Hole.Address _) _ = tt
+    still (Hole.Callee _) _ = tt
+    still (Hole.Own _) _ = tt
+    still (Hole.Type at) inside = omega (inside, length-append old.types more)
+    still (Hole.BlockType at) inside = omega (inside, length-append old.types more)
+
+    fills : (names : Names) (index : W.FunctionType → ℕ) (hole : Hole)
+        → NamesType (length old.types) hole
+        → bytes_in names index (old.types ++ more) hole ≡ bytes_in names index old.types hole
+    fills _ _ (Hole.Address _) _ = refl
+    fills _ _ (Hole.Callee _) _ = refl
+    fills _ _ (Hole.Own _) _ = refl
+    fills _ _ (Hole.Type at) inside = rw (still_there old.types more at inside) refl
+    fills _ _ (Hole.BlockType at) inside = rw (still_there old.types more at inside) refl
+
+pub with_instr : (old new : Encoded) {more : _} (it : Instr)
+    → Grows old new more
+    → ((names : Names) (index : W.FunctionType → ℕ)
+        → bytes_of_token names index (token_of names it) ≡ more names index)
+    → Grows old new λ names index. bytes_of names index [ it ]
+with_instr old new it step same =
+    with_code old new step
+      λ names index. append-nil (bytes_of_token names index (token_of names it)) ∙ same names index
+
+pub is_inside :
+    {A : Type 0} (xs : List A) (at : ℕ) {x : A} → get_elem? xs at ≡ some x → at < length xs
+is_inside [] _ is = absurd (cc is)
+is_inside (_ ∷ _) zero _ = omega
+is_inside (_ ∷ xs) (suc at) is = omega (is_inside xs at is)
+
+-- A step of the loop over the code.
+pub goes_on : (first now next : Encoded) (it : Instr) (rest code : List Instr)
+    → Grows now next (λ names index. bytes_of names index [ it ])
+    → HasHoles now
+    → ((names : Names) (index : W.FunctionType → ℕ)
+        → filled names index now ++ bytes_of names index (it ∷ rest)
+          ≡ filled names index first ++ bytes_of names index code)
+    → HasHoles next
+      × ((names : Names) (index : W.FunctionType → ℕ)
+          → filled names index next ++ bytes_of names index rest
+            ≡ filled names index first ++ bytes_of names index code)
+goes_on _ now _ it rest code step before whole =
+    let (after, more) = step before in
+    (after,
+      λ names index.
+        ap (λ bytes. bytes ++ bytes_of names index rest) (more names index)
+        ∙ append_assoc (filled names index now) (bytes_of names index [ it ])
+            (bytes_of names index rest)
+        ∙ ap (λ bytes. filled names index now ++ (bytes ++ bytes_of names index rest))
+            (append-nil (bytes_of_token names index (token_of names it)))
+        ∙ whole names index)
+
+-- A block's type goes by its number, but for no parameters and at most one result.
+pub by_number : (index : W.FunctionType → ℕ) (ty : FunctionType)
+    → (ty.parameters ≡ [] → ⊥) ⊎ (1 < length ty.results)
+    → E.block_type index (function_type_of ty) ≡ L.s33 (index (function_type_of ty))
+unfolding E.block_type
+by_number index ty is = by ty.parameters ty.results refl refl
+  where
+    by : (parameters results : List ValueTy)
+        → ty.parameters ≡ parameters
+        → ty.results ≡ results
+        → E.block_type index (function_type_of ty) ≡ L.s33 (index (function_type_of ty))
+    by (_ ∷ _) _ parameters _ = rw parameters refl
+    by [] (_ ∷ _ ∷ _) none two = rw (none, two) refl
+    by [] [] none nothing = elim is [
+      | inl never ↦ absurd (never none)
+      | inr more ↦ absurd (omega (rw nothing at more))
+    ]
+    by [] [ _ ] none one = elim is [
+      | inl never ↦ absurd (never none)
+      | inr more ↦ absurd (omega (rw one at more))
+    ]
+
+pub starts_none : (it : Instr)
+    → ((ty : FunctionType) → it ≡ Instr.Block ty → ⊥)
+    → ((ty : FunctionType) → it ≡ Instr.Loop ty → ⊥)
+    → ((ty : FunctionType) → it ≡ Instr.If ty → ⊥)
+    → StartsNoBlock it
+starts_none (Instr.Block ty) never _ _ = never ty refl
+starts_none (Instr.Loop ty) _ never _ = never ty refl
+starts_none (Instr.If ty) _ _ never = never ty refl
+starts_none _ _ _ _ = tt

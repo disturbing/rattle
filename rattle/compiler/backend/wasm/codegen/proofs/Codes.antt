@@ -1,0 +1,91 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An opcode is a base and a small number, so their sum fits a byte.
+
+from Prim.Native.Nat use ◌%◌, ◌^◌, ◌≤◌
+use Wasm.Encoder as E
+use Wasm.Syntax as W
+from std.Path use ◌≡◌
+
+pub small_base : (ty : W.Ty) → E.base ty 0x45 0x50 ≤ 0x50 × E.base ty 0x67 0x79 ≤ 0x79
+unfolding E.base
+small_base W.i32 = (omega, omega)
+small_base W.i64 = (omega, omega)
+
+pub small_float_base :
+    (ty : W.FloatTy) → E.float_base ty 0x8b 0x99 ≤ 0x99 × E.float_base ty 0x5b 0x61 ≤ 0x61
+unfolding E.float_base
+small_float_base W.f32 = (omega, omega)
+small_float_base W.f64 = (omega, omega)
+
+pub small_unary : (op : W.UnaryOp) → E.unary_code op ≤ 20
+unfolding E.unary_code
+small_unary W.clz = omega
+small_unary W.ctz = omega
+small_unary W.popcnt = omega
+
+pub small_binary : (op : W.BinaryOp) → E.binary_code op ≤ 20
+unfolding E.binary_code E.is_signed
+small_binary W.add = omega
+small_binary W.sub = omega
+small_binary W.mul = omega
+small_binary (W.div W.signed) = omega
+small_binary (W.div W.unsigned) = omega
+small_binary (W.rem W.signed) = omega
+small_binary (W.rem W.unsigned) = omega
+small_binary W.and = omega
+small_binary W.or = omega
+small_binary W.xor = omega
+small_binary W.shl = omega
+small_binary W.rotl = omega
+small_binary W.rotr = omega
+small_binary (W.shr W.signed) = omega
+small_binary (W.shr W.unsigned) = omega
+
+pub small_compare : (op : W.Comparison) → E.compare_code op ≤ 20
+unfolding E.compare_code E.is_signed
+small_compare W.eq = omega
+small_compare W.ne = omega
+small_compare (W.lt W.signed) = omega
+small_compare (W.lt W.unsigned) = omega
+small_compare (W.gt W.signed) = omega
+small_compare (W.gt W.unsigned) = omega
+small_compare (W.le W.signed) = omega
+small_compare (W.le W.unsigned) = omega
+small_compare (W.ge W.signed) = omega
+small_compare (W.ge W.unsigned) = omega
+
+pub small_float_unary : (op : W.FloatUnaryOp) → E.float_unary_code op ≤ 20
+unfolding E.float_unary_code
+small_float_unary W.abs = omega
+small_float_unary W.neg = omega
+small_float_unary W.ceil = omega
+small_float_unary W.floor = omega
+small_float_unary W.trunc = omega
+small_float_unary W.nearest = omega
+small_float_unary W.sqrt = omega
+
+pub small_float_binary : (op : W.FloatBinaryOp) → E.float_binary_code op ≤ 20
+unfolding E.float_binary_code
+small_float_binary W.plus = omega
+small_float_binary W.minus = omega
+small_float_binary W.times = omega
+small_float_binary W.over = omega
+small_float_binary W.minimum = omega
+small_float_binary W.maximum = omega
+small_float_binary W.copysign = omega
+
+pub small_float_compare : (op : W.FloatComparison) → E.float_compare_code op ≤ 20
+unfolding E.float_compare_code
+small_float_compare W.equal = omega
+small_float_compare W.unequal = omega
+small_float_compare W.less = omega
+small_float_compare W.greater = omega
+small_float_compare W.at_most = omega
+small_float_compare W.at_least = omega
+
+-- An f32's four bytes are the lowest of the 64 bits that hold it.
+pub low_bytes : (bits : _) → E.little_endian 4 (bits % 2 ^ 32) ≡ E.little_endian 4 bits
+unfolding E.little_endian
+low_bytes bits = grind

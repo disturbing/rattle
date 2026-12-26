@@ -1,0 +1,110 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One byte at a time: what a round of the loops in `leb` does to the bytes that are left.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Wasm.Leb as L
+from native.Bits use two-pow-le-two-pow
+from native.Bool use leb, ltb
+from native.Nat use pow-add, pow-suc
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+is_below : (m n : ℕ) → m < n → ltb m n ≡ true
+is_below m n = grind_qf
+
+one_less : (n : ℕ) → suc n - 1 ≡ n
+one_less n = omega
+
+isnt_below : (m n : ℕ) → n ≤ m → ltb m n ≡ false
+isnt_below m n = grind_qf
+
+is_at_most : (m n : ℕ) → m ≤ n → leb m n ≡ true
+is_at_most m n = grind_qf
+
+isnt_at_most : (m n : ℕ) → n < m → leb m n ≡ false
+isnt_at_most m n = grind_qf
+
+pub unsigned_last : (left n : ℕ) → ¬ (left ≡ 0) → n < 128 → L.unsigned_leb left n ≡ [ n ]
+unfolding L.unsigned_leb
+unsigned_last zero _ some _ = absurd (some refl)
+unsigned_last (suc _) n _ small = rw (is_below n 128 small) refl
+
+pub unsigned_round : (left n : ℕ)
+    → ¬ (left ≡ 0)
+    → 128 ≤ n
+    → L.unsigned_leb left n ≡ (128 + n % 128) ∷ L.unsigned_leb (left - 1) (n / 128)
+unfolding L.unsigned_leb
+unsigned_round zero _ some _ = absurd (some refl)
+unsigned_round (suc left) n _ large = rw (isnt_below n 128 large, one_less left) refl
+
+pub negative_last : (left width bits : ℕ)
+    → ¬ (left ≡ 0)
+    → bits < 2 ^ width
+    → 2 ^ (width - 1) ≤ bits
+    → 2 ^ width - bits ≤ 64
+    → L.signed_leb left width bits ≡ [ 128 - (2 ^ width - bits) ]
+unfolding L.signed_leb
+negative_last zero _ _ some _ _ _ = absurd (some refl)
+negative_last (suc _) width bits _ inside negative near =
+    let same : bits + 128 - 2 ^ width ≡ 128 - (2 ^ width - bits) = omega in
+    rw (is_at_most (2 ^ (width - 1)) bits negative, is_at_most (2 ^ width) (bits + 64) omega, same)
+      refl
+
+pub positive_last : (left width bits : ℕ)
+    → ¬ (left ≡ 0)
+    → bits < 2 ^ (width - 1)
+    → bits < 64
+    → L.signed_leb left width bits ≡ [ bits ]
+unfolding L.signed_leb
+positive_last zero _ _ some _ _ = absurd (some refl)
+positive_last (suc _) width bits _ positive small =
+    rw (isnt_at_most (2 ^ (width - 1)) bits positive, is_below bits 64 small) refl
+
+pub negative_round : (left width bits : ℕ)
+    → ¬ (left ≡ 0)
+    → 2 ^ (width - 1) ≤ bits
+    → 64 < 2 ^ width - bits
+    → L.signed_leb left width bits
+      ≡ (128 + bits % 128) ∷ L.signed_leb (left - 1) (width - 7) (bits / 128)
+unfolding L.signed_leb
+negative_round zero _ _ some _ _ = absurd (some refl)
+negative_round (suc left) width bits _ negative far =
+    rw (is_at_most (2 ^ (width - 1)) bits negative, isnt_at_most (2 ^ width) (bits + 64) omega,
+        one_less left)
+      refl
+
+pub positive_round : (left width bits : ℕ)
+    → ¬ (left ≡ 0)
+    → bits < 2 ^ (width - 1)
+    → 64 ≤ bits
+    → L.signed_leb left width bits
+      ≡ (128 + bits % 128) ∷ L.signed_leb (left - 1) (width - 7) (bits / 128)
+unfolding L.signed_leb
+positive_round zero _ _ some _ _ = absurd (some refl)
+positive_round (suc left) width bits _ positive large =
+    rw (isnt_at_most (2 ^ (width - 1)) bits positive, isnt_below bits 64 large, one_less left) refl
+
+-- After a round the number still fits: a width with a round has more than 7 bits.
+split : (more bits : ℕ) → bits < 2 ^ (7 + more) → bits / 128 < 2 ^ more
+split more bits inside = omega (inside, pow-add 2 7 more)
+
+is_wide : (width : ℕ) → 64 < 2 ^ (width - 1) → 7 < width
+is_wide width large = grind_qf (large, two-pow-le-two-pow (width - 1) 6)
+
+pub still_fits :
+    (width bits : ℕ) → 64 < 2 ^ (width - 1) → bits < 2 ^ width → bits / 128 < 2 ^ (width - 7)
+still_fits width bits large inside =
+    let wide = is_wide width large in
+    let same : 7 + (width - 7) ≡ width = omega in split (width - 7) bits (rw same inside)
+
+pub negative_is_wide : (width bits : ℕ)
+    → bits < 2 ^ width
+    → 2 ^ (width - 1) ≤ bits
+    → 64 < 2 ^ width - bits
+    → 64 < 2 ^ (width - 1)
+negative_is_wide zero bits inside _ far = absurd (omega (inside, far))
+negative_is_wide (suc width) bits _ negative far =
+    let same = ap (λ n. 2 ^ n) (one_less width) in omega (same, pow-suc 2 width, negative, far)

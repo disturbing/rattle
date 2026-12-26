@@ -1,0 +1,134 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm32.crate.given use
+    encoder-close-given, encoder-impl-Encoded-code-given, encoder-impl-Encoded-of-given,
+    encoder-impl-Encoded-type_number-given, encoder-impl-Types-type_index-given,
+    encoder-runs_of-given, encoder-tys-given, leb-signed_leb-given, leb-unsigned_leb-given
+from Rattle.wasm32.specs.Closing use all_inside, ends_from
+from Rattle.wasm32.specs.Emitted use Names, function_type_of, value_ty_of
+from Rattle.wasm32.specs.Encoded use
+    Fits, HasHoles, NamesType, TypesFit, bytes_in, bytes_of, filled, index_in, names_in,
+    with_length
+from Rattle.wasm32.specs.Holes use InOrder, filled_from
+from Rattle.wasm32.specs.Runs use into
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+use Wasm.Leb as L
+use Wasm.Syntax as W
+from native.List use drop, length
+from std.List use map, ◌++◌
+from std.Path use ◌≡◌
+
+-- What is written, and then the bytes of the number that is left, are the whole number's.
+abbrev pub leb-unsigned_leb {𝓁} : leb-unsigned_leb-given {𝓁, 0}
+leb-unsigned_leb = record {
+  loop-left = λ now.
+      now.out.old ++ L.unsigned_leb now.left now.n
+      ≡ now.args.out.old ++ L.unsigned_leb now.args.fuel now.args.n;
+}
+
+abbrev pub leb-signed_leb {𝓁} : leb-signed_leb-given {𝓁, 0}
+leb-signed_leb = record {
+  loop-left = λ now.
+      (length now.args.out.old ≤ length now.out.old)
+      × (now.args.width ≤ 64
+          → now.args.bits < 2 ^ now.args.width
+          → (now.width ≤ 64)
+            × (now.bits < 2 ^ now.width)
+            × (now.out.old ++ L.signed_leb now.left now.width now.bits
+                ≡ now.args.out.old ++ L.signed_leb now.args.fuel now.args.width now.args.bits));
+}
+
+abbrev pub encoder-tys {𝓁} : encoder-tys-given {𝓁, 0}
+encoder-tys = record {
+  loop-ty = λ now.
+      now.out.old ++ E.tys (map value_ty_of now.ty-iterator)
+      ≡ now.args.out.old
+        ++ E.vector (length now.args.all.now) (E.tys (map value_ty_of now.args.all.now));
+}
+
+abbrev pub encoder-impl-Types-type_index {𝓁} : encoder-impl-Types-type_index-given {𝓁, 0}
+encoder-impl-Types-type_index = record {
+  loop-it = λ now.
+      (now.index + length now.it-iterator ≤ length now.args.self.now.found)
+      × (E.type_index now.index (map function_type_of now.it-iterator)
+            (function_type_of now.args.ty.now)
+          ≡ index_in now.args.self.now (function_type_of now.args.ty.now));
+}
+
+abbrev pub encoder-runs_of {𝓁} : encoder-runs_of-given {𝓁, 0}
+encoder-runs_of = record {
+  loop-ty = λ now.
+      (into (map (λ run. (run.0, value_ty_of run.1)) now.runs)
+          (E.runs_of (map value_ty_of now.ty-iterator))
+        ≡ E.runs_of (map value_ty_of now.args.locals.now))
+      × (length now.ty-iterator ≤ length now.args.locals.now)
+      -- So no count stops at the largest `u64`.
+      × All (λ run. run.0 + length now.ty-iterator ≤ length now.args.locals.now) now.runs;
+}
+
+abbrev pub encoder-impl-Encoded-of {𝓁} : encoder-impl-Encoded-of-given {𝓁, 0}
+encoder-impl-Encoded-of = record {
+  loop-count = λ now.
+      now.it.bytes ++ E.local_groups (map (λ run. (run.0, value_ty_of run.1)) now.count-iterator)
+      ≡ E.vector (length now.runs)
+          (E.local_groups (map (λ run. (run.0, value_ty_of run.1)) now.runs));
+}
+
+abbrev pub encoder-impl-Encoded-type_number {𝓁} : encoder-impl-Encoded-type_number-given {𝓁, 0}
+encoder-impl-Encoded-type_number = record {
+  loop-it = λ now.
+      TypesFit now.args.self.old
+      → (now.index + length now.it-iterator ≡ length now.args.self.old.types)
+        × (drop now.index now.args.self.old.types ≡ now.it-iterator);
+}
+
+abbrev pub encoder-impl-Encoded-code {𝓁} : encoder-impl-Encoded-code-given {𝓁, 0}
+encoder-impl-Encoded-code = record {
+  loop-it = λ now.
+      (now.self.old.ty ≡ now.args.self.old.ty)
+      × (length now.args.self.old.bytes ≤ length now.self.old.bytes)
+      × (length now.args.self.old.types ≤ length now.self.old.types)
+      × (All Fits now.args.code.now
+          → TypesFit now.self.old
+          → HasHoles now.args.self.old
+          → All Fits now.it-iterator
+            × HasHoles now.self.old
+            × ((names : Names) (index : W.FunctionType → ℕ)
+                → filled names index now.self.old ++ bytes_of names index now.it-iterator
+                  ≡ filled names index now.args.self.old
+                    ++ bytes_of names index now.args.code.now));
+}
+
+abbrev pub encoder-close {𝓁} : encoder-close-given {𝓁, 0}
+encoder-close = record {
+  loop-ty = λ now.
+      now.own_types ++ map (λ ty. index_in now.types.now (function_type_of ty)) now.ty-iterator
+      ≡ map (λ ty. index_in now.types.now (function_type_of ty)) now.piece.code.now.types;
+  loop-hole = λ now.
+      let code = now.piece.code.now in
+      let inside = bytes_in (names_in now.m.now now.piece) (index_in now.types.now) code.types in
+      HasHoles code
+      → length now.types.now.found < 2 ^ 32
+      → All (λ it. NamesType (length code.types) it.1) now.hole-iterator
+        × (now.numbers.old ++ all_inside inside now.hole-iterator ≡ all_inside inside code.holes)
+        × (now.ends.old ++ ends_from inside (length now.numbers.old) now.hole-iterator
+            ≡ ends_from inside 0 code.holes);
+  loop-at = λ now.
+      let code = now.piece.code.now in
+      let inside = bytes_in (names_in now.m.now now.piece) (index_in now.types.now) code.types in
+      let whole = filled_from inside 0 code.bytes code.holes in
+      HasHoles code
+      → length now.types.now.found < 2 ^ 32
+      → length whole < 2 ^ 64
+      → InOrder (NamesType (length code.types)) now.from (length code.bytes) now.at-iterator.left
+        × (now.at-iterator.right ≡ ends_from inside now.start now.at-iterator.left)
+        × (length now.numbers.old ≡ now.start + length (all_inside inside now.at-iterator.left))
+        × (drop now.start now.numbers.old ≡ all_inside inside now.at-iterator.left)
+        × (now.out.old ++ filled_from inside now.from code.bytes now.at-iterator.left
+            ≡ now.args.out.old ++ with_length whole);
+}
