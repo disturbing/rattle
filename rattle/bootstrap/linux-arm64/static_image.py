@@ -224,7 +224,7 @@ def join_compiler(program: Path, shims: Path, output: Path, folder: Path, jobs: 
 
 
 def require_same_crates(lock: Path) -> None:
-    """Fails if Cargo has put into this lock file a crate from outside that AnTT's lacks, as ../steps.sh does."""
+    """Fails if Cargo has put into this lock file a crate from outside that AnTT's lacks, as ../cargo.sh does."""
     def outside(path: Path) -> set[str]:
         return {line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(("source ", "checksum "))}
 

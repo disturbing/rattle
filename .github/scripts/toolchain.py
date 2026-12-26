@@ -44,12 +44,14 @@ COMPILER = [
     "rattle/logic",
     "x86-model",
 ]
+# What Cargo reads for antt and for the image, which `rattle/bootstrap/cargo.sh` builds. A file too few here would leave an
+# old one in use without an error. test_ci_scripts.py builds from these files alone, with a Cargo that does nothing.
 ANTT = [
     "antt",
     "rattle/bazel/rust.bzl",
+    "rattle/bootstrap/cargo.sh",
     "rattle/bootstrap/for-musl.sh",
     "rattle/bootstrap/image",
-    "rattle/bootstrap/steps.sh",
 ]
 IMAGE = ANTT + ["rattle/compiler/antt-facade"]
 CRATES = ["compiler/cli/bootstrap", "compiler/cli/rattle", "compiler/antt"]
@@ -86,6 +88,12 @@ def is_unread(path):
         return "tests" in parts
     is_proof = path.endswith(".antt") and not {"specs", "lemmas", "proofs"}.isdisjoint(parts)
     return "tests" in parts or path.endswith(".md") or (is_proof and parts[1] != "logic")
+
+
+def is_unread_by_cargo(path):
+    """The same for antt and the image. A Windows machine alone reads image/windows/: lay_out_image copies only the
+    manifest and *.rs of image/ itself, and no `mod`, `path` or `include!` there leads into that folder."""
+    return is_unread(path) or path.startswith("rattle/bootstrap/image/windows/")
 
 
 def tree(root):
@@ -166,7 +174,7 @@ def compiler_key(root=ROOT):
 
 
 def image_key(shims, imports, root=ROOT):
-    return key(IMAGE, is_unread, more=[f"shims {sum_of(shims)}", f"imports {sum_of(imports)}"], root=root)
+    return key(IMAGE, is_unread_by_cargo, more=[f"shims {sum_of(shims)}", f"imports {sum_of(imports)}"], root=root)
 
 
 def sum_of(path):
@@ -192,7 +200,7 @@ def pack(commit, folder, root=ROOT):
         "format": FORMAT,
         "commit": commit,
         "compiler_key": compiler_key(root),
-        "antt_key": key(ANTT, is_unread, root=root),
+        "antt_key": key(ANTT, is_unread_by_cargo, root=root),
         "image_key": image_key(build / "stage2/antt.shims", build / "stage2/rattle.imports", root),
         "files": sums,
     }
@@ -264,7 +272,7 @@ def main(words):
         case ["key"]:
             print(compiler_key())
         case ["antt-key"]:
-            print(key(ANTT, is_unread))
+            print(key(ANTT, is_unread_by_cargo))
         case ["image-key", shims, imports]:
             print(image_key(shims, imports))
         case ["pack", commit, folder]:
