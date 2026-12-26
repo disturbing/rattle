@@ -7,6 +7,7 @@ use driver::LoadError;
 use files::{Disk, Files};
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 
 /// The disk, or a folder that nothing may lead out of. In a folder, all paths are relative to it, so the same files in
 /// another folder give the same program.
@@ -26,6 +27,14 @@ pub fn is_outside(error: &LoadError) -> bool {
     matches!(error, LoadError::Io(error) if error.kind() == OUTSIDE)
 }
 
+/// Whether a part of a path may be another file's name than it looks. Windows drops the dots and spaces at a name's end,
+/// so `.. ` could be `..`, and has a drive or a stream's name with a `:`.
+#[never_panics]
+fn leads_elsewhere(part: &str) -> bool {
+    let is_odd = part.contains(":") || part.ends_with(" ") || (part.ends_with(".") && part != ".");
+    part == ".." || (MAIN_SEPARATOR == '\\' && is_odd)
+}
+
 impl Files for Place {
     ghost files = { λ _ _. None };
 
@@ -39,10 +48,11 @@ impl Files for Place {
             Place::Disk => Disk.read(path),
             Place::Folder(folder) => {
                 // The front end has taken `..` out of the paths in a source, but a root comes as it is.
-                if path.starts_with("/") || path.contains("\\") || path.split('/').any(|part| part == "..") {
+                if path.starts_with("/") || path.contains("\\") || path.split('/').any(leads_elsewhere) {
                     return Err(OUTSIDE.into());
                 }
-                let full = format!("{folder}/{path}");
+                // `canonicalize` gives a path with the system's own separator, and after `\\?\` Windows knows no other.
+                let full = format!("{folder}{MAIN_SEPARATOR}{}", path.replace("/", MAIN_SEPARATOR_STR));
                 let Ok(real) = fs::canonicalize(&full) else {
                     // It isn't there, or is a link that leads nowhere.
                     return Disk.read(&full).and_then(|_| Err(ErrorKind::NotFound.into()));
@@ -50,7 +60,7 @@ impl Files for Place {
                 let is_inside = real
                     .to_str()
                     .and_then(|it| it.strip_prefix(folder.as_str()))
-                    .is_some_and(|rest| rest.starts_with("/"));
+                    .is_some_and(|rest| rest.starts_with(MAIN_SEPARATOR_STR));
                 if !is_inside {
                     return Err(OUTSIDE.into());
                 }

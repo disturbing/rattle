@@ -150,6 +150,17 @@ A line that isn't a request that it knows gets `{"id":null,"result":"refused","t
 read, and the process goes on. If the compiler itself fails in a way that it can't go on from, the process ends without
 an answer. The host should start a new one then, and it finds the cache folder as good as before.
 
+## On Windows
+
+- The command line, `sources`, `output` and `--cache` may have `\` or `/`. A `root` in a request always has `/`, as in the
+  answers. The library's roots and `--cache` have to start at a drive or in the current folder, not with two separators.
+- `sources` may start with `\\?\`, as the paths do that some programs get from Windows.
+- The input is UTF-8 with no byte order mark: a first line that begins with one is refused. .NET Framework and PowerShell 5.1 write
+  one when the console's input is UTF-8, unless `[Console]::InputEncoding` is set to `New-Object Text.UTF8Encoding $false` first.
+- `sources` may be a link or a junction, or lie below one. A link inside it is followed only to files inside.
+- The output can't be replaced while another program has it open without sharing it for deletion. The answer is then a
+  `build` error, and the old module stays.
+
 ## Panics of the running module
 
 The text is `panicked at app/ship.rt:12:25:` and then the message, with the path as in the errors.

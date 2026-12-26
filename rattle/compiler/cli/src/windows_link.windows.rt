@@ -8,7 +8,8 @@ use crate::arguments::Arguments;
 use crate::stored::Input;
 use crate::{disk, messages, steps, stored};
 use pool::Pool;
-use windows::dll::Image;
+use windows::dll::{self, Image, MAX_DLL_BYTES};
+use std::fs;
 
 #[unconfined]
 pub fn link(arguments: &Arguments<'_>, inputs: Vec<Input>, pool: &Pool) -> Result<(), String> {
@@ -20,16 +21,28 @@ pub fn link(arguments: &Arguments<'_>, inputs: Vec<Input>, pool: &Pool) -> Resul
     };
     let objects = stored::load_whole(inputs, pool)?;
     let (limits, config) = (arguments.limits, arguments.runtime());
-    let program = windows::link_imports(objects, arguments.crate_name, limits, config, image.as_ref(), pool)
-        .map_err(|error| failed(arguments, &error))?;
+    let program = windows::link_imports(
+        objects,
+        arguments.crate_name,
+        limits,
+        config,
+        image.as_ref(),
+        arguments.foreign_stack,
+        pool,
+    )
+    .map_err(|error| failed(arguments, &error))?;
     let outcome = disk::write_executable(arguments.output, &program);
     parallel::leave(pool, program.into_runs());
     outcome
 }
 
-/// The DLL at `path`. A file that is not an x86-64 DLL, or that has a broken export table, is an error with a message.
+/// The DLL at `path`. A file that is not an x86-64 DLL, or that has a broken export table, is an error with a message. A
+/// file that is too large is refused before it is read.
 #[unconfined]
 fn read_image(path: &str) -> Result<Image, String> {
+    if fs::metadata(path).is_ok_and(|file| file.len() > MAX_DLL_BYTES) {
+        return Err(format!("error: {}", dll::Error::TooLarge.message(path)));
+    }
     let bytes = disk::read(path)?;
     Image::new(path, &bytes, &windows::imports::windows_dlls())
         .map_err(|error| format!("error: {}", error.message(path)))
