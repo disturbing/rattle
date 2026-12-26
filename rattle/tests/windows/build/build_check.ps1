@@ -56,6 +56,8 @@ function Step([int]$number, [string]$name, [scriptblock]$body) {
         if ($script:first -eq 0) { $script:first = $number }
     }
 }
+# Whether the text has these words. `Out-String` breaks a long line where the console's window ends, so no space or line break counts.
+function Says([string]$text, [string]$words) { return ($text -replace '\s', '').Contains(($words -replace '\s', '')) }
 function Sha([string]$file) { return (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() }
 # Each body returns '' if the step is right and the reason if not.
 
@@ -71,7 +73,7 @@ Step 1 "the $($all.Count) programs build, run and print what expected.txt says" 
         $n = $p.Name
         $r = Build 'app' "$($p.FullName)\main.rt" "$out\$n.exe" @()
         if ($r.Code -ne 0) { $bad += "$n build exit $($r.Code): $($r.Text.Trim())"; continue }
-        if ($r.Text -notmatch 'nothing models Windows, so nothing about this program is proved') { $bad += "${n}: the build did not say that nothing is proved: $($r.Text.Trim())"; continue }
+        if (-not (Says $r.Text 'nothing models Windows, so nothing about this program is proved')) { $bad += "${n}: the build did not say that nothing is proved: $($r.Text.Trim())"; continue }
         $got = & "$out\$n.exe" 2>&1 | Out-String
         $code = $LASTEXITCODE
         $want = [IO.File]::ReadAllText("$($p.FullName)\expected.txt")
@@ -129,7 +131,7 @@ Step 4 'an error in the source: exit 1, its place in the message, no file left' 
     $r = Build 'app' "$p\main.rt" "$p\b.exe" @()
     if ($r.Code -ne 1) { return "exit $($r.Code), not 1: $($r.Text.Trim())" }
     if ($r.Text -notmatch 'error') { return "no error in: $($r.Text.Trim())" }
-    if ($r.Text -notmatch '3:') { return "the message names no line 3: $($r.Text.Trim())" }
+    if (-not (Says $r.Text 'main.rt:3:')) { return "the message names no line 3: $($r.Text.Trim())" }
     if (Test-Path "$p\b.exe") { return 'b.exe was written' }
     if (@(Get-ChildItem $p -Filter '*.partial').Count -gt 0) { return 'a partial file is left' }
     # A good build first, so that an old b.exe is there when the broken one runs over it.
@@ -162,7 +164,7 @@ Step 5 'building over a program that still runs: an error, the old file and the 
         if ($Plant -eq 'running') { Stop-Process -Id $proc.Id -Force; $proc.WaitForExit() }
         $r = Build 'app' "$p\main.rt" "$p\r.exe" @()
         if ($r.Code -eq 0) { return 'the build over a running program said it was done' }
-        if ($r.Text -notmatch 'r.exe') { return "the message does not name the file: $($r.Text.Trim())" }
+        if (-not (Says $r.Text 'r.exe')) { return "the message does not name the file: $($r.Text.Trim())" }
         if ($proc.HasExited) { return 'the running program was stopped' }
         if ((Sha "$p\r.exe") -ne $old) { return 'the running program''s file changed' }
         if (@(Get-ChildItem $p -Filter '*.partial').Count -gt 0) { return 'a partial file is left' }
@@ -176,17 +178,24 @@ Step 5 'building over a program that still runs: an error, the old file and the 
     ''
 }
 
-# 6: what the other options do for Windows.
-Step 6 'a build with no --baseline, with -O3 or with --incremental is refused' {
+# 6: what the other options do for Windows. Each is refused for its own reason, and not for another that would stop the build too.
+Step 6 'a build with no --baseline, with -O3, with --incremental or with no --unproved is refused, and says why' {
     $p = $all[0]
-    foreach ($case in @(@('--unproved'), @('--target', 'x86_64-windows', '--unproved'), @('--target', 'x86_64-windows', '--unproved', '-O3'), @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'))) {
+    $generator = 'takes `--baseline`, the one generator that makes code for Windows yet'
+    $cases = @(
+        @{ Options = @('--unproved'); Says = $generator },
+        @{ Options = @('--target', 'x86_64-windows', '--unproved'); Says = $generator },
+        @{ Options = @('--target', 'x86_64-windows', '--unproved', '-O3'); Says = $generator },
+        @{ Options = @('--target', 'x86_64-windows', '--unproved', '--baseline', '--incremental'); Says = 'takes neither `--incremental` nor `--watch` yet' },
+        @{ Options = @('--target', 'x86_64-windows', '--baseline'); Says = 'has no verdict, so it needs `--unproved`' })
+    foreach ($one in $cases) {
+        $case = $one.Options
         $arguments = @('build', '--library-crates', $libraries, '--crate-name', 'app', '--output', "$work\no.exe") + $case + $built + @("app=$($p.FullName)\main.rt," + $libraries)
         $text = & $rattle @arguments 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0) { return "accepted: $($case -join ' ')" }
+        if (-not (Says $text $one.Says)) { return "refused $($case -join ' ') for another reason: $($text.Trim())" }
         if (Test-Path "$work\no.exe") { return "wrote a file for $($case -join ' ')" }
     }
-    $r = & $rattle build --target x86_64-windows --baseline --library-crates $libraries --crate-name app --output "$work\no.exe" $built "app=$($p.FullName)\main.rt,$libraries" 2>&1 | Out-String
-    if ($LASTEXITCODE -eq 0) { return 'accepted with no --unproved' }
     ''
 }
 exit $first

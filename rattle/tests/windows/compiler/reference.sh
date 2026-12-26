@@ -8,18 +8,25 @@
 # Environment: RATTLE, the compiler (default build/rattle), which has the prover (`logic`, `theorem`, `verdict`). The files of the
 # library carry the compiler's source hash, so they are only equal to a Windows build of the same tree. PROVER (default RATTLE) is
 # another compiler for the chain alone: for a test of this script with a compiler that has no prover.
+# OUT, RATTLE and PROVER are paths from the folder that the script is called in. OUT is deleted first. So it has to be a folder that this
+# script made (it holds the file .made-by-reference), an empty one, or none. The script also writes rattle/build/call-table.
 set -euo pipefail
 [ $# = 1 ] || { echo "usage: reference.sh OUT" >&2; exit 2; }
 here=$(realpath "$(dirname "$0")")
-cd "$here/../../.."
-source bootstrap/steps.sh
-compiler=$(realpath "${RATTLE:-build/rattle}")
+root=$(realpath "$here/../../..")
+out=$(realpath -m -- "$1")
+compiler=$(realpath -m -- "${RATTLE:-$root/build/rattle}")
+prover=$(realpath -m -- "${PROVER:-$compiler}")
 [ -x "$compiler" ] || { echo "reference.sh: no compiler at $compiler (run ./bootstrap.sh, or set RATTLE)" >&2; exit 1; }
-root=$PWD
-prover=$(realpath "${PROVER:-$compiler}")
-rm -rf "$1"
-mkdir -p "$1"
-out=$(realpath "$1")
+[ -x "$prover" ] || { echo "reference.sh: no compiler at $prover" >&2; exit 1; }
+if [ -e "$out" ] && [ ! -f "$out/.made-by-reference" ] && { [ ! -d "$out" ] || [ -n "$(ls -A -- "$out")" ]; }; then
+  echo "reference.sh: $out isn't empty and this script didn't make it, so it stays" >&2; exit 1
+fi
+rm -rf -- "$out"
+mkdir -p -- "$out"
+touch -- "$out/.made-by-reference"
+cd "$root"
+source bootstrap/steps.sh
 
 mkdir -p "$out/lib" "$out/progs" "$out/linux"
 libraries=core,os,access,heap,global,alloc,std

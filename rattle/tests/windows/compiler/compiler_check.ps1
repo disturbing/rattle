@@ -159,7 +159,7 @@ Step 6 'a false claim (result == 8, where dep gives 7) is refused, with no theor
     $r = Run (@('theorem', '--crate-name', 'app', '--library-crates', 'low', '--threads', '8', '--output', 'out\false.theorem', 'app_false.rt', '--antt', 'Lib.antt=Lib.antt', '--interface', 'out/low.interface', '--contracts', 'out/low.contracts', '--interface', 'out/dep.interface', '--contracts', 'out/dep.contracts') + $logic + @('--checked-logic', 'low.logic'))
     if ($r.Code -eq 0) { return 'rattle.exe accepted it (exit 0)' }
     if (Test-Path 'out\false.theorem') { return 'a theorem file was written' }
-    if ($r.Text -notmatch "tactic doesn't prove") { return "refused for another reason: $($r.Text.Trim())" }
+    if (($r.Text -replace '\s', '') -notmatch "tacticdoesn'tprove") { return "refused for another reason: $($r.Text.Trim())" }
     ''
 }
 Pop-Location
