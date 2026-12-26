@@ -158,8 +158,17 @@ def public(name, workflow):
         if not writes(job.get("permissions")).items() <= {"id-token": "write"}.items():
             yield f"job {job_id} must not have a right to write"
         # Whatever it runs could write to the cache.
-        if re.search(r"bazel (test|build|run)|build-from|build-rattle|run-(bazel|full|light)", json.dumps(job.get("steps"))):
-            yield f"job {job_id} must build and test nothing"
+        if "uses" in job:
+            yield f"job {job_id} must not call another workflow, which would get its token"
+        for step in job.get("steps") or []:
+            action = str(step.get("uses") or "").partition("@")[0]
+            if action not in ("", "actions/checkout", "actions/download-artifact"):
+                yield f"job {job_id} must not use {action}"
+            lines = str(step.get("run") or "").replace("\\\n", " ")
+            # The first word of each command, which may stand after another or after a variable's value.
+            commands = re.findall(r"(?:^|&&|[;|&(])\s*(?:\w+=[^\s$(]*\s+)*([^\s\"'${}()|;&=]+)(?=[\s;]|$)", lines, re.MULTILINE)
+            if odd := sorted(set(commands) - {"set", "test", "mkdir", "echo", "cd", "python3", "rm", "tee"}):
+                yield f"job {job_id} must build and test nothing, but runs {' '.join(odd)}"
 
 
 def check(folder):

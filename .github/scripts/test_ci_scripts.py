@@ -7,6 +7,7 @@ import base64
 import contextlib
 import copy
 import gzip
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -471,7 +472,13 @@ class Rules(unittest.TestCase):
             ("job publish must need", lambda _, jobs: jobs["publish"].pop("if")),
             ("must not take a secret", lambda _, jobs: jobs["publish"].update(environment="main-cache")),
             ("must not have a right", lambda _, jobs: jobs["publish"]["permissions"].update({"contents": "write"})),
-            ("must build and test nothing", lambda _, jobs: jobs["publish"]["steps"].append({"run": "bazel test //..."})),
+            ("must build and test nothing, but runs bazel", lambda _, jobs: jobs["publish"]["steps"].append({"run": "set -e\nbazel --batch test //..."})),
+            ("must build and test nothing, but runs make", lambda _, jobs: jobs["publish"]["steps"].append({"run": "make test"})),
+            *((f"must build and test nothing, but runs {it}", lambda _, jobs, line=line: jobs["publish"]["steps"].append({"run": line}))
+              for it, line in [("make", "set -e; make test"), ("bazel", "cd rattle && bazel test //..."), ("make", "X=1 make test"),
+                               ("bazel", "x=$(bazel info)"), ("sh", "echo hi | sh")]),
+            ("must not use actions/cache", lambda _, jobs: jobs["publish"]["steps"].append({"uses": "actions/cache@" + "0" * 40})),
+            ("must not call another workflow", lambda _, jobs: jobs.update(x={"if": rules.ON_MAIN, "uses": "a/b/.github/workflows/c.yml@main"})),
             ("unpinned", lambda _, jobs: jobs["publish"]["steps"].append({"uses": "actions/checkout@v4"})),
         ]:
             with self.subTest(message):
@@ -1128,7 +1135,7 @@ class Whole(unittest.TestCase):
                 (root / ".github/scripts" / name).write_bytes((HERE / name).read_bytes())
                 (root / ".github/scripts" / name).chmod(0o755)
             (root / ".github/known-failures.json").write_text('{"failures": []}')
-            (root / "rattle/user.bazelrc").write_text("")
+            (root / "rattle/user.bazelrc").write_text("build --remote_cache=http://main:right@h\nbuild --remote_default_exec_properties=host=12ab\nbuild --jobs=64\n")
             (root / "tools").mkdir()
             events = [{"id": {"testSummary": {"label": "//t:green"}}, "testSummary": {"overallStatus": "PASSED"}},
                       {"id": {"buildFinished": {}}, "finished": {"exitCode": {}}}]
@@ -1146,6 +1153,7 @@ class Whole(unittest.TestCase):
             own = {"PATH": f"{root}/tools:{os.environ['PATH']}", "RUNNER_TEMP": folder, "BAZEL_OUTPUT_USER_ROOT": folder,
                    "GITHUB_STEP_SUMMARY": f"{root}/summary"}
             done = subprocess.run([root / ".github/scripts/run-full.sh", root / "job"], env=own, capture_output=True, text=True, check=False)
+            self.assertEqual((root / "job/failures/host").read_text(), "host=12ab\n")
             report = json.loads((root / "job/failures/report.json").read_text())
             return done.returncode, report, (root / "asked").read_text().splitlines()
 
@@ -1190,11 +1198,14 @@ class Caches(http.server.BaseHTTPRequestHandler):
     """The shared cache under /shared, the public one under /public, and GitHub's tokens under /token."""
 
     def do_GET(self):
+        self.server.agents.add(self.headers.get("User-Agent"))
         if self.path.startswith("/token"):
             self.server.audience = self.path
             return self.reply(200, b'{"value": "mine"}')
         found = self.server.shared.get(self.path.removeprefix("/shared/"))
-        return self.reply(404 if found is None else 200, found or b"")
+        cut = self.path.startswith("/shared/cas/") and self.server.cuts > 0
+        self.server.cuts -= cut
+        return self.reply(404 if found is None else 200, found or b"", cut=cut)
 
     def do_PUT(self):
         self.write()
@@ -1224,11 +1235,11 @@ class Caches(http.server.BaseHTTPRequestHandler):
             self.server.order.append(name)
         return self.reply(201)
 
-    def reply(self, status, body=b""):
+    def reply(self, status, body=b"", cut=False):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(body[:-1] if cut else body)
 
     def log_message(self, *words):
         pass
@@ -1241,7 +1252,8 @@ class Sharing(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Caches)
         self.server.shared, self.server.public = {}, {}
         self.server.order, self.server.parts = [], []
-        self.server.trouble, self.server.lock = 0, threading.Lock()
+        self.server.trouble, self.server.cuts, self.server.lock = 0, 0, threading.Lock()
+        self.server.agents = set()
         thread = threading.Thread(target=self.server.serve_forever)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -1260,10 +1272,14 @@ class Sharing(unittest.TestCase):
     def digest(self, number):
         return message((1, self.name(number)), (2, 300))
 
-    def put(self, action, result, *held):
-        self.server.shared[f"ac/{self.name(action)}"] = result
-        for it in held:
-            self.server.shared[f"cas/{self.name(it)}"] = b"packed %d" % it
+    def hold(self, data):
+        """Puts a file into the shared cache, and gives its Digest message."""
+        name = hashlib.sha256(data).hexdigest()
+        self.server.shared[f"cas/{name}"] = data
+        return message((1, name), (2, len(data)))
+
+    def put(self, action, *parts):
+        self.server.shared[f"ac/{self.name(action)}"] = message(*parts)
 
     def publish(self, *names):
         return public.Copy(f"{self.url}/shared", f"{self.url}/public").run([self.name(it) for it in names])
@@ -1283,10 +1299,9 @@ class Sharing(unittest.TestCase):
             list(public.actions(log[:-1]))
 
     def test_it_sends_a_result_after_its_outputs_and_only_once(self):
-        self.put(1, message((2, message((1, "a"), (2, self.digest(2))))), 2)
-        tree = message((1, message((1, message((1, "f"), (2, self.digest(4)))))))
-        self.put(5, message((3, message((1, "d"), (3, self.digest(3))))), 4)
-        self.server.shared[f"cas/{self.name(3)}"] = tree
+        self.put(1, (2, message((1, "a"), (2, self.hold(b"two")))))
+        tree = message((1, message((1, message((1, "f"), (2, self.hold(b"four")))))))
+        self.put(5, (3, message((1, "d"), (3, self.hold(tree)))))
         self.assertIn("Sent 2 results and 3 outputs", self.publish(1, 5))
         self.assertEqual({it[:3] for it in self.server.order[:3]}, {"cas"})
         # Bazel is told that outputs are packed, and results aren't.
@@ -1296,25 +1311,46 @@ class Sharing(unittest.TestCase):
         self.assertIn("Sent 0 results and 0 outputs", self.publish(1, 5))
 
     def test_a_result_that_misses_an_output_stays_out(self):
-        self.put(1, message((2, message((1, "a"), (2, self.digest(2)))), (6, self.digest(3))), 2)
-        self.put(4, message((3, message((1, "d"), (3, self.digest(5))))))
-        self.put(6, message((2, message((1, "a"), (2, self.digest(2))))))
+        two = self.hold(b"two")
+        self.put(1, (2, message((1, "a"), (2, two))), (6, self.digest(3)))
+        self.put(4, (3, message((1, "d"), (3, self.digest(5)))))
+        self.put(6, (2, message((1, "a"), (2, two))))
         said = self.publish(1, 4, 6, 7)
         self.assertIn("has the results of 1.", said)
         self.assertIn("The shared cache lacked 3.", said)
-        self.assertEqual(set(self.server.public), {f"cas/{self.name(2)}", f"ac/{self.name(6)}"})
+        self.assertEqual(set(self.server.public), {f"cas/{public.digest(two)}", f"ac/{self.name(6)}"})
 
     def test_it_sends_a_large_output_in_parts(self):
-        self.put(1, message((2, message((1, "a"), (2, self.digest(2))))), 2)
         large = random.Random(1).randbytes(2500)  # gzip can't make it smaller.
-        self.server.shared[f"cas/{self.name(2)}"] = large
+        file = self.hold(large)
+        self.put(1, (2, message((1, "a"), (2, file))))
         with unittest.mock.patch.object(public, "PART", 1000):
             self.publish(1)
         self.assertEqual([len(it) > 999 for it in self.server.parts], [True, True, False])
-        self.assertEqual(gzip.decompress(self.server.public[f"cas/{self.name(2)}"]), large)
+        self.assertEqual(gzip.decompress(self.server.public[f"cas/{public.digest(file)}"]), large)
+
+    def test_it_never_sends_a_file_that_came_cut_or_wrong(self):
+        tree = self.hold(message((1, message((1, message((1, "f"), (2, self.hold(b"four"))))))))
+        self.put(1, (3, message((1, "d"), (3, tree))))
+        # The tree is cut twice, and then the file in it.
+        self.server.cuts = public.TRIES - 1
+        self.assertIn("Sent 1 results and 2 outputs", self.publish(1))
+        self.assertEqual({gzip.decompress(data) for name, data in self.server.public.items() if name.startswith("cas/")},
+                         {data for name, data in self.server.shared.items() if name.startswith("cas/")})
+        self.server.public.clear()
+        self.server.shared[f"cas/{public.digest(tree)}"] += b"x"
+        with self.assertRaisesRegex(SystemExit, "another hash"):
+            self.publish(1)
+        self.assertEqual(self.server.public, {})
+        file = self.hold(b"two")
+        self.server.shared[f"cas/{public.digest(file)}"] = b"2"
+        self.put(2, (2, message((1, "a"), (2, file))))
+        with self.assertRaisesRegex(SystemExit, "the file has the hash"):
+            self.publish(2)
+        self.assertEqual(self.server.public, {})
 
     def test_it_tries_again_only_if_the_server_has_trouble(self):
-        self.put(1, message((4, 0)))
+        self.put(1, (4, 0))
         self.server.trouble = public.TRIES - 1
         self.assertIn("Sent 1 results", self.publish(1))
         self.server.trouble = public.TRIES
@@ -1323,15 +1359,28 @@ class Sharing(unittest.TestCase):
         self.server.trouble = 0
         with self.assertRaisesRegex(SystemExit, "status 403"):
             public.ask(f"{self.url}/public/missing", method="POST", data=b"[]")
+        # Cloudflare refuses Python's own name.
+        self.assertEqual(self.server.agents, {"rattle-public-cache"})
 
-    def test_it_takes_the_newest_good_run_of_main(self):
+    def test_it_says_how_to_use_the_cache(self):
+        said = public.options("https://c/o/r", "host=" + "a" * 64, "b" * 40)
+        self.assertIn("\nbuild --remote_cache=https://c/o/r\n", said)
+        self.assertIn("\nbuild --remote_default_exec_properties=host=" + "a" * 64 + "\n", said)
+        for host, commit in [("host=", "b" * 40), ("host=" + "a" * 64, "main")]:
+            with self.assertRaises(SystemExit):
+                public.options("https://c/o/r", host, commit)
+
+    def test_it_takes_the_newest_good_run_that_tested_something(self):
         run = {"id": 1, "conclusion": "success", "head_branch": "main", "head_repository": {"full_name": "o/r"}, "event": "push"}
         others = [{"conclusion": "failure"}, {"head_branch": "x"}, {"head_repository": {"full_name": "p/r"}}, {"event": "pull_request"}]
         runs = [run, *({**run, "id": 2 + i, **it} for i, it in enumerate(others))]
-        self.assertEqual(public.newest(runs, "o/r"), 1)
-        self.assertEqual(public.newest([*runs, {**run, "id": 9, "event": "schedule"}], "o/r"), 9)
-        with self.assertRaises(SystemExit):
-            public.newest(runs[1:], "o/r")
+        # Of an hour without a new commit, and one whose files are gone.
+        runs += [{**run, "id": 8, "event": "schedule"}, {**run, "id": 9}]
+        kept = {it: [{"name": "release", "expired": False}, {"name": "failures-full", "expired": False}] for it in range(1, 8)}
+        kept |= {8: [], 9: [{"name": "failures-full", "expired": True}]}
+        self.assertEqual(public.newest(runs, "o/r", kept.get)["id"], 1)
+        with self.assertRaisesRegex(SystemExit, "failures-full"):
+            public.newest(runs[1:], "o/r", kept.get)
 
 
 class Result(unittest.TestCase):
