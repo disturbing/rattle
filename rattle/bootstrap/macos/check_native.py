@@ -234,9 +234,11 @@ def check_c_pointers(compiler, folder, args):
     if refused.returncode == 0 or b"which ARM64 doesn't have" not in refused.stderr:
         raise SystemExit(f'c_pointers win64 {args}: {refused.returncode}, {refused.stderr!r}')
     # The path is in the header, which has one page. A longer one was written over what comes after it.
-    refused = build('main', '/' * 20000)
-    if refused.returncode == 0 or b'too large for its file format' not in refused.stderr or binary.exists():
-        raise SystemExit(f'c_pointers with a long --image {args}: {refused.returncode}, {refused.stderr!r}')
+    # The second one fits, but not with the rest of the header.
+    for length in (20000, 16300):
+        refused = build('main', '/' * length)
+        if refused.returncode == 0 or b'the path of `--image` is too long' not in refused.stderr or binary.exists():
+            raise SystemExit(f'c_pointers with a long --image {args}: {refused.returncode}, {refused.stderr!r}')
     print(f'c_pointers {args[0]} OK', flush=True)
 
 

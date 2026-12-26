@@ -318,6 +318,14 @@ fn lc_main(entryoff: u64) -> Vec<u8> {
     out
 }
 
+/// The path of `--image` is the only part of the header that may have any length.
+fn too_long(path: &str) -> String {
+    let (length, most) = (path.len(), HEADER);
+    format!(
+        "arm64: the path of `--image` is too long: it has {length} bytes, and a Mach-O file's whole header has {most}"
+    )
+}
+
 #[partial]
 fn lc_load_dylib(path: &str) -> Result<Vec<u8>, String> {
     let bytes = path.as_bytes();
@@ -489,7 +497,10 @@ pub fn emit_executable(
     lcs.push(lc_main(entry_offset));
     lcs.push(lc_load_dylib("/usr/lib/libSystem.B.dylib")?);
     if let Some(dylib_path) = foreign_dylib {
-        lcs.push(lc_load_dylib(dylib_path)?);
+        match lc_load_dylib(dylib_path) {
+            Ok(command) => lcs.push(command),
+            Err(_) => return Err(too_long(dylib_path)),
+        }
     }
     lcs.push(lc_linkedit_data(0x1D, sig_off, sig_size)); // LC_CODE_SIGNATURE
 
@@ -500,6 +511,11 @@ pub fn emit_executable(
             lc_all.extend_from_slice(lc);
         }
         i = i.wrapping_add(1);
+    }
+    if let Some(dylib_path) = foreign_dylib {
+        if lc_all.len() as u64 > (HEADER as u64).wrapping_sub(32) {
+            return Err(too_long(dylib_path));
+        }
     }
 
     let mut out = Vec::with_capacity(total_file_size as usize);
@@ -513,7 +529,7 @@ pub fn emit_executable(
     push_u32(&mut out, 0x0020_0085); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
     push_u32(&mut out, 0); // reserved
     out.extend_from_slice(&lc_all);
-    // The path of `--image` is in it, which may have any length.
+    // Without the path of `--image`, whose length was checked above, it always fits. This is for the prover.
     fit(out.len() as u64, HEADER, "the size of the Mach-O header")?;
     pad_to(&mut out, PAGE_SIZE as usize);
 
