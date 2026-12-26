@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -35,6 +36,7 @@ NAMES = 500
 # Cloudflare takes 100 MB a request. R2 wants all parts but the last of the same size.
 PART = 64 << 20
 WORKERS = 16
+CHUNK = 1 << 20
 TRIES = 5
 EMPTY = hashlib.sha256().hexdigest()
 
@@ -113,13 +115,19 @@ def leaves(tree):
                     yield from (digest(it) for inner, it in fields(file) if inner == 2)
 
 
-def ask(url, *, method="GET", data=None, headers=None):
-    """The body and the headers of the answer, or None if there is no such thing. Tries again if the server has trouble."""
+def packed(answer):
+    """What an answer gives, as gzip: Bazel reads zstd too, but Cloudflare drops the header that says so."""
+    packer = zlib.compressobj(wbits=31)
+    return b"".join([*map(packer.compress, iter(lambda: answer.read(CHUNK), b"")), packer.flush()])
+
+
+def ask(url, *, method="GET", data=None, headers=None, read=lambda answer: answer.read()):
+    """The body of the answer, or None if there is no such thing. Tries again if the server has trouble."""
     for attempt in range(TRIES):
         try:
             request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
             with urllib.request.urlopen(request, timeout=300) as answer:
-                return answer.read(), answer.headers
+                return read(answer)
         except urllib.error.HTTPError as error:
             with error:
                 if error.code == 404 and method == "GET":
@@ -144,7 +152,7 @@ class Token:
     def header(self):
         with self.lock:
             if time.monotonic() >= self.until:
-                body, _ = ask(self.url, headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
+                body = ask(self.url, headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"})
                 self.value, self.until = json.loads(body)["value"], time.monotonic() + 120
             return {"Authorization": f"Bearer {self.value}"}
 
@@ -156,7 +164,7 @@ class Copy:
         self.sent = 0
 
     def missing(self, names):
-        body, _ = ask(f"{self.public}/missing", method="POST", data=json.dumps(names).encode(), headers=self.token.header())
+        body = ask(f"{self.public}/missing", method="POST", data=json.dumps(names).encode(), headers=self.token.header())
         return json.loads(body)
 
     def send(self, name, data):
@@ -164,10 +172,10 @@ class Copy:
         if len(data) <= PART:
             ask(url, method="PUT", data=data, headers=self.token.header())
         else:
-            upload = json.loads(ask(f"{url}?uploads", method="POST", data=b"", headers=self.token.header())[0])["upload"]
+            upload = json.loads(ask(f"{url}?uploads", method="POST", data=b"", headers=self.token.header()))["upload"]
             to = f"{url}?upload={urllib.parse.quote(upload, safe='')}"
             parts = [
-                json.loads(ask(f"{to}&part={i + 1}", method="PUT", data=data[at : at + PART], headers=self.token.header())[0])
+                json.loads(ask(f"{to}&part={i + 1}", method="PUT", data=data[at : at + PART], headers=self.token.header()))
                 for i, at in enumerate(range(0, len(data), PART))
             ]
             ask(to, method="POST", data=json.dumps(parts).encode(), headers=self.token.header())
@@ -178,22 +186,19 @@ class Copy:
         found = ask(f"{self.shared}/ac/{action}")
         if found is None:
             return None
-        files, trees = outputs(found[0])
+        files, trees = outputs(found)
         for tree in trees:
             held = ask(f"{self.shared}/cas/{tree}")
             if held is None:
                 return None
-            files |= {tree, *leaves(held[0])}
-        return action, found[0], files - {EMPTY}
+            files |= {tree, *leaves(held)}
+        return action, found, files - {EMPTY}
 
     def output(self, name):
-        """Sends an output as the shared cache keeps it, packed with zstd. False if that has thrown it away."""
-        found = ask(f"{self.shared}/{name}", headers={"Accept-Encoding": "zstd"})
-        if found is None:
+        """Sends an output, packed. False if the shared cache has thrown it away."""
+        data = ask(f"{self.shared}/{name}", read=packed)
+        if data is None:
             return False
-        data, headers = found
-        if headers.get("Content-Encoding") != "zstd":
-            raise SystemExit(f"the shared cache gave {name} without zstd")
         self.send(name, data)
         return True
 
@@ -235,7 +240,7 @@ def main(command, *arguments):
         found = ask(url, headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"})
         if found is None:
             raise SystemExit(f"{arguments[0]} has no full.yml")
-        print(newest(json.loads(found[0])["workflow_runs"], arguments[0]))
+        print(newest(json.loads(found)["workflow_runs"], arguments[0]))
     elif command == "actions" and len(arguments) >= 2:
         *logs, out = arguments
         found = set()

@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -1193,7 +1194,7 @@ class Caches(http.server.BaseHTTPRequestHandler):
             self.server.audience = self.path
             return self.reply(200, b'{"value": "mine"}')
         found = self.server.shared.get(self.path.removeprefix("/shared/"))
-        return self.reply(404 if found is None else 200, found or b"", self.path.startswith("/shared/cas/"))
+        return self.reply(404 if found is None else 200, found or b"")
 
     def do_PUT(self):
         self.write()
@@ -1223,10 +1224,8 @@ class Caches(http.server.BaseHTTPRequestHandler):
             self.server.order.append(name)
         return self.reply(201)
 
-    def reply(self, status, body=b"", packed=False):
+    def reply(self, status, body=b""):
         self.send_response(status)
-        if packed and self.headers.get("Accept-Encoding") == "zstd":
-            self.send_header("Content-Encoding", "zstd")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1290,7 +1289,9 @@ class Sharing(unittest.TestCase):
         self.server.shared[f"cas/{self.name(3)}"] = tree
         self.assertIn("Sent 2 results and 3 outputs", self.publish(1, 5))
         self.assertEqual({it[:3] for it in self.server.order[:3]}, {"cas"})
-        self.assertEqual(self.server.public, self.server.shared)
+        # Bazel is told that outputs are packed, and results aren't.
+        got = {name: gzip.decompress(data) if name.startswith("cas/") else data for name, data in self.server.public.items()}
+        self.assertEqual(got, self.server.shared)
         self.assertIn("audience=http%3A%2F%2F127.0.0.1", self.server.audience)
         self.assertIn("Sent 0 results and 0 outputs", self.publish(1, 5))
 
@@ -1305,11 +1306,12 @@ class Sharing(unittest.TestCase):
 
     def test_it_sends_a_large_output_in_parts(self):
         self.put(1, message((2, message((1, "a"), (2, self.digest(2))))), 2)
-        self.server.shared[f"cas/{self.name(2)}"] = bytes(range(250)) * 10
+        large = random.Random(1).randbytes(2500)  # gzip can't make it smaller.
+        self.server.shared[f"cas/{self.name(2)}"] = large
         with unittest.mock.patch.object(public, "PART", 1000):
             self.publish(1)
-        self.assertEqual([len(it) for it in self.server.parts], [1000, 1000, 500])
-        self.assertEqual(self.server.public[f"cas/{self.name(2)}"], bytes(range(250)) * 10)
+        self.assertEqual([len(it) > 999 for it in self.server.parts], [True, True, False])
+        self.assertEqual(gzip.decompress(self.server.public[f"cas/{self.name(2)}"]), large)
 
     def test_it_tries_again_only_if_the_server_has_trouble(self):
         self.put(1, message((4, 0)))
