@@ -159,6 +159,11 @@ impl Definitions {
         matches!(self.home(id), Some(home) if self.settings_of(home.module).checked_casts)
     }
 
+    /// Whether one of the crate's own items is where a function passes its caller's location on.
+    pub fn passes_callers(&self, id: ItemId) -> bool {
+        matches!(self.home(id), Some(home) if self.settings_of(home.module).passes_callers)
+    }
+
     pub fn bounded(&self) -> &Bounded {
         &self.bounded
     }
@@ -171,7 +176,8 @@ impl Definitions {
     /// Whether a panic in the crate says where it is. A claim that a function makes no static would break by that, so only
     /// an unconfined crate does it, or one that no proof is made of.
     pub fn gives_places(&self) -> bool {
-        self.is_unconfined() || self.settings.configuration.has_checks
+        let configuration = &self.settings.configuration;
+        self.is_unconfined() || configuration.has_checks || configuration.has_callers
     }
 
     /// Whether `main`'s contract would still hold if it printed.

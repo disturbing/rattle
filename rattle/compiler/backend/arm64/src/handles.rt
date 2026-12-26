@@ -1,0 +1,87 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a type's handle stands for. A handle means something only to the `Types` that made it, and nothing here
+//! proves that it is used with that one. So each function asks first whether the table has such a handle. If not, it is
+//! an internal error that names `by`, the function that used it, and is apart from a layout's own errors.
+//!
+//! A handle is a number. One from another table that also names a type in this one isn't noticed.
+
+use base::ItemId;
+use layout::{Concrete, Environment, Error, Layout, Types, View};
+use mir::Generics;
+
+fn unknown(by: &str) -> String {
+    format!("arm64: internal error: `{by}` uses a type's handle that its table doesn't have")
+}
+
+#[inline]
+pub fn view(types: &Types<'_>, handle: Concrete, by: &str) -> Result<View, String> {
+    match types.try_view(handle) {
+        Some(view) => Ok(view),
+        None => Err(unknown(by)),
+    }
+}
+
+#[inline]
+pub fn layout(types: &mut Types<'_>, handle: Concrete, by: &str) -> Result<Result<Layout, Error>, String> {
+    if !types.owns(handle) {
+        return Err(unknown(by));
+    }
+    Ok(types.layout(handle))
+}
+
+pub fn arguments_of(types: &Types<'_>, handle: Concrete, by: &str) -> Result<Vec<Concrete>, String> {
+    if !types.owns(handle) {
+        return Err(unknown(by));
+    }
+    Ok(types.arguments_of(handle))
+}
+
+pub fn argument_count(
+    types: &Types<'_>,
+    witness: Concrete,
+    by: &str,
+) -> Result<Result<usize, Error>, String> {
+    if !types.owns(witness) {
+        return Err(unknown(by));
+    }
+    Ok(types.argument_count(witness))
+}
+
+pub fn part(
+    types: &mut Types<'_>,
+    witness: Concrete,
+    index: u32,
+    by: &str,
+) -> Result<Result<Concrete, Error>, String> {
+    if !types.owns(witness) {
+        return Err(unknown(by));
+    }
+    Ok(types.part(witness, index))
+}
+
+pub fn method(
+    types: &mut Types<'_>,
+    witness: Concrete,
+    trait_id: ItemId,
+    index: u32,
+    by: &str,
+) -> Result<Result<(ItemId, Vec<Concrete>), Error>, String> {
+    if !types.owns(witness) {
+        return Err(unknown(by));
+    }
+    Ok(types.method(witness, trait_id, index))
+}
+
+pub fn instantiate(
+    types: &mut Types<'_>,
+    generics: &Generics<'_>,
+    arguments: &[Concrete],
+    by: &str,
+) -> Result<Result<Environment, Error>, String> {
+    if !types.owns_all(arguments) {
+        return Err(unknown(by));
+    }
+    Ok(types.instantiate(generics, arguments))
+}

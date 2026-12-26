@@ -28,7 +28,7 @@ ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy, HasTys }
 
 use crate::context::Context;
 use crate::emit::Emitter;
-use crate::op::{Number, Operator};
+use crate::op::{Number, Operator, Value};
 use base::{ItemId, SmallVec};
 use body::{BinaryOp, Callee, Operand, Rvalue, Site, Statement, Step, UnaryOp, Variable};
 use types::{Head, IntTy, LangItem, Scalar, Ty};
@@ -311,14 +311,23 @@ impl Emitter {
         let byte = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U8)));
         let reason = Operand::Constant(self.ty(cx, byte), why as u64);
         let location = self.parts_of_location(cx);
+        let caller = match self.caller_to_name(cx) {
+            Some(own) => Some(self.operand(cx, Value::Copy(own))),
+            None => None,
+        };
         self.builder.begin_branch(Site::at(self.span), condition);
-        match location {
-            Some((file, number)) => {
+        match (location, caller) {
+            (Some((file, number)), Some(caller)) => {
+                let (site, result) = (Site::at(self.span), self.temporary(cx, never));
+                let failure = cx.memory.failure_for_caller;
+                self.call_function(cx, site, result, failure, &[], &[caller, reason, file, number]);
+            }
+            (Some((file, number)), None) => {
                 let (site, result) = (Site::at(self.span), self.temporary(cx, never));
                 let failure = cx.memory.located_failure;
                 self.call_function(cx, site, result, failure, &[], &[reason, file, number]);
             }
-            None => {
+            (None, _) => {
                 self.result_of(cx, never, LangItem::FailedOperator, &[], &[reason]);
             }
         }

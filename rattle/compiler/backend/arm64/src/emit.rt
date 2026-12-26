@@ -6,8 +6,10 @@
 use crate::arm64::*;
 use crate::buf::*;
 use crate::data::Interner;
+use crate::handles;
 use crate::ops::*;
 use crate::runtime::{is_word_type, rt_key};
+use ::fields::{WORD, fit};
 use base::ItemId;
 use layout::{Concrete, Environment, Types, View};
 use mir::{
@@ -41,6 +43,12 @@ fn stopped(error: layout::Error, what: &str) -> Stop {
     }
 }
 
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Stop::Fails(message)
+    }
+}
+
 fn unsupported(what: &str) -> Stop {
     Stop::Fails(String::from(what))
 }
@@ -52,16 +60,20 @@ fn open_environment(
     env: &Environment,
     witness: Concrete,
     terms: &mir::List<'_, mir::Term<'_>>,
-) -> Result<Environment, layout::Error> {
+) -> Result<Result<Environment, layout::Error>, String> {
     let mut values = Vec::new();
     let mut i: u32 = 0;
     while i < env.len() {
-        values.push(env.lookup(i)?);
+        match env.lookup(i) {
+            Ok(value) => values.push(value),
+            Err(error) => return Ok(Err(error)),
+        }
         i = i.wrapping_add(1);
     }
     values.push(witness);
-    let generics = Generics { parameter_count: values.len() as u32, terms: terms.clone() };
-    types.instantiate(&generics, &values)
+    let count = fit(values.len() as u64, WORD, "the number of generic arguments")?;
+    let generics = Generics { parameter_count: count, terms: terms.clone() };
+    handles::instantiate(types, &generics, &values, "open_environment")
 }
 
 /// Lays out locals of these types below `cursor`, which moves past them.
@@ -75,12 +87,12 @@ fn add_homes(
 ) -> Result<(), Stop> {
     for ty in variables.clone() {
         let c = env.resolve(ty).map_err(|error| stopped(error, "arm64: local resolve failed"))?;
-        let l = types.layout(c).map_err(|error| stopped(error, "arm64: local layout failed"))?;
+        let l = handles::layout(types, c, "add_homes")?.map_err(|error| stopped(error, "arm64: local layout failed"))?;
         let size = l.size();
         let align = l.align().max(8).min(16);
         let depth = align_up(cursor.wrapping_add(size.max(8)), align);
         *cursor = depth;
-        homes.push(Home { depth, size, align, ty: c, is_word: is_word_type(types, c) });
+        homes.push(Home { depth, size, align, ty: c, is_word: is_word_type(types, c)? });
     }
     Ok(())
 }
@@ -102,7 +114,7 @@ fn low_half(bits: u128) -> u64 {
 }
 
 fn neg_off(d: u64) -> i64 {
-    0i64.wrapping_sub(d as i64)
+    0i64.wrapping_sub(d.cast_signed())
 }
 
 fn align_up(v: u64, align: u64) -> u64 {
@@ -147,19 +159,19 @@ fn measure_body<'a>(
     cur_depth: u64,
     max_depth: &mut u64,
     max_call_extra: &mut u64,
-) {
+) -> Result<(), String> {
     let mut waiting = Vec::new();
     waiting.push(Measuring::Body { rest: body.clone(), env: None, depth: cur_depth });
     while let Some(next) = waiting.pop() {
         match next {
             Measuring::Body { rest, env, depth } => {
-                measure_to_nested(types, function_env, interner, rest, env, depth, max_depth, max_call_extra, &mut waiting);
+                measure_to_nested(types, function_env, interner, rest, env, depth, max_depth, max_call_extra, &mut waiting)?;
             }
             Measuring::Opening { witnesses, at, terms, variables, inner, env, depth } => {
                 let Some(&witness) = witnesses.get(at) else {
                     continue;
                 };
-                let opened = open_environment(types, env.as_deref().unwrap_or(function_env), witness, &terms);
+                let opened = open_environment(types, env.as_deref().unwrap_or(function_env), witness, &terms)?;
                 let (body, of_variables) = (inner.clone(), variables.clone());
                 waiting.push(Measuring::Opening {
                     witnesses,
@@ -174,8 +186,11 @@ fn measure_body<'a>(
                     continue;
                 };
                 let (mut below, mut homes) = (depth, Vec::new());
-                if add_homes(types, &opened, &of_variables, &mut homes, &mut below).is_err() {
-                    continue;
+                match add_homes(types, &opened, &of_variables, &mut homes, &mut below) {
+                    Ok(()) => {}
+                    Err(Stop::Fails(message)) => return Err(message),
+                    // `end_arm` sees to an arm like that.
+                    Err(Stop::NoRoom | Stop::IllTyped(_)) => continue,
                 }
                 if below > *max_depth {
                     *max_depth = below;
@@ -184,6 +199,7 @@ fn measure_body<'a>(
             }
         }
     }
+    Ok(())
 }
 
 /// Measures the statements up to one that holds others. What it holds comes next, and then the rest.
@@ -198,13 +214,17 @@ fn measure_to_nested<'a>(
     max_depth: &mut u64,
     max_call_extra: &mut u64,
     waiting: &mut Vec<Measuring<'a>>,
-) {
+) -> Result<(), String> {
     let below = waiting.len();
     while let Some(stmt) = rest.next() {
         let known = env.as_deref().unwrap_or(function_env);
         match stmt {
             Statement::WithStorage(_, ty, inner) => {
-                let (sz, al) = match known.resolve(ty).ok().and_then(|c| types.layout(c).ok()) {
+                let found = match known.resolve(ty) {
+                    Ok(c) => handles::layout(types, c, "measure_to_nested")?.ok(),
+                    Err(_) => None,
+                };
+                let (sz, al) = match found {
                     Some(l) => (l.size(), l.align().max(8)),
                     None => (8, 8),
                 };
@@ -232,8 +252,8 @@ fn measure_to_nested<'a>(
                 for arg in args.clone() {
                     if let Operand::Constant(ty, _) | Operand::WideConstant(ty, _) = arg {
                         if let Ok(c) = known.resolve(ty) {
-                            if !is_word_type(types, c) {
-                                let sz = types.layout(c).map(|l| l.size()).unwrap_or(16);
+                            if !is_word_type(types, c)? {
+                                let sz = handles::layout(types, c, "measure_to_nested")?.map(|l| l.size()).unwrap_or(16);
                                 const_room = const_room.wrapping_add(align_up(sz.max(8), 16));
                             }
                         }
@@ -276,9 +296,10 @@ fn measure_to_nested<'a>(
         }
         if waiting.len() > below {
             waiting.insert(below, Measuring::Body { rest, env, depth: cur_depth });
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// What `emit_body` still has to emit.
@@ -359,6 +380,16 @@ struct FnCtx<'a, 'b> {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
+    #[inline]
+    fn view(&self, handle: Concrete, by: &str) -> Result<View, Stop> {
+        Ok(handles::view(self.types, handle, by)?)
+    }
+
+    #[inline]
+    fn layout(&mut self, handle: Concrete, by: &str) -> Result<Result<layout::Layout, layout::Error>, Stop> {
+        Ok(handles::layout(self.types, handle, by)?)
+    }
+
     fn load_generic_table(&mut self, arg: GenericArg, rd: u32) -> Result<(), Stop> {
         match arg {
             GenericArg::Known(idx) => {
@@ -414,9 +445,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         index: u32,
         extra_args: &mir::List<'_, GenericArg>,
     ) -> Result<(ItemId, Vec<Concrete>), Stop> {
-        let (id, mut args) = self
-            .types
-            .method(witness, trait_id, index)
+        let (id, mut args) = handles::method(self.types, witness, trait_id, index, "method_of")?
             .map_err(|error| stopped(error, "arm64: types.method failed"))?;
         for extra in extra_args.clone() {
             let GenericArg::Known(at) = extra else {
@@ -494,11 +523,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             .map_err(|error| stopped(error, "arm64: failed to resolve MIR Ty"))
     }
 
-    fn scalar_ty_of(&self, c: Concrete) -> Ty {
-        match self.types.view(c) {
+    fn scalar_ty_of(&self, c: Concrete) -> Result<Ty, Stop> {
+        Ok(match self.view(c, "scalar_ty_of")? {
             View::Scalar(t) => t,
             _ => Ty::Usize,
-        }
+        })
     }
 
     fn operand_ty(&self, op: Operand) -> Result<Concrete, Stop> {
@@ -570,9 +599,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     /// Clobbers X9, X10, X11, X12, X15 (does NOT clobber `dst_reg` unless it is in that set).
     fn write_operand_to(&mut self, op: Operand, dst_reg: u32, dst_off: i64) -> Result<(), Stop> {
         let ty = self.operand_ty(op)?;
-        let sz = self
-            .types
-            .layout(ty)
+        let sz = self.layout(ty, "write_operand_to")?
             .map_err(|error| stopped(error, "arm64: operand layout failed"))?
             .size();
         if sz == 0 {
@@ -605,7 +632,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Width::B8
                         };
                         self.b
-                            .store_at(w, XZR, dst_reg, dst_off.wrapping_add(done as i64));
+                            .store_at(w, XZR, dst_reg, dst_off.wrapping_add(done.cast_signed()));
                         done = done.wrapping_add(w.bytes());
                     }
                 }
@@ -629,11 +656,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         for proj in place.projections.clone() {
             match proj {
                 Projection::Field(variant, field_idx) => {
-                    let _ = self
-                        .types
-                        .layout(cur_ty)
+                    let _ = self.layout(cur_ty, "eval_place")?
                         .map_err(|error| stopped(error, "arm64: field place layout failed"))?;
-                    let (foff, fty) = if let View::MaybeUninit(inner) = self.types.view(cur_ty) {
+                    let (foff, fty) = if let View::MaybeUninit(inner) = self.view(cur_ty, "eval_place")? {
                         (0u64, inner)
                     } else {
                         self.types
@@ -647,13 +672,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     cur_ty = fty;
                 }
                 Projection::Element(idx_op) => {
-                    let elem_ty = match self.types.view(cur_ty) {
+                    let elem_ty = match self.view(cur_ty, "eval_place")? {
                         View::Array(e, _) | View::Simd(e, _) => e,
                         _ => return Err(unsupported("arm64: Element proj on non-array/simd")),
                     };
-                    let elem_sz = self
-                        .types
-                        .layout(elem_ty)
+                    let elem_sz = self.layout(elem_ty, "eval_place")?
                         .map_err(|error| stopped(error, "arm64: elem layout failed"))?
                         .size();
                     if elem_sz > 0 {
@@ -663,9 +686,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     cur_ty = elem_ty;
                 }
                 Projection::Further(idx_op) => {
-                    let cur_sz = self
-                        .types
-                        .layout(cur_ty)
+                    let cur_sz = self.layout(cur_ty, "eval_place")?
                         .map_err(|error| stopped(error, "arm64: Further layout failed"))?
                         .size();
                     if cur_sz > 0 {
@@ -687,9 +708,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         base: u32,
         base_off: i64,
     ) -> Result<(), Stop> {
-        let _ = self
-            .types
-            .layout(ty)
+        let _ = self.layout(ty, "emit_read_variant")?
             .map_err(|error| stopped(error, "arm64: variant layout failed"))?;
         let (vcount, tag_off, tag_sz, untagged, tags): (
             u32,
@@ -714,14 +733,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         };
 
         if vcount <= 1 || tag_sz == 0 {
-            self.b.emit(movz(X0, untagged.unwrap_or(0), 0));
+            self.b.load_imm(X0, untagged.unwrap_or(0) as u64);
             return Ok(());
         }
 
         // Load raw tag bytes into X9
         let w = Width::from_bytes(tag_sz);
         self.b
-            .load_at(w, X9, base, base_off.wrapping_add(tag_off as i64));
+            .load_at(w, X9, base, base_off.wrapping_add(tag_off.cast_signed()));
 
         // Fast path: identity mapping tag_of_variant(v) == Some(v) for all v
         let mut is_identity = untagged.is_none();
@@ -740,7 +759,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
         // General niche / explicit discriminant mapping
         let done = self.b.new_label();
-        self.b.emit(movz(X0, untagged.unwrap_or(0), 0));
+        self.b.load_imm(X0, untagged.unwrap_or(0) as u64);
         vi = 0;
         while vi < tags.len() {
             if let Some(Some(tv)) = tags.get(vi).copied() {
@@ -748,7 +767,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.b.load_imm(X11, tv);
                 self.b.emit(cmp_reg(X9, X11));
                 self.b.b_cond(Cond::Ne, next);
-                self.b.emit(movz(X0, vi as u32, 0));
+                self.b.load_imm(X0, vi as u64);
                 self.b.b(done);
                 self.b.bind(next);
             }
@@ -948,7 +967,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     ) -> Result<(), Stop> {
         // An impl can forward to another's constant.
         for _ in 0..=64u32 {
-            let View::Witness(impl_id) = self.types.view(witness) else {
+            let View::Witness(impl_id) = self.view(witness, "emit_read_constant")? else {
                 return Err(unsupported("arm64: ReadConstant on non-witness"));
             };
             let Some(Declaration::Impl(imp)) = self.types.declaration(impl_id) else {
@@ -981,15 +1000,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(());
                 }
                 ImplConstant::ConstParameter(tidx) => {
-                    let wargs = self.types.arguments_of(witness);
-                    let imp_env = self
-                        .types
-                        .instantiate(&imp.generics, &wargs)
+                    let wargs = handles::arguments_of(self.types, witness, "emit_read_constant")?;
+                    let imp_env = handles::instantiate(self.types, &imp.generics, &wargs, "emit_read_constant")?
                         .map_err(|error| stopped(error, "arm64: ReadConstant impl instantiate failed"))?;
                     let val_c = imp_env
                         .lookup(tidx)
                         .map_err(|error| stopped(error, "arm64: ReadConstant ConstParameter lookup failed"))?;
-                    let View::Const(n) = self.types.view(val_c) else {
+                    let View::Const(n) = self.view(val_c, "emit_read_constant")? else {
                         return Err(unsupported("arm64: ConstParameter not a Const"));
                     };
                     self.b.load_imm(X0, n);
@@ -997,10 +1014,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(());
                 }
                 ImplConstant::Forwarded(tidx, _, inner_idx) => {
-                    let wargs = self.types.arguments_of(witness);
-                    let imp_env = self
-                        .types
-                        .instantiate(&imp.generics, &wargs)
+                    let wargs = handles::arguments_of(self.types, witness, "emit_read_constant")?;
+                    let imp_env = handles::instantiate(self.types, &imp.generics, &wargs, "emit_read_constant")?
                         .map_err(|error| stopped(error, "arm64: ReadConstant fwd instantiate failed"))?;
                     let inner_w = imp_env
                         .lookup(tidx)
@@ -1021,7 +1036,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Rvalue::Unary(op, ty, a) => {
                 let c = self.resolve_ty(*ty)?;
-                let st = self.scalar_ty_of(c);
+                let st = self.scalar_ty_of(c)?;
                 match st {
                     Ty::Int(IntTy::U128) => {
                         self.load_128(*a, X0, X1);
@@ -1050,7 +1065,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Rvalue::Binary(op, ty, a, b_op) => {
                 let c = self.resolve_ty(*ty)?;
-                let st = self.scalar_ty_of(c);
+                let st = self.scalar_ty_of(c)?;
                 match st {
                     Ty::Int(IntTy::U128) => {
                         self.load_128(*a, X0, X1);
@@ -1103,7 +1118,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Rvalue::MulAdd(_, ty, a, b_op, c_op) => {
                 let concrete = self.resolve_ty(*ty)?;
                 let d = matches!(
-                    self.scalar_ty_of(concrete),
+                    self.scalar_ty_of(concrete)?,
                     Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)
                 );
                 self.load_word(*a, X0);
@@ -1123,8 +1138,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let sat = matches!(rvalue, Rvalue::SaturatingCast(..));
                 let fc = self.resolve_ty(*from_ty)?;
                 let tc = self.resolve_ty(*to_ty)?;
-                let fs = self.scalar_ty_of(fc);
-                let ts = self.scalar_ty_of(tc);
+                let fs = self.scalar_ty_of(fc)?;
+                let ts = self.scalar_ty_of(tc)?;
                 let f128 = matches!(fs, Ty::Int(IntTy::U128 | IntTy::I128));
                 let t128 = matches!(ts, Ty::Int(IntTy::U128 | IntTy::I128));
                 if f128 || t128 {
@@ -1152,11 +1167,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Rvalue::Construct(ty, variant, fields) => {
                 let c = self.resolve_ty(*ty)?;
-                let _ = self
-                    .types
-                    .layout(c)
+                let _ = self.layout(c, "emit_assign")?
                     .map_err(|error| stopped(error, "arm64: Construct layout failed"))?;
-                if let View::MaybeUninit(_) = self.types.view(c) {
+                if let View::MaybeUninit(_) = self.view(c, "emit_assign")? {
                     for fop in fields.clone() {
                         self.write_operand_to(fop, FP, neg_off(h.depth))?;
                         break;
@@ -1185,7 +1198,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.write_operand_to(
                             fop,
                             FP,
-                            neg_off(h.depth).wrapping_add((foff as i64)),
+                            neg_off(h.depth).wrapping_add(foff.cast_signed()),
                         )?;
                     }
                     fi = fi.wrapping_add(1);
@@ -1197,16 +1210,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Width::from_bytes(tag_sz),
                             X9,
                             FP,
-                            neg_off(h.depth).wrapping_add((tag_off as i64)),
+                            neg_off(h.depth).wrapping_add(tag_off.cast_signed()),
                         );
                     }
                 }
             }
             Rvalue::Extract(src_op, variant, field_idx) => {
                 let src_ty = self.operand_ty(*src_op)?;
-                let _ = self
-                    .types
-                    .layout(src_ty)
+                let _ = self.layout(src_ty, "emit_assign")?
                     .map_err(|error| stopped(error, "arm64: Extract layout failed"))?;
                 let foff = self
                     .types
@@ -1220,7 +1231,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             FP,
                             neg_off(h.depth),
                             FP,
-                            neg_off(sh.depth).wrapping_add((foff as i64)),
+                            neg_off(sh.depth).wrapping_add(foff.cast_signed()),
                             h.size,
                         );
                     }
@@ -1254,9 +1265,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Rvalue::SizeOf(ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let sz = self
-                    .types
-                    .layout(c)
+                let sz = self.layout(c, "emit_assign")?
                     .map_err(|error| stopped(error, "arm64: SizeOf layout failed"))?
                     .size();
                 self.b.load_imm(X0, sz);
@@ -1264,9 +1273,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Rvalue::AlignOf(ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let al = self
-                    .types
-                    .layout(c)
+                let al = self.layout(c, "emit_assign")?
                     .map_err(|error| stopped(error, "arm64: AlignOf layout failed"))?
                     .align();
                 self.b.load_imm(X0, al);
@@ -1278,9 +1285,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .env
                         .lookup(idx)
                         .map_err(|error| stopped(error, "arm64: SizeFrom lookup failed"))?;
-                    let sz = self
-                        .types
-                        .layout(c)
+                    let sz = self.layout(c, "emit_assign")?
                         .map_err(|error| stopped(error, "arm64: SizeFrom layout failed"))?
                         .size();
                     self.b.load_imm(X0, sz);
@@ -1305,9 +1310,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         .env
                         .lookup(idx)
                         .map_err(|error| stopped(error, "arm64: AlignFrom lookup failed"))?;
-                    let al = self
-                        .types
-                        .layout(c)
+                    let al = self.layout(c, "emit_assign")?
                         .map_err(|error| stopped(error, "arm64: AlignFrom layout failed"))?
                         .align();
                     self.b.load_imm(X0, al);
@@ -1331,7 +1334,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     .env
                     .lookup(*tidx)
                     .map_err(|error| stopped(error, "arm64: ConstValue lookup failed"))?;
-                let View::Const(n) = self.types.view(c) else {
+                let View::Const(n) = self.view(c, "emit_assign")? else {
                     return Err(unsupported("arm64: ConstValue not a Const"));
                 };
                 self.b.load_imm(X0, n);
@@ -1377,9 +1380,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     .env
                     .lookup(*tidx)
                     .map_err(|error| stopped(error, "arm64: TablePointer lookup failed"))?;
-                if !matches!(self.types.view(target), View::Witness(_)) {
+                if !matches!(self.view(target, "emit_assign")?, View::Witness(_)) {
                     // The table holds the type's size.
-                    if let Err(error) = self.types.layout(target) {
+                    if let Err(error) = self.layout(target, "emit_assign")? {
                         if let Stop::NoRoom = stopped(error, "") {
                             return Err(Stop::NoRoom);
                         }
@@ -1435,7 +1438,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(());
                 };
                 let op_c = self.operand_ty(a)?;
-                let st = self.scalar_ty_of(op_c);
+                let st = self.scalar_ty_of(op_c)?;
                 let ity = match st {
                     Ty::Int(i) => i,
                     Ty::Usize => IntTy::U64,
@@ -1443,7 +1446,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     _ => IntTy::U64,
                 };
                 // Determine output field offsets of the 2-field result struct `h.ty`
-                let _ = self.types.layout(h.ty);
+                let _ = self.layout(h.ty, "emit_intrinsic")?;
                 let (o0, o1) = match self.types.try_shape(h.ty) {
                     Some(s) => (s.offset(0, 0).unwrap_or(0), s.offset(0, 1).unwrap_or(8)),
                     None => (0, 8),
@@ -1481,9 +1484,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cmp_imm(X6, 0));
                                 self.b.emit(cset(X6, Cond::Ne));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::OverflowingSub => {
                             if let Some(&borrow_op) = ops.get(2) {
@@ -1512,9 +1515,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cset(X9, Cond::Lo));
                                 self.b.emit(orr_reg(X6, X6, X9));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::OverflowingMul => {
                             emit_mul_256(&mut self.b, signed);
@@ -1530,9 +1533,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                 self.b.emit(cmp_imm(X10, 0));
                                 self.b.emit(cset(X9, Cond::Ne));
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B8, X9, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B8, X9, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                         }
                         mir::WideOp::WideningMul => {
                             emit_mul_256(&mut self.b, signed);
@@ -1564,10 +1567,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                     self.b.emit(adc_reg(X7, X7, XZR));
                                 }
                             }
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
-                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()).wrapping_add(8));
                         }
                         mir::WideOp::WideningCarrylessMul => {
                             // 128x128 carryless multiply: A=(X0,X1), B=(X2,X3) -> low=(X4,X5), high=(X6,X7)
@@ -1609,10 +1612,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.emit(lsl_imm(X0, X0, 1));
                             self.b.emit(sub_imm(X12, X12, 1));
                             self.b.cbnz(X12, lp);
-                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0 as i64).wrapping_add(8));
-                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1 as i64));
-                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1 as i64).wrapping_add(8));
+                            self.b.store_at(Width::B64, X4, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                            self.b.store_at(Width::B64, X5, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()).wrapping_add(8));
+                            self.b.store_at(Width::B64, X6, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
+                            self.b.store_at(Width::B64, X7, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()).wrapping_add(8));
                         }
                     }
                 } else {
@@ -1638,8 +1641,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     } else {
                         Width::B8
                     };
-                    self.b.store_at(w0, X0, FP, neg_off(h.depth).wrapping_add(o0 as i64));
-                    self.b.store_at(w1, X2, FP, neg_off(h.depth).wrapping_add(o1 as i64));
+                    self.b.store_at(w0, X0, FP, neg_off(h.depth).wrapping_add(o0.cast_signed()));
+                    self.b.store_at(w1, X2, FP, neg_off(h.depth).wrapping_add(o1.cast_signed()));
                 }
             }
             Intrinsic::Select(_) => {
@@ -1659,9 +1662,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Intrinsic::Repeat(_) => {
                 if let Some(&elem_op) = ops.get(0) {
                     if let View::Array(elem_ty, count) | View::Simd(elem_ty, count) =
-                        self.types.view(h.ty)
+                        self.view(h.ty, "emit_intrinsic")?
                     {
-                        let esz = self.types.layout(elem_ty).map(|l| l.size()).unwrap_or(0);
+                        let esz = self.layout(elem_ty, "emit_intrinsic")?.map(|l| l.size()).unwrap_or(0);
                         if esz > 0 && count > 0 {
                             self.write_operand_to(elem_op, FP, neg_off(h.depth))?;
                             if count > 1 {
@@ -1729,7 +1732,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Intrinsic::AtomicLoad(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let sz = self.layout(c, "emit_intrinsic")?.map(|l| l.size()).unwrap_or(8);
                 if let Some(&ptr) = ops.get(0) {
                     self.load_word(ptr, X1);
                     emit_atomic_load(&mut self.b, Width::from_bytes(sz));
@@ -1738,7 +1741,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Intrinsic::AtomicStore(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let sz = self.layout(c, "emit_intrinsic")?.map(|l| l.size()).unwrap_or(8);
                 if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
                     self.load_word(ptr, X1);
                     self.load_word(val, X2);
@@ -1747,7 +1750,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Intrinsic::Swap(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let sz = self.layout(c, "emit_intrinsic")?.map(|l| l.size()).unwrap_or(8);
                 if let (Some(&ptr), Some(&val)) = (ops.get(0), ops.get(1)) {
                     self.load_word(ptr, X1);
                     self.load_word(val, X2);
@@ -1757,7 +1760,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Intrinsic::CompareExchange(_, ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let sz = self.types.layout(c).map(|l| l.size()).unwrap_or(8);
+                let sz = self.layout(c, "emit_intrinsic")?.map(|l| l.size()).unwrap_or(8);
                 if let (Some(&ptr), Some(&exp), Some(&new_val)) = (ops.get(0), ops.get(1), ops.get(2))
                 {
                     self.load_word(ptr, X1);
@@ -1769,7 +1772,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Intrinsic::Fetch(bop, _, ty) => {
                 let c = self.resolve_ty(*ty)?;
-                let ity = match self.scalar_ty_of(c) {
+                let ity = match self.scalar_ty_of(c)? {
                     Ty::Int(i) => i,
                     Ty::Bool => IntTy::U8,
                     Ty::Usize => IntTy::U64,
@@ -1961,7 +1964,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                         self.store_128(to, X0, X1);
                     } else {
-                        let bits = (h.size.wrapping_mul(8)) as u32;
+                        let bits = fit(h.size.wrapping_mul(8), WORD, "the bits of a funnel shift")?;
                         self.load_word(hi, X0);
                         self.load_word(lo, X1);
                         self.load_word(sh, X2);
@@ -2016,8 +2019,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::SetLane(vec_op, idx_op, val_op) => {
                 self.write_operand_to(*vec_op, FP, neg_off(h.depth))?;
-                if let View::Simd(lane_ty, _) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(0);
+                if let View::Simd(lane_ty, _) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(0);
                     self.load_word(*idx_op, X11);
                     self.b.load_imm(X12, lsz);
                     self.b.emit(mul(X11, X11, X12));
@@ -2028,13 +2031,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::ToBitmask(mask_op) => {
                 let mty = self.operand_ty(*mask_op)?;
-                if let View::Simd(lane_ty, count) = self.types.view(mty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
-                    let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
+                if let View::Simd(lane_ty, count) = self.view(mty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
+                    let is_bool = matches!(self.view(lane_ty, "emit_vector")?, View::Scalar(Ty::Bool));
                     let sign_shift = if is_bool {
                         0
                     } else {
-                        (lsz.wrapping_mul(8).wrapping_sub(1)) as u32
+                        fit(lsz.wrapping_mul(8).wrapping_sub(1), WORD, "the place of a lane's sign")?
                     };
                     self.b.emit(movz(X0, 0, 0));
                     let mut i: u64 = 0;
@@ -2046,7 +2049,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.emit(movz(X10, 1, 0));
                         self.b.emit(and_reg(X9, X9, X10));
                         if i > 0 {
-                            self.b.emit(lsl_imm(X9, X9, i as u32));
+                            self.b.emit(lsl_imm(X9, X9, fit(i, WORD, "a lane's place in a bitmask")?));
                         }
                         self.b.emit(orr_reg(X0, X0, X9));
                         i = i.wrapping_add(1);
@@ -2055,12 +2058,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             VectorOp::Select(mask, a_op, b_op) => {
-                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         self.emit_mask_lane_cond(mask, i)?;
                         self.load_lane(*a_op, i, X1)?;
                         self.load_lane(*b_op, i, X2)?;
@@ -2073,23 +2076,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                 let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
-                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         match inner {
                             Rvalue::Operand(splat_op) => {
                                 self.load_lane(*splat_op, i, X0)?;
                             }
                             Rvalue::Unary(uop, ty, a) => {
-                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?);
+                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?)?;
                                 self.load_lane(*a, i, X0)?;
                                 emit_unary_scalar(&mut self.b, *uop, st);
                             }
                             Rvalue::Binary(bop, ty, a, b_op) => {
-                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?);
+                                let st = self.scalar_ty_of(self.resolve_ty(*ty)?)?;
                                 self.load_lane(*a, i, X0)?;
                                 self.load_lane(*b_op, i, X1)?;
                                 emit_binary_scalar(&mut self.b, *bop, st);
@@ -2097,7 +2100,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Rvalue::MulAdd(_, ty, a, b_op, c_op) => {
                                 let concrete = self.resolve_ty(*ty)?;
                                 let d = matches!(
-                                    self.scalar_ty_of(concrete),
+                                    self.scalar_ty_of(concrete)?,
                                     Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64)
                                 );
                                 self.load_lane(*a, i, X0)?;
@@ -2113,8 +2116,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             | Rvalue::TruncatingCast(ft, tt, a)
                             | Rvalue::SaturatingCast(ft, tt, a)
                             | Rvalue::RoundingCast(_, ft, tt, a) => {
-                                let fs = self.scalar_ty_of(self.resolve_ty(*ft)?);
-                                let ts = self.scalar_ty_of(self.resolve_ty(*tt)?);
+                                let fs = self.scalar_ty_of(self.resolve_ty(*ft)?)?;
+                                let ts = self.scalar_ty_of(self.resolve_ty(*tt)?)?;
                                 self.load_lane(*a, i, X0)?;
                                 emit_cast_scalar(
                                     &mut self.b,
@@ -2155,7 +2158,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                                         if let (Some(&hi), Some(&lo), Some(&sh)) =
                                             (ops.get(0), ops.get(1), ops.get(2))
                                         {
-                                            let bits = lsz.wrapping_mul(8) as u32;
+                                            let bits = fit(lsz.wrapping_mul(8), WORD, "the bits of a lane")?;
                                             self.load_lane(hi, i, X0)?;
                                             self.load_lane(lo, i, X1)?;
                                             self.load_lane(sh, i, X2)?;
@@ -2211,14 +2214,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             VectorOp::LaneIndices => {
-                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
                         self.b.load_imm(X0, i);
                         self.b
-                            .store_at(lw, X0, FP, neg_off(h.depth).wrapping_add((i.wrapping_mul(lsz)) as i64));
+                            .store_at(lw, X0, FP, neg_off(h.depth).wrapping_add(i.wrapping_mul(lsz).cast_signed()));
                         i = i.wrapping_add(1);
                     }
                 }
@@ -2226,9 +2229,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             VectorOp::Shuffle(first, second, indices) => {
                 let fty = self.operand_ty(*first)?;
                 if let (View::Simd(lane_ty, count), View::Simd(_, fcount)) =
-                    (self.types.view(h.ty), self.types.view(fty))
+                    (self.view(h.ty, "emit_vector")?, self.view(fty, "emit_vector")?)
                 {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
@@ -2246,7 +2249,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         } else {
                             self.load_lane(*second, idx.wrapping_sub(fcount), X0)?;
                         }
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2265,11 +2268,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     View::Simd(_, fcount),
                     Operand::Copy(fl),
                     Operand::Copy(sl),
-                ) = (self.types.view(h.ty), self.types.view(fty), *first, *second)
+                ) = (self.view(h.ty, "emit_vector")?, self.view(fty, "emit_vector")?, *first, *second)
                 {
                     let fh = self.home(fl);
                     let sh = self.home(sl);
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
@@ -2300,7 +2303,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.load_at(lw, X0, X10, 0);
 
                         self.b.bind(got_lane);
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2315,10 +2318,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             VectorOp::Swizzle(block, table, indices) => {
                 let tty = self.operand_ty(*table)?;
                 if let (View::Simd(lane_ty, count), View::Simd(_, tcount), Operand::Copy(tl)) =
-                    (self.types.view(h.ty), self.types.view(tty), *table)
+                    (self.view(h.ty, "emit_vector")?, self.view(tty, "emit_vector")?, *table)
                 {
                     let th = self.home(tl);
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let tmp_bytes = h.size.wrapping_add(15) & !15u64;
                     if tmp_bytes > 0 {
@@ -2354,7 +2357,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.b.emit(movz(X0, 0, 0));
 
                         self.b.bind(got_lane);
-                        self.b.store_at(lw, X0, SP, (i.wrapping_mul(lsz)) as i64);
+                        self.b.store_at(lw, X0, SP, i.wrapping_mul(lsz).cast_signed());
                         i = i.wrapping_add(1);
                     }
                     if h.size > 0 {
@@ -2367,24 +2370,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             VectorOp::ToBools(mask) => {
-                if let View::Simd(_, count) = self.types.view(h.ty) {
+                if let View::Simd(_, count) = self.view(h.ty, "emit_vector")? {
                     let mut i: u64 = 0;
                     while i < count {
                         self.emit_mask_lane_cond(mask, i)?;
                         self.b.emit(cmp_imm(X0, 0));
                         self.b.emit(cset(X0, Cond::Ne));
-                        self.b.store_at(Width::B8, X0, FP, neg_off(h.depth).wrapping_add(i as i64));
+                        self.b.store_at(Width::B8, X0, FP, neg_off(h.depth).wrapping_add(i.cast_signed()));
                         i = i.wrapping_add(1);
                     }
                 }
             }
             VectorOp::MaskedLoad(mask, ptr_op, fallback) => {
-                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let inactive = self.b.new_label();
                         let got = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
@@ -2401,12 +2404,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
             }
             VectorOp::Gather(mask, ptrs_op, fallback) => {
-                if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(h.ty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let inactive = self.b.new_label();
                         let got = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
@@ -2424,12 +2427,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::MaskedStore(mask, ptr_op, src_op) => {
                 let sty = self.operand_ty(*src_op)?;
-                if let View::Simd(lane_ty, count) = self.types.view(sty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(sty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
-                        let off = i.wrapping_mul(lsz) as i64;
+                        let off = i.wrapping_mul(lsz).cast_signed();
                         let skip = self.b.new_label();
                         self.emit_mask_lane_cond(mask, i)?;
                         self.b.cbz(X0, skip);
@@ -2443,8 +2446,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::Scatter(mask, ptrs_op, src_op) => {
                 let sty = self.operand_ty(*src_op)?;
-                if let View::Simd(lane_ty, count) = self.types.view(sty) {
-                    let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                if let View::Simd(lane_ty, count) = self.view(sty, "emit_vector")? {
+                    let lsz = self.layout(lane_ty, "emit_vector")?.map(|l| l.size()).unwrap_or(1);
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
@@ -2461,8 +2464,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             VectorOp::Fold(bop, start_op, vec_op) => {
                 let vty = self.operand_ty(*vec_op)?;
-                if let View::Simd(lane_ty, count) = self.types.view(vty) {
-                    let st = self.scalar_ty_of(lane_ty);
+                if let View::Simd(lane_ty, count) = self.view(vty, "emit_vector")? {
+                    let st = self.scalar_ty_of(lane_ty)?;
                     self.load_word(*start_op, X0);
                     self.b.store_at(Width::B64, X0, FP, neg_off(self.scratch_depth));
                     let mut i: u64 = 0;
@@ -2487,12 +2490,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn load_lane(&mut self, op: Operand, lane: u64, dst: u32) -> Result<(), Stop> {
         let ty = self.operand_ty(op)?;
-        if let (Operand::Copy(l), View::Simd(lane_ty, _)) = (op, self.types.view(ty)) {
+        if let (Operand::Copy(l), View::Simd(lane_ty, _)) = (op, self.view(ty, "load_lane")?) {
             let lh = self.home(l);
-            let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+            let lsz = self.layout(lane_ty, "load_lane")?.map(|l| l.size()).unwrap_or(1);
             let lw = Width::from_bytes(lsz);
             self.b
-                .load_at(lw, dst, FP, neg_off(lh.depth).wrapping_add((lane.wrapping_mul(lsz)) as i64));
+                .load_at(lw, dst, FP, neg_off(lh.depth).wrapping_add(lane.wrapping_mul(lsz).cast_signed()));
         } else {
             self.load_word(op, dst);
         }
@@ -2506,16 +2509,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Mask::TopBits(op) => {
                 let ty = self.operand_ty(op)?;
-                let lsz = match self.types.view(ty) {
-                    View::Simd(lt, _) => self.types.layout(lt).map(|l| l.size()).unwrap_or(1),
+                let lsz = match self.view(ty, "emit_mask_lane_cond")? {
+                    View::Simd(lt, _) => self.layout(lt, "emit_mask_lane_cond")?.map(|l| l.size()).unwrap_or(1),
                     _ => 1,
                 };
                 self.load_lane(op, lane, X0)?;
-                self.b.emit(lsr_imm(X0, X0, (lsz.wrapping_mul(8).wrapping_sub(1)) as u32));
+                let sign = fit(lsz.wrapping_mul(8).wrapping_sub(1), WORD, "the place of a lane's sign")?;
+                self.b.emit(lsr_imm(X0, X0, sign));
             }
             Mask::SetBits(op) => {
                 self.load_word(op, X0);
-                self.b.emit(lsr_imm(X0, X0, lane as u32));
+                self.b.emit(lsr_imm(X0, X0, fit(lane, WORD, "a lane's place in a bitmask")?));
                 self.b.emit(movz(X9, 1, 0));
                 self.b.emit(and_reg(X0, X0, X9));
             }
@@ -2715,7 +2719,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         variables: &mir::List<'_, Ty>,
         depth: &mut u64,
     ) -> Result<Environment, Stop> {
-        let env = open_environment(self.types, &self.env, witness, terms)
+        let env = open_environment(self.types, &self.env, witness, terms)?
             .map_err(|error| stopped(error, "arm64: opening a table failed"))?;
         add_homes(self.types, &env, variables, &mut self.homes, depth)?;
         Ok(env)
@@ -2735,9 +2739,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     /// Makes room for a `ty` below `cur_depth`, and puts its address in `ptr_local`. Gives the new depth.
     fn make_storage(&mut self, ptr_local: Local, ty: Ty, cur_depth: u64) -> Result<u64, Stop> {
         let c = self.resolve_ty(ty)?;
-        let l = self
-            .types
-            .layout(c)
+        let l = self.layout(c, "make_storage")?
             .map_err(|error| stopped(error, "arm64: storage layout failed"))?;
         let (sz, al) = (l.size(), l.align().max(8));
         let mut next_depth = align_up(cur_depth.wrapping_add(sz.max(8)), al.min(16));
@@ -2785,7 +2787,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     fn emit_switch_tests(&mut self, scrut: Operand, arms: &mir::List<'_, mir::Arm<'_>>) -> Result<Vec<usize>, Stop> {
         let sty = self.operand_ty(scrut)?;
         let is_128 = matches!(
-            self.scalar_ty_of(sty),
+            self.scalar_ty_of(sty)?,
             Ty::Int(IntTy::U128 | IntTy::I128)
         );
         let mut arm_labels: Vec<usize> = Vec::new();
@@ -2903,8 +2905,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let mut slot = None;
                         if matches!(op, Operand::Constant(..) | Operand::WideConstant(..)) {
                             let ty = self.operand_ty(op)?;
-                            if !is_word_type(self.types, ty) {
-                                let sz = self.types.layout(ty).map(|l| l.size()).unwrap_or(16);
+                            if !is_word_type(self.types, ty)? {
+                                let sz = self.layout(ty, "emit_statement")?.map(|l| l.size()).unwrap_or(16);
                                 tmp_depth = align_up(tmp_depth.wrapping_add(sz.max(8)), 16);
                                 self.write_operand_to(op, FP, neg_off(tmp_depth))?;
                                 slot = Some(tmp_depth);
@@ -2929,7 +2931,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     while ai < arg_ops.len() {
                         let op = *arg_ops.get(ai).unwrap_or(&Operand::Copy(0));
                         let ty = self.operand_ty(op)?;
-                        if is_word_type(self.types, ty) {
+                        if is_word_type(self.types, ty)? {
                             self.load_word(op, X9);
                         } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
                             self.b.sub_const(X9, FP, cd);
@@ -2937,7 +2939,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.sub_const(X9, FP, self.home(l).depth);
                         }
                         self.b
-                            .store_at(Width::B64, X9, SP, ((ai.wrapping_sub(6)) as i64).wrapping_mul(8));
+                            .store_at(Width::B64, X9, SP, (ai.wrapping_sub(6) as u64).cast_signed().wrapping_mul(8));
                         ai = ai.wrapping_add(1);
                     }
 
@@ -2948,7 +2950,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         let op = *arg_ops.get(ai).unwrap_or(&Operand::Copy(0));
                         let ty = self.operand_ty(op)?;
                         let reg = arg_reg(ai);
-                        if is_word_type(self.types, ty) {
+                        if is_word_type(self.types, ty)? {
                             self.load_word(op, reg);
                         } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
                             self.b.sub_const(reg, FP, cd);
@@ -3052,16 +3054,16 @@ const MAX_NESTING: usize = 256;
 /// How often one function's code may be repeated for the witnesses of openings inside one another.
 const MAX_COPIES: u64 = 1 << 16;
 
-fn nests_past(types: &Types<'_>, arguments: &[Concrete], most: usize) -> bool {
+fn nests_past(types: &Types<'_>, arguments: &[Concrete], most: usize) -> Result<bool, String> {
     let mut level: Vec<Concrete> = arguments.to_vec();
     let mut depth = 0;
     while !level.is_empty() {
         if depth > most {
-            return true;
+            return Ok(true);
         }
         let mut below: Vec<Concrete> = Vec::new();
         for &c in &level {
-            for part in types.arguments_of(c) {
+            for part in handles::arguments_of(types, c, "nests_past")? {
                 if !below.contains(&part) {
                     below.push(part);
                 }
@@ -3070,7 +3072,7 @@ fn nests_past(types: &Types<'_>, arguments: &[Concrete], most: usize) -> bool {
         level = below;
         depth = depth.wrapping_add(1);
     }
-    false
+    Ok(false)
 }
 
 /// The most copies that `emit_body` makes of any statement in the body, one for each witness of the openings
@@ -3120,7 +3122,7 @@ pub fn compile_function(
     interner.opened.clear();
     let mut b = CodeBuf::new();
     b.short_branches = short_branches;
-    if nests_past(types, generic_args, MAX_NESTING) {
+    if nests_past(types, generic_args, MAX_NESTING)? {
         b.jump_item(rt_key(RT_OVERFLOW));
         return Ok(b);
     }
@@ -3168,17 +3170,15 @@ fn function_code(
     armv80_atomics: bool,
     short_branches: bool,
 ) -> Result<CodeBuf, Stop> {
-    let env = types
-        .instantiate(&func.generics, generic_args)
+    let env = handles::instantiate(types, &func.generics, generic_args, "function_code")?
         .map_err(|error| stopped(error, "arm64: function instantiate failed"))?;
     let result_ty = env
         .resolve(func.result)
         .map_err(|error| stopped(error, "arm64: function result resolve failed"))?;
-    let result_layout = types
-        .layout(result_ty)
+    let result_layout = handles::layout(types, result_ty, "function_code")?
         .map_err(|error| stopped(error, "arm64: function result layout failed"))?;
     let result_size = result_layout.size();
-    let result_is_word = is_word_type(types, result_ty);
+    let result_is_word = is_word_type(types, result_ty)?;
 
     // Homes go below FP, after the 64 bytes that hold the result's address and, for `promote`, X19 to X25.
     let mut cursor: u64 = 64;
@@ -3188,8 +3188,7 @@ fn function_code(
         let c = env
             .resolve(pty)
             .map_err(|error| stopped(error, "arm64: param resolve failed"))?;
-        let l = types
-            .layout(c)
+        let l = handles::layout(types, c, "function_code")?
             .map_err(|error| stopped(error, "arm64: param layout failed"))?;
         let sz = l.size();
         let al = l.align().max(8).min(16);
@@ -3199,15 +3198,14 @@ fn function_code(
             size: sz,
             align: al,
             ty: c,
-            is_word: is_word_type(types, c),
+            is_word: is_word_type(types, c)?,
         });
     }
     for vty in func.variables.clone() {
         let c = env
             .resolve(vty)
             .map_err(|error| stopped(error, "arm64: local resolve failed"))?;
-        let l = types
-            .layout(c)
+        let l = handles::layout(types, c, "function_code")?
             .map_err(|error| stopped(error, "arm64: local layout failed"))?;
         let sz = l.size();
         let al = l.align().max(8).min(16);
@@ -3217,7 +3215,7 @@ fn function_code(
             size: sz,
             align: al,
             ty: c,
-            is_word: is_word_type(types, c),
+            is_word: is_word_type(types, c)?,
         });
     }
 
@@ -3226,7 +3224,7 @@ fn function_code(
     let scratch_depth = cursor;
     let mut max_depth = cursor;
     let mut max_call_extra: u64 = 0;
-    measure_body(types, &env, interner, &func.body, cursor, &mut max_depth, &mut max_call_extra);
+    measure_body(types, &env, interner, &func.body, cursor, &mut max_depth, &mut max_call_extra)?;
 
     let frame_total = align_up(max_depth.wrapping_add(max_call_extra.wrapping_mul(8)), 16);
 
@@ -3267,12 +3265,12 @@ fn function_code(
     // copy_fixed uses only scratch registers, leaving later X0..X5 inputs intact.
     let mut pi: usize = 0;
     while pi < param_count {
-        let h = ctx.home(pi as Local);
+        let h = ctx.home(fit(pi as u64, WORD, "a parameter's number")?);
         if h.size > 0 {
             let source = if pi < 6 {
                 arg_reg(pi)
             } else {
-                let off = 16i64.wrapping_add(((pi.wrapping_sub(6)) as i64).wrapping_mul(8));
+                let off = 16i64.wrapping_add((pi.wrapping_sub(6) as u64).cast_signed().wrapping_mul(8));
                 ctx.b.load_at(Width::B64, X11, FP, off);
                 X11
             };
