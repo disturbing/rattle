@@ -19,6 +19,7 @@ it for anything that matters.
 | `model/` | WebAssembly in AnTT: syntax, a step relation, an interpreter proved to follow it, a validity check and an encoder. It covers WebAssembly 1.0 with sign extension, saturating conversion, bulk memory, multiple results and mutable exported globals. |
 | `compiler/` | The first experiment: a small compiler from MIR without calls, with its theorem (`Correct.body_follows`). |
 | `codegen/`, `input/`, `tests/` | By d-rattle: the same backend in Rattle, for `rattle build`, and its comparison with `backend/`. |
+| `theory/` | By d-rattle: the definitions of `backend/`, without its proofs, as a crate, so that `codegen/`'s contracts can name them. Its modules are written from `backend/` during the build, so git has them once. |
 | `backend/` | The backend for whole programs. `Words` and `Bodies` follow Rattle's bootstrap backend, `Program` lays out the module, and `Proof/` is its proof. |
 | `processor/` | WebAssembly as an instance of Rattle's `Processor` interface. Only the types are checked. |
 | `portable/` | The hosts that run a compiled program: `host.mjs` for JavaScript and `host.wat` for Wasmtime's WASI. `runtimes.sh` runs a module in one runtime. |

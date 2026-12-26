@@ -68,6 +68,11 @@ AnTT function gives, or `None` where that gives `none`.
 
 What `mini` is the same as has a proof only about x86-64's use of it. That is no matter: only equality is asked here.
 
+The contracts of steps 2 to 10 name AnTT's functions in the crate `wasm_theory` (`theory/`). It has `backend` but its
+proofs, `RattleMini`, and the runtime's routines as data. `theory/share.sh` writes these modules from by77er's files,
+and changes only the names of modules. Bazel runs it; for other tools, run it by hand first. `codegen/proofs/Shared.antt`
+shows that these definitions and the encoder's contracts meet.
+
 ## Where the algorithm differs, though the result should not
 
 These need a lemma of their own, not just an induction along both functions.
