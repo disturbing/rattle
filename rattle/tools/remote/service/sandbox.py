@@ -62,7 +62,9 @@ class Sandbox:
             words = [self.program, "--unshare-all", "--die-with-parent", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev"]
             for it in SYSTEM:
                 words += ["--ro-bind-try", it, it]
-            return words + [w for it in self.reads for w in ("--ro-bind", it, it)] + [w for it in writes for w in ("--bind", it, it)] + ["--", *command]
+            words += [w for it in self.reads for w in ("--ro-bind", it, it)] + [w for it in writes for w in ("--bind", it, it)]
+            # What is around them is in memory, which nobody would count.
+            return [*words, "--remount-ro", "/dev", "--remount-ro", "/", "--", *command]
         if self.kind == "landlock":
             devices = ["/dev/zero", "/dev/urandom", "/dev/random"]
             confine = str(Path(__file__).resolve().parent / "confine.py")
