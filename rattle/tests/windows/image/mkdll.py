@@ -89,12 +89,12 @@ def pe(functions, forwards, dll_name):
     at_names = at_functions + 4 * count
     at_ordinals = at_names + 4 * count
     at_strings = at_ordinals + 2 * count
-    strings, where = b'', {}
-    def put(text_):
-        nonlocal strings
-        at = len(strings)
-        strings += text_.encode() + b'\0'
-        return at
+    strings, where = bytearray(), {}
+    def put(text_):  # a text that is there already is shared
+        if text_ not in where:
+            where[text_] = len(strings)
+            strings.extend(text_.encode() + b'\0')
+        return where[text_]
     dll_at = put(dll_name)
     name_at = {n: put(n) for n, _ in exports}
     forward_at = {n: put(t) for n, (k, t) in exports if k == 'forward'}
@@ -105,7 +105,7 @@ def pe(functions, forwards, dll_name):
     funcs = b''.join(struct.pack('<I', text_rva + a[1]) if a[0] == 'code' else struct.pack('<I', s(forward_at[n])) for n, a in exports)
     nm = b''.join(struct.pack('<I', s(name_at[n])) for n, _ in exports)
     ords = b''.join(struct.pack('<H', i) for i in range(count))
-    data = directory + funcs + nm + ords + strings
+    data = directory + funcs + nm + ords + bytes(strings)
     assert len(data) == size
     data_raw = (len(data) + FILE_ALIGN - 1) // FILE_ALIGN * FILE_ALIGN
     headers = 0x200
@@ -149,4 +149,5 @@ def main():
     print(f"{out}: {len(functions)} functions and {len(FORWARDS)} forwarder")
 
 
-main()
+if __name__ == '__main__':
+    main()

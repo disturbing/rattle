@@ -1,0 +1,145 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use assembler::Instruction::{Alu, Lea, LoadWide, Mov, MovAbs, Ret, Store, StoreWide};
+use assembler::Register::{R12, Rax, Rbp, Rcx, Rdi, Rsp};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, AluOp, Assembler, Instruction, Width};
+use limits::CompilationConfig;
+use base::{ItemId, Name};
+use object::{Contents, Data, Declaration, Definition, Object, Symbol};
+use windows::{program, routines, stack, table_runtime};
+
+const fn at(base: assembler::Register, offset: i32) -> Address {
+    Address { base, offset }
+}
+
+fn bytes(all: &[Instruction]) -> Vec<u8> {
+    let mut asm = Assembler::new();
+    for instruction in all {
+        asm.emit(*instruction);
+    }
+    asm.finish_short().bytes().to_vec()
+}
+
+const OPEN: [Instruction; 2] = [Store(Width::Bits64, at(Rsp, -8), Rbp), Lea(Rbp, at(Rsp, -8))];
+const CLOSE: [Instruction; 3] = [Lea(Rsp, at(Rbp, 8)), Mov(Rbp, Mem(at(Rbp, 0))), Ret];
+
+fn function(body: &[Instruction]) -> Vec<u8> {
+    let mut all = OPEN.to_vec();
+    all.extend_from_slice(body);
+    all.extend_from_slice(&CLOSE);
+    bytes(&all)
+}
+
+#[test]
+fn the_frame_opens_and_closes_above_rsp_in_the_same_size() {
+    for frame in [Lea(Rax, at(Rbp, -80)), Lea(Rsp, at(Rbp, -80)), Lea(Rax, at(Rbp, -4096))] {
+        let before = function(&[frame]);
+        let after = stack::raise(&before).expect("it is known");
+        let end = before.len() - 9;
+        assert_eq!(after.len(), before.len());
+        // `push rbp; mov rbp, rsp` and a `nop` of six bytes.
+        assert_eq!(&after[..10], [0x55, 0x48, 0x89, 0xE5, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        assert_eq!(&after[10..end], &before[10..end]);
+        // `mov rsp, rbp; pop rbp; ret`, and `int3` to the end.
+        assert_eq!(&after[end..], [0x48, 0x89, 0xEC, 0x5D, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC]);
+    }
+}
+
+#[test]
+fn a_constant_with_the_same_bytes_is_not_code() {
+    // `lea rsp, [rbp + 8]; mov rbp, [rbp]`, as a number.
+    let constant = u64::from_le_bytes([0x48, 0x8D, 0x65, 0x08, 0x48, 0x8B, 0x6D, 0x00]);
+    let code = bytes(&[MovAbs(Rax, constant), Ret]);
+    assert_eq!(stack::raise(&code), Some(code.clone()));
+}
+
+#[test]
+fn an_access_below_rsp_is_refused() {
+    for refused in [
+        Store(Width::Bits64, at(Rsp, -8), Rax),
+        Store(Width::Bits8, at(Rsp, -4096), Rax),
+        Mov(Rax, Mem(at(Rsp, -16))),
+        Alu(AluOp::Add, Rax, Mem(at(Rsp, -1))),
+        LoadWide(at(Rsp, -32)),
+        StoreWide(at(Rsp, -4096)),
+    ] {
+        assert_eq!(stack::raise(&bytes(&[refused, Ret])), None);
+    }
+    for allowed in [
+        Store(Width::Bits64, at(Rsp, 0), Rax),
+        Store(Width::Bits64, at(Rsp, 8), Rax),
+        Store(Width::Bits64, at(R12, -8), Rax),
+        Lea(Rax, at(Rsp, -1)),
+        LoadWide(at(Rdi, -32)),
+        Alu(AluOp::Sub, Rsp, Imm(4096)),
+        Mov(Rsp, Reg(Rcx)),
+    ] {
+        let code = bytes(&[allowed, Ret]);
+        assert_eq!(stack::raise(&code), Some(code.clone()));
+    }
+}
+
+#[test]
+fn half_of_a_frame_is_refused() {
+    // Something else than the frame's size comes after the start.
+    assert_eq!(stack::raise(&function(&[Mov(Rax, Mem(at(Rsp, 8)))])), None);
+    assert_eq!(stack::raise(&bytes(&OPEN)), None);
+    assert_eq!(stack::raise(&bytes(&[Lea(Rsp, at(Rbp, 8)), Ret])), None);
+}
+
+#[test]
+fn unknown_or_cut_code_is_refused() {
+    // `hlt`, `push rax`, and a `mov eax, 1` that lacks a byte.
+    for code in [vec![0xF4], vec![0x50, 0xC3], vec![0xB8, 1, 0, 0], vec![0x48]] {
+        assert_eq!(stack::raise(&code), None);
+    }
+    assert_eq!(stack::raise(&[]), Some(Vec::new()));
+}
+
+#[test]
+fn only_the_new_table_runtime_stays_above_rsp() {
+    let config = CompilationConfig::default();
+    let mut refused = 0;
+    for batch in tables::object(config).batches() {
+        for definition in batch.definitions() {
+            if let Contents::Code(code) = definition.contents() && stack::raise(code.bytes()).is_none() {
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 100, "{refused}");
+    assert!(stack::above_rsp(vec![table_runtime::object(config)]).is_ok());
+}
+
+#[test]
+fn an_alignment_that_windows_does_not_keep_is_found() {
+    let object = |contents: Contents| {
+        let name = Declaration::new(Symbol::Static(ItemId::root("it")), Name::new("it"), Vec::new());
+        vec![Object::new(vec![Definition::new(name, contents)], Vec::new())]
+    };
+    let data = |align| Data::new(vec![1], Vec::new(), align);
+    let found = |contents| program::too_aligned(&object(contents)).map(|it| it.1);
+    let most = program::MAX_ALIGN;
+    for kept in [Contents::Constant(data(most)), Contents::Zeroed(8, most), Contents::ThreadLocal(8, most)] {
+        assert_eq!(found(kept), None);
+    }
+    for refused in [
+        Contents::Constant(data(2 * most)),
+        Contents::Variable(data(2 * most)),
+        Contents::Zeroed(8, 2 * most),
+        Contents::ThreadLocal(8, 2 * most),
+    ] {
+        assert_eq!(found(refused), Some(2 * most));
+    }
+}
+
+#[test]
+fn foreign_code_leaves_main_the_least_stack_of_a_thread() {
+    // 8 MiB, less 256 KiB for `main` and 64 KiB for Windows.
+    assert_eq!(routines::most_foreign_stack(0), Some((8192 - 256 - 64) << 10));
+    assert_eq!(routines::most_foreign_stack((8192 - 256 - 64) << 10), Some(0));
+    assert_eq!(routines::most_foreign_stack(((8192 - 256 - 64) << 10) + 1), None);
+    assert_eq!(routines::most_foreign_stack(u32::MAX), None);
+}

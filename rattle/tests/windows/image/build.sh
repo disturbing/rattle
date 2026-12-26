@@ -104,8 +104,42 @@ refused "calls C code through \`image_add\`" names
 cp "$dll" "$out/kernel32.dll"; cp "$dll" "$out/API-MS-win-core-x.dll"
 refused "Windows takes for one of its own files" calls --image "$out/kernel32.dll"
 refused "Windows takes for one of its own files" calls --image "$out/API-MS-win-core-x.dll"
+cp "$dll" "$out/NTDLL.dll"; cp "$dll" "$out/image_test"
+refused "Windows takes for one of its own files" calls --image "$out/NTDLL.dll"
+refused "the file name has no extension" calls --image "$out/image_test"
+truncate -s 1073741825 "$out/large.dll"
+refused "takes more than 1073741824 bytes" calls --image "$out/large.dll"
+rm "$out/large.dll"
 refused "isn't a valid DLL: it is not a PE file" calls --image "$out/calls.object"
 refused "can't read $out/no-such.dll" calls --image "$out/no-such.dll"
+
+# How much stack the DLL's code can count on: 100 KiB, or what --foreign-stack says, on top of what a program without a DLL keeps.
+# A spawned thread's least size grows by as much. A size that leaves `main` too little is refused, and so is the option with no DLL.
+stack() { python3 -B "$here/../check_shim.py" --stack "$1"; }
+link calls "$out/stack.exe" --image "$dll" --foreign-stack 1000000
+link none "$out/stack-none.exe"
+read -r room least < <(stack "$out/stack-none.exe")
+[ "$(stack "$out/calls.exe")" = "$((room + 102400)) $((least + 102400))" ] && [ "$(stack "$out/stack.exe")" = "$((room + 1000000)) $((least + 1000000))" ] ||
+  { echo "FAIL: --foreign-stack: $room $least without a DLL, $(stack "$out/calls.exe") and $(stack "$out/stack.exe") with one"; exit 1; }
+most=$((8 * 1048576 - 262144 - room))
+link calls "$out/stack.exe" --image "$dll" --foreign-stack $most
+[ "$(stack "$out/stack.exe")" = "$((room + most)) $((least + most))" ] || { echo "FAIL: --foreign-stack $most: $(stack "$out/stack.exe")"; exit 1; }
+echo "OK   the DLL's code has 100 KiB of stack, or what --foreign-stack says"
+refused "\`--foreign-stack\` can be at most $most bytes" calls --image "$dll" --foreign-stack $((most + 1))
+refused "\`--foreign-stack\` can be at most $most bytes" calls --image "$dll" --foreign-stack 18446744073709551615
+refused "\`--foreign-stack\` needs an \`--image\`" none --foreign-stack 200000
+
+# Many names with one forwarder of the greatest length: the work is bounded for each.
+python3 -B - "$here" "$out/forwarders.dll" <<'PYTHON'
+import sys
+sys.path.insert(0, sys.argv[1])
+import mkdll
+code = {name: bytes.fromhex(text) for name, text in mkdll.CODE.items()}
+forwards = [(f'forward_{i:05}', 'a' * 512 + '.' + 'b' * 512) for i in range(65000)]
+open(sys.argv[2], 'wb').write(mkdll.pe(code, forwards, 'forwarders.dll'))
+PYTHON
+timeout 120 "$linker" link --unproved --target x86_64-windows --library-crates $libs --crate-name app --output "$out/forwarders.exe" --image "$out/forwarders.dll" "$out/calls.object" "$lib"/*.object
+echo "OK   a DLL with 65000 names for one long forwarder links"
 
 # Broken DLLs, made from the good one: each is refused with a message and exit 1, none crashes the link.
 python3 -B "$here/broken.py" "$dll" "$out/broken"
