@@ -671,6 +671,7 @@ jobs:
         if: needs.published-compiler.outputs.same == 'true'
         run: |
           install rattle/build/seed/rattle rattle/build/rattle
+          install rattle/build/seed/rattle-checker rattle/build/rattle-checker
           echo "The compiler is unchanged. This is the light check. full.yml runs every test and proof on main." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build this tree's compiler with it
@@ -696,7 +697,12 @@ jobs:
       - name: The tests and proofs of the changed crates
         run: |
           install -D rattle/build/rattle "${RUNNER_TEMP}/own-rattle"
+          install -D rattle/build/rattle-checker "${RUNNER_TEMP}/own-rattle-checker"
           install rattle/build/seed/rattle rattle/build/rattle
+          # A change that has nothing to test with it may be the one whose compiler first brings a checker.
+          if [ "$(cat "${RUNNER_TEMP}/affected/published.query")" != "set()" ]; then
+            install rattle/build/seed/rattle-checker rattle/build/rattle-checker
+          fi
           .github/scripts/run-light.sh "Changed crates" "${RUNNER_TEMP}/affected/published.query" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/published"
 
       # With the changed compiler, if there is one.
@@ -704,6 +710,7 @@ jobs:
         if: ${{ !cancelled() && (steps.unchanged.outcome == 'success' || steps.own.outcome == 'success') }}
         run: |
           install "${RUNNER_TEMP}/own-rattle" rattle/build/rattle
+          install "${RUNNER_TEMP}/own-rattle-checker" rattle/build/rattle-checker
           .github/scripts/run-light.sh "Small suite" "${RUNNER_TEMP}/affected/own.query" "${RUNNER_TEMP}/d-rattle/${GITHUB_RUN_ID}/${GITHUB_JOB}/own"
 
       - name: Collect what failed tests and actions printed

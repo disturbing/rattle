@@ -79,7 +79,13 @@ class Keys(Tree):
             "rattle/compiler/base/BUILD.bazel": "",
             "rattle/compiler/base/src/lib.rt": "",
             "rattle/compiler/cli/bootstrap/BUILD.bazel": "",
-            "rattle/compiler/cli/rattle/BUILD.bazel": deps,
+            "rattle/compiler/cli/rattle/BUILD.bazel": deps.replace('"]', '", "//compiler/optimizer"]'),
+            "rattle/compiler/cli/rattle/src/main.rt": "",
+            "rattle/compiler/cli/rattle/src/proofs.rt": "",
+            "rattle/compiler/cli/checker/BUILD.bazel": deps,
+            "rattle/compiler/cli/checker/src/main.rt": "",
+            "rattle/compiler/optimizer/BUILD.bazel": "",
+            "rattle/compiler/optimizer/src/lib.rt": "",
             "rattle/library/core/BUILD.bazel": "",
             "rattle/logic/sep/src/Lib.antt": "",
             "rattle/third_party/one.rt": "",
@@ -87,6 +93,7 @@ class Keys(Tree):
         })
         os.symlink("../../../third_party/one.rt", self.root / "rattle/compiler/base/src/one.rt")
         os.symlink("../../antt/lib", self.root / "rattle/antt/lib")
+        os.symlink("../../rattle/src/proofs.rt", self.root / "rattle/compiler/cli/checker/src/proofs.rt")
         self.commit({})
         self.first = self.key()
 
@@ -130,6 +137,48 @@ class Keys(Tree):
                 self.commit({path: "new"})
                 self.assertNotEqual(self.key(), before)
                 before = self.key()
+
+    def test_the_checker_has_a_key_of_its_own_sources(self):
+        before = toolchain.checker_key(self.root)
+        for path in ["rattle/compiler/optimizer/src/lib.rt", "rattle/compiler/optimizer/theory/src/Lib.antt",
+                     "rattle/compiler/cli/rattle/src/main.rt", "rattle/compiler/cli/rattle/BUILD.bazel"]:
+            with self.subTest(path):
+                compiler = self.key()
+                self.commit({path: '    deps = ["//compiler/base"],\n# new'})
+                self.assertNotEqual(self.key(), compiler)
+                self.assertEqual(toolchain.checker_key(self.root), before)
+        # A link in its folder leads to the fourth.
+        for path in ["antt/crates/a/src/lib.rs", "rattle/library/core/src/lib.rt", "rattle/logic/sep/src/Lib.antt",
+                     "rattle/compiler/cli/rattle/src/proofs.rt", "rattle/compiler/cli/checker/src/main.rt",
+                     "rattle/compiler/base/src/lib.rt", "rattle/compiler/antt-facade/src/lib.rs",
+                     "rattle/compiler/backend/abi/tables/assembly/src/Print.antt", "rattle/compiler/cli/rattle/profile.txt"]:
+            with self.subTest(path):
+                self.commit({path: "new"})
+                self.assertNotEqual(toolchain.checker_key(self.root), before)
+                before = toolchain.checker_key(self.root)
+
+    def test_a_published_checker_is_kept_only_for_its_own_sources(self):
+        here = Path(__file__).parent
+        self.write({f".github/scripts/{it}": (here / it).read_text(encoding="utf-8") for it in ["keep-checker.sh", "toolchain.py"]})
+        self.commit({})
+        folder = self.release()
+        kept = self.root / "rattle/build/rattle-checker"
+
+        def keep():
+            kept.unlink(missing_ok=True)
+            words = ["bash", self.root / ".github/scripts/keep-checker.sh", folder]
+            return subprocess.run(words, capture_output=True, text=True, check=False).returncode
+
+        (folder / "rattle-checker").write_text("published")
+        self.commit({"rattle/compiler/optimizer/src/lib.rt": "new"})
+        self.assertEqual((keep(), kept.read_text()), (0, "published"))
+        self.commit({"rattle/compiler/base/src/lib.rt": "newer"})
+        self.assertEqual((keep(), kept.exists()), (1, False))
+        # As in a release from before the checker was a program of its own.
+        manifest = json.loads((folder / "manifest.json").read_text())
+        del manifest["checker_key"]
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        self.assertEqual((keep(), kept.exists()), (1, False))
 
     def test_a_crate_that_the_key_leaves_out_is_an_error(self):
         self.commit({
@@ -977,9 +1026,9 @@ class Trial(Tree):
             ".github/scripts/toolchain.py": "print(open('source').read())",
             ".github/scripts/affected.py": "import sys; print('why it chose these')\n"
             "[open(it, 'w').write('everything' if open('text').read() == 'rules' and 'own' in it else 'the query') for it in sys.argv[1:3]]",
-            ".github/scripts/build-from-published.sh": script + "[ \"$(cat source)\" != bad ]; echo built >> built; cp source rattle/build/rattle\n",
+            ".github/scripts/build-from-published.sh": script + "[ \"$(cat source)\" != bad ]; echo built >> built; cp source rattle/build/rattle; cp source rattle/build/rattle-checker\n",
             ".github/scripts/list-tests.sh": script + "grep -q 'the query\\|everything' \"$1\"; echo //picked:test\n",
-            ".github/scripts/run-bazel.sh": script + "echo \"$(cat rattle/build/rattle): $*\" >> rattle/build/ran\n"
+            ".github/scripts/run-bazel.sh": script + "cmp rattle/build/rattle rattle/build/rattle-checker; echo \"$(cat rattle/build/rattle): $*\" >> rattle/build/ran\n"
             "cp rattle/build/report.json \"$(dirname \"$2\")/report.json\"\n",
         })
         for path in (self.root / ".github/scripts").glob("*.sh"):
@@ -989,7 +1038,8 @@ class Trial(Tree):
         for rider, files in zip(riders, [{"text": "new"}, {"source": "new"}, {"source": "bad"}, {"text": "rules"}]):
             self.git("checkout", "--quiet", "-B", "p", main)
             rider["head"] = self.commit(files)
-        self.write({"rattle/build/seed/manifest.json": '{"compiler_key": "old"}', "rattle/build/seed/rattle": "published"})
+        self.write({"rattle/build/seed/manifest.json": '{"compiler_key": "old"}', "rattle/build/seed/rattle": "published",
+                    "rattle/build/seed/rattle-checker": "published"})
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
         ran, report = self.root / "rattle/build/ran", self.root / "rattle/build/report.json"

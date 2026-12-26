@@ -172,7 +172,7 @@ def _run_step(ctx, step, arguments, inputs, other_outputs = [], extension = None
 
     # No release has a report of the questions, so `--define checked=take` mustn't look for one.
     actions = ctx.actions if step == "questions" else actions_for(ctx)
-    actions.run(executable = ctx.executable._rattle, **action)
+    actions.run(executable = ctx.executable._rattle if step == "verdict" else ctx.executable._checker, **action)
     return output
 
 def _in_package(file):
@@ -317,6 +317,7 @@ PROOF_ATTRIBUTES = CHECKED_ATTRIBUTES | {
     "sliced": attr.bool(doc = "Whether each verdict takes only the items that the program's unsliced crates reach, and links and type checks those again. That is faster for a large library of which programs use little."),
     "specs": attr.label_list(doc = "The files of its specs/ and lemmas/.", allow_files = [".antt"]),
     "unproved": attr.string_list(doc = "Modules, like `io-error`, that its theorem leaves out, but for what the others use. A program that needs the rest gets no verdict."),
+    "_checker": attr.label(default = "//bazel:checker", executable = True, cfg = "target"),
     "_linux_logic": attr.label(default = "//bazel:checked_linux_logic"),
 }
 
@@ -327,8 +328,8 @@ def _checked_logic_impl(ctx):
     bases = [_checked(ctx.attr.base).checked] if ctx.attr.base else []
     lines = ["cp -RL {0}/. {1}\nchmod -R u+w {1}".format(base.path, output.path) for base in bases]
     actions_for(ctx).run_shell(
-        command = "\n".join(["set -e"] + lines + ['exec %s "$@"' % ctx.executable._rattle.path]),
-        tools = [ctx.executable._rattle],
+        command = "\n".join(["set -e"] + lines + ['exec %s "$@"' % ctx.executable._checker.path]),
+        tools = [ctx.executable._checker],
         **_prover_action(ctx, "logic", logic, output, threads = 1 if ctx.attr.base else 8, arguments = [], inputs = bases)
     )
     return [
@@ -343,7 +344,7 @@ checked_logic = rule(
         "axioms": attr.string_list(),
         "base": attr.label(doc = "The checked_logic of a logic that this one adds to.", providers = [LogicInfo]),
         "logic": attr.label(providers = [LogicInfo]),
-        "_rattle": attr.label(default = "//bazel:rattle", executable = True, cfg = "target"),
+        "_checker": attr.label(default = "//bazel:checker", executable = True, cfg = "target"),
     },
 )
 

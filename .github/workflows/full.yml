@@ -181,6 +181,19 @@ jobs:
           esac
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
+      # Without a release there is nothing to keep, and bootstrap.sh builds the checker.
+      - name: Keep the published proof checker, if its sources are these
+        if: steps.again.outputs.build == 'true' && needs.decide.outputs.tag != ''
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+          SHA256: ${{ needs.decide.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" "$RUNNER_TEMP/last"
+          if .github/scripts/keep-checker.sh "$RUNNER_TEMP/last"; then
+            echo "KEEP_CHECKER=yes" >> "$GITHUB_ENV"
+          fi
+
       - name: Build the compiler from the pinned seed, to its fixed point
         if: steps.again.outputs.build == 'true'
         run: |
@@ -382,6 +395,7 @@ jobs:
           set -euo pipefail
           python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
           install rattle/build/seed/rattle rattle/build/rattle
+          install rattle/build/seed/rattle-checker rattle/build/rattle-checker
           # bootstrap.sh runs this too, and it reads specs/, which don't count as the compiler's sources.
           (cd rattle && bootstrap/mounts/generate.sh)
 
@@ -461,6 +475,7 @@ jobs:
           set -euo pipefail
           python3 -I .github/scripts/toolchain.py fetch "$GITHUB_REPOSITORY" "$TAG" "$SHA256" rattle/build/seed
           install rattle/build/seed/rattle rattle/build/rattle
+          install rattle/build/seed/rattle-checker rattle/build/rattle-checker
           # bootstrap.sh runs this too, and it reads specs/, which don't count as the compiler's sources.
           (cd rattle && bootstrap/mounts/generate.sh)
 

@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native macOS pure-Python equivalent of `generate_sources` in bootstrap/steps.sh.
 
-Generates the three computed Rattle compiler crates without GNU coreutils or Bash 4+:
+Generates the four computed Rattle compiler crates without GNU coreutils or Bash 4+:
   1. build/compiler/backend/abi/tables/listings/src/lib.rt
   2. build/compiler/proving/logic-hashes/src/lib.rt
   3. build/compiler/cli/source-hash/src/lib.rt
+  4. build/compiler/cli/source-hash/proving/src/lib.rt
 """
 
 import hashlib
@@ -157,7 +158,12 @@ def generate_logic_hashes() -> None:
 
 
 def generate_source_hash() -> None:
-    crates = [c for c in all_crates("compiler/cli/rattle") if "cli/source-hash" not in c]
+    write_source_hash("compiler/cli/rattle", "cli/source-hash")
+    write_source_hash("compiler/cli/checker", "cli/source-hash/proving")
+
+
+def write_source_hash(program: str, crate: str) -> None:
+    crates = [c for c in all_crates(program) if "cli/source-hash" not in c]
     rt_files: list[str] = []
     seen_dirs: set[Path] = set()
     folders = [crate_root(c).parent for c in crates]
@@ -180,7 +186,7 @@ def generate_source_hash() -> None:
     sum_lines.sort(key=lambda s: s.encode("utf-8"))
     final_hash = hashlib.sha256("".join(sum_lines).encode("utf-8")).hexdigest()[:16]
 
-    out_file = RATTLE_DIR / "build/compiler/cli/source-hash/src/lib.rt"
+    out_file = RATTLE_DIR / "build/compiler" / crate / "src/lib.rt"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(f'#! [dialect(Rust)]\npub const HASH: &[u8] = b"{final_hash}";\n'.replace("#! [", "#!["), encoding="utf-8")
     print(f"[gen] wrote {out_file} (hash={final_hash}, {len(rt_files)} .rt files)", file=sys.stderr)

@@ -5,7 +5,7 @@
 # Takes MODE BIN REPOSITORY COMPILER INPUTS OUTPUTS COMMAND FOLDER ARGUMENT.., where INPUTS and OUTPUTS
 # list files. REPOSITORY is Bazel's name for this workspace, which is empty unless another module is the root.
 #
-# FOLDER holds a step's outputs under a hash of the compiler, the arguments and every input. It leaves
+# FOLDER holds a step's outputs under a hash of the proof checker, the arguments and every input. It leaves
 # out the command and the environment, which the rules fix.
 set -euo pipefail
 shopt -s inherit_errexit

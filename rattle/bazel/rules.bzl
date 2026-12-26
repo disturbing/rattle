@@ -63,7 +63,8 @@ def _run_step(ctx, step, extension, arguments, inputs, other_outputs = [], least
     common.add_all(limit_words(ctx))
 
     ctx.actions.run(
-        executable = ctx.executable._rattle,
+        # The proofs read the interfaces, so those come from the checker too.
+        executable = ctx.executable._checker if step == "interface" else ctx.executable._rattle,
         arguments = [common, arguments],
         inputs = inputs,
         outputs = [output] + other_outputs,

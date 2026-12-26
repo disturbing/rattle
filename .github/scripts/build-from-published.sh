@@ -1,5 +1,5 @@
 #!/bin/bash
-# Makes rattle/build/rattle for a pull request that changes the compiler, from the one that main published last.
+# Makes rattle/build/rattle and rattle/build/rattle-checker for a pull request that changes the compiler, from the one that main published last.
 # `toolchain.py fetch` has put that one into rattle/build/seed, beside its AnTT, its image and their manifest.
 #
 # The published compiler builds the whole of this tree's compiler at O3, once. build-rattle.sh would build it five times:
@@ -76,8 +76,12 @@ echo "The compiler, at O3"
 optimize "$seed/rattle" build/stage3 -O3 --profile compiler/cli/rattle/profile.txt
 link "$seed/rattle" build/stage3 rattle --image "$image"
 install build/stage3/rattle build/rattle
+
+if ! ../.github/scripts/keep-checker.sh "$seed"; then
+  build_checker "$seed/rattle"
+fi
 trap - EXIT
 
 rm -rf build/stage{2,3}
 echo "The published compiler built build/rattle. No theorem covers it, and it hasn't built itself."
-sha256sum build/rattle
+sha256sum build/rattle build/rattle-checker

@@ -3,6 +3,7 @@
 
 toolchain.py key                      the name of this commit's compiler
 toolchain.py antt-key                 the name of its AnTT
+toolchain.py checker-key              the name of its proof checker, which has fewer sources (rattle/compiler/cli/checker)
 toolchain.py image-key SHIMS IMPORTS  the name of the image that `rattle link --image` joins the compiler to
 toolchain.py pack COMMIT FOLDER       makes the files of a release from rattle/build, as build-rattle.sh leaves it
 toolchain.py find REPOSITORY FOLDER [--may-be-missing]
@@ -52,11 +53,22 @@ ANTT = [
     "rattle/bootstrap/steps.sh",
 ]
 IMAGE = ANTT + ["rattle/compiler/antt-facade"]
-CRATES = ["compiler/cli/bootstrap", "compiler/cli/rattle", "compiler/antt"]
+CRATES = ["compiler/cli/bootstrap", "compiler/cli/rattle", "compiler/cli/checker", "compiler/antt"]
+CHECKER = "compiler/cli/checker"
+# What the checker is built from under rattle/compiler/, beside the crates below it: the libraries that the listings of
+# tables are computed from (generate_sources in rattle/bootstrap/steps.sh), what the image has, and the optimizer's profile.
+CHECKER_ALSO = [
+    "rattle/compiler/antt-facade",
+    "rattle/compiler/backend/abi/tables",
+    "rattle/compiler/cli/rattle/profile.txt",
+    "rattle/compiler/cli/source-hash",
+    "rattle/compiler/proving/logic-hashes",
+]
 
 # Each file of a release, with what it is unpacked and where the build leaves it, under rattle/.
 FILES = {
     "rattle-linux-x86_64.gz": ("rattle", "build/rattle"),
+    "rattle-checker-linux-x86_64.gz": ("rattle-checker", "build/rattle-checker"),
     "antt-linux-x86_64.gz": ("antt", "build/cargo/release/antt"),
     "image-linux-x86_64.gz": ("image", "build/cargo/x86_64-unknown-linux-musl/release/image"),
 }
@@ -137,18 +149,22 @@ def dependencies(rattle, crate):
     return core + re.findall(r'^ *(?:deps = \[)?"//([^"]*)', text, re.MULTILINE)
 
 
-def check_crates(root, leaving_out):
-    """Fails if the compiler has a crate whose sources the key would leave out."""
-    waiting, seen = list(CRATES), set()
+def crates_below(root, crates):
+    waiting, seen = list(crates), set()
     while waiting:
         crate = waiting.pop()
-        if crate in seen:
-            continue
-        seen.add(crate)
+        if crate not in seen:
+            seen.add(crate)
+            waiting += dependencies(root / "rattle", crate)
+    return seen
+
+
+def check_crates(root, leaving_out):
+    """Fails if the compiler has a crate whose sources the key would leave out."""
+    for crate in sorted(crates_below(root, CRATES)):
         folder = "rattle/" + crate.partition(":")[0]
         if not any(folder.startswith(it + "/") for it in COMPILER) or leaving_out(folder + "/src/lib.rt"):
             raise Wrong(f"the compiler has the crate //{crate}, whose sources toolchain.py leaves out")
-        waiting += dependencies(root / "rattle", crate)
 
 
 def key(roots, leaving_out=lambda path: False, more=(), root=ROOT):
@@ -163,6 +179,20 @@ def key(roots, leaving_out=lambda path: False, more=(), root=ROOT):
 def compiler_key(root=ROOT):
     check_crates(root, is_unread)
     return key(COMPILER, is_unread, root=root)
+
+
+def checker_key(root=ROOT):
+    """Of rattle/compiler/ it has only what the checker is built from. The rest is as in the compiler's key."""
+    crates = {"rattle/" + it.partition(":")[0] for it in crates_below(root, [CHECKER])}
+
+    def leaving_out(path):
+        if is_unread(path):
+            return True
+        if not path.startswith("rattle/compiler/") or any(path == it or path.startswith(it + "/") for it in CHECKER_ALSO):
+            return False
+        return not any(path == f"{it}/BUILD.bazel" or path.startswith(f"{it}/src/") for it in crates)
+
+    return key(COMPILER, leaving_out, more=["checker"], root=root)
 
 
 def image_key(shims, imports, root=ROOT):
@@ -192,6 +222,7 @@ def pack(commit, folder, root=ROOT):
         "format": FORMAT,
         "commit": commit,
         "compiler_key": compiler_key(root),
+        "checker_key": checker_key(root),
         "antt_key": key(ANTT, is_unread, root=root),
         "image_key": image_key(build / "stage2/antt.shims", build / "stage2/rattle.imports", root),
         "files": sums,
@@ -248,8 +279,9 @@ def fetch(repository, tag, manifest_sum, folder, get=download):
 
     take("manifest.json", manifest_sum)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    for name, (unpacked, _) in FILES.items():
-        sums = manifest["files"][name]
+    for name, sums in manifest["files"].items():
+        # A release from before the proof checker was a program of its own has none, and keep-checker.sh says so.
+        unpacked, _ = FILES[name]
         take(name, sums["sha256"])
         with gzip.open(folder / name) as packed, (folder / unpacked).open("wb") as plain:
             shutil.copyfileobj(packed, plain)
@@ -263,6 +295,8 @@ def main(words):
     match words:
         case ["key"]:
             print(compiler_key())
+        case ["checker-key"]:
+            print(checker_key())
         case ["antt-key"]:
             print(key(ANTT, is_unread))
         case ["image-key", shims, imports]:

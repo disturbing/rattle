@@ -242,7 +242,7 @@ class Machine:
         return subprocess.run([str(it) for it in words], stdout=stdout, check=False).returncode
 
     def compiler(self):
-        """Makes this tree's compiler, and gives its path. None if it can't be built."""
+        """Makes this tree's compiler, and gives its path, beside which the proof checker is. None if it can't be built."""
         rattle, seed = Path("rattle/build/rattle"), Path("rattle/build/seed")
         key = subprocess.run([sys.executable, "-I", ".github/scripts/toolchain.py", "key"], capture_output=True, text=True, check=False)
         if key.returncode:
@@ -255,6 +255,7 @@ class Machine:
             if self.run(".github/scripts/build-from-published.sh"):
                 return None
             shutil.copy(rattle, kept)
+            shutil.copy(f"{rattle}-checker", f"{kept}-checker")
         return kept
 
     def __call__(self, riders, names):
@@ -317,8 +318,9 @@ class Machine:
 
     def place(self, compiler):
         rattle = Path("rattle/build/rattle")
-        rattle.unlink(missing_ok=True)
-        shutil.copy(compiler, rattle)
+        for end in ["", "-checker"]:
+            Path(f"{rattle}{end}").unlink(missing_ok=True)
+            shutil.copy(f"{compiler}{end}", f"{rattle}{end}")
 
     def part(self, folder, compiler, is_own, words):
         """Runs these with one compiler, and gives what failed. The folder is for what Bazel says."""

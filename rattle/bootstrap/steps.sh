@@ -63,21 +63,23 @@ build_antt() {
   install -D build/cargo/$musl/release/antt build/cargo/release/antt
 }
 
-# Writes the three crates that are computed from other sources. Their build files do the same.
+# Writes the four crates that are computed from other sources. Their build files do the same.
 generate_sources() {
-  mkdir -p build/compiler/{backend/abi/tables/listings,proving/logic-hashes,cli/source-hash}/src
+  mkdir -p build/compiler/{backend/abi/tables/listings,proving/logic-hashes,cli/source-hash,cli/source-hash/proving}/src
   {
     cat compiler/backend/abi/tables/listings/line.rt
     antt nf --whole --no-cache compiler/backend/abi/tables/assembly/src/Print.antt text | tr -d '"'
   } > build/compiler/backend/abi/tables/listings/src/lib.rt
   hash_logic | compiler/proving/logic-hashes/quote.sh > build/compiler/proving/logic-hashes/src/lib.rt
-  hash_compiler | compiler/cli/source-hash/quote.sh > build/compiler/cli/source-hash/src/lib.rt
+  hash_program compiler/cli/rattle | compiler/cli/source-hash/quote.sh > build/compiler/cli/source-hash/src/lib.rt
+  hash_program compiler/cli/checker | compiler/cli/source-hash/quote.sh > build/compiler/cli/source-hash/proving/src/lib.rt
 }
 
-# Every stage puts this hash in the files that it writes.
-hash_compiler() {
+# hash_program CRATE. Every stage puts the hash of the whole compiler's sources in the files that only a compiler writes,
+# and that of the checker's in those that the checker writes too.
+hash_program() {
   local crate folders=()
-  for crate in $(crates compiler/cli/rattle | grep -v cli/source-hash); do
+  for crate in $(crates "$1" | grep -v cli/source-hash); do
     folders+=("$(dirname "$(root "$crate")")")
     [ ! -d "${crate%:*}/refused" ] || folders+=("${crate%:*}/refused/src")
   done
@@ -213,12 +215,17 @@ compile_with_prover() {
 
 # optimize COMPILER FOLDER [-O3]. It compiles the whole compiler, by default as a dev build.
 optimize() {
-  local crate job jobs=()
-  compile "$1" "$2" compiler/cli/rattle bodies
+  optimize_program "$1" "$2" compiler/cli/rattle "${@:3}"
+}
 
-  for crate in $(crates compiler/cli/rattle); do
+# optimize_program COMPILER FOLDER CRATE [-O3]. The same for any program.
+optimize_program() {
+  local crate job jobs=()
+  compile "$1" "$2" "$3" bodies
+
+  for crate in $(crates "$3"); do
     [ ${#jobs[@]} -lt "$(nproc)" ] || { wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); }
-    optimize_crate "$1" "$2" "$crate" "${@:3}" &
+    optimize_crate "$1" "$2" "$crate" "${@:4}" &
     jobs+=($!)
   done
   for job in "${jobs[@]}"; do wait "$job"; done
@@ -269,4 +276,16 @@ link() {
   require_plain_files "$2/$3.link"
   mv --no-target-directory "$2/$3.link" "$2/$3"
   chmod +x "$2/$3"
+}
+
+# build_checker COMPILER. Builds build/rattle-checker, the program that checks proofs, at O3. The image has to be there.
+# Its bytes depend on COMPILER too, so ../../.github/scripts/build-checker.sh calls this only for sources that no
+# published checker has.
+build_checker() {
+  rm -rf build/checker
+  mkdir -p build/checker
+  optimize_program "$1" build/checker compiler/cli/checker -O3 --profile compiler/cli/rattle/profile.txt
+  link "$1" build/checker checker --image $image
+  install build/checker/checker build/rattle-checker
+  rm -rf build/checker
 }

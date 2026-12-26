@@ -9,7 +9,7 @@ trusted. With `--define checked=record`, each runs as usual and also packs them.
 
 CHECKED_ATTRIBUTES = {
     "_checked": attr.label(default = "//:checked"),
-    "_checked_by": attr.label(default = "//:bootstrapped", allow_single_file = True),
+    "_checked_by": attr.label(default = "//:bootstrapped_checker", allow_single_file = True),
     "_checked_script": attr.label(default = "//bazel:checked.sh", allow_single_file = True),
 }
 

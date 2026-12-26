@@ -1,0 +1,52 @@
+# Copyright 2026 Open Rattle contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+load("//compiler/cli:defs.bzl", "all_sources")
+
+# The proof checker. `//bazel:proofs.bzl` and the interface steps run it, as `//bazel:checker`. Like `rattle_x64_v1` it has
+# `rattle`'s modules, by links to their files, and no verdict of its own.
+rattle_binary(
+    name = "checker",
+    cc_deps = [],
+    const_eval = True,
+    proved = False,
+    tags = ["manual"],
+    threads = 8,
+    deps = [
+        "//compiler/antt",
+        "//compiler/backend/codegen",
+        "//compiler/backend/link/versions:link_versions",
+        "//compiler/base",
+        "//compiler/cli/checker/cli",
+        "//compiler/driver",
+        "//compiler/elaborate",
+        "//compiler/encoding",
+        "//compiler/lemmas/goals:goal_lemmas",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//compiler/pool",
+        "//compiler/proving/known-logic:known_logic",
+        "//compiler/proving/prover",
+        "//compiler/proving/statements",
+        "//compiler/resolve",
+        "//compiler/types",
+        "//library/std",
+    ],
+)
+
+all_sources(
+    name = "sources",
+    crate = "checker.crate",
+    leaving_out = ["//compiler/cli/checker/cli"],
+)
+
+# The hash in the files that both the checker and the compiler write. The compiler's own sources don't count here.
+genrule(
+    name = "source_hash",
+    srcs = [":sources"] + ["//compiler/cli/checker/cli:sources"],
+    outs = ["source.hash"],
+    cmd = "$(location //bazel:hash_sources.sh) $(SRCS) > $@",
+    tools = ["//bazel:hash_sources.sh"],
+    visibility = ["//compiler/cli/source-hash/proving:__pkg__"],
+)

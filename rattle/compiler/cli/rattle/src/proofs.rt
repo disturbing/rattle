@@ -1,7 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! What each proving step reads and writes.
+//! What each proving step reads and writes, but for the verdict. The proof checker has this module too, so it uses no
+//! optimizer and links no program.
 
 ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
 
@@ -17,20 +18,17 @@ use cli::arguments::{Arguments, Step, name_and_path};
 use cli::disk::Summed;
 use cli::header::{self, Kind};
 use cli::steps::{open_summed, whole_crate};
-use cli::{disk, messages, render};
+use cli::{disk, render};
 use driver::{Session, Tests};
 use elaborate::Elaborated;
 use encoding::{Encode, SharedBytes};
 use known_logic::{Files, KnownLogic, Lacks};
-use limits::{CompilationConfig, DEFAULT_STACK_BYTES, DEFAULT_TABLE_SPACE_BYTES};
 use link_versions::Versions;
 use pool::Pool;
 use prover::{
     Answer, Computed, Contracts, Inquiry, Interfaces, Layers, Layouts, Logic, Prover, Selection,
-    Theorem, all_layers,
 };
 use resolve::Expansion;
-use runtime::RuntimeConfig;
 use types::Items;
 
 /// How many questions the `questions` step asks in one check.
@@ -293,7 +291,7 @@ fn ids_of(unit: &codegen::Unit) -> Vec<base::ItemId> {
 }
 
 #[never_panics]
-fn without_sources(errors: Vec<prover::Error>) -> String {
+pub fn without_sources(errors: Vec<prover::Error>) -> String {
     Sources::none().render(&errors)
 }
 
@@ -505,7 +503,7 @@ fn write_theorem(
 
 #[never_panics]
 #[unconfined]
-fn read_theorem(
+pub fn read_theorem(
     arguments: &Arguments<'_>,
     known: &KnownLogic,
     path: &str,
@@ -593,153 +591,6 @@ pub fn typing(arguments: &Arguments<'_>) -> Result<(), String>
     write_theorem(&known, arguments.output, inputs, ids, theorem, &proved)
 }
 
-/// antt compares the MIR in the theorems' files with what they prove.
-#[unconfined]
-pub fn verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    let (prover, known) = start(arguments)?;
-    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
-
-    let verdict = prover
-        .check_program(
-            theorems,
-            &proved,
-            arguments.crate_name,
-            arguments.limits,
-            arguments.uses_avx512,
-        )
-        .map_err(without_sources)?;
-
-    crate::assembly::check_references(&verdict)?;
-    let described = prover
-        .describe_axioms(verdict.axioms())
-        .map_err(without_sources)?;
-    note_limits(verdict.limits())?;
-    note_processor(&verdict)?;
-    let config = arguments.runtime();
-    if !arguments.writes_mir {
-        note_space(config)?;
-    }
-
-    list_axioms(arguments.output, &described)?;
-    let written = if arguments.writes_mir {
-        crate::proved::write_mir(arguments, verdict, ids)
-    } else {
-        crate::proved::write_executable(arguments, &verdict, ids, config, pool)
-    };
-    if let Err(message) = written {
-        disk::remove_old(&disk::axioms_beside(arguments.output))?;
-        return Err(message);
-    }
-    Ok(())
-}
-
-/// All the crates' layers, each crate's interface, and the ids that their steps made.
-#[never_panics]
-#[unconfined]
-fn read_theorems(
-    arguments: &Arguments<'_>,
-    known: &KnownLogic,
-    pool: &Pool,
-) -> Result<(Vec<Theorem>, Vec<StoredInterface>, Ids), String> {
-    let (mut made_from, mut crates, mut proved) = (Vec::new(), Vec::new(), Vec::new());
-    let mut ids = Ids::new();
-    for file in pool.map(
-        &arguments.inputs,
-        |path| read_theorem(arguments, known, path),
-    ) {
-        let (inputs, made, layers, interface) = file?;
-        ids.add_all(made.into_vec())?;
-        made_from.push(inputs);
-        crates.push(layers);
-        proved.push(interface);
-    }
-
-    for (path, inputs) in arguments.inputs.iter().zip(&made_from) {
-        inputs.check_interfaces(path, &made_from)?;
-    }
-    Ok((all_layers(crates), proved, ids))
-}
-
-/// For a program that calls foreign code.
-#[unconfined]
-pub fn conditional_verdict(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String>
-    panics_only_if { AnttMayPanic }
-{
-    let (prover, known) = start(arguments)?;
-    let (theorems, proved, ids) = read_theorems(arguments, &known, pool)?;
-
-    let verdict = prover
-        .check_assuming(theorems, &proved, arguments.crate_name, arguments.limits)
-        .map_err(without_sources)?;
-
-    let described = prover
-        .describe_axioms(verdict.axioms())
-        .map_err(without_sources)?;
-    note_limits(verdict.limits())?;
-    note_space(arguments.runtime())?;
-    crate::hosted::write_executable(arguments, &verdict, ids, &described, pool)
-}
-
-/// This and the notes come before the executable, so that none is left without them.
-#[never_panics]
-#[unconfined]
-fn list_axioms(executable: &str, descriptions: &[String]) -> Result<(), String> {
-    if descriptions.is_empty() {
-        return Ok(());
-    }
-    let list = axioms::list_of_logic(descriptions);
-    disk::write(&disk::axioms_beside(executable), list.as_bytes())?;
-    disk::note(list.trim_end())
-}
-
-/// A contract allows a program to abort at its limits, so smaller ones make the verdict say less.
-#[never_panics]
-#[unconfined]
-fn note_limits(limits: CompilationConfig) -> Result<(), String> {
-    if limits.is_same(CompilationConfig::default()) {
-        return Ok(());
-    }
-    disk::note(&format!(
-        "this verdict is for {}, and the program may abort where it exceeds that",
-        messages::limits(limits)
-    ))
-}
-
-#[never_panics]
-#[unconfined]
-fn note_processor(verdict: &prover::Verdict) -> Result<(), String> {
-    for name in verdict.kept() {
-        disk::note(&format!(
-            "`{}` needs AVX-512, so without `--processor` its body runs and not its machine code",
-            name.as_str()
-        ))?;
-    }
-    if !verdict.uses_avx512() {
-        return Ok(());
-    }
-    disk::note(
-        "this verdict is for `--processor x86-64-v4+vbmi2+vnni+vpopcntdq`, which needs VBMI too, and says nothing of others",
-    )
-}
-
-/// It may also abort where the stack or the tables are full.
-#[never_panics]
-#[unconfined]
-fn note_space(config: RuntimeConfig) -> Result<(), String> {
-    if config.stack_size() >= DEFAULT_STACK_BYTES
-        && config.table_space() >= DEFAULT_TABLE_SPACE_BYTES
-    {
-        return Ok(());
-    }
-    disk::note(&format!(
-        "this verdict is for `--stack-size {} --table-space {}`, and the program may abort where it needs more",
-        config.stack_size(),
-        config.table_space()
-    ))
-}
-
 #[unconfined]
 fn known_logic_of(arguments: &Arguments<'_>) -> Result<(KnownLogic, Vec<Files>), String>
     panics_only_if { AnttMayPanic }
@@ -778,7 +629,7 @@ fn known_logic_of(arguments: &Arguments<'_>) -> Result<(KnownLogic, Vec<Files>),
 
 /// A step calls this before it makes any id that it goes on to use. Each keeps antt's cache beside its output.
 #[unconfined]
-fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
+pub fn start(arguments: &Arguments<'_>) -> Result<(Prover, KnownLogic), String>
     panics_only_if { AnttMayPanic }
 {
     base::start_claims();
