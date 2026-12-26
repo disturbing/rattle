@@ -1,4 +1,4 @@
--- Modified by d-rattle: section 1 has each type once.
+-- Modified by d-rattle: section 1 has each type once, and the encoders can be named and unfolded elsewhere.
 
 -- The binary format, after section 5. A module has one memory and one table, and exports every
 -- function of its own as `f0`, `f1` and so on, the memory as `m` and the globals as `g0`, `g1` and
@@ -31,55 +31,55 @@ abbrev Bytes : Type 0
 Bytes = List ℕ
 
 -- Every integer is LEB128 in its shortest form (`Wasm.Leb`, which proves that it decodes back).
-pub number : ℕ → Bytes
+unfoldable pub number : ℕ → Bytes
 number = u32
 
-abbrev vector : (count : ℕ) → Bytes → Bytes
+abbrev pub vector : (count : ℕ) → Bytes → Bytes
 vector count items = number count ++ items
 
-ty_code : ValueTy → ℕ
+unfoldable pub ty_code : ValueTy → ℕ
 ty_code (int i32) = 0x7f
 ty_code (int i64) = 0x7e
 ty_code (float f32) = 0x7d
 ty_code (float f64) = 0x7c
 
-tys : List ValueTy → Bytes
+unfoldable pub tys : List ValueTy → Bytes
 tys [] = []
 tys (ty ∷ rest) = ty_code ty ∷ tys rest
 
 -- How many locals in a row have one type, and the type.
-abbrev Run : Type 0
+abbrev pub Run : Type 0
 Run = ℕ × ValueTy
 
-with_local : ValueTy → List Run → List Run
+unfoldable pub with_local : ValueTy → List Run → List Run
 with_local ty [] = [ (1, ty) ]
 with_local ty ((count, next) ∷ rest) =
     cond (same_ty ty next) ((suc count, next) ∷ rest) ((1, ty) ∷ (count, next) ∷ rest)
 
 -- A function declares its locals in runs that are as long as possible. (Added by d-rattle.)
-runs_of : List ValueTy → List Run
+unfoldable pub runs_of : List ValueTy → List Run
 runs_of [] = []
 runs_of (ty ∷ rest) = with_local ty (runs_of rest)
 
-local_groups : List Run → Bytes
+unfoldable pub local_groups : List Run → Bytes
 local_groups [] = []
 local_groups ((count, ty) ∷ rest) = number count ++ ty_code ty ∷ local_groups rest
 
-function_type : FunctionType → Bytes
+unfoldable pub function_type : FunctionType → Bytes
 function_type it =
     0x60 ∷ vector (length it.parameters) (tys it.parameters)
     ++ vector (length it.results) (tys it.results)
 
-is_signed : Sign → ℕ
+unfoldable pub is_signed : Sign → ℕ
 is_signed signed = 0
 is_signed unsigned = 1
 
-unary_code : UnaryOp → ℕ
+unfoldable pub unary_code : UnaryOp → ℕ
 unary_code clz = 0
 unary_code ctz = 1
 unary_code popcnt = 2
 
-binary_code : BinaryOp → ℕ
+unfoldable pub binary_code : BinaryOp → ℕ
 binary_code add = 3
 binary_code sub = 4
 binary_code mul = 5
@@ -93,7 +93,7 @@ binary_code (shr s) = 14 + is_signed s
 binary_code rotl = 16
 binary_code rotr = 17
 
-compare_code : Comparison → ℕ
+unfoldable pub compare_code : Comparison → ℕ
 compare_code eq = 1
 compare_code ne = 2
 compare_code (lt s) = 3 + is_signed s
@@ -101,11 +101,11 @@ compare_code (gt s) = 5 + is_signed s
 compare_code (le s) = 7 + is_signed s
 compare_code (ge s) = 9 + is_signed s
 
-base : Ty → (of_i32 of_i64 : ℕ) → ℕ
+unfoldable pub base : Ty → (of_i32 of_i64 : ℕ) → ℕ
 base i32 a _ = a
 base i64 _ b = b
 
-load_code : Ty → Width → Sign → ℕ
+unfoldable pub load_code : Ty → Width → Sign → ℕ
 load_code i32 bits32 _ = 0x28
 load_code i32 bits8 s = 0x2c + is_signed s
 load_code i32 _ s = 0x2e + is_signed s
@@ -114,7 +114,7 @@ load_code i64 bits8 s = 0x30 + is_signed s
 load_code i64 bits16 s = 0x32 + is_signed s
 load_code i64 bits32 s = 0x34 + is_signed s
 
-store_code : Ty → Width → ℕ
+unfoldable pub store_code : Ty → Width → ℕ
 store_code i32 bits8 = 0x3a
 store_code i32 bits16 = 0x3b
 store_code i32 _ = 0x36
@@ -123,15 +123,15 @@ store_code i64 bits16 = 0x3d
 store_code i64 bits32 = 0x3e
 store_code i64 bits64 = 0x37
 
-numbers : List ℕ → Bytes
+unfoldable pub numbers : List ℕ → Bytes
 numbers [] = []
 numbers (n ∷ rest) = number n ++ numbers rest
 
-little_endian : (size bits : ℕ) → Bytes
+unfoldable pub little_endian : (size bits : ℕ) → Bytes
 little_endian zero _ = []
 little_endian (suc size) bits = bits % 256 ∷ little_endian size (bits / 256)
 
-float_unary_code : FloatUnaryOp → ℕ
+unfoldable pub float_unary_code : FloatUnaryOp → ℕ
 float_unary_code abs = 0
 float_unary_code neg = 1
 float_unary_code ceil = 2
@@ -140,7 +140,7 @@ float_unary_code trunc = 4
 float_unary_code nearest = 5
 float_unary_code sqrt = 6
 
-float_binary_code : FloatBinaryOp → ℕ
+unfoldable pub float_binary_code : FloatBinaryOp → ℕ
 float_binary_code plus = 7
 float_binary_code minus = 8
 float_binary_code times = 9
@@ -149,7 +149,7 @@ float_binary_code minimum = 11
 float_binary_code maximum = 12
 float_binary_code copysign = 13
 
-float_compare_code : FloatComparison → ℕ
+unfoldable pub float_compare_code : FloatComparison → ℕ
 float_compare_code equal = 0
 float_compare_code unequal = 1
 float_compare_code less = 2
@@ -157,11 +157,11 @@ float_compare_code greater = 3
 float_compare_code at_most = 4
 float_compare_code at_least = 5
 
-float_base : FloatTy → (of_f32 of_f64 : ℕ) → ℕ
+unfoldable pub float_base : FloatTy → (of_f32 of_f64 : ℕ) → ℕ
 float_base f32 a _ = a
 float_base f64 _ b = b
 
-conversion : Conversion → Bytes
+unfoldable pub conversion : Conversion → Bytes
 conversion wrap_i64 = [ 0xa7 ]
 conversion (extend_i32 s) = [ 0xac + is_signed s ]
 conversion (extend_low i32 bits8) = [ 0xc0 ]
@@ -179,7 +179,7 @@ conversion (to_int f64) = [ 0xbd ]
 conversion (to_float f32) = [ 0xbe ]
 conversion (to_float f64) = [ 0xbf ]
 
-constant : Value → Bytes
+unfoldable pub constant : Value → Bytes
 constant (i32_of bits) = 0x41 ∷ s32 bits
 constant (i64_of bits) = 0x42 ∷ s64 bits
 constant (float_of f32 bits) = 0x43 ∷ little_endian 4 bits
@@ -188,7 +188,7 @@ constant (float_of f64 bits) = 0x44 ∷ little_endian 8 bits
 -- `types` finds a type's number.
 mod _ (types : FunctionType → ℕ) where
   -- A type with parameters or several results goes by its number, which is a signed LEB128 there.
-  block_type : FunctionType → Bytes
+  unfoldable pub block_type : FunctionType → Bytes
   block_type type = elim type.parameters [
     | [] ↦ elim type.results [
       | [] ↦ [ 0x40 ]
@@ -197,8 +197,8 @@ mod _ (types : FunctionType → ℕ) where
     | _ ∷ _ ↦ s33 (types type)
   ]
 
-  mutual
-    instr : Instr → Bytes
+  unfoldable mutual
+    pub instr : Instr → Bytes
     instr unreachable = [ 0x00 ]
     instr nop = [ 0x01 ]
     instr (block type body) = 0x02 ∷ block_type type ++ code body ++ [ 0x0b ]
@@ -239,59 +239,59 @@ mod _ (types : FunctionType → ℕ) where
     instr (label _ _ _ _) = [ 0xff ]  -- no module has these
     instr (frame _ _ _ _) = [ 0xff ]
 
-    code : Code → Bytes
+    pub code : Code → Bytes
     code done = []
     code (first ⨾ rest) = instr first ++ code rest
 
-  function_body : Function → Bytes
+  unfoldable pub function_body : Function → Bytes
   function_body f =
       let runs = runs_of f.locals in
       let body = vector (length runs) (local_groups runs) ++ code f.body ++ [ 0x0b ] in
       number (length body) ++ body
 
-  bodies : List Function → Bytes
+  unfoldable pub bodies : List Function → Bytes
   bodies [] = []
   bodies (f ∷ rest) = function_body f ++ bodies rest
 
-section : (id : ℕ) → Bytes → Bytes
+unfoldable pub section : (id : ℕ) → Bytes → Bytes
 section id body = id ∷ number (length body) ++ body
 
-function_types : List FunctionType → Bytes
+unfoldable pub function_types : List FunctionType → Bytes
 function_types [] = []
 function_types (type ∷ rest) = function_type type ++ function_types rest
 
 -- Every type that a module names, maybe more than once.
-mutual
-  instr_names : Instr → List FunctionType
+unfoldable mutual
+  pub instr_names : Instr → List FunctionType
   instr_names (block type body) = type ∷ code_names body
   instr_names (loop type body) = type ∷ code_names body
   instr_names (if type on_true on_false) = type ∷ code_names on_true ++ code_names on_false
   instr_names (call_indirect type) = [ type ]
   instr_names _ = []
 
-  code_names : Code → List FunctionType
+  pub code_names : Code → List FunctionType
   code_names done = []
   code_names (first ⨾ rest) = instr_names first ++ code_names rest
 
-own_types : List Function → List FunctionType
+unfoldable pub own_types : List Function → List FunctionType
 own_types [] = []
 own_types (f ∷ rest) = f.type ∷ own_types rest
 
-body_names : List Function → List FunctionType
+unfoldable pub body_names : List Function → List FunctionType
 body_names [] = []
 body_names (f ∷ rest) = code_names f.body ++ body_names rest
 
-type_index : (start : ℕ) → List FunctionType → FunctionType → ℕ
+unfoldable pub type_index : (start : ℕ) → List FunctionType → FunctionType → ℕ
 type_index start [] _ = start
 type_index start (found ∷ rest) type =
     cond (same_type found type) start (type_index (suc start) rest type)
 
-is_among : List FunctionType → FunctionType → Bool
+unfoldable pub is_among : List FunctionType → FunctionType → Bool
 is_among [] _ = false
 is_among (found ∷ rest) type = cond (same_type found type) true (is_among rest type)
 
 -- Each type once, in the order of their first uses. `before` has those that are listed already.
-distinct : (before : List FunctionType) → List FunctionType → List FunctionType
+unfoldable pub distinct : (before : List FunctionType) → List FunctionType → List FunctionType
 distinct _ [] = []
 distinct before (type ∷ rest) =
     cond (is_among before type) (distinct before rest) (type ∷ distinct (type ∷ before) rest)

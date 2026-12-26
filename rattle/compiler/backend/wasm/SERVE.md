@@ -25,8 +25,13 @@ build that still runs. It writes only in FOLDER and at the output that a request
 First line, before any request:
 
 ```json
-{"protocol":1,"compiler":"rattle 3cc1b430feed02bf","ready":true}
+{"protocol":1,"compiler":"rattle 3cc1b430feed02bf",
+ "fields":["id","do","sources","output","level","kind","main","crates","after","module","checks","callers"],"ready":true}
 ```
+
+`fields` has each field that a request to build may have. So a host can work with an older and a newer compiler, and leave
+out what this one doesn't know. If `fields` is missing, the compiler is older than it, and may not know `callers`. The
+fields inside `module` and `crates` aren't in it.
 
 ## Build
 
@@ -51,10 +56,12 @@ First line, before any request:
 - `level`: `dev` or `o3`. The answer repeats it. With `canonical_nans`, both levels are to compute equal results.
 - `checks`: the crates whose overflow, bad index and division by zero panic with their place, whatever their dialect, or
   `["all"]` for each crate but the library's. None if left out. Another list starts the session's crates over. (`--checks`)
+- `callers`: the crates whose panics say first which line called into them, in the same form. Another list starts the
+  session's crates over. (`--callers`)
 - `after`: `true` to wait for the build that runs instead of cancelling it (see Cancel).
 
 A field that this version doesn't know is refused by its name, also inside `module` and `crates`. So a newer host notices
-an older compiler.
+an older compiler, if it hasn't looked at `fields`.
 
 Every file is read again and compared by content. Nothing goes by times or paths.
 

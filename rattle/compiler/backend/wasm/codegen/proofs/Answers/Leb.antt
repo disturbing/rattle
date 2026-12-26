@@ -1,0 +1,102 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod Leb {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
+use Rattle.wasm32.crate.needs {𝓁} as goal
+from Rattle.wasm32.crate.proofs.LebLaws use
+    negative_is_wide, negative_last, negative_round, positive_last, positive_round, still_fits,
+    unsigned_last, unsigned_round
+use Wasm.Leb as L
+from native.List use lengths
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub leb-unsigned_leb-returns-then-n-lt128 : goal.leb-unsigned_leb-returns-then-n-lt128-goal
+leb-unsigned_leb-returns-then-n-lt128 known =
+    let last =
+      unsigned_last known.loop-left.left known.loop-left.n known.loop-left-test.is
+        known.if-n-lt128.is in
+    known.push.ensures.value
+    ∙ ap (λ it. known.loop-left.out ++ it) (sym last)
+    ∙ known.loop-left.invariant
+
+pub leb-unsigned_leb-loop-left-preserved : goal.leb-unsigned_leb-loop-left-preserved-goal
+leb-unsigned_leb-loop-left-preserved known =
+    let round =
+      unsigned_round known.loop-left.left known.loop-left.n known.loop-left-test.is
+        known.if-n-lt128.is in
+    grind (usual, append_assoc, round, known.loop-left.invariant)
+
+pub leb-unsigned_leb-returns : goal.leb-unsigned_leb-returns-goal
+unfolding L.unsigned_leb
+leb-unsigned_leb-returns known = grind (usual, append-nil)
+
+pub leb-signed_leb-returns-then-below-le64 : goal.leb-signed_leb-returns-then-below-le64-goal
+leb-signed_leb-returns-then-below-le64 known narrow inside =
+    let (fits, fits_in, whole) = known.loop-left.invariant.1 narrow inside in
+    let bound : 2 ^ known.loop-left.width ≡ known.power.result = grind usual in
+    let half : 2 ^ (known.loop-left.width - 1) ≡ known.power-2.result = grind usual in
+    let last =
+      negative_last known.loop-left.left known.loop-left.width known.loop-left.bits
+        known.loop-left-test.is fits_in (grind usual) (grind usual) in
+    grind (usual, last, whole, bound)
+
+pub leb-signed_leb-returns-then-bits-lt64 : goal.leb-signed_leb-returns-then-bits-lt64-goal
+leb-signed_leb-returns-then-bits-lt64 known narrow inside =
+    let (fits, fits_in, whole) = known.loop-left.invariant.1 narrow inside in
+    let half : 2 ^ (known.loop-left.width - 1) ≡ known.power-2.result = grind usual in
+    let last =
+      positive_last known.loop-left.left known.loop-left.width known.loop-left.bits
+        known.loop-left-test.is (grind usual) known.if-bits-lt64.is in
+    grind (usual, last, whole)
+
+pub leb-signed_leb-returns : goal.leb-signed_leb-returns-goal
+unfolding L.signed_leb
+leb-signed_leb-returns known narrow inside =
+    let (_, _, whole) = known.loop-left.invariant.1 narrow inside in
+    grind (usual, append-nil, whole)
+
+pub leb-signed_leb-loop-left-preserved : goal.leb-signed_leb-loop-left-preserved-goal
+leb-signed_leb-loop-left-preserved known = (grind (usual, lengths, known.loop-left.invariant.0),
+    λ narrow inside.
+      let (fits, fits_in, whole) = known.loop-left.invariant.1 narrow inside in
+      let left = known.loop-left.left in
+      let width = known.loop-left.width in
+      let bits = known.loop-left.bits in
+      let bound : 2 ^ width ≡ known.power.result = grind usual in
+      let half : 2 ^ (width - 1) ≡ known.power-2.result = grind usual in
+      elim known.if-power-bits.branch [
+        | inl way ↦
+            let negative : 2 ^ (width - 1) ≤ bits = grind usual in
+            let far : 64 < 2 ^ width - bits = grind usual in
+            let round = negative_round left width bits known.loop-left-test.is negative far in
+            let still =
+              still_fits width bits (negative_is_wide width bits fits_in negative far) fits_in in
+            grind (usual, append_assoc, round, still, whole)
+        | inr way ↦
+            let positive : bits < 2 ^ (width - 1) = grind usual in
+            let large : 64 ≤ bits = grind usual in
+            let round = positive_round left width bits known.loop-left-test.is positive large in
+            let still = still_fits width bits (omega (large, positive)) fits_in in
+            grind (usual, append_assoc, round, still, whole)
+      ])
+
+pub leb-u32-returns : goal.leb-u32-returns-goal
+unfolding L.u32
+leb-u32-returns known = grind usual
+
+pub leb-s32-returns : goal.leb-s32-returns-goal
+unfolding L.s32
+leb-s32-returns known = grind usual
+
+pub leb-s33-returns : goal.leb-s33-returns-goal
+unfolding L.s33
+leb-s33-returns known = grind usual
+
+pub leb-s64-returns : goal.leb-s64-returns-goal
+unfolding L.s64
+leb-s64-returns known = grind usual

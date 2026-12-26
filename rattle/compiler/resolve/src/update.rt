@@ -15,6 +15,7 @@ mod dependents;
 mod difference;
 mod file;
 mod moved;
+mod numbers;
 
 ghost { from Rattle.resolve.specs.Terms use HasItem };
 ghost { from RattleLemmas.Options use IfSome };
@@ -368,17 +369,22 @@ impl<'s> Contents<'s> {
     }
 
     fn of(source: Source<'s>) -> Option<Self> {
+        Contents::of_items(source, source.items())
+    }
+
+    /// Of some of the source's items.
+    fn of_items(source: Source<'s>, items: Vec<syntax::ItemIn<'s>>) -> Option<Self> {
         let mut contents = Contents {
             functions: Vec::new(),
             others: Vec::new(),
         };
-        contents.add_all(source)?;
+        contents.add_all(source, items)?;
         Some(contents)
     }
 
-    fn add_all(&mut self, source: Source<'s>) -> Option<()> {
+    fn add_all(&mut self, source: Source<'s>, items: Vec<syntax::ItemIn<'s>>) -> Option<()> {
         let mut walk = crate::collect::nested::Nested::new(
-            source.items(),
+            items,
             (source.module(), None, true),
         );
         while let Some(origin) = walk.next() {

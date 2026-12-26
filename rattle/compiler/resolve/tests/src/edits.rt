@@ -4,9 +4,10 @@
 //! Editing one piece of a crate's text.
 
 use crate::fixture::{accepted, app, core, id, resolve_source};
-use base::{ItemId, Span};
+use base::{ItemId, KeyFilter, Span};
+use limits::EffortConfig;
 use pool::Pool;
-use resolve::{Changes, Definitions, Interface, Location, Source};
+use resolve::{Bounded, Changes, Definitions, Interface, Location, Setup, Source, resolve_from};
 
 const BEFORE: &str = "
     use inner::imported;
@@ -103,6 +104,41 @@ fn updates_file(from: &str, to: &str) -> bool {
     is_updated
 }
 
+/// The same for resolving only what is new, from `before`. It says what that touches.
+fn adds_to(before: &str, edits: &[(&str, &str)]) -> Option<Changes> {
+    let mut text = String::from(before);
+    for (from, to) in edits {
+        assert!(text.contains(from));
+        text = text.replace(from, to);
+    }
+    let (old_file, new_file) = (
+        crate::fixture::parsed(before),
+        crate::fixture::parsed(&text),
+    );
+
+    let mut resolved = resolve_source("app", source(&old_file), &[core()]);
+    let updated = resolved.definitions.add_items(
+        source(&old_file),
+        &spans(&resolved.locations),
+        source(&new_file),
+        &Pool::new(1),
+    );
+    let Some((changes, locations)) = updated else {
+        assert_same_items(&resolved.definitions, &app(before));
+        return None;
+    };
+
+    let clean = resolve_source("app", source(&new_file), &[core()]);
+    assert!(clean.errors.is_empty());
+    assert_same_items(&resolved.definitions, &clean.definitions);
+    assert!(spans(&locations) == spans(&clean.locations));
+    Some(changes)
+}
+
+fn adds(edits: &[(&str, &str)]) -> bool {
+    adds_to(BEFORE, edits).is_some()
+}
+
 /// The same for a crate that depends on the edited one. It says whether its own interface may change.
 fn update_dependency(from: &str, to: &str) -> Option<bool> {
     let (library, user) = (
@@ -184,6 +220,36 @@ fn a_file_resolves_alone_unless_other_headers_could_tell() {
     assert!(!updates_file("count: u8", "count: *const u8"));
     assert!(!updates_file("count: u8", "count: Tally"));
     assert!(!updates_file("// item", "impl Show for Tree {}"));
+}
+
+#[test]
+fn new_items_resolve_alone_while_bodies_change() {
+    let new = ("// item", "struct New; impl Show for New {} fn added(x: New) {}");
+    assert!(adds(&[new]));
+    assert!(adds(&[new, ("fn other(x: u8) {}", "fn other(x: u8) { let y = x; }")]));
+    assert!(adds(&[new, ("fn size(&self) {}", "fn size(&self) { let y = 1; }")]));
+    assert!(adds(&[new, ("fn imported() {}", "fn imported() { let y = 1; }")]));
+    assert!(adds(&[
+        ("mod inner {", "struct New; mod inner {"),
+        ("fn depth(&self) {}", "fn depth(&self) { let y = 1; }"),
+        ("fn grow(tree: Tree) {}", "fn grow(tree: Tree) { let y = 1; }"),
+    ]));
+}
+
+#[test]
+fn new_items_do_not_resolve_alone_if_more_than_bodies_changes() {
+    let new = ("// item", "struct New;");
+    assert!(!adds(&[new, ("x: u8", "x: u16")]));
+    assert!(!adds(&[new, ("count: u8", "count: u16")]));
+    assert!(!adds(&[new, ("type Out = bool", "type Out = u8")]));
+    assert!(!adds(&[new, ("fn depth(&self) {}", "fn depth(&self) {} fn more(&self) {}")]));
+    assert!(!adds(&[new, ("fn other(x: u8) {}", "fn other(x: u8) { struct Inside; }")]));
+    assert!(!adds(&[("// item", "fn added() {}"), ("use inner", "struct New; use inner")]));
+
+    let constant = "const fn one() -> u8 { 1 } const ONE: u8 = 1; // item";
+    assert!(adds_to(constant, &[new]).is_some());
+    assert!(adds_to(constant, &[new, ("{ 1 }", "{ 2 }")]).is_none());
+    assert!(adds_to(constant, &[new, ("= 1", "= 2")]).is_none());
 }
 
 #[test]
@@ -332,4 +398,76 @@ fn another_file_may_implement_a_trait_that_is_not_back_yet() {
         edited(&old_file),
         edited(&new_file)
     ));
+}
+
+/// Checks that giving constants other numbers gives what a clean build does, or else changes nothing.
+fn renumbers(edits: &[(&str, &str)]) -> bool {
+    let before = "
+        const LONG: usize = 3; const READ: usize = 2; pub const FAR: i8 = -4 + 1; const NEXT: usize = NAMED + 1;
+        const NAMED: usize = 8; const WIDE: u128 = 1; const PAIR: (u8,) = (1,); const YES: bool = true; const HALF: f32 = 0.5;
+        mod inner { pub const DEEP: u8 = 1; }
+        struct Own; impl Own { const OF: usize = 6; }
+        struct Array([u8; READ]);
+        fn body() -> usize { LONG }
+    ";
+    let mut text = String::from(before);
+    for (from, to) in edits {
+        assert!(text.contains(from));
+        text = text.replace(from, to);
+    }
+    let (old_file, new_file) = (
+        crate::fixture::parsed(before),
+        crate::fixture::parsed(&text),
+    );
+
+    let mut resolved = resolve_from(
+        Setup {
+            loaded: None,
+            asked: &KeyFilter::for_items(100),
+        },
+        &Pool::new(1),
+        "app",
+        &[source(&old_file)],
+        &[core()],
+        None,
+        Bounded::new(),
+        &[],
+        EffortConfig::default(),
+    );
+    assert!(resolved.errors.is_empty());
+    let updated = resolved.definitions.update_numbers(
+        source(&old_file),
+        &spans(&resolved.locations),
+        source(&new_file),
+    );
+    let Some((_, locations)) = updated else {
+        assert_same_items(&resolved.definitions, &app(before));
+        return false;
+    };
+
+    let clean = resolve_source("app", source(&new_file), &[core()]);
+    assert!(clean.errors.is_empty());
+    assert_same_items(&resolved.definitions, &clean.definitions);
+    assert!(spans(&locations) == spans(&clean.locations));
+    true
+}
+
+#[test]
+fn a_constant_that_no_header_reads_gets_another_number_in_place() {
+    assert!(renumbers(&[("= 3", "= 4")]));
+    assert!(renumbers(&[("= 3", "= (4 + 1) * 2"), ("{ LONG }", "{ LONG + 1 }")]));
+    assert!(renumbers(&[("-4 + 1", "-128"), ("DEEP: u8 = 1", "DEEP: u8 = 255")]));
+    assert!(renumbers(&[("= true", "= false"), ("= 0.5", "= -1.5")]));
+
+    assert!(!renumbers(&[("READ: usize = 2", "READ: usize = 5")]));
+    assert!(!renumbers(&[("= 3", "= 4"), ("READ: usize = 2", "READ: usize = 5")]));
+    assert!(!renumbers(&[("NAMED: usize = 8", "NAMED: usize = 9")]));
+    assert!(!renumbers(&[("= 3", "= READ")]));
+    assert!(!renumbers(&[("NAMED + 1", "7")]));
+    assert!(!renumbers(&[("-4 + 1", "-129")]));
+    assert!(!renumbers(&[("OF: usize = 6", "OF: usize = 7")]));
+    assert!(!renumbers(&[("(1,)", "(2,)")]));
+    assert!(!renumbers(&[("DEEP: u8 = 1", "DEEP: u16 = 1")]));
+    assert!(!renumbers(&[("DEEP: u8 = 1", "DEEP: u8 = 2"), ("pub const FAR", "const FAR")]));
+    assert!(!renumbers(&[("u128 = 1", "u128 = 0x1_0000_0000_0000_0000")]));
 }

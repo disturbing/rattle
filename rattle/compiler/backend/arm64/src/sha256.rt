@@ -4,6 +4,7 @@
 //! Apple Silicon ad-hoc `LC_CODE_SIGNATURE` SuperBlob builder.
 //! Produces deterministic, kernel-accepted arm64 Mach-O signatures without invoking `codesign`.
 
+use ::fields::{WORD, fit};
 pub use ::sha256::sha256;
 
 fn push_be32(out: &mut Vec<u8>, v: u32) {
@@ -31,11 +32,14 @@ pub fn signature_size(code_limit: u64) -> u64 {
 /// Build the exact Apple Silicon ad-hoc linker-signed (`CS_ADHOC | CS_LINKER_SIGNED = 0x20002`)
 /// `LC_CODE_SIGNATURE` SuperBlob over `binary[0..code_limit]`.
 #[partial]
-pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64) -> Vec<u8> {
+pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64) -> Result<Vec<u8>, String> {
     let n_code = code_limit.wrapping_add(16383) >> 14;
     let cd_ident_off: u32 = 88;
     let cd_hash_off: u32 = cd_ident_off.wrapping_add(IDENT.len() as u32);
-    let cd_len: u32 = cd_hash_off.wrapping_add((n_code as u32).wrapping_mul(32));
+    let cd_size = (cd_hash_off as u64).wrapping_add(n_code.wrapping_mul(32));
+    let cd_len = fit(cd_size, WORD, "the size of the signature")?;
+    let page_count = fit(n_code, WORD, "the number of signed pages")?;
+    let signed_len = fit(code_limit, WORD, "the size of the signed part")?;
     let sb_len: u32 = 20u32.wrapping_add(cd_len);
     let padded = signature_size(code_limit) as usize;
 
@@ -55,8 +59,8 @@ pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64)
     push_be32(&mut out, cd_hash_off);
     push_be32(&mut out, cd_ident_off);
     push_be32(&mut out, 0); // nSpecialSlots
-    push_be32(&mut out, n_code as u32);
-    push_be32(&mut out, code_limit as u32);
+    push_be32(&mut out, page_count);
+    push_be32(&mut out, signed_len);
     out.push(32); // hashSize = SHA256
     out.push(2); // hashType = CS_HASHTYPE_SHA256
     out.push(0); // platform
@@ -87,5 +91,5 @@ pub fn build_code_signature(binary: &[u8], code_limit: u64, exec_seg_limit: u64)
     while out.len() < padded {
         out.push(0);
     }
-    out
+    Ok(out)
 }

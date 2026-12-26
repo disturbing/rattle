@@ -1,0 +1,163 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `close` writes what goes into the holes apart, and then puts each part in its place.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wasm32.crate.proofs.HoleLaws use reaches
+from Rattle.wasm32.specs.Closing use all_inside, ends_from
+from Rattle.wasm32.specs.Holes use Bytes, InOrder, filled_from
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil
+from RattleLemmas.Quantifiers use All
+use Wasm.Encoder as E
+from Wasm.Step use same_type
+from Wasm.Syntax use FunctionType
+from native.List use drop, get_elem?, length, length-append, lengths, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+pub first_left : {A : Type 0} (at : ℕ) (xs : List A) {x : A} {rest : List A}
+    → drop at xs ≡ x ∷ rest
+    → (get_elem? xs at ≡ some x) × (drop (at + 1) xs ≡ rest)
+first_left zero [] is = absurd (cc is)
+first_left zero (_ ∷ _) is = (cc is, cc is)
+first_left (suc _) [] is = absurd (cc is)
+first_left (suc at) (_ ∷ xs) is =
+    let (first, after) = first_left at xs is in
+    let same : suc at + 1 ≡ suc (at + 1) = omega in (first, rw same after)
+
+pub just_added : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+just_added [] _ = refl
+just_added (_ ∷ xs) x = just_added xs x
+
+pub number_of_map : {A : Type 0} (f : A → ℕ) (xs : List A) (at : ℕ)
+    → elim (get_elem? (map f xs) at) [ some it ↦ it | none ↦ 0 ]
+      ≡ elim (get_elem? xs at) [ some it ↦ f it | none ↦ 0 ]
+number_of_map _ [] _ = refl
+number_of_map _ (_ ∷ _) zero = refl
+number_of_map f (_ ∷ xs) (suc at) = number_of_map f xs at
+
+take_first : (xs more : Bytes) → take (length xs) (xs ++ more) ≡ xs
+take_first [] _ = refl
+take_first (x ∷ xs) more = ap (λ it. x ∷ it) (take_first xs more)
+
+drop_first : (xs more : Bytes) → drop (length xs) (xs ++ more) ≡ more
+drop_first [] _ = refl
+drop_first (_ ∷ xs) more = drop_first xs more
+
+drop_none : (at : ℕ) → drop {A = ℕ} at [] ≡ []
+drop_none zero = refl
+drop_none (suc _) = refl
+
+drop_more : (first next : ℕ) (xs : Bytes) → drop (first + next) xs ≡ drop next (drop first xs)
+drop_more zero next xs = let same : 0 + next ≡ next = omega in rw same refl
+drop_more (suc first) next [] =
+    let same : suc first + next ≡ suc (first + next) = omega in rw same (sym (drop_none next))
+drop_more (suc first) next (_ ∷ xs) =
+    let same : suc first + next ≡ suc (first + next) = omega in rw same (drop_more first next xs)
+
+-- ---- Numbers of types
+
+pub index_is_small : (start : ℕ) (types : List FunctionType) (ty : FunctionType)
+    → E.type_index start types ty ≤ start + length types
+unfolding E.type_index
+index_is_small start [] _ = omega
+index_is_small start (found ∷ rest) ty =
+    by (index_is_small (suc start) rest ty) (same_type found ty)
+  where
+    by :
+        E.type_index (suc start) rest ty ≤ suc start + length rest
+        → (b : Bool) → cond b start (E.type_index (suc start) rest ty) ≤ start + suc (length rest)
+    by _ true = omega
+    by later false = omega later
+
+-- ---- Parts
+
+mod _ {Hole : Type 0} (inside : Hole → Bytes) where
+  -- The part of the next hole, and those that are left.
+  pub next_part : (start : ℕ) (numbers : Bytes) (at : ℕ) (hole : Hole) (rest : List (ℕ × Hole))
+      → drop start numbers ≡ all_inside inside ((at, hole) ∷ rest)
+      → (take (length (inside hole)) (drop start numbers) ≡ inside hole)
+        × (drop (start + length (inside hole)) numbers ≡ all_inside inside rest)
+  next_part start numbers at hole rest is =
+      (rw is (take_first (inside hole) (all_inside inside rest)),
+        drop_more start (length (inside hole)) numbers
+          ∙ rw is (drop_first (inside hole) (all_inside inside rest)))
+
+  pub all_inside-length :
+      {IsGood : Hole → Type 0} (from : ℕ) (bytes : Bytes) (holes : List (ℕ × Hole))
+      → InOrder IsGood from (length bytes) holes
+      → length (filled_from inside from bytes holes) + from
+        ≡ length bytes + length (all_inside inside holes)
+  all_inside-length from bytes [] is = grind (lengths, is)
+  all_inside-length from bytes ((at, hole) ∷ rest) (before, _, after) =
+      let later = all_inside-length at bytes rest after in
+      let is_inside = reaches inside at (length bytes) rest after in
+      grind (lengths, later, is_inside, before)
+
+  pub all_good : {IsGood : Hole → Type 0} (from size : ℕ) (holes : List (ℕ × Hole))
+      → InOrder IsGood from size holes
+      → All (λ it. IsGood it.1) holes
+  all_good _ _ [] _ = All-nil _
+  all_good {IsGood} _ size ((at, hole) ∷ rest) (_, good, after) =
+      All-cons (λ it. IsGood it.1) (at, hole) rest good (all_good at size rest after)
+
+  -- A step of the first loop: what goes into one more hole, and where it ends.
+  pub one_more :
+      (numbers new : Bytes) (ends : List ℕ) (at : ℕ) (hole : Hole) (rest : List (ℕ × Hole))
+      {all : Bytes} {all_ends : List ℕ}
+      → new ≡ numbers ++ inside hole
+      → numbers ++ all_inside inside ((at, hole) ∷ rest) ≡ all
+      → ends ++ ends_from inside (length numbers) ((at, hole) ∷ rest) ≡ all_ends
+      → (new ++ all_inside inside rest ≡ all)
+        × ((ends ++ [ length new ]) ++ ends_from inside (length new) rest ≡ all_ends)
+  one_more numbers new ends at hole rest is so_far so_far_ends =
+      let size : length new ≡ length numbers + length (inside hole) =
+        ap length is ∙ length-append numbers (inside hole) in
+      (rw is (append_assoc numbers (inside hole) (all_inside inside rest)) ∙ so_far,
+        rw size (
+            append_assoc ends [ length numbers + length (inside hole) ]
+              (ends_from inside (length numbers + length (inside hole)) rest))
+          ∙ so_far_ends)
+
+  -- A step of the second: the bytes up to the next hole, and then what goes there.
+  pub next_hole :
+      {IsGood : Hole → Type 0} (bytes numbers out : Bytes) (from start at : ℕ) (hole : Hole)
+      (rest : List (ℕ × Hole)) {whole first second new : Bytes}
+      → InOrder IsGood from (length bytes) ((at, hole) ∷ rest)
+      → length numbers ≡ start + length (all_inside inside ((at, hole) ∷ rest))
+      → drop start numbers ≡ all_inside inside ((at, hole) ∷ rest)
+      → out ++ filled_from inside from bytes ((at, hole) ∷ rest) ≡ whole
+      → first ≡ take (at - from) (drop from bytes)
+      → second ≡ take (length (inside hole)) (drop start numbers)
+      → new ≡ (out ++ first) ++ second
+      → InOrder IsGood at (length bytes) rest
+        × (length numbers ≡ start + length (inside hole) + length (all_inside inside rest))
+        × (drop (start + length (inside hole)) numbers ≡ all_inside inside rest)
+        × (new ++ filled_from inside at bytes rest ≡ whole)
+  next_hole bytes numbers out from start at hole rest (_, _, after) size left so_far first_is
+        second_is new_is =
+      let (part, later) = next_part start numbers at hole rest left in
+      let total =
+        size ∙ ap (λ it. start + it) (length-append (inside hole) (all_inside inside rest)) in
+      (after, omega total, later,
+        rw (new_is, first_is, second_is, part)
+            (append_assoc (out ++ take (at - from) (drop from bytes)) (inside hole)
+                (filled_from inside at bytes rest)
+              ∙ append_assoc out (take (at - from) (drop from bytes))
+                  (inside hole ++ filled_from inside at bytes rest))
+          ∙ so_far)
+
+-- The number that the code finds for a type of its own.
+pub own_number : {A : Type 0} (f : A → ℕ) (types : List A) (numbers : List ℕ)
+    → numbers ≡ map f types
+    → (at n : ℕ) → n ≡ elim (get_elem? numbers at) [ some it ↦ it | none ↦ 0 ]
+    → n ≡ elim (get_elem? types at) [ some it ↦ f it | none ↦ 0 ]
+own_number f types numbers are at n is =
+    is
+    ∙ ap (λ it. elim (get_elem? it at) [ some it ↦ it | none ↦ 0 ]) are
+    ∙ number_of_map f types at

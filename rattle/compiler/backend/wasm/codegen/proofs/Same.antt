@@ -1,0 +1,72 @@
+-- Copyright 2026 d-rattle contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The derived `==` and `clone` of a function's type.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Same {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto as usual
+from Rattle.core.specs.Traits.Clone use IsEquality, all_equal, same
+from Rattle.core.specs.Traits.Cmp use list_eq
+use Rattle.wasm32.contracts {𝓁} as contracts
+from Rattle.wasm32.specs.Emitted use function_type_of, value_ty_of
+from Rattle.wasm32.types use
+    syntax-FloatTy as FloatTy, syntax-FunctionType as FunctionType, syntax-Ty as Ty,
+    syntax-ValueTy as ValueTy
+from Wasm.Step use same_ty, same_type, same_types
+from std.Bool use true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap₂, refl, ◌∙◌, ◌≡◌
+
+pub value_ty_eq : (a b : ValueTy)
+    → contracts.syntax-ValueTy-impl-PartialEq-members.eq a b
+      ≡ same_ty (value_ty_of a) (value_ty_of b)
+value_ty_eq (ValueTy.Int Ty.I32) (ValueTy.Int Ty.I32) = grind usual
+value_ty_eq (ValueTy.Int Ty.I32) (ValueTy.Int Ty.I64) = grind usual
+value_ty_eq (ValueTy.Int Ty.I64) (ValueTy.Int Ty.I32) = grind usual
+value_ty_eq (ValueTy.Int Ty.I64) (ValueTy.Int Ty.I64) = grind usual
+value_ty_eq (ValueTy.Int _) (ValueTy.Float _) = grind usual
+value_ty_eq (ValueTy.Float _) (ValueTy.Int _) = grind usual
+value_ty_eq (ValueTy.Float FloatTy.F32) (ValueTy.Float FloatTy.F32) = grind usual
+value_ty_eq (ValueTy.Float FloatTy.F32) (ValueTy.Float FloatTy.F64) = grind usual
+value_ty_eq (ValueTy.Float FloatTy.F64) (ValueTy.Float FloatTy.F32) = grind usual
+value_ty_eq (ValueTy.Float FloatTy.F64) (ValueTy.Float FloatTy.F64) = grind usual
+
+types_eq : (a b : List ValueTy)
+    → list_eq contracts.syntax-ValueTy-impl-PartialEq-members.eq a b
+      ≡ same_types (map value_ty_of a) (map value_ty_of b)
+types_eq [] [] = refl
+types_eq [] (_ ∷ _) = refl
+types_eq (_ ∷ _) [] = refl
+types_eq (a ∷ rest) (b ∷ others) = ap₂ ◌&&◌ (value_ty_eq a b) (types_eq rest others)
+
+pub function_type_eq : (a b : FunctionType)
+    → contracts.syntax-FunctionType-impl-PartialEq-members.eq a b
+      ≡ same_type (function_type_of a) (function_type_of b)
+function_type_eq a b =
+    grind (usual, types_eq a.parameters b.parameters, types_eq a.results b.results)
+
+pub value_ty_is :
+    (a b : ValueTy) → contracts.syntax-ValueTy-impl-PartialEq-members.eq a b ≡ true → a ≡ b
+value_ty_is (ValueTy.Int Ty.I32) (ValueTy.Int Ty.I32) _ = refl
+value_ty_is (ValueTy.Int Ty.I64) (ValueTy.Int Ty.I64) _ = refl
+value_ty_is (ValueTy.Float FloatTy.F32) (ValueTy.Float FloatTy.F32) _ = refl
+value_ty_is (ValueTy.Float FloatTy.F64) (ValueTy.Float FloatTy.F64) _ = refl
+value_ty_is a b is = absurd (grind only (is, usual))
+
+types_are : (a b : List ValueTy)
+    → list_eq contracts.syntax-ValueTy-impl-PartialEq-members.eq a b ≡ true
+    → a ≡ b
+types_are [] [] _ = refl
+types_are [] (_ ∷ _) is = absurd (cc is)
+types_are (_ ∷ _) [] is = absurd (cc is)
+types_are (a ∷ rest) (b ∷ others) is = grind (value_ty_is a b, types_are rest others)
+
+pub function_type_is : (a b : FunctionType)
+    → contracts.syntax-FunctionType-impl-PartialEq-members.eq a b ≡ true
+    → a ≡ b
+function_type_is a b is =
+    grind (usual, types_are a.parameters b.parameters, types_are a.results b.results)
+
+pub same_function_type : IsEquality contracts.syntax-FunctionType-impl-Clone-members.is_clone
+same_function_type _ _ it = it.1 (all_equal same)
