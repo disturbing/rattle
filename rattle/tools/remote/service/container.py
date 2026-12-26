@@ -7,7 +7,7 @@ Its environment:
   PROOF_KEY          what people log in with
   PROOF_SIGNING_KEY  the workers' secrets come from it. With another one, no older result counts
   PROOF_STORE        where sources and results are kept, if not at http://store.internal (see cloudflare/worker.js)
-  PROOF_SANDBOX      bwrap or landlock, to try only that one
+  PROOF_SANDBOX      bwrap, bwrap-root, namespaces or landlock, to try only that one
 
 Two workers in one container are one machine. So one proof is enough here, and the results are for development.
 The disk is empty after each start. Whoever waits for a job sends it again, and results are in the store.
@@ -21,8 +21,9 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
-from sandbox import Sandbox
+from sandbox import AS_ROOT, CONFINE, LINUX, PYTHON, Sandbox, facts
 from toolchain import Toolchain
 
 HERE = Path(__file__).resolve().parent
@@ -42,17 +43,17 @@ def say(text):
     print(f"container: {text}", flush=True)
 
 
-def find_sandbox(secret):
+def find_sandbox(secret, store):
     """The first kind that keeps its promises here, or none with the reasons."""
     given, reasons = os.environ.get("PROOF_SANDBOX"), []
     tools = Toolchain(TOOLCHAIN)
-    for kind in [given] if given else ["bwrap", "landlock"]:
-        if kind not in ("bwrap", "landlock"):
-            raise SystemExit("PROOF_SANDBOX has to be bwrap or landlock")
+    for kind in [given] if given else LINUX:
+        if kind not in LINUX:
+            raise SystemExit(f"PROOF_SANDBOX has to be one of {', '.join(LINUX)}")
         folder = WORK / "trial"
         folder.mkdir(exist_ok=True)
         try:
-            Sandbox(kind, tools).check(secret, folder)
+            Sandbox(kind, tools).check(secret, folder, urlsplit(store).netloc)
         except (SystemExit, OSError, subprocess.SubprocessError) as error:
             reasons.append(f"{kind}: {error}")
             say(f"NO {kind}: {error}")
@@ -69,14 +70,18 @@ def settle():
     secret = lambda what: hmac.new(signing.encode(), what.encode(), hashlib.sha256).hexdigest()
     keys = {"board": secret("board"), "people": {"person": person}, "workers": {name: secret(f"worker {name}") for name in WORKERS}}
     write(WORK / "keys.json", keys)
-    kind, reasons = find_sandbox(WORK / "keys.json")
+    store = os.environ.get("PROOF_STORE", "http://store.internal")
+    kind, reasons = find_sandbox(WORK / "keys.json", store)
+    machine = facts()
+    for name, text in machine.items():
+        say(f"{name}: {text}")
     common = {
         "toolchain": Path("/toolchain/DIGEST").read_text().strip(), "toolchain_files": str(TOOLCHAIN), "keys": "keys.json",
-        "store": os.environ.get("PROOF_STORE", "http://store.internal"), "confirm": 1, "limit": 900,
+        "store": store, "confirm": 1, "limit": 900,
         "board": "http://127.0.0.1:8081", "board_listen": "127.0.0.1:8081", "board_file": str(WORK / "board.sqlite"),
         # The container has no address of its own on the internet. Only the Worker reaches this port.
         "listen": "0.0.0.0:8080", "anywhere": True, "front": "http://127.0.0.1:8080",
-        "about": {"note": NOTE, "sandbox": kind or "NONE", "started": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())},
+        "about": {"note": NOTE, "sandbox": kind or "NONE", "started": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())} | {f"machine, {name}": text for name, text in machine.items()} | {f"refused, {at}": text for at, text in enumerate(reasons, 1)},
     }  # fmt: skip
     if not kind:
         common["closed"] = "the compiler can't be kept from keys and network here. " + "; ".join(reasons)
@@ -93,12 +98,15 @@ def settle():
 class Parts:
     """Runs the parts, starts one again that ends, and stops them in order."""
 
-    def __init__(self, commands):
+    def __init__(self, commands, keep=()):
+        """Those in `keep` keep the capabilities that this process has."""
+        self.keep = keep
         self.commands, self.running, self.stopping = commands, {}, False
 
     def start(self, name):
         environment = {it: os.environ[it] for it in ("PATH", "HOME") if it in os.environ}
-        self.running[subprocess.Popen([sys.executable, "-B", *map(str, self.commands[name])], env=environment).pid] = name
+        before = [] if name in self.keep else [*PYTHON, CONFINE, "drop", "--"]
+        self.running[subprocess.Popen([*before, sys.executable, "-B", *map(str, self.commands[name])], env=environment).pid] = name
 
     def reap(self, wait):
         """The part that ended, if one did. As the first process here, this also has to take up what others left behind."""
@@ -142,7 +150,7 @@ def main():
     commands = {"board": [HERE / "board.py", WORK / "settings.json"], "front": [HERE / "front.py", WORK / "settings.json"]}
     if kind:
         commands |= {name: [HERE / "worker.py", WORK / name / "settings.json", name, WORK / name / "work"] for name in WORKERS}
-    parts = Parts(commands)
+    parts = Parts(commands, WORKERS if kind in AS_ROOT else ())
     signal.signal(signal.SIGTERM, parts.stop)
     signal.signal(signal.SIGINT, parts.stop)
     parts.run()

@@ -23,12 +23,39 @@ sys.dont_write_bytecode = True
 from common import Away, Client, Refused, job_key
 from local import free_port
 from prove import prove
+from sandbox import TRIES
 from small import job
 
 IMAGE = sys.argv.pop(1)
 LIMITS = ["--memory", "12g", "--memory-swap", "12g", "--cpus", "4", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 # Docker forbids what a virtual machine with its own kernel may allow.
 OPEN = ["--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined", "--security-opt", "systempaths=unconfined"]
+# On Cloudflare each process has what root may do, whatever its user is. Docker gives that only to root. So this starts as root,
+# becomes the image's user, keeps everything and then runs the command.
+LIKE_CLOUDFLARE = """
+import ctypes, os, sys
+c = ctypes.CDLL(None, use_errno=True)
+bits = next(int(line.split()[1], 16) for line in open("/proc/self/status") if line.startswith("CapBnd"))
+c.prctl(8, 1, 0, 0, 0)
+os.setgroups([]); os.setresgid(1000, 1000, 1000); os.setresuid(1000, 1000, 1000)
+half = [bits & 0xFFFFFFFF] * 3 + [bits >> 32] * 3
+assert c.capset((ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)(*half)) == 0
+assert all(c.prctl(47, 2, at, 0, 0) == 0 for at in range(64) if bits >> at & 1)
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+NEW_USER = 0x10000000  # the flag for a new user namespace
+
+
+def refusing(*kinds):
+    """A seccomp profile that refuses these things and allows all else."""
+    no = lambda names, error=1, **more: {"names": names, "action": "SCMP_ACT_ERRNO", "errnoRet": error} | more
+    rules = {
+        "landlock": [no(["landlock_create_ruleset"], 38)],
+        "pivot": [no(["pivot_root"], 22)],
+        "user": [no(["clone3"], 38), no(["unshare", "clone"], args=[{"index": 0, "value": NEW_USER, "valueTwo": NEW_USER, "op": "SCMP_CMP_MASKED_EQ"}])],
+        "mount": [no(["mount"])],
+    }
+    return json.dumps({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [rule for kind in kinds for rule in rules[kind]]})
 
 
 def docker(*words, check=True):
@@ -69,6 +96,10 @@ class Kept(BaseHTTPRequestHandler):
 class Image(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Only for this commit: the image from before, which failed on Cloudflare.
+        subprocess.run("""set -e; git fetch -q --depth 1 origin 8af00e0bb2311060e76767e8ec789a314270a83e; d=$(mktemp -d)
+            git archive FETCH_HEAD:rattle/tools/remote | tar -x -C $d; docker build -q --platform linux/amd64 -t old-proof-server $d""",
+            shell=True, check=True, cwd=Path(__file__).resolve().parents[3])  # fmt: skip
         cls.store = ThreadingHTTPServer(("0.0.0.0", 0), Kept)
         threading.Thread(target=cls.store.serve_forever, daemon=True).start()
 
@@ -85,11 +116,19 @@ class Image(unittest.TestCase):
             docker("rm", "-f", self.name, check=False)
             self.name = None
 
-    def up(self, *options, **environment):
+    def like_cloudflare(self, *refused, image=IMAGE, command=("python3", "/service/container.py"), **environment):
+        """Starts the image as Cloudflare does, on a system that refuses these things."""
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
+            file.write(refusing("landlock", *refused))
+            file.flush()
+            options = [*OPEN[2:], "--security-opt", f"seccomp={file.name}", "--cap-add", "ALL", "--user", "0", "--entrypoint", "python3"]
+            return self.up(*options, limits=LIMITS[:6], image=image, command=["-c", LIKE_CLOUDFLARE, *command], **environment)
+
+    def up(self, *options, limits=LIMITS, image=IMAGE, command=(), **environment):
         self.name = f"proof-server-{secrets.token_hex(4)}"
         given = {"PROOF_KEY": self.key, "PROOF_SIGNING_KEY": self.signing, "PROOF_STORE": f"http://store.internal:{self.store.server_port}"} | environment
         words = [word for name, value in given.items() for word in ("--env", f"{name}={value}")]
-        docker("run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:8080", "--add-host", "store.internal:host-gateway", *LIMITS, *options, *words, IMAGE)
+        docker("run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:8080", "--add-host", "store.internal:host-gateway", *limits, *options, *words, image, *command)
         return self.client.ask("/state", {})
 
     def prove(self, numbers):
@@ -141,8 +180,87 @@ class Image(unittest.TestCase):
         self.right_and_wrong("landlock")
         self.assertIn("NO bwrap: ", docker("logs", self.name))
 
+    def test_like_cloudflare(self):
+        state = self.like_cloudflare()
+        self.assertIn("CapPrm: 000001ffffffffff", state["about"]["machine, process"])
+        # What made it refuse all jobs there.
+        plain = docker("exec", "--user", "0", self.name, "python3", "-c", LIKE_CLOUDFLARE, "bwrap", "--ro-bind", "/", "/", "true", check=False)
+        self.assertIn("bwrap: Unexpected capabilities but not setuid, old file caps config?", plain)
+        self.right_and_wrong("bwrap")
+        # Only a worker that needs them for its sandbox keeps the capabilities.
+        self.assertEqual(self.with_capabilities(), {"container.py"})
+
+    def test_like_cloudflare_without_user_namespaces(self):
+        self.like_cloudflare("user")
+        self.right_and_wrong("bwrap-root")
+        self.assertEqual(self.with_capabilities(), {"container.py", "worker.py"})
+
+    def test_like_cloudflare_where_bubblewrap_fails(self):
+        self.like_cloudflare("user", "pivot")
+        self.right_and_wrong("namespaces")
+
+    def test_like_cloudflare_told_to_stop(self):
+        for refused, kind in ((["user"], "bwrap-root"), (["user", "pivot"], "namespaces")):
+            state = self.like_cloudflare(*refused)
+            self.assertEqual(state["about"]["sandbox"], kind)
+            threading.Thread(target=self.quietly, daemon=True).start()
+            self.until(lambda: self.client.ask("/state", {})["running"])
+            docker("stop", "-t", "60", self.name)
+            self.assertEqual(docker("inspect", "-f", "{{.State.ExitCode}}", self.name), "0")
+            self.assertRegex(docker("logs", self.name), r"w[01]: small_\d+ waiting")
+            docker("rm", "-f", self.name)
+
+    def test_like_cloudflare_without_anything(self):
+        state = self.like_cloudflare("user", "mount")
+        self.assertEqual((state["about"]["sandbox"], state["workers"]), ("NONE", {}))
+        for kind in ("bwrap: ", "bwrap-root: ", "namespaces: ", "landlock: "):
+            self.assertIn(kind, state["closed"])
+        self.assertIn("Function not implemented", state["closed"])
+        for name in ("process", "kernel", "max_user_namespaces", "a plain user may unshare user", "user 0 may unshare"):
+            self.assertTrue(state["about"][f"machine, {name}"])
+        print(json.dumps(state["about"], indent=1), flush=True)
+
+    def test_the_trial_finds_what_a_sandbox_lets_through(self):
+        # Without one, each of the things it tries has to work here, or it would prove nothing.
+        self.like_cloudflare("user")
+        code = """
+import sys; sys.path.insert(0, "/service")
+import sandbox
+from toolchain import Toolchain
+box = sandbox.Sandbox("landlock", Toolchain("/toolchain/toolchain.json"))
+box.words = lambda command, writes: command
+for what, words in dict(sandbox.TRIES).items():
+    sandbox.TRIES = {what: words}
+    try:
+        box.check("/work/keys.json", "/work/trial", sys.argv[1])
+        print("MISSED", what)
+    except SystemExit as error:
+        print("found" if words in str(error) else error, what)
+"""
+        found = docker("exec", "--user", "0", self.name, "python3", "-c", LIKE_CLOUDFLARE, "python3", "-B", "-c", code, f"store.internal:{self.store.server_port}")
+        self.assertEqual(found.splitlines(), [f"found {what}" for what in TRIES])
+
+    def test_old_image_like_cloudflare(self):
+        state = self.like_cloudflare(image="old-proof-server")
+        print("THE OLD IMAGE:", state["closed"], flush=True)
+        self.assertIn("bwrap: Unexpected capabilities but not setuid, old file caps config?", state["closed"])
+        self.assertIn("this kernel gives no Landlock: Function not implemented", state["closed"])
+
+    def with_capabilities(self):
+        code = """
+import glob
+for at in glob.glob("/proc/[0-9]*"):
+    try:
+        if any(line.startswith("CapPrm") and int(line.split()[1], 16) for line in open(at + "/status")):
+            print(next((word.rpartition("/")[2] for word in open(at + "/cmdline").read().split(chr(0)) if word.startswith("/service/")), ""))
+    except OSError:
+        pass
+"""
+        # The command itself starts as root and shows as an empty line.
+        return set(docker("exec", "--user", "0", self.name, "python3", "-c", code).split())
+
     def test_without_any_sandbox_it_takes_no_job(self):
-        flags = 0x10000000  # a new user namespace
+        flags = NEW_USER
         rules = {"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [
             {"names": ["landlock_create_ruleset", "unshare", "clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
             {"names": ["clone"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": [{"index": 0, "value": flags, "valueTwo": flags, "op": "SCMP_CMP_MASKED_EQ"}]},
@@ -152,7 +270,7 @@ class Image(unittest.TestCase):
             file.flush()
             state = self.up("--security-opt", f"seccomp={file.name}", "--security-opt", "apparmor=unconfined")
         self.assertEqual((state["about"]["sandbox"], state["workers"]), ("NONE", {}))
-        for kind in ("bwrap: ", "landlock: "):
+        for kind in ("bwrap: ", "bwrap-root: ", "namespaces: ", "landlock: "):
             self.assertIn(kind, state["closed"])
         with self.assertRaisesRegex(Refused, "takes no jobs"):
             self.prove([1])

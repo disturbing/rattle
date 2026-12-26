@@ -95,7 +95,7 @@ One JSON file for all parts, and one with the secrets (`keys`), readable by the 
 | `board`, `board_listen`, `board_file` | Where fronts find the queue, where it listens, and its file |
 | `listen`, `front` | Where a front listens, and the address that workers use |
 | `confirm` | How many different workers have to prove a crate: 2 if it isn't there |
-| `sandbox` | `bwrap`, `landlock`, `sandbox-exec` or `none`. If it isn't there, `bwrap`, or `sandbox-exec` on a Mac |
+| `sandbox` | `bwrap`, `bwrap-root`, `namespaces`, `landlock`, `sandbox-exec` or `none`; [`sandbox.py`](service/sandbox.py) says what each needs. If it isn't there, `bwrap`, or `sandbox-exec` on a Mac |
 | `threads`, `memory_mb`, `keep_gb` | Processors and memory for a worker's compiler, and room for the contracts that it keeps |
 | `contracts` | A folder for them that all workers of one machine share. Without it each has its own |
 | `lease`, `limit`, `patience` | Seconds |

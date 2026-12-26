@@ -9,8 +9,8 @@ One container with 4 processors: the queue, one front and two workers. A Worker 
 
 ## Before you start
 
-- **Nobody has run it on Cloudflare yet.** CI tests the image in Docker, and the Worker with stand-ins.
-- **Which sandbox works there isn't documented.** The container tries Bubblewrap, then Landlock. `prove.py --status` names the one that it uses. If neither keeps the compiler from keys and network, the service takes no jobs and says why.
+- **No proof has run on Cloudflare yet.** The container starts there and answers. CI tests the image in Docker, also with the rights that processes have on Cloudflare, and the Worker with stand-ins.
+- **Which sandbox works there isn't documented.** There every process has what root may do, whatever its user is, and the kernel has no Landlock. The container tries four sandboxes, and in each one tries to read the keys, reach a network, see other processes and more. `prove.py --status` names the one that it uses, why it refused the others, and what the machine allows. If none is good, the service takes no jobs.
 - You need Docker, Node and a Cloudflare plan that has containers.
 
 ## 1. The image
@@ -28,6 +28,18 @@ Cloudflare can't read ghcr.io, so copy it. The last line prints the name for ste
 docker tag rattle-proof-server rattle-proof-server:COMMIT
 npx wrangler containers push rattle-proof-server:COMMIT
 docker image inspect --format '{{join .RepoDigests "\n"}}' rattle-proof-server:COMMIT | grep registry.cloudflare.com
+```
+
+Without Docker, [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) can upload the artifact itself. The credentials end after 15 minutes. `crane digest` prints the digest for step 3:
+
+```sh
+gunzip -k rattle-proof-server.tar.gz
+npx wrangler containers registries credentials registry.cloudflare.com --push --pull --json > login.json
+jq -j .password login.json | crane auth login registry.cloudflare.com -u "$(jq -r .username login.json)" --password-stdin
+rm login.json
+crane push rattle-proof-server.tar registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMMIT
+crane digest registry.cloudflare.com/ACCOUNT/rattle-proof-server:COMMIT
+crane auth logout registry.cloudflare.com
 ```
 
 ## 2. The bucket
