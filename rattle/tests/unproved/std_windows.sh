@@ -35,7 +35,9 @@
 #    originals by `twins/check.py`;
 #  * the calls of the part `net` (`socket` to `poll`, and the 56 socket options) are bound in the twin of
 #    `os/linux.rt`, so that none of the area answers -38;
-#  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows.
+#  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows;
+#  * the closed list of Windows functions that a program may import (`compiler/backend/windows`) is what the
+#    `extern "win64"` blocks of `os/windows/` declare, so a new declaration without its row in the list fails here.
 set -euo pipefail
 
 rattle=$(realpath -s "$RATTLE")
@@ -44,6 +46,8 @@ library=$here/../../library
 work=$1
 mkdir -p "$work"
 cd "$work"
+
+python3 -B "$here/../../compiler/backend/windows/check/windows_imports.py" --check "$here/../.."
 
 crates=(core global os access heap alloc std)
 list=$(IFS=,; echo "${crates[*]}")
