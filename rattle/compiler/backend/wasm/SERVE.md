@@ -153,7 +153,7 @@ an answer. The host should start a new one then, and it finds the cache folder a
 ## On Windows
 
 - The command line, `sources`, `output` and `--cache` may have `\` or `/`. A `root` in a request always has `/`, as in the
-  answers. The library's roots and `--cache` have to start at a drive or in the current folder, not with two separators.
+  answers. The library's roots and `--cache` may not start with `\\`, as in `\\server\share`, but `//server/share` is taken.
 - `sources` may start with `\\?\`, as the paths do that some programs get from Windows.
 - The input is UTF-8 with no byte order mark: a first line that begins with one is refused. .NET Framework and PowerShell 5.1 write
   one when the console's input is UTF-8, unless `[Console]::InputEncoding` is set to `New-Object Text.UTF8Encoding $false` first.
