@@ -7,7 +7,9 @@ title=$1 query=$2 folder=$3
 scripts=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$folder"
 "$scripts/list-tests.sh" "$query" > "$folder/targets"
-echo "$(wc -l < "$folder/targets") tests"
+count="$(wc -l < "$folder/targets") tests"
+if [ "$(cat "$query")" = everything ]; then count="every test and proof"; fi
+echo "**$title**: $count" | tee -a "$GITHUB_STEP_SUMMARY"
 if [ -s "$folder/targets" ]; then
   "$scripts/run-bazel.sh" "$title" "$folder/events.json" --define checked=off --target_pattern_file="$folder/targets"
 fi

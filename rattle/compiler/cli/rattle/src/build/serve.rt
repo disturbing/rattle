@@ -259,9 +259,11 @@ impl Fixed {
         if build.is_o3 {
             words.push(String::from("-O3"));
         }
-        for name in &build.checks {
-            words.push(String::from("--checks"));
-            words.push(name.clone());
+        for (option, names) in [("--checks", &build.checks), ("--callers", &build.callers)] {
+            for name in names {
+                words.push(String::from(option));
+                words.push(name.clone());
+            }
         }
         if let Some(library) = &build.library {
             if library.has_canonical_nans {
@@ -625,7 +627,8 @@ impl Session {
         let mut shape = vec![String::from(kind), String::from(arguments.crate_name)];
         for it in listed {
             let checks = if it.has_checks { "checks:" } else { "" };
-            shape.push(format!("{checks}{}={},{}", it.name, it.path, it.dependencies.join(",")));
+            let callers = if it.has_callers { "callers:" } else { "" };
+            shape.push(format!("{checks}{callers}{}={},{}", it.name, it.path, it.dependencies.join(",")));
         }
         // What it keeps only grows, by the results that no build asks for any more.
         let is_old = self.builds >= self.fixed.most_builds;

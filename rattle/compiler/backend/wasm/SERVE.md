@@ -51,6 +51,8 @@ First line, before any request:
 - `level`: `dev` or `o3`. The answer repeats it. With `canonical_nans`, both levels are to compute equal results.
 - `checks`: the crates whose overflow, bad index and division by zero panic with their place, whatever their dialect, or
   `["all"]` for each crate but the library's. None if left out. Another list starts the session's crates over. (`--checks`)
+- `callers`: the crates whose panics say first which line called into them, in the same form. Another list starts the
+  session's crates over. (`--callers`)
 - `after`: `true` to wait for the build that runs instead of cancelling it (see Cancel).
 
 A field that this version doesn't know is refused by its name, also inside `module` and `crates`. So a newer host notices

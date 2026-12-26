@@ -245,7 +245,8 @@ rm -r kept
 build --unproved --wasm-library --wasm-frame 64
 cmp app.wasm expected.wasm
 [[ $(find kept -name sums | wc -l) -eq 1 ]]
-state() { find kept -type f -exec ls -li {} + | sort; }
+# But for `used`, whose time each build sets: a listing shows minutes, so with it this fails when one ends in between.
+state() { find kept -type f ! -name used -exec ls -li {} + | sort; }
 state > before
 for options in "--wasm-frame 64" --wasm-names \
     "-O3 --wasm-frame 4096 --stack-size 16384 --wasm-memory 131072 --wasm-canonical-nans"; do

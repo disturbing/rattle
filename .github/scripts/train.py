@@ -42,6 +42,8 @@ REVIEWED, FIXES = "reviewed", "fixes-main"
 RULES = HERE.parent / "AI_REVIEWER_RULES.md"
 FIRST, LEAST, MOST = 4, 1, 16
 LIST = ".github/known-failures.json"
+# What affected.py writes if a change can reach every test.
+EVERYTHING = "everything"
 # With less time left than this, it starts no other trial: one of a whole group, or one of a few targets.
 TRIAL_SECONDS, SHORT_SECONDS = 90 * 60, 30 * 60
 
@@ -284,35 +286,45 @@ class Machine:
             for is_own, compiler in [(False, published), (True, own)]:
                 again = sorted({self.tests[it][1] for it in names if it in self.tests and self.tests[it][0] == is_own})
                 if again:
-                    failures |= self.part(folder, compiler, is_own, again)
-        elif own == published:
-            failures = self.part(folder, own, False, ["//...", "//compiler:proved", "//compiler:verdicts"], "--all")
+                    failures |= self.part(folder / ("own" if is_own else "published"), compiler, is_own, again)
         else:
-            queries = [folder / "published.query", folder / "own.query"]
-            if self.run(sys.executable, "-I", ".github/scripts/affected.py", *queries, self.main, commit):
-                raise Stop("affected.py failed")
-            for is_own, compiler, query in [(False, published, queries[0]), (True, own, queries[1])]:
+            queries, why = [folder / "published.query", folder / "own.query"], folder / "why"
+            with why.open("w") as file:
+                if self.run(sys.executable, "-I", ".github/scripts/affected.py", *queries, self.main, commit, stdout=file):
+                    raise Stop("affected.py failed")
+            self.say(why.read_text(encoding="utf-8").strip())
+            for is_own, compiler, query in [(False, published, queries[0]), (own != published, own, queries[1])]:
                 self.place(compiler)
                 targets = query.with_suffix(".targets")
                 with targets.open("w") as file:
                     if self.run(".github/scripts/list-tests.sh", query, stdout=file):
                         raise Stop("Bazel could not list the tests")
-                if targets.read_text(encoding="utf-8").strip():
-                    failures |= self.part(folder, compiler, is_own, [f"--target_pattern_file={targets}"])
+                listed = targets.read_text(encoding="utf-8").splitlines()
+                count = f"{len(listed)} tests" if query.read_text(encoding="utf-8").strip() != EVERYTHING else "every test and proof"
+                self.say(f"{count} with {'its own' if is_own else 'the published'} compiler")
+                if listed:
+                    failures |= self.part(folder / query.stem, compiler, is_own, [f"--target_pattern_file={targets}"])
         return failures
+
+    def say(self, text):
+        """For the log, and for the run's summary, where run-bazel.sh puts its counts too."""
+        text = f"Trial {self.runs}: {text}"
+        print(text, flush=True)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+                file.write(f"{text}\n\n")
 
     def place(self, compiler):
         rattle = Path("rattle/build/rattle")
         rattle.unlink(missing_ok=True)
         shutil.copy(compiler, rattle)
 
-    def part(self, folder, compiler, is_own, words, *everything):
-        """Runs these with one compiler, and gives what failed."""
+    def part(self, folder, compiler, is_own, words):
+        """Runs these with one compiler, and gives what failed. The folder is for what Bazel says."""
         self.place(compiler)
         kind = "own" if is_own else "published"
-        folder = folder / kind
         folder.mkdir()
-        self.run(".github/scripts/run-bazel.sh", *everything, f"Trial {self.runs}, {kind} compiler", folder / "events.json",
+        self.run(".github/scripts/run-bazel.sh", f"Trial {self.runs}, {kind} compiler", folder / "events.json",
                  "--define", "checked=off", *words)
         report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
         if not report["complete"]:
@@ -527,6 +539,7 @@ def main(words):
             _, conflicts = combine(commit, riders)
             riders = [it for it in riders if it not in conflicts]
             write(plan, {"main": commit, "window": window, "riders": riders, "waiting": waiting, "conflicts": conflicts})
+            output("main", commit)
             output("riders", len(riders))
         case ["ride", plan, result]:
             plan = read(plan)
