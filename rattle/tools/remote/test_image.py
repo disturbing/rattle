@@ -59,7 +59,14 @@ def refusing(*kinds):
 
 
 def docker(*words, check=True):
-    done = subprocess.run(["docker", *map(str, words)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        done = subprocess.run(["docker", *map(str, words)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        look = """ps -eo pid,ppid,pgid,stat,wchan:32,user,args | grep -E 'service/|bwrap|runc|shim' | cut -c1-200
+            for p in $(pgrep -f /service/); do echo "== $p"; grep -E '^(State|PPid|NSpid|SigBlk|ShdPnd|SigPnd)' /proc/$p/status; sudo -n cat /proc/$p/stack; done
+            docker ps -a; sudo -n dmesg | tail -20"""
+        print(subprocess.run(look, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout[-12000:], flush=True)
+        raise AssertionError(f"docker {words[0]} doesn't end") from None
     if check and done.returncode:
         raise AssertionError(f"docker {words[0]}: {done.stdout}")
     return done.stdout.strip()
@@ -134,7 +141,25 @@ class Image(unittest.TestCase):
     def prove(self, numbers):
         pairs = [job(at) for at in numbers]
         specs = [spec for spec, _ in pairs]
-        return specs, prove(self.client, specs, {name: data for _, files in pairs for name, data in files.items()})
+        return specs, self.ends(specs, {name: data for _, files in pairs for name, data in files.items()})
+
+    def ends(self, specs, files):
+        """What `prove` gives, or a failure if that takes too long."""
+        found, client = [], self.client
+
+        def ask():
+            try:
+                found.append(prove(client, specs, files))
+            except Exception as error:
+                found.append(error)
+
+        run = threading.Thread(target=ask, daemon=True)
+        run.start()
+        run.join(300)
+        self.assertTrue(found, "no end after 300 s")
+        if isinstance(found[0], Exception):
+            raise found[0]
+        return found[0]
 
     def until(self, true):
         end = time.monotonic() + 180
@@ -158,7 +183,7 @@ class Image(unittest.TestCase):
             one = top["crates"][0] | {"deps": [low["crate"]]}
             specs.append(top | {"crates": [*low["crates"], one]})
             files = files | more
-        ends = prove(self.client, specs, files)
+        ends = self.ends(specs, files)
         self.assertEqual([end["state"] for end in ends], ["passed"] * 4, ends)
         made = docker("exec", self.name, "sh", "-c", "ls -d /work/contracts/*/ | wc -l; du -sm /work/contracts")
         self.assertEqual(made.split()[0], "1")

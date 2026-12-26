@@ -54,6 +54,11 @@ jobs:
           set -euo pipefail
           # As on a machine of its own. The test without namespaces takes them away by itself.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Ubuntu's own rules for any program at /usr/bin/bwrap also reach into containers, and deny root its rights there.
+          for it in /etc/apparmor.d/bwrap*; do
+            if [ -e "$it" ]; then echo "without $it"; sudo apparmor_parser -R "$it"; fi
+          done
+          sudo grep bwrap /sys/kernel/security/apparmor/profiles || true
           python3 -B rattle/tools/remote/test_image.py rattle-proof-server 2>&1 | tee test.log
 
       - name: Keep the image
