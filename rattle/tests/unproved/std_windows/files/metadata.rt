@@ -115,6 +115,19 @@ fn main() -> u8 {
         );
     }
 
+    // A link that leads nowhere: `create_new` finds the name taken, and doesn't make what the link names.
+    if unsafe { CreateSymbolicLinkW(wide("lock").as_ptr(), wide("lock-target").as_ptr(), 2) } != 0 {
+        let made = OpenOptions::new().write(true).create_new(true).open("lock");
+        r.check(3, "create_new on a dangling link is EEXIST (17)", code_of(made) == Some(17));
+        r.check(3, "and its target is not made", code_of(fs::symlink_metadata("lock-target")) == Some(2));
+        r.check(3, "and the link is still there", fs::symlink_metadata("lock").unwrap().is_symlink());
+        r.check(
+            3,
+            "create without create_new makes the target, as on Linux",
+            OpenOptions::new().write(true).create(true).open("lock").is_ok() && File::open("lock-target").is_ok(),
+        );
+    }
+
     // Permissions: the read-only attribute.
     let mut permissions = fs::metadata("m.txt").unwrap().permissions();
     permissions.set_readonly(true);

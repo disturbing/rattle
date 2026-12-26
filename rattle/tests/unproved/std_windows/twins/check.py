@@ -22,6 +22,7 @@ import sys
 PAIRS = {
     "env": ("env.rt", "env.windows.rt"),
     "strings": ("env/strings.rt", "env/strings.windows.rt"),
+    "links": ("fs/links.rt", "fs/links.windows.rt"),
     "lookup": ("net/lookup.rt", "net/lookup.windows.rt"),
     "settings": ("net/dns/settings.rt", "net/dns/settings.windows.rt"),
 }
@@ -39,6 +40,17 @@ INTERFACE_DIFFERENCES = {
         ("    pub const EXE_SUFFIX: &str = \"\";", "    pub const EXE_SUFFIX: &str = \".exe\";", "the constants of the target"),
         ("", "use crate::os::windows::env::{environment, inputs};", "the twin reads `inputs::ensure` and compares names"),
         ("fn after_name(mut name: &[u8], mut entry: &'static [u8]) -> Option<&'static [u8]>", "fn after_name(name: &[u8], entry: &'static [u8]) -> Option<&'static [u8]>", "private; the twin does not walk `name` and `entry` away"),
+    ],
+    "links": [
+        ("use crate::env;", "", "canonicalize no longer asks for the working directory"),
+        ("", "use crate::os::windows::files::final_path;", "canonicalize asks Windows"),
+        ("use crate::path::{PathBuf, RefPath};", "use crate::path::PathBuf;", "RefPath was for push_reversed"),
+        ("use crate::vec::Vec;", "", "Vec was for push_reversed"),
+        ("const MAX_LINKS: u32 = 40;", "", "Windows counts the links that it follows"),
+        ("const TOO_MANY_LINKS: i32 = 40;", "", "Windows counts the links that it follows"),
+        ("#[partial]", "", "push_reversed is gone"),
+        ("#[never_panics]", "", "push_reversed is gone"),
+        ("fn push_reversed(pending: &mut Vec<OsString>, path: RefPath<'_>)", "", "push_reversed is gone"),
     ],
     "lookup": [
         ("", "use crate::os::windows::net::{names, resolve};", "the hosts file's place, and which names are `localhost`"),

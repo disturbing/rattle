@@ -54,6 +54,12 @@ fn main() -> u8 {
     if wide::from_wide_lossy(&[0xDD1E]).as_slice() != [0xEF, 0xBF, 0xBD].as_slice() {
         return 7;
     }
+    // Where the name has to lead back to the file, a lone surrogate is refused, and U+FFFD itself is a name.
+    let refused = wide::from_wide(&[0x61, 0xD834]).is_err() && wide::from_wide(&[0xDD1E, 0x61]).is_err();
+    let taken = matches!(wide::from_wide(&expected[..4]), Ok(bytes) if bytes.as_slice() == text.as_bytes());
+    if !refused || !taken || wide::from_wide(&[0xFFFD]).is_err() {
+        return 7;
+    }
     let zero_ended = [0x61u16, 0x62, 0, 0x63];
     if unsafe { wide::length_of(zero_ended.as_ptr()) } != 2 {
         return 8;
@@ -170,7 +176,13 @@ fn files_checks() -> u8 {
     let mut at = 0;
     while at < creates.len() {
         match pure::plan_open(creates[at].0, 0o644) {
-            Ok(plan) if plan.disposition == creates[at].1 => {}
+            // Only `CREATE_NEW` doesn't follow a link, and a link is no `ELOOP` there.
+            Ok(plan)
+                if plan.disposition == creates[at].1
+                    && !plan.nofollow
+                    && (plan.attributes == backup | consts::FILE_FLAG_OPEN_REPARSE_POINT)
+                        == (plan.disposition == consts::CREATE_NEW)
+                    && plan.attributes & !consts::FILE_FLAG_OPEN_REPARSE_POINT == backup => {}
             _ => return 36,
         }
         at += 1;

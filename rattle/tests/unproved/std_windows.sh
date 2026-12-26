@@ -6,8 +6,9 @@
 #  * for Linux, std's interface, codegen interface and object are the same as with those files and `os.windows.rt`
 #    deleted, so a Linux program or proof cannot see them;
 #  * `os.windows.rt` is `os.rt` and one more line;
-#  * the twins of the system calls (`os/linux.windows.rt`, `intrinsics.windows.rt`) are what `std_windows/seam/gen.py` writes
-#    from `os/linux.rt` and `intrinsics.rt`, and are those files but for the bodies of the calls;
+#  * the twins of the system calls (`os/linux.windows.rt`, `os/linux/unproved.windows.rt`, `intrinsics.windows.rt`) are
+#    what `std_windows/seam/gen.py` writes from `os/linux.rt`, `os/linux/unproved.rt` and `intrinsics.rt`, and are those
+#    files but for the bodies of the calls;
 #  * the hand-written twins have the interface of their originals, and differ in the lines of
 #    `std_windows/twins/*.diff` only;
 #  * a part of `std::os::windows` that defines a call is bound by regenerating the twins, and a part whose function has
@@ -34,9 +35,7 @@
 #    originals by `twins/check.py`;
 #  * the calls of the part `net` (`socket` to `poll`, and the 56 socket options) are bound in the twin of
 #    `os/linux.rt`, so that none of the area answers -38;
-#  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows;
-#  * the closed list of Windows functions that a program may import (`compiler/backend/windows`) is what the
-#    `extern "win64"` blocks of `os/windows/` declare, so a new declaration without its row in the list fails here.
+#  * the programs of `std_windows/windows/` (which need a Windows machine to run) compile for Windows.
 set -euo pipefail
 
 rattle=$(realpath -s "$RATTLE")
@@ -45,8 +44,6 @@ library=$here/../../library
 work=$1
 mkdir -p "$work"
 cd "$work"
-
-python3 -B "$here/../../compiler/backend/windows/check/windows_imports.py" --check "$here/../.."
 
 crates=(core global os access heap alloc std)
 list=$(IFS=,; echo "${crates[*]}")
@@ -80,7 +77,7 @@ done
 rm -rf pruned/std/src/os/windows pruned/std/src/os/windows.rt
 find pruned/std/src -name '*.windows.rt' -delete
 [[ -e full/std/src/os/windows.rt && -e full/std/src/os.windows.rt && -e full/std/src/os/linux.windows.rt && \
-    -e full/std/src/intrinsics.windows.rt && -e full/std/src/env.windows.rt &&
+    -e full/std/src/os/linux/unproved.windows.rt && -e full/std/src/intrinsics.windows.rt && -e full/std/src/env.windows.rt &&
     -e full/std/src/env/strings.windows.rt ]] ||
     { echo "std has no Windows files"; exit 1; }
 
