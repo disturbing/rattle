@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -260,8 +261,62 @@ class Affected(Tree):
         self.assertEqual(published.count("except kind('_(theorem|verdict)_test rule'"), 2)
         self.assertNotIn("tests/files", published)
         self.assertIn("(//tests/files:*)", own)
+        self.assertIn("rdeps(//..., //tests/files:*)", own)
         self.assertNotIn("compiler/a", own)
+        self.assertNotIn("rdeps", affected.queries(["antt", "logic/specs"])[1], "all proofs depend on these")
         self.assertTrue(own.startswith(affected.queries([])[1]), "the suite runs for each change")
+
+    def test_a_link_counts_where_it_is(self):
+        self.write({"rattle/BUILD.bazel": "", "rattle/library/std/BUILD.bazel": "", "rattle/third_party/a/b.rt": "", "antt/lib/A.antt": ""})
+        for link, target in [("rattle/library/std/direct.rt", "../../third_party/a/b.rt"), ("rattle/library/std/folder", "../../third_party/a"),
+                             ("rattle/library/std/twice", "folder"), ("rattle/library/std/antt", "../../../antt/lib")]:
+            (self.root / link).symlink_to(target)
+        self.commit({})
+        found = affected.through_links(["rattle/third_party/a/b.rt"], self.root)
+        self.assertEqual(found, ["rattle/library/std/direct.rt", "rattle/library/std/folder", "rattle/library/std/twice", "rattle/third_party/a/b.rt"])
+        self.assertEqual(affected.packages(found, self.root / "rattle"), ["library/std"])
+        self.assertEqual(affected.through_links(["antt/lib/A.antt"], self.root), ["antt/lib/A.antt"], "that makes another compiler")
+
+    def test_what_each_rule_can_read_asks_for_everything(self):
+        for path in ["rattle/bazel/rules.bzl", "rattle/bazel/weak_contracts.sh", "rattle/tests/defs.bzl", "rattle/compiler/cli/defs.bzl",
+                     "rattle/MODULE.bazel", "rattle/.bazelrc", "rattle/BUILD.bazel"]:
+            self.assertEqual(affected.for_all(["AGENTS.md", path]), path)
+        for path in ["AGENTS.md", "antt/lib/A.antt", "tools/a.bzl", "rattle/README.md", "rattle/docs/a.md", "rattle/tests/a/BUILD.bazel",
+                     "rattle/tests/outside/a.bzl", "rattle/compiler/a/src/lib.rt"]:
+            self.assertIsNone(affected.for_all([path]), path)
+
+    def test_what_it_picks_for_each_kind_of_change(self):
+        """The whole script, in a repository of its own: its two files, and the line for people."""
+        base = self.commit({
+            ".github/scripts/affected.py": (HERE / "affected.py").read_text(encoding="utf-8"), "AGENTS.md": "", "rattle/README.md": "",
+            "rattle/BUILD.bazel": "", "rattle/compiler/a/BUILD.bazel": "", "rattle/compiler/a/src/lib.rt": "",
+            "rattle/tests/BUILD.bazel": "", "rattle/tests/defs.bzl": "", "rattle/tests/unproved/BUILD.bazel": "", "rattle/tests/unproved/a.sh": "",
+        })
+        suite = affected.queries([])[1]
+        for path, published, own, why in [
+            ("rattle/tests/unproved/a.sh", None, "rdeps(//..., //tests/unproved:*)", "reach: //tests/unproved"),
+            ("rattle/tests/defs.bzl", None, None, "Every test and proof, since rattle/tests/defs.bzl"),
+            ("rattle/compiler/a/src/lib.rt", "//compiler/a:*", suite, "reach: //compiler/a"),
+            ("AGENTS.md", None, suite, "reach: none"),
+            ("rattle/README.md", None, suite, "reach: none"),
+        ]:
+            self.git("checkout", "--quiet", "--detach", base)
+            head = self.commit({path: "new"})
+            words = [sys.executable, "-I", ".github/scripts/affected.py", ".git/published", ".git/own", base, head]
+            said = subprocess.run(words, check=True, capture_output=True, text=True, cwd=self.root).stdout
+            texts = [(self.root / ".git" / it).read_text().strip() for it in ("published", "own")]
+            self.assertIn(why, said, path)
+            self.assertEqual(said.count("\n"), 1, "one line")
+            self.assertIn(published or "set()", texts[0], path)
+            if own is None:
+                self.assertEqual(texts, ["set()", "everything"])
+            else:
+                self.assertTrue(texts[1].startswith(suite) and own in texts[1], path)
+
+    def test_everything_is_listed_as_patterns(self):
+        (self.root / "query").write_text("everything\n")
+        done = subprocess.run([HERE / "list-tests.sh", self.root / "query"], check=True, capture_output=True, text=True)
+        self.assertEqual(done.stdout.split(), ["//...", "//compiler:proved", "//compiler:verdicts"])
 
     def test_it_writes_both_queries(self):
         words = [sys.executable, "-I", str(HERE / "affected.py"), str(self.root / "published"), str(self.root / "own"), "HEAD", "HEAD"]
@@ -912,18 +967,18 @@ class Trial(Tree):
             ".gitignore": "rattle/build\n",
             "source": "old",
             ".github/scripts/toolchain.py": "print(open('source').read())",
-            ".github/scripts/affected.py": "import sys; [open(it, 'w').write('the query') for it in sys.argv[1:3]]",
+            ".github/scripts/affected.py": "import sys; print('why it chose these')\n"
+            "[open(it, 'w').write('everything' if open('text').read() == 'rules' and 'own' in it else 'the query') for it in sys.argv[1:3]]",
             ".github/scripts/build-from-published.sh": script + "[ \"$(cat source)\" != bad ]; echo built >> built; cp source rattle/build/rattle\n",
-            ".github/scripts/list-tests.sh": script + "grep -q 'the query' \"$1\"; echo //picked:test\n",
+            ".github/scripts/list-tests.sh": script + "grep -q 'the query\\|everything' \"$1\"; echo //picked:test\n",
             ".github/scripts/run-bazel.sh": script + "echo \"$(cat rattle/build/rattle): $*\" >> rattle/build/ran\n"
-            "[ \"$1\" != --all ] || shift\ncp rattle/build/report.json \"$(dirname \"$2\")/report.json\"\n",
+            "cp rattle/build/report.json \"$(dirname \"$2\")/report.json\"\n",
         })
         for path in (self.root / ".github/scripts").glob("*.sh"):
             path.chmod(0o755)
-        self.write({"repo": ""})
-        main = self.commit({})
-        riders = [{"number": it, "head": None} for it in (1, 2, 3)]
-        for rider, files in zip(riders, [{"text": "new"}, {"source": "new"}, {"source": "bad"}]):
+        main = self.commit({"text": "old"})
+        riders = [{"number": it, "head": None} for it in (1, 2, 3, 4)]
+        for rider, files in zip(riders, [{"text": "new"}, {"source": "new"}, {"source": "bad"}, {"text": "rules"}]):
             self.git("checkout", "--quiet", "-B", "p", main)
             rider["head"] = self.commit(files)
         self.write({"rattle/build/seed/manifest.json": '{"compiler_key": "old"}', "rattle/build/seed/rattle": "published"})
@@ -936,24 +991,40 @@ class Trial(Tree):
         here = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, here)
-        quiet = contextlib.redirect_stdout(io.StringIO())
+        log, summary = io.StringIO(), self.root / "rattle/build/summary"
+        quiet = contextlib.redirect_stdout(log)
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
+        known = unittest.mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)})
+        known.start()
+        self.addCleanup(known.stop)
         machine = train.Machine(main, Path(outside.name), deadline=1e9, clock=lambda: 0)
         found = {"//a:a (RattleTheorem)": {"x"}}
         self.assertEqual(machine(riders[:1], None), found)
         both = found | {"//a:a (RattleTheorem) with its own compiler": {"x"}}
         self.assertEqual(machine(riders[:2], None), both)
         self.assertEqual(machine(riders[:2], sorted(both)), both)
-        self.assertEqual(machine(riders[2:], None), {"the compiler (build)": {"it can't be built"}})
+        self.assertEqual(machine(riders[2:3], None), {"the compiler (build)": {"it can't be built"}})
         self.assertEqual(machine([], ["the compiler (build)"]), {})
+        self.assertEqual(machine(riders[3:], None), found)
         lines = ran.read_text().splitlines()
-        self.assertRegex(lines[0], "^published: --all .* //\\.\\.\\. //compiler:proved //compiler:verdicts$")
-        self.assertRegex(lines[1], "^published: Trial 2, published compiler .*--target_pattern_file=")
-        self.assertRegex(lines[2], "^new: Trial 2, own compiler .*--target_pattern_file=")
-        self.assertRegex(lines[3], "^published: Trial 3, .*checked=off //a:a_test$")
-        self.assertRegex(lines[4], "^new: Trial 3, .*checked=off //a:a_test$")
-        self.assertEqual(len(lines), 5)
+        # The first group keeps the compiler, so both parts run with the published one.
+        for line, wanted in zip(lines, [
+            "^published: Trial 1, published compiler .*--target_pattern_file=.*published.targets",
+            "^published: Trial 1, published compiler .*--target_pattern_file=.*own.targets",
+            "^published: Trial 2, published compiler .*--target_pattern_file=",
+            "^new: Trial 2, own compiler .*--target_pattern_file=",
+            "^published: Trial 3, .*checked=off //a:a_test$",
+            "^new: Trial 3, .*checked=off //a:a_test$",
+            "^published: Trial 6, .*published.targets",
+            "^published: Trial 6, .*own.targets",
+        ], strict=True):
+            self.assertRegex(line, wanted)
+        said = summary.read_text()
+        for line in ["Trial 1: why it chose these", "Trial 1: 1 tests with the published compiler", "Trial 2: 1 tests with its own compiler",
+                     "Trial 6: every test and proof with the published compiler"]:
+            self.assertIn(line + "\n", said)
+            self.assertIn(line + "\n", log.getvalue())
         self.assertEqual((self.root / "built").read_text(), "built\n", "one build for one compiler")
         with self.assertRaisesRegex(train.Stop, "time"):
             train.Machine(main, Path(outside.name), deadline=60, clock=lambda: 0)(riders[:1], None)
