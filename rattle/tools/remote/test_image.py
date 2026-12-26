@@ -103,10 +103,6 @@ class Kept(BaseHTTPRequestHandler):
 class Image(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Only for this commit: the image from before, which failed on Cloudflare.
-        subprocess.run("""set -e; git fetch -q --depth 1 origin 8af00e0bb2311060e76767e8ec789a314270a83e; d=$(mktemp -d)
-            git archive FETCH_HEAD:rattle/tools/remote | tar -x -C $d; docker build -q --platform linux/amd64 -t old-proof-server $d""",
-            shell=True, check=True, cwd=Path(__file__).resolve().parents[3])  # fmt: skip
         cls.store = ThreadingHTTPServer(("0.0.0.0", 0), Kept)
         threading.Thread(target=cls.store.serve_forever, daemon=True).start()
 
@@ -123,19 +119,19 @@ class Image(unittest.TestCase):
             docker("rm", "-f", self.name, check=False)
             self.name = None
 
-    def like_cloudflare(self, *refused, image=IMAGE, command=("python3", "/service/container.py"), **environment):
+    def like_cloudflare(self, *refused, command=("python3", "/service/container.py"), **environment):
         """Starts the image as Cloudflare does, on a system that refuses these things."""
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
             file.write(refusing("landlock", *refused))
             file.flush()
             options = [*OPEN[2:], "--security-opt", f"seccomp={file.name}", "--cap-add", "ALL", "--user", "0", "--entrypoint", "python3"]
-            return self.up(*options, limits=LIMITS[:6], image=image, command=["-c", LIKE_CLOUDFLARE, *command], **environment)
+            return self.up(*options, limits=LIMITS[:6], command=["-c", LIKE_CLOUDFLARE, *command], **environment)
 
-    def up(self, *options, limits=LIMITS, image=IMAGE, command=(), **environment):
+    def up(self, *options, limits=LIMITS, command=(), **environment):
         self.name = f"proof-server-{secrets.token_hex(4)}"
         given = {"PROOF_KEY": self.key, "PROOF_SIGNING_KEY": self.signing, "PROOF_STORE": f"http://store.internal:{self.store.server_port}"} | environment
         words = [word for name, value in given.items() for word in ("--env", f"{name}={value}")]
-        docker("run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:8080", "--add-host", "store.internal:host-gateway", *limits, *options, *words, image, *command)
+        docker("run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:8080", "--add-host", "store.internal:host-gateway", *limits, *options, *words, IMAGE, *command)
         return self.client.ask("/state", {})
 
     def prove(self, numbers):
@@ -264,12 +260,6 @@ for what, words in dict(sandbox.TRIES).items():
 """
         found = docker("exec", "--user", "0", self.name, "python3", "-c", LIKE_CLOUDFLARE, "python3", "-B", "-c", code, f"store.internal:{self.store.server_port}")
         self.assertEqual(found.splitlines(), [f"found {what}" for what in TRIES])
-
-    def test_old_image_like_cloudflare(self):
-        state = self.like_cloudflare(image="old-proof-server")
-        print("THE OLD IMAGE:", state["closed"], flush=True)
-        self.assertIn("bwrap: Unexpected capabilities but not setuid, old file caps config?", state["closed"])
-        self.assertIn("this kernel gives no Landlock: Function not implemented", state["closed"])
 
     def with_capabilities(self):
         code = """

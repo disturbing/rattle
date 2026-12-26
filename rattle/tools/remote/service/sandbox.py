@@ -133,6 +133,9 @@ class Sandbox:
                 words = [*PYTHON, CONFINE, "root", "--", *words, "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"]
                 # Only until it is the worker's user again.
                 words += [w for it in ("CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP") for w in ("--cap-add", it)] + ["--ro-bind", CONFINE, CONFINE]
+                # Otherwise only user 0 may pass through the folders above.
+                above = {str(at) for it in reads + writes for at in Path(it).parents} - {"/"}
+                words += [w for it in sorted(above) for w in ("--perms", "0755", "--dir", it)]
                 command = [*PYTHON, CONFINE, "inner", str(os.getuid()), "--", *command]
             for it in SYSTEM:
                 words += ["--ro-bind-try", it, it]
