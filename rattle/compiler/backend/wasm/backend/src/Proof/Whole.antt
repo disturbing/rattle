@@ -31,7 +31,7 @@ use Wasm.Syntax as W
 from Wasm.Syntax use Code, Module, done, function_in, i64_of, own, ◌then◌, ◌⨾◌
 from WasmBackend.Bodies use calls_system, first_own, fits_two_words, host_index, host_types, exit_number
 from WasmBackend.Program use
-    Layout, Tree, entry, first_frame, frame_for, image, laid, leaf, module_of, numbered, places_in,
+    Layout, Tree, entry, first_choice, first_frame, frame_for, image, laid, leaf, module_of, numbered, places_in,
     stack_bottom, stack_size
 from WasmBackend.Proof.Convention use Described, Entry, HoldsIn, Shown, lent_by
 from WasmBackend.Proof.Exposed use ExposedAreReal
@@ -54,7 +54,7 @@ use WasmBackend.Proof.Functions as F
 use WasmBackend.Proof.Specials as S
 from WasmBackend.Proof.Answering use Answered, Ends, answers_at
 from RattleDenotation.Program use enter
-from WasmBackend.Bodies use function_code
+from WasmBackend.Bodies use Choice, function_code
 from RattleMini.Item use Item, function_item
 from WasmBackend.Words use number_code
 from native.List use drop, get_elem?, length, replicate, take
@@ -231,50 +231,55 @@ mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of so
   abbrev pub helps : Helps h m
   helps = module_helps h source layout m is_module
 
-  setting_code : (c : Callee)
-      → function_code (frame_for source tree) stack_bottom source.declarations source.functions c
+  setting_code : (choice : Choice) (c : Callee)
+      → function_code (frame_for source tree) stack_bottom source.declarations source.functions choice c
         ≡ function_code (frame_for source tree) stack_bottom setting.program.declarations
-            setting.program.functions c
-  setting_code c = rw (same_declarations, same_functions) refl
+            setting.program.functions choice c
+  setting_code _ c = rw (same_declarations, same_functions) refl
 
   pub placed_here : (callee : Callee) (index : ℕ) → places (function_item callee) ≡ some index
-      → function_in m (first_own + index)
+      → (choice : Choice) × (function_in m (first_own + index)
         ≡ some (own (function_code (frame_for source tree) stack_bottom setting.program.declarations
-            setting.program.functions callee))
+            setting.program.functions choice callee)))
   placed_here callee index at =
       let (tree', end', is_laid', each) = placed source layout m is_module in
-      let (same, _) = one_tree is_laid is_laid' in
-      let found =
+      let (same, _) = one_tree {layout = layout} is_laid is_laid' in
+      let (choice, found) =
         each callee index (subst (λ t. places_in t (function_item callee) ≡ some index) same at) in
-      subst (λ t. function_in m (first_own + index)
+      (choice, subst (λ t. function_in m (first_own + index)
           ≡ some (own (function_code (frame_for source t) stack_bottom source.declarations
-              source.functions callee))) (sym same) found
-      ∙ ap (λ f. some (own f)) (setting_code callee)
+              source.functions choice callee))) (sym same) found
+        ∙ ap (λ f. some (own f)) (setting_code choice callee))
 
   pub entries_here : (callee : Callee) (index : ℕ) → places (function_item callee) ≡ some index
       → entry_in m index ≡ some (first_own + index)
   entries_here callee index at =
       let (tree', end', is_laid', each) = tabled_here source layout m is_module in
-      let (same, _) = one_tree is_laid is_laid' in
+      let (same, _) = one_tree {layout = layout} is_laid is_laid' in
       each callee index (subst (λ t. places_in t (function_item callee) ≡ some index) same at)
 
   pub fits_here : (item : Item) (offset : ℕ) → places item ≡ some offset
       → (offset < 2 ^ 31) × (image + offset + 8 < 2 ^ 32)
   fits_here item offset at =
       let (tree', end', is_laid', each) = places_fit source layout m is_module in
-      let (same, _) = one_tree is_laid is_laid' in
+      let (same, _) = one_tree {layout = layout} is_laid is_laid' in
       each item offset (subst (λ t. places_in t item ≡ some offset) same at)
+
+  -- The choice for `main`, which is the first.
+  abbrev pub main_choice : Choice
+  main_choice = first_choice layout.choices
 
   pub main_here : function_in m first_own
       ≡ some (own (function_code (frame_for source tree) stack_bottom setting.program.declarations
-          setting.program.functions main))
+          setting.program.functions main_choice main))
+  unfolding WasmBackend.Proof.Linking.choice_at
   main_here =
       let (tree', end', is_laid', each) = at_index source layout m is_module in
-      let (same, _) = one_tree is_laid is_laid' in
+      let (same, _) = one_tree {layout = layout} is_laid is_laid' in
       subst (λ t. function_in m (first_own + 0)
           ≡ some (own (function_code (frame_for source t) stack_bottom source.declarations
-              source.functions main))) (sym same) (each 0 main is_main)
-      ∙ ap (λ f. some (own f)) (setting_code main)
+              source.functions main_choice main))) (sym same) (each 0 main is_main)
+      ∙ ap (λ f. some (own f)) (setting_code main_choice main)
 
   pub stack_start : setting.stack.start ≡ stack_bottom
   stack_start = rw same_stack refl
@@ -335,7 +340,7 @@ mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of so
       abbrev pub main_code : W.Function
       main_code =
           function_code (frame_for source tree) stack_bottom setting.program.declarations
-            setting.program.functions main
+            setting.program.functions main_choice main
 
       abbrev pub first : State
       first = record { store = initial m; locals = [] }
@@ -384,10 +389,10 @@ mod _ (source : Source) (layout : Layout) (m : Module) (is_module : module_of so
       calls_main fuel =
           rw (main_here, F.code_type h m helps stops x86_64 setting image places 0 stack_bottom low_limit
               (omega only) (omega only) refl stack_low (omega only) static_address has_tables fits_here
-              is_for_x86 refl [] rest placed_here entries_here main) refl
+              is_for_x86 refl [] rest placed_here entries_here main_choice main) refl
 
       is_for : IsForHere first_own main_code main_call
-      is_for = (main, [], result, refl, refl)
+      is_for = (main, [], result, refl, main_choice, refl)
 
       -- The theorem: the module's entry, from its first state, ends as MIR's call of `main` may.
       pub program_ends : (fuel : ℕ)

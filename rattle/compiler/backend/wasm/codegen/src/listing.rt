@@ -1,10 +1,13 @@
 // Copyright 2026 d-rattle contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A layout as an AnTT term, with the names that `bootstrap/imports` gives. Only the comparison with the AnTT
-//! backend uses it.
+//! A layout as an AnTT term, with the names that `bootstrap/imports` gives and those of a choice. Only the
+//! comparison with the AnTT backend uses it.
 
+use crate::bodies::functions::Choice;
+use crate::mini::words::byte_count;
 use crate::program::Layout;
+use crate::survey::{Contents, Made, Things};
 use crate::table::{Shape, Table, Thing};
 use base::ItemId;
 use mir::{Format, IntTy, Ty};
@@ -91,7 +94,26 @@ fn thing_text(texts: &[String], thing: &Thing) -> String {
     }
 }
 
-pub fn layout_text(table: &Table, layout: &Layout) -> String {
+fn choice_text(choice: Option<&Choice>) -> String {
+    let Some(it) = choice else {
+        return String::from("as_stub");
+    };
+    let mut out = String::from("with_homes (");
+    for p in &it.own {
+        out.push_str(&format!(
+            "record {{ depth = {}; index = {}; width = Bits{}; float = {} }} ∷ ",
+            p.depth,
+            p.index,
+            byte_count(p.width).saturating_mul(8),
+            p.float
+        ));
+    }
+    out.push_str(&format!("[]) {}", it.kept));
+    out
+}
+
+pub fn layout_text(things: &Things, layout: &Layout) -> String {
+    let table = &things.table;
     let texts = type_texts(table);
     let mut out = String::from("record { callees = ");
     for it in &layout.callees {
@@ -109,6 +131,13 @@ pub fn layout_text(table: &Table, layout: &Layout) -> String {
     out.push_str("[]; statics = ");
     for it in &layout.statics {
         out.push_str(&format!("{} ∷ ", it.to_bits()));
+    }
+    out.push_str("[]; choices = ");
+    for it in &layout.callees {
+        if let Some(Made { contents: Contents::Function { choice, .. }, .. }) = things.made(*it) {
+            out.push_str(&choice_text(choice.as_ref()));
+            out.push_str(" ∷ ");
+        }
     }
     out.push_str("[] }");
     out
