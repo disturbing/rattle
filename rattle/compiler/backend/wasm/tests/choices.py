@@ -48,10 +48,16 @@ def numbered(homes):
     return [[d, 6 + at, w, f] for at, (d, _, w, f) in enumerate(homes)]
 
 
+def part_of(homes):
+    """The second byte of the widest home; or the whole one, if that is a byte."""
+    depth, _, width, _ = max(homes, key=lambda it: it[2])
+    return [depth - (width > 8), 0, 8, False]
+
+
 # What no function can have: all get no home in a local.
 REFUSED = {
     "a home twice, in two locals": lambda homes: numbered(homes + homes[:1]),
-    "a home over half of another": lambda homes: numbered(homes + [[homes[0][0] - 1, 0, 8, False]]),
+    "a home over part of another": lambda homes: numbered(homes + [part_of(homes)]),
     "a home far below the frame": lambda homes: [[homes[0][0] + 2 ** 20] + homes[0][1:]] + homes[1:],
     "a home where the return address is": lambda homes: [[8] + homes[0][1:]] + homes[1:],
     "the next home's local": lambda homes: [[d, i + 1, w, f] for d, i, w, f in homes],
