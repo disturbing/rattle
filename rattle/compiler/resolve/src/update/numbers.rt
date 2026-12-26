@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Giving constants other numbers.
+
+use crate::collect::Source;
+use crate::constant::constant_bits;
+use crate::update::{Contents, Entry};
+use crate::{Changes, Definitions, Location};
+use base::{ItemId, Span};
+use std::collections::HashMap;
+use syntax::{Expr, ItemKind as Written};
+use types::{Head, Initializer, Item, ItemKind, Owner, WideBits};
+
+impl Definitions {
+    /// Like [`Self::update_functions`], for an edit that gives other literals, or arithmetic on them, to
+    /// constants of modules. Bodies may have changed too, but no header may have read one of these.
+    ///
+    /// Only the caller knows whether another constant's value depends on them.
+    pub fn update_numbers<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+    ) -> Option<(Changes, Vec<Location<'s>>)> {
+        let (before, after) = (Contents::of(old)?, Contents::of(new)?);
+        if self.is_core()
+            || self.changes_claim(new)
+            || self.depends_on_reach
+            || !self.places.is_empty()
+            || self.depends_on_macros(old)
+            || self.depends_on_macros(new)
+            || before.has_extern_block()
+            || after.has_extern_block()
+        {
+            return None;
+        }
+
+        let (origins, mut values) = match_all(&before, &after)?;
+        let (mut locations, mut items) = (Vec::with_capacity(located.len()), Vec::new());
+        for &(id, span) in located {
+            let origin = *origins.get(&span.start())?;
+            locations.push(Location {
+                id,
+                file: 0,
+                source: new.module(),
+                item: origin.item(),
+                origin,
+            });
+            if let Some(value) = values.remove(&span.start()) {
+                items.push(self.with_number(id, value)?);
+            }
+        }
+        if !values.is_empty() {
+            return None;
+        }
+
+        let mut changes = Changes::none();
+        for item in items {
+            changes.add_item(&item);
+            changes.show_with(item.id());
+            self.items_mut().insert(item);
+        }
+        Some((changes, locations))
+    }
+
+    /// Gives `None` if more than bodies may have read it.
+    fn with_number(&self, id: ItemId, value: Expr<'_>) -> Option<Item> {
+        let old = self.items().find(id)?;
+        let (ItemKind::Const(ty), Some((Owner::Module, Initializer::Bits(_)))) =
+            (old.kind(), old.constant())
+        else {
+            return None;
+        };
+        let Head::Scalar(scalar) = old.own_table().head_at(*ty) else {
+            return None;
+        };
+        if old.lang().is_some()
+            || old.is_linked()
+            || old.literal().is_none()
+            || self.header_reads.may_have(id)
+        {
+            return None;
+        }
+
+        let mut draft = old.draft();
+        draft.set_constant(
+            Owner::Module,
+            Initializer::Bits(WideBits::new(constant_bits(scalar, value)?)),
+        );
+        let new = old.edited(draft);
+        new.literal().is_some().then_some(new)
+    }
+}
+
+type Origins<'s> = HashMap<u32, syntax::ItemIn<'s>>;
+
+/// Where each item is now, and the new value of each constant whose value is written differently, by
+/// where the item starts in the old text. It gives `None` if more than that and bodies differs.
+fn match_all<'s>(
+    before: &Contents<'_>,
+    after: &Contents<'s>,
+) -> Option<(Origins<'s>, HashMap<u32, Expr<'s>>)> {
+    if before.functions.len() != after.functions.len() || before.others.len() != after.others.len() {
+        return None;
+    }
+    let (mut origins, mut values) = (HashMap::new(), HashMap::new());
+    for (old, new) in before.functions.iter().zip(after.functions.iter()) {
+        if old.key() != new.key() {
+            return None;
+        }
+        origins.insert(old.item.span().start(), new.origin);
+    }
+    for (old, new) in before.others.iter().zip(after.others.iter()) {
+        if old.parent != new.parent {
+            return None;
+        }
+        let start = old.item.span().start();
+        if old.header != new.header {
+            values.insert(start, new_value(old, new)?);
+        }
+        origins.insert(start, new.origin);
+    }
+    Some((origins, values))
+}
+
+/// Gives `None` unless both are constants that differ only in their values.
+fn new_value<'s>(old: &Entry<'_>, new: &Entry<'s>) -> Option<Expr<'s>> {
+    let (Written::Const { value: Some(was), .. }, Written::Const { value: Some(value), .. }) =
+        (old.item.kind(), new.item.kind())
+    else {
+        return None;
+    };
+    (around(old, was.span())? == around(new, value.span())?).then_some(value)
+}
+
+/// The item's text before and after this part of it.
+fn around<'s>(entry: &Entry<'s>, part: Span) -> Option<(&'s str, &'s str)> {
+    let start = part.start().checked_sub(entry.item.span().start())? as usize;
+    let end = start.checked_add(part.len() as usize)?;
+    Some((entry.header.get(..start)?, entry.header.get(end..)?))
+}
