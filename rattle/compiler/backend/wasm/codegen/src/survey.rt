@@ -368,6 +368,28 @@ impl Things {
         Ok(Layout { callees, datums, statics: statics.to_vec() })
     }
 
+    pub fn is_empty_table(&self, thing: u32) -> bool {
+        matches!(self.table.thing(thing), Some(Thing::Table(_)))
+            && matches!(self.made(thing), Some(Made { contents: Contents::Nothing, .. }))
+    }
+
+    /// Whether it names a table that has no bytes, or one that leads to such a table.
+    pub fn names_empty_table(&self, function: u32) -> bool {
+        let (mut seen, mut waiting) = (Marks::new(), vec![function]);
+        while let Some(it) = waiting.pop() {
+            if self.is_empty_table(it) {
+                return true;
+            }
+            let Some(made) = self.made(it) else { continue };
+            for name in &made.names {
+                if matches!(self.table.thing(*name), Some(Thing::Table(_))) && seen.mark(*name) {
+                    waiting.push(*name);
+                }
+            }
+        }
+        false
+    }
+
     /// What these can reach by calls, pointers to functions, tables and statics, in the order that it is found.
     pub fn reached_from(&self, firsts: &[u32]) -> Vec<u32> {
         let (mut seen, mut found, mut waiting) = (Marks::new(), Vec::new(), firsts.to_vec());
