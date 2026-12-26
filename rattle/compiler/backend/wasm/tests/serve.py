@@ -105,13 +105,13 @@ def read(path):
         return None
 
 
-def fresh(sources, *options, output="fresh.wasm"):
+def fresh(sources, *options, output="fresh.wasm", root="game/main.rt"):
     """With the same paths as the service has: relative to the folder."""
     output = f"{folder}/{output}"
     done = subprocess.run(
         [compiler, "build", "--unproved", "--target", "wasm32", "--threads", threads, *options, "--library-crates",
          ",".join(names), "--crate-name", "game", "--output", output, *listed,
-         ",".join(["constants=constants/lib.rt", *below]), ",".join(["game=game/main.rt", *below, "constants"])],
+         ",".join(["constants=constants/lib.rt", *below]), ",".join([f"game={root}", *below, "constants"])],
         cwd=f"{folder}/{sources}", env={**os.environ, "RATTLE_CACHE": f"{folder}/cache"}, capture_output=True, text=True)
     return read(output) if done.returncode == 0 else done.stderr
 
@@ -285,6 +285,15 @@ for junction in (False, True) if is_windows else (False,):
         link_to(f"{folder}/c", f"{folder}/{link}", junction)
     answer = service.build(link)
     check(f"the folder itself may be a {'junction' if junction else 'link'}", answer["result"] == "ok", answer)
+
+# ---- A root at the top of the folder, and one with parts that say nothing: its modules and included files are asked for as `./ship.rt`
+NAMED = MAIN.replace("fn main() {", 'const TITLE: &str = include_str!("title");\nfn main() {\n    println!("{TITLE}");')
+write("top", {"constants/lib.rt": CONSTANTS, "main.rt": NAMED, "ship.rt": SHIP + "mod wing;\n", "ship/wing.rt": "", "title": "top words",
+              "game/main.rt": NAMED, "game/ship.rt": SHIP, "game/title": "other words"})
+for root, words in (("main.rt", b"top words"), ("./main.rt", b"top words"), ("./game/main.rt", b"other words"), ("game/./main.rt", b"other words")):
+    answer = service.build("top", crates=own(root))
+    check(f"the root {root}", answer["result"] == "ok" and words in read(out) and read(out) == fresh("top", root=root), answer)
+service.build("c")
 
 # ---- Paths as Windows spells them, and a line that ends as there
 if is_windows:
