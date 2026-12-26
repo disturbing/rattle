@@ -67,8 +67,10 @@ options:
                             dialect, `as` between integers panics too if the number doesn't fit, also with
                             --lossy-casts. A step that makes or checks a proof refuses it
   --callers CRATE           make a panic in that crate's functions say first where the nearest function that
-                            passes no place on called them. `all` is as for `--checks`. It leaves out files
-                            in `dialect(Rust)`, methods of a trait and closures; the same steps refuse it
+                            passes no place on called them. Methods of a trait and closures pass none on.
+                            `all` is each crate but the standard library's, without the files in
+                            `dialect(Rust)`; a crate's name has those too. Don't name the program itself: its
+                            panics would say what calls it, and not its own line. The same steps refuse it
   --edition CRATE/YEAR      the edition of that crate's `.rs` files; before 2024, some temporaries
                             end later, and nothing else changes
   --env CRATE/NAME=VALUE    what `env!(\"NAME\")` gives in that crate
@@ -597,6 +599,13 @@ impl<'a> Arguments<'a> {
                 self.check_listed(krate)?;
             }
         }
+        for &krate in &self.callers {
+            if has_name(&self.library_crates, krate) {
+                return Err(format!(
+                    "error: `--callers` can't name `{krate}`, one of the `--library-crates`: name the crates that call it"
+                ));
+            }
+        }
         for &(krate, _) in &self.editions {
             self.check_listed(krate)?;
         }
@@ -983,6 +992,12 @@ impl<'a> Arguments<'a> {
 
     pub fn has_callers(&self, krate: &str) -> bool {
         self.is_among(&self.callers, krate)
+    }
+
+    /// Whether it is there by its own name, and so with its files in `dialect(Rust)`. `all` leaves those out: the
+    /// program's own are among them, and the search for the caller has to end there.
+    pub fn names_for_callers(&self, krate: &str) -> bool {
+        has_name(&self.callers, krate)
     }
 
     /// Whether these have the crate, or `all` and it isn't the standard library's.

@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Checks `--callers`: a panic in a crate of Rattle's own dialect says first which line of the program called into it, and
-# then, for an operator, where that is. It does so through functions that the crate calls itself, and at each level. The
-# option changes nothing for a crate in the Rust dialect. It runs the programs, so it needs a sandbox.
+# then, for an operator, where that is. It does so through functions that the crate calls itself, and at each level. A
+# crate in the Rust dialect needs its name for that: `all` leaves it out, as it does the program. It runs the programs, so
+# it needs a sandbox.
 set -euo pipefail
 
 rattle=$(realpath "$RATTLE")
@@ -87,7 +88,7 @@ fn main() {
         5 => rules::low(large) as u64,           // 5
         6 => Counter(large).grow() as u64,       // Not this line, but the method's own.
         7 => rules::twice(large, rules::sum) as u64,
-        8 => own(large) as u64,
+        8 => own(large) as u64,                  // 8
         _ => rules::sum(1, 2) as u64 + rules::at(&all, 2) + rules::deep(1) as u64 + rules::twice(1u32, rules::sum) as u64,
     };
     println!("{shown}");
@@ -138,8 +139,111 @@ build all --checks all --callers all
 cmp named all
 
 build without
-build other --callers app
-cmp without other
+build itself --checks all --callers app
+says itself 8 "panicked at app.rt:$(line app.rt 8):" overflow "at app.rt:$(line app.rt own):"
+
+# A program that something else starts, with helpers that are in the Rust dialect too.
+mkdir -p helpers game
+cat > helpers/lib.rt << 'END'
+#![dialect(Rust)]
+pub fn share(a: u64, b: u64) -> u64 {
+    a / b // share
+}
+
+pub fn at(all: &[u64], index: usize) -> u64 {
+    all[index] // at
+}
+
+pub const fn half(a: u64, b: u64) -> u64 {
+    share_of(a, b)
+}
+
+const fn share_of(a: u64, b: u64) -> u64 {
+    a / b // half
+}
+
+pub fn tenth(a: u64) -> u64 {
+    share(100, a)
+}
+
+pub fn apply<F: Fn(u64) -> u64>(f: F, a: u64) -> u64 {
+    f(a)
+}
+END
+cat > game/lib.rt << 'END'
+#![dialect(Rust)]
+use helpers::{apply, at, half, share, tenth};
+
+const HALF: u64 = half(10, 2);
+static TABLE: [u64; half(8, 2) as usize] = [HALF; 4];
+
+pub fn play(which: u64, zero: u64) -> u64 {
+    let numbers = [1u64, 2];
+    let (one, two): (fn(u64) -> u64, fn(u64) -> u64) = (
+        tenth, // one
+        tenth, // two
+    );
+    match which {
+        0 => share(7, zero),                    // divides
+        1 => at(&numbers, 5 - zero as usize),   // indexes
+        2 => own(&numbers, 5 - zero as usize),
+        3 => half(7, zero),                     // halves
+        4 => one(zero),
+        5 => two(zero),
+        6 => apply(tenth, zero),                // applies
+        _ => one(10) + two(20) + apply(tenth, 50) + TABLE[3] + HALF,
+    }
+}
+
+fn own(all: &[u64], index: usize) -> u64 {
+    all[index] // itself
+}
+END
+cat > entry.rt << 'END'
+#![dialect(Rust)]
+fn main() {
+    let which: u64 = std::env::args().nth(1).unwrap().parse().unwrap();
+    println!("{}", game::play(which, std::hint::black_box(0))); // entry
+}
+END
+
+# start OUTPUT OPTION...
+start() {
+    "$rattle" build --unproved --library-crates $names --crate-name entry --output "$@" "${listed[@]}" \
+        "helpers=helpers/lib.rt$below" "game=game/lib.rt$below,helpers" "entry=entry.rt$below,helpers,game" 2> errors || { cat errors; exit 1; }
+}
+
+game() { echo "panicked at game/lib.rt:$(line game/lib.rt "$1"):"; }
+helpers() { echo "helpers/lib.rt:$(line helpers/lib.rt "$1"):"; }
+
+for level in "" -O3; do
+    # The first line is the game's, and never what starts the game. If `all` had the game's files too, all three would say
+    # `entry.rt`.
+    start "covered$level" --callers all --callers helpers $level
+    [[ $("./covered$level" 99) == 27 ]] || { echo "covered$level has another answer where nothing is wrong"; exit 1; }
+    says "covered$level" 0 "$(game divides)" "divide by zero" "at $(helpers share)"
+    says "covered$level" 1 "$(game indexes)" "index out of bounds"
+    says "covered$level" 2 "$(game itself)" "index out of bounds"
+    says "covered$level" 3 "$(game halves)" "divide by zero" "at $(helpers half)"
+    # A function that is a value has the place where it is named, so these two pointers to one function differ in it.
+    says "covered$level" 4 "$(game one)" "divide by zero" "at $(helpers share)"
+    says "covered$level" 5 "$(game two)" "divide by zero" "at $(helpers share)"
+    says "covered$level" 6 "$(game applies)" "divide by zero" "at $(helpers share)"
+
+    start "every$level" --callers all $level
+    says "every$level" 0 "panicked at $(helpers share)" "divide by zero"
+    says "every$level" 1 "panicked at $(helpers at)" "index out of bounds"
+    says "every$level" 2 "$(game itself)" "index out of bounds"
+    start "plain$level" $level
+    cmp "plain$level" "every$level"
+done
+# What the reference warns of.
+start whole --callers helpers --callers game
+says whole 2 "panicked at entry.rt:$(line entry.rt entry):" "index out of bounds"
+
+if "$rattle" build --unproved --library-crates $names --callers core --crate-name app --output x "${listed[@]}" \
+    "app=app.rt$below" 2> errors; then echo "it takes a crate of the library"; exit 1; fi
+grep -q "can't name \`core\`" errors || { cat errors; exit 1; }
 
 # A program all in Rattle's own dialect. Its `main`, and what defines a function that another crate declares, have a
 # signature that isn't theirs to change.
